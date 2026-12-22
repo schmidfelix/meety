@@ -1340,7 +1340,7 @@ pub fn sidebar(s: &State, mut bar: Sidebar, k: &Rc<Kit>) -> Sidebar {
 }
 
 /// Head of the home page: title and tags to filter by.
-pub fn home_head(s: &State, title: El, k: &Kit) -> El {
+pub fn home_head(s: &State, title: El, wide: bool, k: &Kit) -> El {
     let folder = match s.manage.place {
         Place::Folder(id) if !s.searching() => Some(id),
         _ => None,
@@ -1393,7 +1393,7 @@ pub fn home_head(s: &State, title: El, k: &Kit) -> El {
                 s.query_changed(tx);
             }));
         }
-        head = head.child(row().grow(1.0).min_w(96.0).justify_end().mr(-8.0).child(line));
+        head = head.child(row().grow(1.0).min_w(if wide { 140.0 } else { 96.0 }).justify_end().mr(-8.0).child(line));
     }
     head
 }
@@ -1447,7 +1447,8 @@ pub fn meta(s: &State, m: &Meeting, open: &Open, width: f32, k: &Kit) -> El {
     }
     line = line.children(gate::sign_of(s, &m.id, k).map(|sign| row().key("no-ai-at").px(8.0).child(sign)));
 
-    if let Some((at, count)) = s.place_in_series(m) {
+    // The first one has nowhere to go; the details name its series.
+    if let Some((at, count)) = s.place_in_series(m).filter(|(_, count)| *count > 1) {
         let step = |icon, help: &str, key: &str, by: isize| {
             let id = s.neighbour(by);
             let button = small(icon, help, key, k);
@@ -2145,7 +2146,8 @@ pub fn connect_offer(s: &State, k: &Kit) -> Option<El> {
     let m = &s.manage;
     let denied = m.access == Some(Access::Denied);
     (denied || m.access == Some(Access::NotAsked) && !m.connecting).then(|| {
-        let what = text(connect_text(denied)).font(k.ty.ui).color(k.c.text_muted).wrap().max_w(420.0);
+        let what = text(connect_text(denied)).font(k.ty.ui).color(k.c.text_muted);
+        let what = what.align(rune::Align::Center).wrap().max_w(420.0);
         col().gap(10.0).pt(28.0).items_center().child(what).child(connect_button(denied, m.asking, k)).key("connect")
     })
 }

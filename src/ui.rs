@@ -945,7 +945,7 @@ fn home(s: &State, k: &Rc<Kit>, (width, height): (f32, f32), glass: bool) -> El 
             Some(chip) => row().gap(12.0).center_y().child(name).child(chip),
             None => name,
         };
-        manage::home_head(s, name, k)
+        manage::home_head(s, name, width >= 640.0, k)
     };
     let content = col()
         .child(head)
