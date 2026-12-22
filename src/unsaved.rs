@@ -152,6 +152,7 @@ impl State {
 
     /// Writes everything that is still open and waits for it. `false`: something could not be written.
     pub fn settle(&mut self) -> bool {
+        self.keep_early();
         self.save();
         self.save_template();
         let Some(back) = &self.back else { return true };

@@ -255,6 +255,7 @@ mod tests {
         assert_eq!(rt.state.open.as_ref().unwrap().marked.map(|m| m.0), Some(2), "what was said ten seconds before");
         assert!(rt.state.transcript_open);
         // Into the open page, next to what the user has just typed.
+        crate::ui::tests::wait(&mut rt, |s| s.open.as_ref().unwrap().doc.text.contains("Marked at"));
         rt.state.open.as_mut().unwrap().doc = summary::load("<p>Mine</p>");
         rt.update(|s, tx| s.mark_moment(tx));
         let html = saved(&rt);
@@ -262,5 +263,26 @@ mod tests {
         news(Status::Transcribing, &mut rt);
         rt.update(|s, tx| s.mark_moment(tx));
         assert_eq!(saved(&rt), html, "over");
+    }
+
+    #[test]
+    fn a_mark_set_elsewhere_survives_typing_while_the_page_loads() {
+        let (mut rt, dir, _ai) = opened("mark-loading", "Beet");
+        let conn = db::open(&dir).unwrap();
+        let r = Recording { id: "7-1".into(), title: None, started_at_ms: now() - 60_000, status: Status::Recording };
+        rt.update(|s, tx| s.recorded(Event::Changed(r), tx));
+        rt.state.back.as_ref().unwrap().store.flush();
+        rt.frame(0.01);
+        rt.update(|s, tx| s.mark_moment(tx));
+        rt.update(|s, tx| s.open_recording("7-1".into(), tx));
+        rt.update(|s, tx| {
+            s.open.as_mut().unwrap().doc.insert("Typed");
+            s.doc_edited(tx);
+        });
+        crate::ui::tests::wait(&mut rt, |s| s.open.as_ref().unwrap().doc.text.contains("Marked at"));
+        rt.update(|s, _| s.save());
+        rt.state.back.as_ref().unwrap().store.flush();
+        let html = live::notes(&conn, "7-1").unwrap().unwrap().html;
+        assert!(html.contains("Marked at") && html.contains("Typed"), "{html}");
     }
 }

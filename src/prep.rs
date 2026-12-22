@@ -659,4 +659,52 @@ mod tests {
         hex(&mut rt, "x2", Some("Nordwind weekly"), Status::Recording);
         assert_eq!(rows(&dir)[0].0, "event-a", "the user said no");
     }
+
+    /// The writer is busy, for example with the import, while the user opens the page and types.
+    #[test]
+    fn typing_before_the_notes_are_loaded_adds_to_them() {
+        let (mut rt, dir) = start("prep-busy");
+        prepared(&mut rt);
+        let type_early = |rt: &mut Runtime<State>, text: &str| {
+            let store = &rt.state.back.as_ref().unwrap().store;
+            store.run(|_| std::thread::sleep(std::time::Duration::from_millis(300)));
+            tap(rt, "event-a");
+            (0..5).for_each(|_| _ = rt.frame(1.0 / 60.0));
+            for c in text.chars() {
+                rt.key(rune::KeyEvent { key: rune::Key::Text(c.to_string()), mods: Default::default() });
+            }
+            rt.frame(1.0 / 60.0);
+            assert_eq!(page(&rt.state).1, text, "not loaded yet");
+        };
+        let text = |s: &State| s.open.as_ref().map_or(String::new(), |o| o.doc.text.clone());
+        type_early(&mut rt, "XY");
+        wait(&mut rt, |s| text(s).contains("price"));
+        rt.key(rune::KeyEvent { key: rune::Key::Text("Z".into()), mods: Default::default() });
+        rt.frame(1.0 / 60.0);
+        assert!(text(&rt.state).ends_with("XYZ"), "the cursor stays with the words: {}", text(&rt.state));
+        rt.update(|s, _| s.save());
+        let saved = |rt: &Runtime<State>| {
+            rt.state.back.as_ref().unwrap().store.flush();
+            rows(&dir)[0].1.clone()
+        };
+        let html = saved(&rt);
+        assert!(html.contains("price") && html.contains("XYZ"), "{html}");
+
+        // Gone again before anything has arrived.
+        rt.update(|s, _| s.close());
+        type_early(&mut rt, "early");
+        rt.update(|s, _| s.close());
+        let html = saved(&rt);
+        assert!(html.contains("price") && html.contains("XYZ") && html.contains("early"), "{html}");
+        type_early(&mut rt, "last");
+        rt.update(|s, _| assert!(s.settle()));
+        let html = saved(&rt);
+        assert!(html.contains("price") && html.contains("early") && html.contains("last"), "{html}");
+        // Not quitting after all: the page has it all before it saves again.
+        write(&mut rt, "more");
+        wait(&mut rt, |s| text(s).contains("last"));
+        rt.update(|s, _| s.save());
+        let html = saved(&rt);
+        assert!(["price", "early", "last", "more"].iter().all(|t| html.matches(t).count() == 1), "{html}");
+    }
 }

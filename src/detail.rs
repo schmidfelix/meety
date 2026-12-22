@@ -120,6 +120,8 @@ pub struct Open {
     pub wanted: Option<bool>,
     /// Notes were written after the recording had ended, so they stay until the user is done.
     pub wrote: bool,
+    /// What there is on disk has arrived. Until then, anything written here comes on top of it.
+    loaded: bool,
     /// The notes as saved.
     pub written: Option<live::Notes>,
     /// Wording of the lines that come from the AI.
@@ -223,6 +225,7 @@ impl Open {
             overlay: None,
             choices: Vec::new(),
             fresh_version: false,
+            loaded: false,
             event: None,
             talk: None,
             draft: TextEdit::new(""),
@@ -277,6 +280,31 @@ impl Open {
         }
     }
 
+    /// The notes on disk have arrived. What was written here before goes below them.
+    fn take_in(&mut self, html: &str) {
+        if std::mem::replace(&mut self.loaded, true) || !self.doc_changed || summary::plain(html).trim().is_empty() {
+            return;
+        }
+        let both = summary::text_of(html).to_owned() + &summary::to_html(&self.doc, &self.ai);
+        self.ai.extend(summary::ai_lines(html));
+        self.rewrite(&both, true);
+    }
+
+    /// The same text with more around it. `above`: what is there now comes last and keeps the cursor.
+    fn rewrite(&mut self, html: &str, above: bool) {
+        let mut doc = summary::load(html);
+        if doc.to_html() == self.doc.to_html() {
+            return;
+        }
+        let old = &self.doc;
+        let shift = if above { doc.text.len().saturating_sub(old.text.len()) } else { 0 };
+        doc.set_selection(old.anchor + shift, old.focus + shift);
+        doc.focused = old.focused;
+        self.ai.extend(summary::ai_lines(html));
+        (self.doc, self.doc_changed) = (doc, true);
+        (self.overlay, self.hover) = (None, None);
+    }
+
     /// The first line of the transcript in this second.
     pub fn line_at(&self, second: i64) -> Option<i64> {
         self.lines().iter().find(|l| l.start_ms.max(0) / 1000 == second).map(|l| l.seq)
@@ -314,6 +342,7 @@ impl State {
     /// Leaves the open meeting; unsaved changes are sent off first.
     pub fn close(&mut self) {
         self.stop_listening();
+        self.keep_early();
         self.save();
         self.dismiss();
         self.open = None;
@@ -447,6 +476,8 @@ impl State {
         }
         open.summary = summary;
         open.written = notes;
+        let early = !open.loaded && open.doc_changed;
+        open.take_in(&open.written.as_ref().map(|n| n.html.clone()).unwrap_or_default());
         if !open.doc_changed {
             let text = match &open.summary {
                 Some(Ok(s)) => s.html.as_deref().unwrap_or_default(),
@@ -471,12 +502,46 @@ impl State {
                 (open.overlay, open.hover, open.lit) = (None, None, None);
             }
         }
+        if early {
+            self.edited(tx);
+        }
         self.arrive(true, tx);
+    }
+
+    /// The page goes before its notes were loaded: what was written on it is added to them on disk.
+    // ponytail: if this one write fails, the user is told but the text is gone. A page is loaded within milliseconds.
+    pub fn keep_early(&mut self) {
+        let Some(open) = self.open.as_mut().filter(|o| !o.loaded && o.notes && o.doc_changed) else { return };
+        let (id, new) = (open.id.clone(), summary::to_html(&open.doc, &open.ai));
+        // If the page stays after all, it all comes back from there, and nothing read before that counts.
+        (open.doc, open.doc_changed) = (TextEdit::new(""), false);
+        open.edits += 1;
+        let place = Place::Notes(id.clone());
+        let below = move |old: &str| summary::text_of(old).to_owned() + &new;
+        if let Some(old) = self.unsaved.value(&place).cloned().flatten() {
+            self.keep(place, Some(below(&old)));
+        } else if let Some(back) = &self.back {
+            let app = back.app.clone();
+            back.store.run(move |conn| {
+                let old = live::notes(conn, &id).map(|n| n.map(|n| n.html).unwrap_or_default());
+                if let Err(e) = old.and_then(|old| live::save_notes(conn, &id, &below(&old))) {
+                    let e = format!("Your notes can’t be saved: {e}");
+                    app.update(move |s: &mut State, tx: &mut Tx| s.failed(e, tx));
+                }
+            });
+        }
+        self.plan_notes();
+        self.reload();
     }
 
     /// Puts the notes for the event above those of the recording on the open page already, as `live::adopt_draft` does
     /// on disk: whatever is written next replaces the text there. Returns it if one of the two is not on disk yet.
     pub fn join_notes(&mut self, notes: &str, recording: &str) -> Option<String> {
+        if let Some(open) = self.open.as_mut().filter(|o| o.notes && (o.id == notes || o.id == recording)) {
+            let loose = self.record.loose.iter().find(|l| l.id == open.id).map(|l| l.html.clone());
+            let known = self.unsaved.value(&Place::Notes(open.id.clone())).cloned().flatten().or(loose);
+            open.take_in(&known.unwrap_or_default());
+        }
         let unsaved = |id: &str| self.unsaved.value(&Place::Notes(id.to_owned())).cloned().flatten();
         let text = |id: &str| {
             let open = self.open.as_ref().filter(|o| o.id == id && o.notes);
@@ -494,17 +559,8 @@ impl State {
         if let Some(open) = self.open.as_mut().filter(|o| o.notes && (o.id == notes || o.id == recording)) {
             // What is being loaded is from before.
             open.edits += 1;
-            let mut doc = summary::load(&html);
-            if doc.to_html() != open.doc.to_html() {
-                let old = &open.doc;
-                let shift = if open.id == recording { doc.text.len().saturating_sub(old.text.len()) } else { 0 };
-                doc.set_selection(old.anchor + shift, old.focus + shift);
-                doc.focused = old.focused;
-                open.ai.extend(summary::ai_lines(&above));
-                open.ai.extend(summary::ai_lines(&html));
-                (open.doc, open.doc_changed) = (doc, true);
-                (open.overlay, open.hover) = (None, None);
-            }
+            open.ai.extend(summary::ai_lines(&above));
+            open.rewrite(&html, open.id == recording);
         }
         pending.then_some(html)
     }
@@ -522,7 +578,8 @@ impl State {
 
     fn edited(&mut self, tx: &mut Tx) {
         if let Some(open) = &mut self.open {
-            open.edits += 1;
+            // Nothing that arrives first is behind, as what was typed until then is added to it.
+            open.edits += u64::from(open.loaded);
             open.save_at = Some(tx.clock() + SAVE_SECONDS);
             tx.wake_at(tx.clock() + SAVE_SECONDS);
         }
@@ -533,7 +590,9 @@ impl State {
         let Some(open) = &mut self.open else { return };
         open.save_at = None;
         let title = std::mem::take(&mut open.title_changed).then(|| open.title.text.clone());
-        let html = std::mem::take(&mut open.doc_changed).then(|| summary::to_html(&open.doc, &open.ai));
+        // Until all is loaded, it would replace what it does not know, see `take_in`.
+        let html =
+            (open.loaded && std::mem::take(&mut open.doc_changed)).then(|| summary::to_html(&open.doc, &open.ai));
         if title.is_none() && html.is_none() {
             return;
         }
