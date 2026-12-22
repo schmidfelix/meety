@@ -218,8 +218,11 @@ mod tests {
     const NOW: i64 = 1_780_272_000_000;
     const HOUR: i64 = 3_600_000;
 
+    fn guest(name: &str) -> Attendee {
+        Attendee { name: Some(name.into()), email: None, is_me: false, reply: Reply::Accepted }
+    }
+
     fn event(id: &str, start_ms: i64) -> Event {
-        let anna = Attendee { name: Some("Anna".into()), email: None, is_me: false, reply: Reply::Accepted };
         Event {
             id: id.into(),
             series: Some("weekly".into()),
@@ -228,7 +231,7 @@ mod tests {
             end_ms: start_ms + HOUR,
             all_day: false,
             canceled: false,
-            attendees: vec![anna],
+            attendees: vec![guest(RARE)],
             link: None,
             calendar: "Work".into(),
             copies: vec![],
@@ -291,6 +294,13 @@ mod tests {
         add(&mut conn, "open", 5, "Garden", true);
         add(&mut conn, "open-new", 6, "Garden", false);
         filing::link(&mut conn, "secret", Some(&event("past", NOW - 2 * HOUR)), true).unwrap();
+        let garden = Event {
+            series: None,
+            title: "Garden plans".into(),
+            attendees: vec![guest("Ben")],
+            ..event("garden", NOW - 5 * HOUR)
+        };
+        filing::link(&mut conn, "open", Some(&garden), true).unwrap();
         filing::tag(&mut conn, &["secret-alone".into()], RARE, true).unwrap();
         live::save_notes(&conn, "secret-new", &format!("<p>{RARE}</p>")).unwrap();
         conn.execute("INSERT INTO suggestions (meeting_id, name) VALUES ('secret-alone', ?1)", [RARE]).unwrap();
@@ -309,6 +319,8 @@ mod tests {
         let ask = move |r: &Checked, _: &AtomicBool, _: &mut dyn FnMut(ai::Event)| {
             let all = format!("{}\n{}\n{:?}", r.system, r.input, r.mcp.as_ref().map(|m| m.config));
             assert!(!all.contains(RARE), "{all}");
+            // The chat about one meeting names its own guests, and only those.
+            assert!(r.mcp.is_some() || !all.contains("<question>") || all.contains("Invited: Ben\n"), "{all}");
             *seen.lock().unwrap() += 1;
             Ok("[]".into())
         };

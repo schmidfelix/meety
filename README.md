@@ -198,7 +198,7 @@ If a request was interrupted or its answer cannot be used, Meety may repeat it b
 
 **Only when you ask a question:**
 
-- **About one meeting**: its title, date, transcript and summary, your notes, the chat so far, your template. While it is being recorded: the transcript up to that moment and your notes.
+- **About one meeting**: its title, date, event title, people invited, transcript and summary, your notes, the chat so far, your template. While it is being recorded: the transcript up to that moment and your notes.
 - **Before an event**: its title, time and guests, your notes for it, the chat so far, your template, and what Claude looks up in its last three meetings.
 - **About a folder or all meetings**: the question, the name of the folder, the chat so far, your template, and whatever Claude looks up for it: titles, dates, guests, folders, tags, summaries and transcripts.
 - **Other services**, off by default: what Claude finds in the services you turned on. Its search terms go to the service. Opening the settings connects to all six through the CLI to see which are set up; that reads no content.
