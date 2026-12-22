@@ -102,7 +102,7 @@ impl Hex {
     }
 
     // ponytail: relies on the CLI giving up by itself after 15 seconds, as documented.
-    fn call(&self, args: &[&str]) -> std::result::Result<Value, Refusal> {
+    pub fn call(&self, args: &[&str]) -> std::result::Result<Value, Refusal> {
         let refusal = |code: &str, message: String| Refusal { code: code.into(), message };
         let Some(cli) = &self.cli else {
             let hint = "Hex was not found. Install it (https://anoma.ly/hex) and open it once.";
@@ -144,12 +144,12 @@ impl Hex {
     }
 }
 
-struct Refusal {
+pub struct Refusal {
     code: String,
-    message: String,
+    pub message: String,
 }
 
-fn clean(s: &str) -> String {
+pub fn clean(s: &str) -> String {
     s.split(|c: char| c.is_whitespace() || c.is_control()).filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" ")
 }
 
@@ -504,14 +504,14 @@ pub fn loose_notes(conn: &Connection) -> Result<Vec<Loose>> {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use crate::hex::tests::temp_dir;
     use std::io::Write;
     use std::os::unix::fs::PermissionsExt;
 
     /// A stand-in for the CLI: notes its arguments and answers with `reply`.
-    fn fake(name: &str) -> Hex {
+    pub fn fake(name: &str) -> Hex {
         let root = temp_dir(name);
         let cli = root.join("hex");
         let script = "#!/bin/sh\ncd \"$(dirname \"$0\")\"\nfor a; do printf '%s|' \"$a\"; done >> args\n\
@@ -522,14 +522,14 @@ mod tests {
         Hex { dir: root.join("meetings"), cli: Some(cli) }
     }
 
-    fn answer(hex: &Hex, code: i32, reply: &str) {
+    pub fn answer(hex: &Hex, code: i32, reply: &str) {
         let root = hex.dir.parent().unwrap();
         fs::write(root.join("reply"), reply).unwrap();
         fs::write(root.join("code"), code.to_string()).unwrap();
         fs::write(root.join("args"), "").unwrap();
     }
 
-    fn asked(hex: &Hex) -> String {
+    pub fn asked(hex: &Hex) -> String {
         fs::read_to_string(hex.dir.parent().unwrap().join("args")).unwrap()
     }
 

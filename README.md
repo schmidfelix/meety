@@ -148,6 +148,7 @@ Real meeting content does not belong in the repository, not even as a screenshot
 - `src/hex.rs`: import from the Hex folder
 - `src/live.rs`: follows, starts and stops the recording in Hex, reads the transcript while it grows, keeps the user's notes. `live_notes` in `src/jobs.rs` checks a summary with notes with the real AI, only on request
 - `src/record.rs`: the recording in the interface: start, stop, notes without a meeting
+- `src/spelling.rs`: teaches misheard names to Hex
 - `src/ai.rs`, `prompts/`: calling the `claude` CLI and taking its answer apart. Each purpose has a template (`*.md`) the user can replace and fixed rules (`*.rules.md`) that are always added; `about.rules.md` says what may become of the lines about the user
 - `src/summary.rs`: the summary as editor text, references and checkboxes
 - `src/mcp.rs`: MCP server `meety mcp`, search for the AI
