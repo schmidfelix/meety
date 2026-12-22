@@ -133,6 +133,8 @@ What keeps this read-only does not depend on the prompt:
 - Tools that are not on the list are hidden from the AI as far as known. The settings note them whenever they are opened.
 - The line "Also searched" below an answer comes from the calls, not from the AI.
 
+In Notion, Claude can search and read comments but not open whole pages: the tool for that also opens public pages of strangers, and the CLI cannot limit it to IDs. Notion decides what its search covers. That can include notes of meetings taken there and, depending on the plan, sources connected to Notion.
+
 What remains: text in a mail or transcript can still mislead the AI into a wrong answer or into searching for something, and search terms are visible to that service. A folder limits the meetings, not the services.
 
 `cargo test -- --ignored --nocapture live_check` compares the list with the real services (free, reads no content); `live_services_can_only_be_read` tries forbidden calls against a made-up service (one small call to the AI). Run both after CLI updates.

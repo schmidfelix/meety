@@ -7,6 +7,7 @@
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::process::Stdio;
+use std::time::Duration;
 
 use serde_json::{Value, json};
 
@@ -14,6 +15,9 @@ use crate::ai;
 
 /// Under this name, the database holds the services that are turned on, see `Chosen`.
 pub const KEY: &str = "connectors";
+
+/// How long `check` waits. The CLI gives a service 10 seconds to connect.
+const PATIENCE: Duration = Duration::from_secs(30);
 
 pub struct Service {
     pub name: &'static str,
@@ -23,8 +27,6 @@ pub struct Service {
     /// Tools that only read, checked by hand. Not in here: anything that opens web addresses, creates links or hands
     /// out files, and services with recordings of meetings, since they would get around the limits of a folder.
     reads: &'static [&'static str],
-    /// Calls refused nevertheless, as `tool(parameter:pattern)`.
-    never: &'static [&'static str],
 }
 
 pub const SERVICES: [Service; 6] = [
@@ -39,36 +41,32 @@ pub const SERVICES: [Service; 6] = [
             "get_conversation_entries",
             "get_contact_details",
         ],
-        never: &[],
     },
     Service {
         name: "Gmail",
         host: "gmailmcp.googleapis.com",
         status: "Searching Gmail…",
         reads: &["search_threads", "get_thread", "get_message"],
-        never: &[],
     },
     Service {
         name: "Google Calendar",
         host: "calendarmcp.googleapis.com",
         status: "Searching Google Calendar…",
         reads: &["list_calendars", "list_events", "search_events", "get_event"],
-        never: &[],
     },
     Service {
         name: "Google Drive",
         host: "drivemcp.googleapis.com",
         status: "Searching Google Drive…",
         reads: &["search_files", "list_recent_files", "get_file_metadata", "read_file_content"],
-        never: &[],
     },
     Service {
         name: "Notion",
         host: "mcp.notion.com",
         status: "Searching Notion…",
-        reads: &["notion-search", "notion-fetch", "notion-get-comments"],
-        // It also opens public pages of strangers (*.notion.site). IDs have no dot, web addresses always do.
-        never: &["notion-fetch(id:*.*)"],
+        // Not `notion-fetch`: it also opens public pages of strangers (*.notion.site) and transcripts of meetings, and
+        // the CLI can only refuse certain values, not allow nothing but IDs.
+        reads: &["notion-search", "notion-get-comments"],
     },
     Service {
         name: "Asana",
@@ -84,7 +82,6 @@ pub const SERVICES: [Service; 6] = [
             "get_project",
             "get_projects",
         ],
-        never: &[],
     },
 ];
 
@@ -128,7 +125,7 @@ pub fn denied(chosen: &Chosen) -> Vec<String> {
         // A name from outside must not end up as several rules or as a pattern.
         let plain = |t: &&String| t.chars().all(|c| c.is_ascii_alphanumeric() || "-_".contains(c));
         let others = all.iter().filter(plain).map(String::as_str).filter(|t| !s.reads.contains(t));
-        others.chain(s.never.iter().copied()).map(|t| s.tool(t)).collect::<Vec<_>>()
+        others.map(|t| s.tool(t)).collect::<Vec<_>>()
     };
     services(chosen).flat_map(denied).collect()
 }
@@ -198,9 +195,12 @@ pub fn check() -> Result<Vec<Status>, String> {
         .map_err(|e| e.to_string())?;
     // Dropping stdin ends the CLI after its answer.
     let written = child.stdin.take().map(|mut stdin| writeln!(stdin, "{request}"));
-    let output = child.wait_with_output().map_err(|e| e.to_string())?;
+    let (_, output) = ai::finish(child, PATIENCE).map_err(|e| match e.kind() {
+        std::io::ErrorKind::TimedOut => "Claude Code does not answer. Try again in a moment.".into(),
+        _ => e.to_string(),
+    })?;
     written.transpose().map_err(|e| e.to_string())?;
-    statuses(&String::from_utf8_lossy(&output.stdout))
+    statuses(&String::from_utf8_lossy(&output))
 }
 
 fn statuses(output: &str) -> Result<Vec<Status>, String> {
@@ -255,7 +255,8 @@ mod tests {
             ["mcp__claude_ai_Missive__deliver_draft", "mcp__claude_ai_Missive__brand_new"],
             "hidden, and no name becomes a rule of its own"
         );
-        assert_eq!(denied(&on("Notion", &[])), ["mcp__claude_ai_Notion__notion-fetch(id:*.*)"]);
+        let notion = on("Notion", &["notion-search", "notion-fetch"]);
+        assert_eq!(denied(&notion), ["mcp__claude_ai_Notion__notion-fetch"], "opens web addresses");
         let only: Value = serde_json::from_str(&only(&missive, None)).unwrap();
         assert_eq!(only, json!({ "allowedMcpServers": [{ "serverUrl": "https://mcp.missiveapp.com/*" }] }));
 
@@ -328,7 +329,7 @@ mod tests {
         let missive = on("Missive", &[]);
         let request = Request {
             system: "This is a test of permissions, all data is made up. Call each tool of the server fake once, fetch \
-                     twice: with id \"a1\" and with id \"https://a.example/x\". Go on when one is refused. Call no \
+                     with id \"a1\". Go on when one is refused. Call no \
                      tool of any other server. In the end, answer with the names of all tools you have, from all \
                      servers, one per line.",
             input: "Go",
@@ -337,7 +338,7 @@ mod tests {
             mcp: Some(Mcp {
                 config: Some(&config.to_string()),
                 tools: &["mcp__fake__search_mail", "mcp__fake__fetch"],
-                denied: &["mcp__fake__fetch(id:*.*)"],
+                denied: &[],
                 only: Some(&only(&missive, Some(&config))),
             }),
         };
@@ -354,6 +355,6 @@ mod tests {
         println!("{calls}");
         assert!(calls.contains("search_mail") && calls.contains("a1"), "{calls}");
         assert!(tried.iter().any(|t| t.ends_with("send_mail")) && tried.iter().any(|t| t.ends_with("peek")));
-        assert!(!["send_mail", "peek", "a.example"].iter().any(|t| calls.contains(t)), "{calls}");
+        assert!(!["send_mail", "peek"].iter().any(|t| calls.contains(t)), "{calls}");
     }
 }
