@@ -30,6 +30,8 @@ static MAIL: Icon = line_icon(
 #[derive(Default)]
 pub struct Steps {
     cards: Vec<Card>,
+    /// Added since the page was opened.
+    done: Vec<Done>,
     /// Calendars for a block. Empty: no access.
     targets: Vec<Target>,
     /// The same for a reminder.
@@ -54,6 +56,15 @@ struct Card {
     /// Being added.
     busy: bool,
     error: Option<String>,
+}
+
+/// What is left of a card once it was added.
+struct Done {
+    id: i64,
+    /// Its place among all lines.
+    at: usize,
+    title: String,
+    text: String,
 }
 
 /// A draft with everything about it in words.
@@ -98,6 +109,11 @@ pub struct Mail {
     subject: TextEdit,
     body: TextEdit,
     error: Option<String>,
+}
+
+enum Line<'a> {
+    Card(&'a Card),
+    Done(&'a Done),
 }
 
 #[derive(Clone)]
@@ -279,6 +295,16 @@ impl Steps {
         self.cards.iter().find(|c| c.id == id)
     }
 
+    /// Everything to see, what was added at the place of its card.
+    fn lines(&self) -> Vec<Line<'_>> {
+        let mut lines: Vec<_> = self.cards.iter().map(Line::Card).collect();
+        // In the order of their places.
+        for done in &self.done {
+            lines.insert(done.at.min(lines.len()), Line::Done(done));
+        }
+        lines
+    }
+
     /// The other drafts, whose times are taken as well.
     fn others(&self, id: i64) -> Vec<Draft> {
         self.cards.iter().filter(|c| c.id != id).map(|c| c.shown.draft.clone()).collect()
@@ -289,6 +315,7 @@ impl Steps {
         let Loaded { cards, targets, lists, days, state, event } = new;
         let other_event = self.event != event;
         self.cards = cards;
+        self.done.retain(|d| self.cards.iter().all(|c| c.id != d.id));
         for card in &mut self.cards {
             if let Some(i) = old.iter().position(|o| o.id == card.id && (o.changed || o.busy)) {
                 let new = std::mem::replace(card, old.swap_remove(i)).shown.draft;
@@ -602,8 +629,8 @@ impl State {
         // macOS only asks now that there is something to add.
         if matches!(draft, Draft::Reminder { .. }) {
             let granted = move |access: Access| {
-                let to = place.as_ref().map(|p| format!(" to {p}")).unwrap_or_default();
-                let (draft, text) = (draft.clone(), format!("Added a reminder{to}: {day}, {time}."));
+                let to = place.as_ref().map_or(" to Reminders".into(), |p| format!(" to {p}"));
+                let (draft, text) = (draft.clone(), format!("Added{to}: {day}, {time}"));
                 app.update(move |s: &mut State, _: &mut Tx| {
                     if access == Access::Granted {
                         return s.accept_step(id, draft, text, false);
@@ -619,7 +646,7 @@ impl State {
             });
             return;
         }
-        let text = format!("Added to {}: {day}, {time}.", place.as_deref().unwrap_or("the calendar"));
+        let text = format!("Added to {}: {day}, {time}", place.as_deref().unwrap_or("the calendar"));
         self.accept_step(id, draft, text, false);
     }
 
@@ -643,9 +670,12 @@ impl State {
                 tx.instant();
                 match done {
                     Ok(()) => {
-                        s.remove_step(id, tx);
-                        let undo = Some(Revert::Step { id, added: true });
-                        s.note(Note { text, undo, instead: None, next: None, until: 0.0 }, tx);
+                        let undo = Revert::Step { id, added: true };
+                        if s.step_added(id, &text, tx) {
+                            s.quiet_note(text, undo, tx);
+                        } else {
+                            s.note(Note { text, undo: Some(undo), instead: None, next: None, until: 0.0 }, tx);
+                        }
                         s.steps_changed(&meeting);
                     }
                     Err(e) => match s.step_card(id) {
@@ -657,9 +687,30 @@ impl State {
         });
     }
 
+    /// Leaves a line in place of the card, if it is still there to see.
+    fn step_added(&mut self, id: i64, text: &str, tx: &mut Tx) -> bool {
+        let Some(open) = &mut self.open else { return false };
+        let steps = &mut open.steps;
+        let Some(at) = steps.lines().iter().position(|l| matches!(l, Line::Card(c) if c.id == id)) else {
+            return false;
+        };
+        let draft = &steps.card(id).unwrap().shown.draft;
+        let done = Done { id, at, title: title(draft).to_owned(), text: text.to_owned() };
+        steps.done.push(done);
+        steps.done.sort_by_key(|d| d.at);
+        let last = steps.cards.len() == 1;
+        steps.cards.retain(|c| c.id != id);
+        let next = steps.cards.iter().find(|_| !last).map(|c| format!("step-{}-title", c.id));
+        tx.focus(next.unwrap_or_else(|| format!("step-{id}-undo")), false);
+        !open.notes
+    }
+
     fn remove_step(&mut self, id: i64, tx: &mut Tx) {
         let Some(open) = &mut self.open else { return };
         let Some(i) = open.steps.cards.iter().position(|c| c.id == id) else { return };
+        if let Some(at) = open.steps.lines().iter().position(|l| matches!(l, Line::Card(c) if c.id == id)) {
+            open.steps.done.iter_mut().filter(|d| d.at > at).for_each(|d| d.at -= 1);
+        }
         open.steps.cards.remove(i);
         // The keyboard goes on with the next one.
         if let Some(next) = open.steps.cards.get(i).or(open.steps.cards.last()) {
@@ -742,10 +793,10 @@ impl State {
         let draft = card.shown.draft.clone();
         detail::close_overlay(self, tx);
         let text = if opens {
-            "Opened as a draft in your mail program."
+            "Opened as a draft in your mail program"
         } else {
             tx.copy(body);
-            "Copied the text of the mail."
+            "Copied the text of the mail"
         };
         self.accept_step(id, draft, text.into(), opens);
     }
@@ -773,6 +824,14 @@ fn title(draft: &Draft) -> &str {
     match draft {
         Draft::Block { title, .. } | Draft::Reminder { title, .. } => title,
         Draft::Mail { subject, .. } => subject,
+    }
+}
+
+fn glyph(draft: &Draft) -> &'static Icon {
+    match draft {
+        Draft::Block { .. } => &glyphs::CALENDAR,
+        Draft::Reminder { .. } => &BELL,
+        Draft::Mail { .. } => &MAIL,
     }
 }
 
@@ -806,15 +865,19 @@ impl Steps {
 pub fn section(s: &State, open: &Open, k: &Kit) -> Option<El> {
     let steps = &open.steps;
     let quiet = |s: &str| text(s.to_owned()).font(k.ty.ui).color(k.c.text_muted).wrap();
-    let content = if !steps.cards.is_empty() {
+    let lines = steps.lines();
+    let content = if !lines.is_empty() {
         let mut list = card(k);
-        for (i, c) in steps.cards.iter().enumerate() {
+        for (i, line) in lines.iter().enumerate() {
             if i > 0 {
                 list = list.child(el().w_full().h(1.0).fill(k.c.border_muted));
             }
-            list = list.child(step(s, steps, c, k).key(format!("step-{}", c.id)));
+            list = list.child(match line {
+                Line::Card(c) => step(s, steps, c, k).key(format!("step-{}", c.id)),
+                Line::Done(d) => done(d, k).key(format!("step-{}-done", d.id)),
+            });
         }
-        list
+        list.children(steps.asked.then(|| quiet("Looking for more…").px(14.0).py(10.0)))
     } else if steps.asked {
         quiet("Looking for something worth doing…").pt(8.0)
     } else if let Some(actions::State::Failed(e)) = &steps.state {
@@ -826,6 +889,24 @@ pub fn section(s: &State, open: &Open, k: &Kit) -> Option<El> {
     };
     let head = text("Next steps").font(k.ty.ui_medium).color(k.c.text_muted).role("heading");
     Some(col().key("steps").w_full().pt(32.0).child(head).child(content))
+}
+
+fn done(d: &Done, k: &Kit) -> El {
+    let id = d.id;
+    let line = |s: &str| text(s.to_owned()).font(k.ty.ui).color(k.c.text_muted).truncate();
+    let undo = Button::new("Undo")
+        .variant(ButtonVariant::GhostMuted)
+        .control_size(ControlSize::Small)
+        .on_press(move |s: &mut State, _: &mut Tx| {
+            s.forget_step(id);
+            s.undo_step(id, true);
+        })
+        .build(k)
+        .label(format!("Undo “{}”", d.title))
+        .key(format!("step-{id}-undo"));
+    let words = col().grow(1.0).min_w(0.0).gap(2.0).child(line(&d.title)).child(line(&d.text));
+    let row = row().w_full().px(14.0).py(10.0).gap(12.0).center_y();
+    row.child(icon(&glyphs::CHECK, 16.0).color(k.c.icon_muted)).child(words).child(undo)
 }
 
 fn step(s: &State, steps: &Steps, c: &Card, k: &Kit) -> El {
@@ -843,64 +924,64 @@ fn step(s: &State, steps: &Steps, c: &Card, k: &Kit) -> El {
     };
     let mut values = row().w_full().flex_wrap().gap(6.0).center_y().pt(6.0);
     let mut hints: Vec<String> = Vec::new();
-    let glyph =
-        match &shown.draft {
-            Draft::Block { minutes, .. } => {
-                if steps.targets.is_empty() && s.manage.access != Some(Access::Granted) {
-                    let denied = s.manage.access == Some(Access::Denied);
-                    let ask = if denied {
-                        "Meety needs access to your calendar to find a free time."
-                    } else {
-                        "Connect your calendar to find a free time."
-                    };
-                    hints.push(ask.into());
-                    let connect = Button::new("Calendar settings…").variant(ButtonVariant::Neutral);
-                    let connect = connect
-                        .control_size(ControlSize::Small)
-                        .on_press(|s: &mut State, tx: &mut Tx| s.open_settings_at(Area::Calendar, tx))
-                        .build(k)
-                        .key(key("connect"));
-                    values = values
-                        .child(value(&length(*minutes), "", Value::Minutes, false, "Change the duration"))
-                        .child(connect);
+    match &shown.draft {
+        Draft::Block { minutes, .. } => {
+            if steps.targets.is_empty() && s.manage.access != Some(Access::Granted) {
+                let denied = s.manage.access == Some(Access::Denied);
+                let ask = if denied {
+                    "Meety needs access to your calendar to find a free time."
                 } else {
-                    let calendar = steps.calendar(&shown.draft).unwrap_or_default();
-                    values = values
-                        .child(value(&shown.day, "Choose day", Value::Day, shown.moved, "Change the day"))
-                        .child(value(&shown.time, "Choose time", Value::Time, shown.moved, "Change the time"))
-                        .child(value(&length(*minutes), "", Value::Minutes, false, "Change the duration"))
-                        .child(value(&calendar, "Choose calendar", Value::Calendar, false, "Change the calendar"));
-                    if steps.targets.is_empty() {
-                        hints.push("There is no calendar Meety can add something to.".into());
-                    } else if shown.date.is_none() {
-                        hints.push("There is no free time for this before it is due.".into());
-                    } else if shown.time.is_empty() {
-                        let day = if shown.day == "Today" { "today".into() } else { format!("on {}", shown.day) };
-                        let length = length(*minutes);
-                        hints.push(format!("No free {length} {day}. Choose a time or make it shorter."));
-                    }
-                }
-                &glyphs::CALENDAR
-            }
-            Draft::Reminder { .. } => {
+                    "Connect your calendar to find a free time."
+                };
+                hints.push(ask.into());
+                let connect = Button::new("Calendar settings…").variant(ButtonVariant::Neutral);
+                let connect = connect
+                    .control_size(ControlSize::Small)
+                    .on_press(|s: &mut State, tx: &mut Tx| s.open_settings_at(Area::Calendar, tx))
+                    .build(k)
+                    .key(key("connect"));
                 values = values
-                    .child(value(&shown.day, "Choose day", Value::Day, false, "Change the day"))
-                    .child(value(&shown.time, "Choose time", Value::Time, false, "Change the time"));
-                // Not known before macOS has allowed it, and nothing to choose with only one.
-                if steps.lists.len() > 1 {
-                    let list = steps.calendar(&shown.draft).unwrap_or_default();
-                    values = values.child(value(&list, "Choose list", Value::Calendar, false, "Change the list"));
+                    .child(value(&length(*minutes), "", Value::Minutes, false, "Change the duration"))
+                    .child(connect);
+            } else {
+                let calendar = steps.calendar(&shown.draft).unwrap_or_default();
+                values = values
+                    .child(value(&shown.day, "Choose day", Value::Day, shown.moved, "Change the day"))
+                    .child(value(&shown.time, "Choose time", Value::Time, shown.moved, "Change the time"))
+                    .child(value(&length(*minutes), "", Value::Minutes, false, "Change the duration"))
+                    .child(value(&calendar, "Choose calendar", Value::Calendar, false, "Change the calendar"));
+                if steps.targets.is_empty() {
+                    hints.push("There is no calendar Meety can add something to.".into());
+                } else if shown.date.is_none() {
+                    hints.push("There is no free time for this before it is due.".into());
+                } else if shown.time.is_empty() {
+                    let day = if shown.day == "Today" { "today".into() } else { format!("on {}", shown.day) };
+                    let length = length(*minutes);
+                    hints.push(format!("No free {length} {day}. Choose a time or make it shorter."));
                 }
-                &BELL
             }
-            Draft::Mail { to, .. } => {
-                let to = recipients(to);
-                let line = text(to.clone()).font(k.ty.ui).color(k.c.text_muted).wrap().max_lines(2);
-                let line = col().key(key("to")).help(to).min_w(0.0).shrink().child(line);
-                values = row().w_full().gap(6.0).items_start().pt(6.0).child(line);
-                &MAIL
+        }
+        Draft::Reminder { .. } => {
+            values = values.child(value(&shown.day, "Choose day", Value::Day, false, "Change the day")).child(value(
+                &shown.time,
+                "Choose time",
+                Value::Time,
+                false,
+                "Change the time",
+            ));
+            // Not known before macOS has allowed it, and nothing to choose with only one.
+            if steps.lists.len() > 1 {
+                let list = steps.calendar(&shown.draft).unwrap_or_default();
+                values = values.child(value(&list, "Choose list", Value::Calendar, false, "Change the list"));
             }
-        };
+        }
+        Draft::Mail { to, .. } => {
+            let to = recipients(to);
+            let line = text(to.clone()).font(k.ty.ui).color(k.c.text_muted).wrap().max_lines(2);
+            let line = col().key(key("to")).help(to).min_w(0.0).shrink().child(line);
+            values = row().w_full().gap(6.0).items_start().pt(6.0).child(line);
+        }
+    };
     hints.extend(shown.moved.then(|| "Moved to the next free time that is long enough.".into()));
     hints.extend(shown.overlaps.then(|| "Something else is in your calendar at that time.".into()));
     hints.extend(shown.late.then(|| "Later than mentioned in the meeting.".into()));
@@ -948,7 +1029,7 @@ fn step(s: &State, steps: &Steps, c: &Card, k: &Kit) -> El {
         .py(12.0)
         .gap(12.0)
         .items_start()
-        .child(icon(glyph, 16.0).color(k.c.icon_muted).mt(2.0))
+        .child(icon(glyph(&shown.draft), 16.0).color(k.c.icon_muted).mt(2.0))
         .child(main)
 }
 
@@ -1191,12 +1272,20 @@ pub mod tests {
 
         click(&mut rt, "step-1-add");
         let Draft::Block { start_ms: Some(start), .. } = shown.draft else { panic!() };
-        wait(&mut rt, |s| cards(s).len() == 2 && s.manage.note.is_some());
+        wait(&mut rt, |s| cards(s).len() == 2 && !s.open.as_ref().unwrap().steps.done.is_empty());
         let text = created(&dir);
         assert!(text.contains(&start.to_string()) && text.contains(&(start + 45 * 60_000).to_string()), "{text}");
-        assert!(rt.state.manage.note.as_ref().unwrap().text.contains(&shown.time));
+        // The page says so itself, in place of the card.
+        let steps = &rt.state.open.as_ref().unwrap().steps;
+        assert!(matches!(steps.lines()[0], Line::Done(d) if d.text.contains(&shown.time)));
+        assert!(rt.state.manage.note.is_none());
         press(&mut rt, Key::Command('z'), true);
-        wait(&mut rt, |s| cards(s).len() == 3);
+        wait(&mut rt, |s| cards(s).len() == 3 && s.open.as_ref().unwrap().steps.done.is_empty());
+        assert!(!created(&dir).contains("Write offer"), "{}", created(&dir));
+        click(&mut rt, "step-1-add");
+        wait(&mut rt, |s| cards(s).len() == 2 && !s.open.as_ref().unwrap().steps.done.is_empty());
+        click(&mut rt, "step-1-undo");
+        wait(&mut rt, |s| cards(s).len() == 3 && s.open.as_ref().unwrap().steps.done.is_empty());
         assert!(!created(&dir).contains("Write offer"), "{}", created(&dir));
 
         click(&mut rt, "step-1-dismiss");
@@ -1395,7 +1484,7 @@ pub mod tests {
         });
         rt.frame(1.0 / 60.0);
         rt.click("mail-open");
-        wait(&mut rt, |s| cards(s).len() == 2 && s.manage.note.is_some());
+        wait(&mut rt, |s| cards(s).len() == 2);
         press(&mut rt, Key::Command('z'), true);
         wait(&mut rt, |s| cards(s).len() == 3);
     }

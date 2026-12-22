@@ -354,6 +354,20 @@ impl State {
         self.manage.note = Some(note);
     }
 
+    /// The way back for something the page itself says. ⌘Z takes it back like the rest.
+    pub fn quiet_note(&mut self, text: String, undo: Revert, tx: &mut Tx) {
+        tx.announce(text.clone(), LiveRegion::Polite);
+        let until = tx.clock() + NOTE_SECONDS;
+        self.manage.earlier.extend(self.manage.note.take());
+        self.manage.earlier.push(Note { text, undo: Some(undo), instead: None, next: None, until });
+        tx.wake_at(until);
+    }
+
+    /// The step was taken back at its place on the page.
+    pub fn forget_step(&mut self, step: i64) {
+        self.manage.earlier.retain(|n| !matches!(n.undo, Some(Revert::Step { id, .. }) if id == step));
+    }
+
     /// Closing the notice does not shorten the time for undo.
     fn close_note(&mut self, tx: &mut Tx) {
         tx.instant();
