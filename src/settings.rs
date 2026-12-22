@@ -1,9 +1,10 @@
-//! The settings page: prompt templates and the connections to Claude.
+//! The settings: a few areas in place of the folders, each one page.
 
 use std::rc::Rc;
 
 use rune::tok::{Family, TextStyle};
-use rune::{El, Key, KeyEvent, TextEdit, Tx, col, el, icon, row, text};
+use rune::{El, Icon, Key, KeyEvent, TextEdit, Tx, col, el, icon, row, text};
+use rune_kit::shell::{Sidebar, SidebarHeader, SidebarRow};
 use rune_kit::{
     Button, ButtonVariant, Callout, ControlSize, Kit, Select, SelectOption, SelectState, TextArea, TextInput, glyphs,
 };
@@ -13,6 +14,7 @@ use crate::ai::{self, Account, Prompt};
 use crate::calendar::{Access, Target};
 use crate::connectors::{self, Chosen, SERVICES, Status};
 use crate::db;
+use crate::detail::{QUOTE, line_icon};
 use crate::hud;
 use crate::manage;
 use crate::questions::{self, Editing};
@@ -31,8 +33,53 @@ const PROMPTS: [(Prompt, &str, &str); 4] = [
     (Prompt::AllMeetingsChat, "Questions about all meetings", "Tone and length of the answers, also in folders"),
 ];
 
+static SLIDERS: Icon = line_icon(
+    "sliders",
+    r#"<path d="M2.75 5H8.5 M11.5 5H13.25 M2.75 11H4.5 M7.5 11H13.25 M10 6.5A1.5 1.5 0 1 0 10 3.5A1.5 1.5 0 1 0 10 6.5Z M6 12.5A1.5 1.5 0 1 0 6 9.5A1.5 1.5 0 1 0 6 12.5Z" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/>"#,
+);
+
+/// One page each. Whatever belongs to a new topic goes into the one that fits before there is another.
+#[derive(Clone, Copy, Default, PartialEq, Debug)]
+pub enum Area {
+    #[default]
+    General,
+    Calendar,
+    Templates,
+    Chat,
+    Claude,
+}
+
+impl Area {
+    const ALL: [Area; 5] = [Area::General, Area::Calendar, Area::Templates, Area::Chat, Area::Claude];
+
+    fn name(self) -> &'static str {
+        match self {
+            Area::General => "General",
+            Area::Calendar => "Calendar & next steps",
+            Area::Templates => "Prompt templates",
+            Area::Chat => "Chat",
+            Area::Claude => "Claude",
+        }
+    }
+
+    fn icon(self) -> &'static Icon {
+        match self {
+            Area::General => &SLIDERS,
+            Area::Calendar => &glyphs::CALENDAR,
+            Area::Templates => &glyphs::FILE_TEXT,
+            Area::Chat => &QUOTE,
+            Area::Claude => &glyphs::SPARKLE,
+        }
+    }
+
+    fn key(self) -> String {
+        format!("area-{self:?}")
+    }
+}
+
 #[derive(Default)]
 pub struct Settings {
+    area: Area,
     /// The user's own templates, as saved. `None`: not read yet; until then none can be edited, since the default
     /// would take the place of the user's own.
     own: Option<[Option<String>; PROMPTS.len()]>,
@@ -83,6 +130,21 @@ impl Settings {
 }
 
 impl State {
+    /// Opens the settings where `area` is, also if they are open already.
+    pub fn open_settings_at(&mut self, area: Area, tx: &mut Tx) {
+        self.open_settings(tx);
+        self.show_area(area, tx);
+    }
+
+    fn show_area(&mut self, area: Area, tx: &mut Tx) {
+        tx.instant();
+        self.save_template();
+        if let Some(settings) = &mut self.settings {
+            settings.close_lists();
+            settings.area = area;
+        }
+    }
+
     pub fn open_settings(&mut self, tx: &mut Tx) {
         tx.instant();
         if self.settings.is_some() {
@@ -340,7 +402,20 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         s.close_settings(tx);
         return true;
     }
-    false
+    // Only while no field needs them.
+    let step = match ev.key {
+        Key::Down => 1,
+        Key::Up => -1,
+        _ => return false,
+    };
+    let Some(settings) = s.settings.as_ref().filter(|s| !s.choosing.iter().any(SelectState::is_open)) else {
+        return false;
+    };
+    let at = Area::ALL.iter().position(|a| *a == settings.area).unwrap_or(0);
+    if let Some(area) = at.checked_add_signed(step).and_then(|i| Area::ALL.get(i)) {
+        s.show_area(*area, tx);
+    }
+    true
 }
 
 /// Registers this very program with Claude Code.
@@ -351,7 +426,8 @@ fn mcp_command() -> String {
     format!("claude mcp add --scope user meety{} -- {} mcp", dir.unwrap_or_default(), quoted(exe))
 }
 
-pub fn page(s: &State, settings: &Settings, k: &Rc<Kit>, layer: &mut Vec<El>) -> El {
+/// `sidebar`: it shows the areas already.
+pub fn page(s: &State, settings: &Settings, sidebar: bool, k: &Rc<Kit>, layer: &mut Vec<El>) -> El {
     let heading = |s: &str| text(s.to_owned()).font(k.ty.ui_medium).color(k.c.text_base).role("heading").pt(28.0);
     let note = |s: &str| text(s.to_owned()).font(k.ty.ui).color(k.c.text_muted).wrap();
     let button = |label: &str, key: &str| {
@@ -426,58 +502,108 @@ pub fn page(s: &State, settings: &Settings, k: &Rc<Kit>, layer: &mut Vec<El>) ->
             line(text(status).font(BODY).color(k.c.text_base), Some(button))
         }
     };
+    let sections = match settings.area {
+        Area::General => vec![
+            heading("About you"),
+            note(
+                "Your name, role and company, important terms and how names are spelled. Claude gets this as \
+                 background for summaries, answers and folder suggestions.",
+            ),
+            col().w_full().children(settings.about.as_ref().map(|(_, edit)| about(edit, k))),
+            heading("Recording overlay"),
+            hud::setting(s, k),
+        ],
+        Area::Calendar => {
+            let connect = (access != Some(Access::Granted)).then(|| note(manage::connect_text(denied)));
+            let hours = settings.hours.as_ref().map(|(saved, edits)| hours(saved, edits, k));
+            let places = settings.places.as_ref().map(|p| places(p, settings, k, layer));
+            [heading("Calendar")]
+                .into_iter()
+                .chain(connect)
+                .chain([
+                    calendar,
+                    heading("Working hours"),
+                    note(
+                        "Next steps after a meeting only suggest time within them. Once work is over, the list shows \
+                         what is coming up on the next day of work.",
+                    ),
+                    el().key("hours").w_full().children(hours),
+                    heading("Where next steps go"),
+                    note(
+                        "On the card you can still choose another one, just for that step. Automatic is the calendar \
+                         you added something to last, else the one macOS uses for new events. Reminders go to the \
+                         list macOS uses.",
+                    ),
+                    el().key("places").w_full().children(places),
+                ])
+                .collect()
+        }
+        Area::Templates => failed
+            .into_iter()
+            .chain([
+                note(
+                    "Your instructions to the AI. Meety adds the format, references and safety rules itself. Changes \
+                     apply from the next summary or answer on; what exists stays as it is.",
+                )
+                .pt(12.0),
+                prompts,
+            ])
+            .collect(),
+        Area::Chat => vec![
+            heading("Saved questions"),
+            note("Type / in a chat to pick one. Claude answers in the language of the meeting."),
+            questions::section(s, settings.question.as_ref(), k),
+            heading("Other services in the chat"),
+            note(
+                "From your Claude account, off until you turn them on. Claude can then look things up there to answer \
+                 a question, but can’t send, create, change or delete anything. What it finds is sent to Anthropic, \
+                 and its search terms go to the service. Chats about a folder can also search all of the service.",
+            ),
+            services(settings, k),
+        ],
+        Area::Claude => vec![
+            heading("Claude"),
+            note("Writes the summaries and answers your questions. Transcripts are sent to Anthropic for that."),
+            line(text(claude).font(BODY).color(k.c.text_base).wrap(), again.then_some(check)),
+            heading("Meetings in Claude Code"),
+            note("Run this once in Terminal so that Claude Code can read your meetings. It can’t change them."),
+            line(
+                text(command).font(mono).color(k.c.text_base).wrap().selectable(true).selection_color(k.selection()),
+                Some(copy),
+            ),
+        ],
+    };
+    // Without the sidebar, the areas are a line at the top.
+    let areas = (!sidebar).then(|| {
+        let chips = Area::ALL.map(|area| {
+            let on = area == settings.area;
+            let name = area.name().split(" & ").next().unwrap_or_default();
+            let color = if on { k.c.text_base } else { k.c.text_muted };
+            let chip = manage::pressed_chip(row().child(text(name).font(k.ty.ui).color(color)), on, k);
+            chip.key(format!("{}-top", area.key())).on_press(move |s: &mut State, tx: &mut Tx| s.show_area(area, tx))
+        });
+        row().key("areas").w_full().ml(-8.0).gap(2.0).flex_wrap().pb(10.0).children(chips)
+    });
     let page = col()
-        .child(text("Settings").font(TITLE).color(k.c.text_base).role("heading"))
+        .children(areas)
+        .child(text(settings.area.name()).font(TITLE).color(k.c.text_base).role("heading"))
         .children(unsaved::notice(s, k).map(|n| n.mt(16.0)))
-        .children(failed)
-        .child(heading("About you"))
-        .child(note(
-            "Your name, role and company, important terms and how names are spelled. Claude gets this as background \
-             for summaries, answers and folder suggestions.",
-        ))
-        .child(col().w_full().children(settings.about.as_ref().map(|(_, edit)| about(edit, k))))
-        .child(heading("Prompt templates"))
-        .child(note(
-            "Your instructions to the AI. Meety adds the format, references and safety rules itself. Changes apply \
-             from the next summary or answer on; what exists stays as it is.",
-        ))
-        .child(prompts)
-        .child(heading("Saved questions").key(questions::SECTION))
-        .child(note("Type / in a chat to pick one. Claude answers in the language of the meeting."))
-        .child(questions::section(s, settings.question.as_ref(), k))
-        .child(heading("Calendar"))
-        .children((access != Some(Access::Granted)).then(|| note(manage::connect_text(denied))))
-        .child(calendar)
-        .child(heading("Recording overlay"))
-        .child(hud::setting(s, k))
-        .child(heading("Working hours"))
-        .child(note("Next steps after a meeting only suggest time within them."))
-        .child(
-            el().key("hours").w_full().children(settings.hours.as_ref().map(|(saved, edits)| hours(saved, edits, k))),
-        )
-        .child(heading("Where next steps go"))
-        .child(note(
-            "On the card you can still choose another one, just for that step. Automatic is the calendar you added \
-             something to last, else the one macOS uses for new events. Reminders go to the list macOS uses.",
-        ))
-        .child(el().key("places").w_full().children(settings.places.as_ref().map(|p| places(p, settings, k, layer))))
-        .child(heading("Claude"))
-        .child(note("Writes the summaries and answers your questions. Transcripts are sent to Anthropic for that."))
-        .child(line(text(claude).font(BODY).color(k.c.text_base).wrap(), again.then_some(check)))
-        .child(heading("Other services in the chat"))
-        .child(note(
-            "From your Claude account, off until you turn them on. Claude can then look things up there to answer a \
-             question, but can’t send, create, change or delete anything. What it finds is sent to Anthropic, and its \
-             search terms go to the service. Chats about a folder can also search all of the service.",
-        ))
-        .child(services(settings, k))
-        .child(heading("Meetings in Claude Code"))
-        .child(note("Run this once in Terminal so that Claude Code can read your meetings. It can’t change them."))
-        .child(line(
-            text(command).font(mono).color(k.c.text_base).wrap().selectable(true).selection_color(k.selection()),
-            Some(copy),
-        ));
-    k.scroll_bar(scroller(PAGE.into(), page.pb(64.0)))
+        .children(sections);
+    k.scroll_bar(scroller(format!("{PAGE}-{}", settings.area.name()), page.pb(64.0)))
+}
+
+/// The areas, in place of the folders.
+pub fn sidebar(settings: &Settings, mut bar: Sidebar, k: &Kit) -> Sidebar {
+    bar = bar.child(SidebarHeader::new("Settings").build(k).key("areas"));
+    for area in Area::ALL {
+        let line = SidebarRow::new(area.name())
+            .icon(area.icon())
+            .height(32.0)
+            .selected(area == settings.area)
+            .on_select(move |s: &mut State, tx: &mut Tx| s.show_area(area, tx));
+        bar = bar.child(line.build(k).radius(16.0).key(area.key()));
+    }
+    bar
 }
 
 /// What the fields say, or why that can’t be. The days are saved at once.
@@ -507,7 +633,7 @@ fn hours(saved: &WorkHours, edits: &[TextEdit; 2], k: &Kit) -> El {
             let Some((saved, _)) = s.settings.as_mut().and_then(|s| s.hours.as_mut()) else { return };
             saved.days[i] = !saved.days[i];
             let new = saved.clone();
-            s.change(move |conn| new.save(conn), |_, (), _| {});
+            s.change(move |conn| new.save(conn), |s, (), _| s.refresh_today());
         })
     });
     let field = |i: usize, label: &str, key: &'static str| {
@@ -737,6 +863,7 @@ mod tests {
             rt.frame(1.0 / 60.0);
         };
         press(&mut rt, Key::Command(','));
+        rt.update(|s, tx| s.open_settings_at(Area::Templates, tx));
         rt.update(|s, tx| s.edit_template(0, tx));
         wait(&mut rt, |s| s.settings.as_ref().unwrap().editing.is_some());
         press(&mut rt, Key::Command('a'));
@@ -767,7 +894,7 @@ mod tests {
         wait(&mut rt, |s| s.settings.is_none());
         rt.state.back.as_ref().unwrap().store.flush();
         assert!(stored().unwrap().ends_with('!'));
-        rt.update(|s, tx| s.open_settings(tx));
+        rt.update(|s, tx| s.open_settings_at(Area::Templates, tx));
         wait(&mut rt, |s| s.settings.as_ref().unwrap().own.as_ref().is_some_and(|own| own[0].is_some()));
         rt.update(|s, tx| s.edit_template(0, tx));
         rt.frame(1.0 / 60.0);
@@ -775,6 +902,45 @@ mod tests {
         press(&mut rt, Key::Text(" ".into()));
         settle(&mut rt);
         assert_eq!(stored(), None);
+    }
+
+    #[test]
+    fn every_setting_has_its_area_and_the_keys_lead_through_them() {
+        let (mut rt, dir, _say) = with_ai("bereiche");
+        let press = |rt: &mut Runtime<State>, key: Key| {
+            rt.key(KeyEvent { key, mods: Mods::default() });
+            rt.frame(1.0 / 60.0);
+        };
+        press(&mut rt, Key::Command(','));
+        wait(&mut rt, |s| {
+            let s = s.settings.as_ref().unwrap();
+            s.is_loaded() && s.places.is_some() && s.hours.is_some() && s.own.is_some()
+        });
+        rt.frame(1.0 / 60.0);
+        let all = ["about", "overlay", "hours", "places", "prompt-0", "prompt-3", "add-question", "copy-mcp"];
+        let mut seen = Vec::new();
+        for area in Area::ALL {
+            assert_eq!(rt.state.settings.as_ref().unwrap().area, area);
+            let shown = all.into_iter().filter(|key| rt.find(key).is_some());
+            seen.extend(shown);
+            press(&mut rt, Key::Down);
+        }
+        assert_eq!(seen, all, "each once, none lost");
+        assert_eq!(rt.state.settings.as_ref().unwrap().area, Area::Claude, "stays at the last one");
+        rt.click("area-General");
+        rt.frame(1.0 / 60.0);
+        // In a field, the arrows belong to the text, and leaving the area saves it.
+        rt.update(|_, tx| tx.focus("about", false));
+        rt.frame(1.0 / 60.0);
+        press(&mut rt, Key::Text("Mia".into()));
+        press(&mut rt, Key::Down);
+        assert_eq!(rt.state.settings.as_ref().unwrap().area, Area::General);
+        rt.click("area-Chat");
+        rt.frame(1.0 / 60.0);
+        rt.state.back.as_ref().unwrap().store.flush();
+        assert_eq!(db::setting(&db::open(&dir).unwrap(), ai::ABOUT).unwrap().as_deref(), Some("Mia"));
+        press(&mut rt, Key::Escape);
+        assert!(rt.state.settings.is_none() && rt.find("area-Chat").is_none());
     }
 
     #[test]
@@ -814,7 +980,7 @@ mod tests {
             });
             rt.frame(1.0 / 60.0);
         };
-        rt.update(|s, tx| s.open_settings(tx));
+        rt.update(|s, tx| s.open_settings_at(Area::Chat, tx));
         wait(&mut rt, |s| s.settings.as_ref().unwrap().services.is_some());
         assert!(stored(&rt).is_empty() && rt.find("service-0").is_none());
         show(&mut rt, Status::SignIn);
@@ -840,7 +1006,7 @@ mod tests {
         db::set_setting(&conn, Prompt::Summary.key(), Some("MY OWN TEMPLATE")).unwrap();
         // The writer is busy, for example while something is imported.
         rt.state.back.as_ref().unwrap().store.run(|_| std::thread::sleep(std::time::Duration::from_millis(300)));
-        rt.update(|s, tx| s.open_settings(tx));
+        rt.update(|s, tx| s.open_settings_at(Area::Templates, tx));
         rt.update(|s, tx| s.edit_template(0, tx));
         rt.frame(1.0 / 60.0);
         assert!(rt.state.settings.as_ref().unwrap().editing.is_none(), "nothing to edit yet");
@@ -853,7 +1019,7 @@ mod tests {
         // What can’t be read is no missing template.
         conn.execute_batch("ALTER TABLE settings RENAME TO gone").unwrap();
         rt.update(|s, tx| s.close_settings(tx));
-        rt.update(|s, tx| s.open_settings(tx));
+        rt.update(|s, tx| s.open_settings_at(Area::Templates, tx));
         rt.update(|s, tx| s.edit_template(0, tx));
         wait(&mut rt, |s| s.settings.as_ref().unwrap().error.is_some());
         assert!(rt.state.settings.as_ref().unwrap().editing.is_none() && rt.find("error").is_some());
@@ -863,7 +1029,7 @@ mod tests {
     fn working_hours_are_saved_once_they_make_sense() {
         let (mut rt, dir, _say) = with_ai("hours");
         let saved = || WorkHours::load(&db::open(&dir).unwrap()).unwrap();
-        rt.update(|s, tx| s.open_settings(tx));
+        rt.update(|s, tx| s.open_settings_at(Area::Calendar, tx));
         wait(&mut rt, |s| s.settings.as_ref().is_some_and(|s| s.hours.is_some()));
         let mut set = |i: usize, text: &'static str| {
             rt.update(move |s, tx| {
@@ -894,7 +1060,7 @@ mod tests {
         let on_cards = |s: &State| -> Vec<Option<String>> { steps::tests::calendars(s) };
         assert_eq!(on_cards(&rt.state), [Some("Work".to_owned()), Some("Reminders".into()), None]);
         let choose = |rt: &mut Runtime<State>, key: &str, id: &str| {
-            rt.update(|s, tx| s.open_settings(tx));
+            rt.update(|s, tx| s.open_settings_at(Area::Calendar, tx));
             wait(rt, |s| s.settings.as_ref().is_some_and(|s| s.places.is_some() && s.hours.is_some()));
             steps::tests::click(rt, &format!("{key}-trigger"));
             assert!(rt.state.settings.as_ref().unwrap().choosing.iter().any(SelectState::is_open));
@@ -917,7 +1083,7 @@ mod tests {
         assert!(actions::fixed(&conn, true).unwrap().is_none());
 
         // Escape closes the list and nothing else.
-        rt.update(|s, tx| s.open_settings(tx));
+        rt.update(|s, tx| s.open_settings_at(Area::Calendar, tx));
         wait(&mut rt, |s| s.settings.as_ref().is_some_and(|s| s.places.is_some()));
         steps::tests::click(&mut rt, "place-calendar-trigger");
         rt.key(KeyEvent { key: Key::Escape, mods: Default::default() });
@@ -928,7 +1094,7 @@ mod tests {
         // One that is gone is not used, and the page says so.
         let gone = Target { id: "gone".into(), title: "Old".into(), account: String::new() };
         actions::set_fixed(&conn, false, Some(&gone)).unwrap();
-        rt.update(|s, tx| s.open_settings(tx));
+        rt.update(|s, tx| s.open_settings_at(Area::Calendar, tx));
         wait(&mut rt, |s| s.settings.as_ref().is_some_and(|s| s.places.is_some()));
         rt.frame(1.0 / 60.0);
         assert!(rt.find("place-calendar-hint").is_some() && rt.find("place-list-hint").is_none());

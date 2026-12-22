@@ -533,7 +533,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     let main = if let Some(error) = &s.fatal {
         message(k, "Meety can’t open its database", error)
     } else if let Some(settings) = &s.settings {
-        settings::page(s, settings, k, &mut layer)
+        settings::page(s, settings, docked, k, &mut layer)
     } else if let Some(talk) = s.full_talk() {
         chat::moves_in(chat::page(s, talk, k))
     } else if let Some(open) = &s.open {
@@ -635,7 +635,11 @@ fn sidebar(s: &State, k: &Rc<Kit>) -> El {
             .on_action(|s: &mut State, tx: &mut Tx| s.go_home(tx));
     }
     let search = search.build(k).key(SEARCH_FIELD);
-    let at_home = s.settings.is_none() && s.open.is_none() && !s.searching() && s.manage.place == Place::All;
+    let at_home = s.open.is_none() && !s.searching() && s.manage.place == Place::All;
+    let bar = Sidebar::new().label("Navigation").header_gap(8.0).header(search);
+    if let Some(settings) = &s.settings {
+        return settings::sidebar(settings, bar, k).build(k);
+    }
     let start = SidebarRow::new("All meetings")
         .icon(&glyphs::FILE_TEXT)
         .selected(at_home)
@@ -645,8 +649,7 @@ fn sidebar(s: &State, k: &Rc<Kit>) -> El {
         .radius(16.0)
         .motion(QUICK)
         .key("all");
-    let bar = Sidebar::new().label("Navigation").header_gap(8.0).header(search).header(start);
-    manage::sidebar(s, bar, k).build(k)
+    manage::sidebar(s, bar.header(start), k).build(k)
 }
 
 /// A meeting opened by click is fully there from the first frame and only shifts briefly into place. What was there

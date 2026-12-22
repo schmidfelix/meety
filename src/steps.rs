@@ -10,6 +10,7 @@ use crate::calendar::{self, Access, Planner, Target};
 use crate::db::{self, Result};
 use crate::detail::{self, Open, Overlay, line_icon};
 use crate::manage::{Note, Revert, pressed_chip, short_day, small};
+use crate::settings::Area;
 use crate::ui::{State, card, clock};
 
 const FIELD: &str = "step-field";
@@ -841,7 +842,7 @@ fn step(s: &State, steps: &Steps, c: &Card, k: &Kit) -> El {
                     let connect = Button::new("Calendar settings…").variant(ButtonVariant::Neutral);
                     let connect = connect
                         .control_size(ControlSize::Small)
-                        .on_press(|s: &mut State, tx: &mut Tx| s.open_settings(tx))
+                        .on_press(|s: &mut State, tx: &mut Tx| s.open_settings_at(Area::Calendar, tx))
                         .build(k)
                         .key(key("connect"));
                     values = values

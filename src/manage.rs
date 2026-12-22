@@ -16,7 +16,8 @@ use crate::db::{self, Meeting};
 use crate::detail::{self, Open, Overlay, line_icon};
 use crate::filing::{self, Folder, Placed, Scope, Undo};
 use crate::folder;
-use crate::questions::{self, Question};
+use crate::questions::Question;
+use crate::settings::Area;
 use crate::summary::TaskKey;
 use crate::ui::{QUICK, State, duration, fold};
 use crate::{live, spelling, steps, suggest, trash, unsaved};
@@ -948,8 +949,7 @@ impl State {
             Act::Chat(id) => self.open_chat(id, tx),
             Act::Ask(question) => self.ask_saved(&question, tx),
             Act::EditQuestions => {
-                self.open_settings(tx);
-                tx.scroll_key_to(questions::SECTION, 0.0);
+                self.open_settings_at(Area::Chat, tx);
             }
             Act::Tag(..) => {}
         }
@@ -1101,7 +1101,6 @@ pub fn sidebar(s: &State, mut bar: Sidebar, k: &Rc<Kit>) -> Sidebar {
         .on_press(|s: &mut State, tx: &mut Tx| s.start_rename(None, tx));
     bar = bar.child(SidebarHeader::new("Folders").action(plus).build(k).key("folders"));
     let shown = match &s.open {
-        _ if s.settings.is_some() => None,
         Some(open) => s.meeting(&open.id).and_then(|m| m.folder),
         None if s.searching() => None,
         None => match m.place {

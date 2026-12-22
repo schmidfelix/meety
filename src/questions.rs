@@ -8,8 +8,6 @@ use crate::ui::{BODY, State, card, card_row};
 use crate::unsaved::Place;
 
 pub const KEY: &str = "questions";
-/// Key of the section in the settings.
-pub const SECTION: &str = "saved-questions";
 const NAME: &str = "question-name";
 
 #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
@@ -200,7 +198,7 @@ mod tests {
             saved(db::setting(&db::open(&dir).unwrap(), KEY).unwrap().as_deref())
         };
         let count = rt.state.questions.len();
-        rt.update(|s, tx| s.open_settings(tx));
+        rt.update(|s, tx| s.open_settings_at(crate::settings::Area::Chat, tx));
         wait(&mut rt, |s| s.settings.as_ref().unwrap().is_loaded());
         rt.update(|s, tx| s.edit_question(None, tx));
         rt.frame(1.0 / 60.0);
@@ -231,7 +229,7 @@ mod tests {
         press(&mut rt, Key::Text("/".into()));
         assert!(rt.state.manage.picker.is_none());
 
-        rt.update(|s, tx| s.open_settings(tx));
+        rt.update(|s, tx| s.open_settings_at(crate::settings::Area::Chat, tx));
         rt.update(|s, tx| s.delete_question(count, tx));
         assert_eq!(stored(&rt).len(), count);
         rt.update(|s, tx| s.undo(tx));
