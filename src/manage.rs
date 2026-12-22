@@ -262,13 +262,13 @@ impl State {
     /// Click on a row of the list: open, or select with ⌘ or ⇧.
     pub fn row_pressed(&mut self, id: String, tx: &mut Tx) {
         let mods = tx.mods();
-        let Some(at) = self.listed().position(|m| m.id == id) else { return };
+        let Some(at) = self.position(&id) else { return };
         if mods.shift {
             let from = self.cursor.unwrap_or(at);
             let range = from.min(at)..=from.max(at);
-            let ids: Vec<_> =
-                self.listed().enumerate().filter(|(i, _)| range.contains(i)).map(|(_, m)| &m.id).collect();
-            let ids: Vec<String> = ids.into_iter().cloned().collect();
+            let ids: Vec<_> = self.ids().enumerate().filter(|(i, _)| range.contains(i)).map(|(_, id)| id).collect();
+            // Notes without a meeting between them stay out, they can’t be filed.
+            let ids = ids.into_iter().filter(|id| self.meeting(id).is_some()).map(str::to_owned).collect::<Vec<_>>();
             self.manage.marked.extend(ids);
             self.cursor.get_or_insert(at);
         } else if mods.cmd {
@@ -294,7 +294,7 @@ impl State {
     /// After moving with ⇧ and an arrow: `from` and the new row are selected; going back deselects.
     pub fn extend_marks(&mut self, from: Option<String>) {
         let Some(to) = self.chosen().map(|m| m.id.clone()) else { return };
-        match from.filter(|f| *f != to) {
+        match from.filter(|f| *f != to && self.meeting(f).is_some()) {
             Some(from) if self.manage.marked.contains(&to) => _ = self.manage.marked.remove(&from),
             from => self.manage.marked.extend(from.into_iter().chain([to])),
         }
@@ -610,10 +610,13 @@ impl State {
         self.note(Note { text, undo: Some(Revert::Ticks(ticks)), instead: None, next: None, until: 0.0 }, tx);
     }
 
-    /// What ⌘⌫ applies to: like `targets`, and notes without a meeting while they are open.
+    /// What ⌘⌫ applies to: like `targets`, and notes without a meeting.
     fn deletable(&self) -> Vec<String> {
         match &self.open {
             Some(open) if self.full_talk().is_none() => vec![open.id.clone()],
+            None if self.full_talk().is_none() && self.manage.marked.is_empty() => {
+                self.chosen_id().into_iter().collect()
+            }
             _ => self.targets(),
         }
     }

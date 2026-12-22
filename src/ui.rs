@@ -205,7 +205,7 @@ impl State {
             }
         }
         // The choice belongs to the row, not to its number.
-        let chosen = self.chosen().map(|m| m.id.clone());
+        let chosen = self.chosen_id();
         self.meetings = meetings;
         self.record.ended.take_if(|id| self.meetings.iter().any(|m| m.id == *id));
         self.meetings.retain(|m| !self.manage.deleted.contains(&m.id));
@@ -216,7 +216,7 @@ impl State {
             self.manage.place = Place::All;
         }
         self.filter();
-        self.cursor = chosen.and_then(|id| self.listed().position(|m| m.id == id));
+        self.cursor = chosen.and_then(|id| self.position(&id));
         let listed: HashSet<String> = self.listed().map(|m| m.id.clone()).collect();
         self.manage.marked.retain(|id| listed.contains(id));
         self.steps_follow_event();
@@ -229,7 +229,7 @@ impl State {
         self.forget_points(ids);
         self.record.loose.retain(|l| !ids.contains(&l.id));
         self.filter();
-        self.cursor = cursor.and_then(|at| Some(at.min(self.listed().count().checked_sub(1)?)));
+        self.cursor = cursor.and_then(|at| Some(at.min(self.ids().count().checked_sub(1)?)));
     }
 
     pub fn searching(&self) -> bool {
@@ -337,9 +337,11 @@ impl State {
     }
 
     pub fn set_loose(&mut self, loose: Vec<live::Loose>, tx: &mut Tx) {
+        let chosen = self.chosen_id();
         self.record.loose = loose;
         self.join_event(tx);
         self.filter();
+        self.cursor = chosen.and_then(|id| self.position(&id));
     }
 
     pub fn go_home(&mut self, tx: &mut Tx) {
@@ -387,20 +389,40 @@ impl State {
         })
     }
 
+    /// Everything in the list that can be chosen, by id: meetings, and notes without one.
+    pub fn ids(&self) -> impl Iterator<Item = &str> {
+        self.home.iter().filter_map(|row| match row {
+            HomeRow::Meeting(i) => Some(&*self.meetings[*i].id),
+            HomeRow::Loose(i) => Some(&*self.record.loose[*i].id),
+            HomeRow::Day(_) => None,
+        })
+    }
+
+    pub fn position(&self, id: &str) -> Option<usize> {
+        self.ids().position(|i| i == id)
+    }
+
+    pub fn chosen_id(&self) -> Option<String> {
+        self.ids().nth(self.cursor?).map(str::to_owned)
+    }
+
+    /// The meeting chosen, unless it is only notes.
     pub fn chosen(&self) -> Option<&Meeting> {
-        self.listed().nth(self.cursor?)
+        let id = self.ids().nth(self.cursor?)?;
+        self.meetings.iter().find(|m| m.id == id)
     }
 
     /// Arrow keys: move the choice and keep it in view, without animation.
     fn step(&mut self, by: isize, tx: &mut Tx) {
-        let Some(last) = self.listed().count().checked_sub(1) else { return };
+        let Some(last) = self.ids().count().checked_sub(1) else { return };
         let next = self.cursor.map_or(if by > 0 { 0 } else { last }, |i| i.saturating_add_signed(by).min(last));
         self.cursor = Some(next);
         tx.instant();
         if next == 0 {
             tx.scroll_to_y(LIST, 0.0);
-        } else if let Some(m) = self.chosen() {
-            tx.scroll_into_view_in(LIST, m.id.clone());
+        } else if let Some(id) = self.chosen_id() {
+            let loose = self.record.loose.iter().any(|l| l.id == id);
+            tx.scroll_into_view_in(LIST, if loose { format!("notes/{id}") } else { id });
         }
     }
 
@@ -508,14 +530,14 @@ fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
 fn list_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     match ev.key {
         Key::Down | Key::Up => {
-            let from = s.chosen().map(|m| m.id.clone());
+            let from = s.chosen_id();
             s.step(if ev.key == Key::Down { 1 } else { -1 }, tx);
             if ev.mods.shift {
                 s.extend_marks(from);
             }
         }
         Key::Enter => {
-            let Some(id) = s.chosen().map(|m| m.id.clone()) else { return false };
+            let Some(id) = s.chosen_id() else { return false };
             tx.instant();
             s.open(id, None, tx);
             tx.blur();
@@ -727,7 +749,7 @@ fn home(s: &State, k: &Rc<Kit>, (width, height): (f32, f32), glass: bool) -> El 
         return message(k, "No meetings found", &format!("No title matches “{}”.", s.query.text.trim()));
     }
     let kit = k.clone();
-    let chosen = s.chosen().map(|m| m.id.clone());
+    let chosen = s.chosen_id();
     let list = rows(
         s.home.len(),
         58.0,
@@ -748,7 +770,10 @@ fn home(s: &State, k: &Rc<Kit>, (width, height): (f32, f32), glass: bool) -> El 
                     .then(|| manage::folder_of(s, m, chosen, if width < 640.0 { 96.0 } else { 160.0 }, &kit));
                 meeting_row(m, chosen, folder, &kit)
             }
-            HomeRow::Loose(i) => record::loose_row(&s.record.loose[*i], &kit),
+            HomeRow::Loose(i) => {
+                let l = &s.record.loose[*i];
+                record::loose_row(l, chosen.as_deref() == Some(&l.id), &kit)
+            }
         },
     );
     let title = match s.manage.place {

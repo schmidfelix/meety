@@ -506,9 +506,9 @@ pub fn status(s: &State, open: &Open, k: &Kit) -> Option<El> {
 }
 
 /// Notes without a meeting, in the list of meetings.
-pub fn loose_row(l: &Loose, k: &Kit) -> El {
+pub fn loose_row(l: &Loose, chosen: bool, k: &Kit) -> El {
     let (id, of) = (l.id.clone(), l.id.clone());
-    list_row(&NOTES, loose_title(l), "Only notes, no recording".into(), None, &l.time, false, k)
+    list_row(&NOTES, loose_title(l), "Only notes, no recording".into(), None, &l.time, chosen, k)
         .on_press(move |s: &mut State, tx: &mut Tx| s.open(id.clone(), None, tx))
         .on_secondary_press(move |s: &mut State, at, tx: &mut Tx| {
             tx.instant();
@@ -785,6 +785,21 @@ pub mod tests {
         wait(&mut rt, |s| s.record.loose.iter().map(|l| &l.id[..]).eq(["r1"]));
         rt.frame(1.0 / 60.0);
         assert!(rt.find("notes/r1").is_some(), "in the list");
+        // Like any other row, only that notes can’t be filed.
+        let key = |rt: &mut Runtime<State>, key, shift| {
+            rt.key(KeyEvent { key, mods: Mods { shift, ..Default::default() } });
+            rt.frame(1.0 / 60.0);
+        };
+        let at = rt.state.position("r1").unwrap();
+        (0..=at).for_each(|_| key(&mut rt, Key::Down, false));
+        assert_eq!(rt.state.chosen_id().as_deref(), Some("r1"));
+        key(&mut rt, Key::Enter, false);
+        wait(&mut rt, |s| page(s) == ("r1", "Wichtig", true));
+        rt.update(|s, tx| s.back(tx));
+        rt.key(KeyEvent { key: Key::Backspace, mods: Mods { cmd: true, ..Default::default() } });
+        wait(&mut rt, |s| s.record.loose.is_empty());
+        rt.update(|s, tx| s.undo(tx));
+        wait(&mut rt, |s| s.record.loose.len() == 1);
 
         rt.update(|s, tx| s.open("r1".into(), None, tx));
         wait(&mut rt, |s| page(s) == ("r1", "Wichtig", true));
