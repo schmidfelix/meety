@@ -72,9 +72,19 @@ impl State {
         list.clone().find(own).or_else(|| list.find(|u| self.page_of(&u.event) == page))
     }
 
-    /// The column with the transcript is open. Before the recording there is none to show.
+    /// The column with the transcript is open.
     pub fn shows_transcript(&self) -> bool {
-        self.transcript_open && self.open.as_ref().is_some_and(|o| !live::is_event(&o.id))
+        self.transcript_open && self.open.is_some() && self.why_no_transcript().is_none()
+    }
+
+    /// Why this page can’t have one.
+    pub fn why_no_transcript(&self) -> Option<&'static str> {
+        let id = &self.open.as_ref()?.id;
+        if live::is_event(id) {
+            return Some("Available once it is recorded");
+        }
+        let m = self.meetings.iter().find(|m| m.id == *id)?;
+        m.from_notes.then_some("This meeting was not recorded")
     }
 
     pub fn open_event(&mut self, event: &Event, tx: &mut Tx) {

@@ -16,6 +16,7 @@ use crate::db::{self, Meeting};
 use crate::detail::{self, Open, Overlay, line_icon};
 use crate::filing::{self, Folder, Placed, Scope, Undo};
 use crate::folder;
+use crate::from_notes::FROM_NOTES;
 use crate::gate::{self, What};
 use crate::questions::Question;
 use crate::settings::Area;
@@ -1438,6 +1439,13 @@ pub fn meta(s: &State, m: &Meeting, open: &Open, width: f32, k: &Kit) -> El {
     };
     let mut line = row().key("meta").w_full().gap(2.0).pt(2.0).ml(-8.0).center_y();
     line = line.child(show(date, || Overlay::Info)).child(folder);
+    if m.from_notes {
+        // Where there is no room for the words, the symbol says it.
+        let label = wide.then(|| text(FROM_NOTES).font(k.ty.ui).color(k.c.text_muted).nowrap());
+        let mark = icon(&detail::NOTES, 14.0).color(k.c.icon_muted);
+        let origin = row().key("from-notes").px(8.0).gap(6.0).center_y().child(mark).children(label);
+        line = line.child(origin.label(FROM_NOTES).help("Nobody recorded this meeting"));
+    }
     line = line.children(gate::sign_of(s, &m.id, k).map(|sign| row().key("no-ai-at").px(8.0).child(sign)));
 
     if let Some((at, count)) = s.place_in_series(m) {

@@ -28,7 +28,7 @@ use crate::manage::{self, Tick};
 use crate::summary::{self, Source, TaskKey};
 use crate::ui::{Answer, BODY, QUICK, State, TIME, TITLE, clock, fold, pressable, rows, scroller};
 use crate::unsaved::{self, Place};
-use crate::{find, gate, listen, live, moment, names, passage, prep, record, search, steps, trash};
+use crate::{find, from_notes, gate, listen, live, moment, names, passage, prep, record, search, steps, trash};
 
 /// How long a transcript line stays highlighted after jumping to it.
 const MARK_SECONDS: f64 = 2.5;
@@ -789,9 +789,10 @@ impl State {
 
     fn toggle_transcript(&mut self, tx: &mut Tx) {
         tx.instant();
-        let Some(open) = self.open.as_mut().filter(|o| !live::is_event(&o.id)) else {
-            return self.hint("Available once it is recorded", tx);
-        };
+        if let Some(why) = self.why_no_transcript() {
+            return self.hint(why, tx);
+        }
+        let Some(open) = &mut self.open else { return };
         // The chat gives its place to the transcript.
         // Next to a large chat there is no transcript, next to a floating one there is.
         let large = open.talk.as_mut().filter(|t| t.shown && t.full);
@@ -1042,7 +1043,7 @@ pub fn toolbar(s: &State, width: f32, k: &Kit) -> El {
     }
     let on = s.transcript_open;
     let label = if on { "Hide transcript  ⌘T" } else { "Show transcript  ⌘T" };
-    let transcript = (!live::is_event(&open.id)).then(|| {
+    let transcript = s.why_no_transcript().is_none().then(|| {
         IconButton::new(&TRANSCRIPT)
             .variant(IconButtonVariant::GhostMuted)
             .control_size(ControlSize::Large)
@@ -1113,7 +1114,8 @@ fn summary_page(s: &State, open: &Open, m: Option<&Meeting>, width: f32, k: &Rc<
     let live = s.live.as_ref().filter(|l| l.id == open.id);
     if open.notes && !matches!(open.summary, Some(Ok(_))) {
         let status = record::status(s, open, k).filter(|_| m.is_none()).map(|el| el.key("status"));
-        return page.children(status).child(editor(open, width, k));
+        let make = from_notes::offer(s, open, k).map(|el| el.mt(20.0));
+        return page.children(status).child(editor(open, width, k)).children(make);
     }
     let summary = match &open.summary {
         None => return page,
@@ -1626,8 +1628,6 @@ fn transcript(s: &State, open: &Open, k: &Rc<Kit>) -> El {
                 "Listening…"
             } else if t.version == 0 {
                 "There is no transcript yet."
-            } else if s.meetings.iter().any(|m| m.id == open.id && m.from_notes) {
-                "This meeting was not recorded. Its summary is from your notes."
             } else {
                 "Hex didn’t detect any speech in this meeting."
             };

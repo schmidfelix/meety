@@ -30,6 +30,7 @@ use crate::copy;
 use crate::db::{self, Meeting, Transcript};
 use crate::detail::{self, Live, Open, page_key, transcript_key};
 use crate::filing::{self, Field, Library};
+use crate::from_notes::FROM_NOTES;
 use crate::gate;
 use crate::jobs::{Store, Wanted};
 use crate::listen::{self, Listening};
@@ -1017,8 +1018,11 @@ fn meeting_row(m: &Meeting, chosen: bool, folder: Option<El>, k: &Kit) -> El {
     // Only while it is fresh, or the list fills up with things to do.
     let fresh = m.has_fresh_steps();
     let steps = fresh.then(|| if m.steps == 1 { "1 next step".into() } else { format!("{} next steps", m.steps) });
-    let facts =
-        [m.duration_ms.map(duration), m.app.clone(), steps].into_iter().flatten().collect::<Vec<_>>().join(" · ");
+    let facts = [m.duration_ms.map(duration), m.app.clone(), m.from_notes.then(|| FROM_NOTES.into()), steps]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join(" · ");
     let facts = (!facts.is_empty()).then(|| text(facts).font(k.ty.ui).color(k.c.text_muted).truncate());
     let line = list_row(&glyphs::FILE_TEXT, m.title.clone(), facts, folder, &m.time, chosen, k)
         .on_press(move |s: &mut State, tx: &mut Tx| s.row_pressed(id.clone(), tx));

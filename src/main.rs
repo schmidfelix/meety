@@ -15,7 +15,6 @@ mod ending;
 mod filing;
 mod find;
 mod folder;
-#[cfg_attr(not(test), allow(dead_code))] // Until the interface offers it.
 mod from_notes;
 mod gate;
 mod hex;

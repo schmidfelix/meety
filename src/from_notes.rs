@@ -4,11 +4,13 @@
 
 use std::sync::atomic::Ordering;
 
-use rune::Tx;
+use rune::{El, Tx, row};
+use rune_kit::{Button, ButtonVariant, ControlSize, Kit};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 
 use crate::calendar::{self, Assignment, Event};
 use crate::db::{self, Result, Segment};
+use crate::detail::Open;
 use crate::jobs::Wanted;
 use crate::manage::{Next, Note, Revert};
 use crate::ui::State;
@@ -298,6 +300,31 @@ pub fn lines(conn: &Connection, id: &str) -> Result<Vec<Segment>> {
         text: text.into(),
     };
     Ok((0..).zip(ai::note_lines(&notes)).map(line).collect())
+}
+
+/// What the page and the list say about such a meeting.
+pub const FROM_NOTES: &str = "From your notes";
+
+/// Below notes nobody recorded, once there is something in them and their event has begun.
+pub fn offer(s: &State, open: &Open, k: &Kit) -> Option<El> {
+    let known = |m: &db::Meeting| m.id == open.id;
+    if s.record.is_busy(&open.id) || s.meetings.iter().any(known) {
+        return None;
+    }
+    let planned = s.record.loose.iter().find(|l| l.id == open.id).and_then(|l| Some(l.event.as_ref()?.start_ms));
+    let start = open.event.as_ref().map(|u| u.event.start_ms).or(planned);
+    if start.is_some_and(|at| at > crate::record::now())
+        || moment::own_words(&open.doc.text.replace(summary::LABEL, "")).trim().is_empty()
+    {
+        return None;
+    }
+    let button = Button::new("Make it a meeting").variant(ButtonVariant::Neutral).control_size(ControlSize::Regular);
+    let button = button.help("For a call nobody recorded. The summary is made from these notes").build(k);
+    Some(row().key("make-meeting-at").child(button.key("make-meeting").on_press(|s: &mut State, tx: &mut Tx| {
+        if let Some(id) = s.open.as_ref().map(|o| o.id.clone()) {
+            s.make_meeting(id, tx);
+        }
+    })))
 }
 
 impl State {
@@ -753,14 +780,46 @@ mod tests {
         let (mut rt, dir, _say) = opened("notes-page", "Text");
         rt.update(|s, tx| s.open_recording("draft-5".into(), tx));
         rt.frame(1.0 / 60.0);
+        assert!(rt.find("make-meeting").is_none(), "nothing in it");
         write(&mut rt, "Rebate of 5 %");
-        rt.update(|s, tx| s.make_meeting("draft-5".into(), tx));
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("transcript-button").is_some());
+        // For an event, not before it begins.
+        let planned = |start_ms| live::Planned {
+            id: "e".into(),
+            title: String::new(),
+            start_ms,
+            end_ms: i64::MAX,
+            not_for: vec![],
+        };
+        let mut row = |start| {
+            rt.update(move |s, _| {
+                s.record.loose = vec![live::Loose {
+                    id: "draft-5".into(),
+                    title: None,
+                    day: String::new(),
+                    time: String::new(),
+                    at_ms: 0,
+                    html: String::new(),
+                    event: Some(planned(start)),
+                }];
+            });
+            rt.frame(1.0 / 60.0);
+            rt.find("make-meeting").is_some()
+        };
+        assert!(!row(i64::MAX) && row(1));
+        crate::steps::tests::click(&mut rt, "make-meeting");
         let id = rt.state.open.as_ref().unwrap().id.clone();
         assert!(id.starts_with("notes-"));
         wait(&mut rt, |s| s.meetings.iter().any(|m| m.id == id && m.from_notes));
         let conn = db::open(&dir).unwrap();
         assert!(live::notes(&conn, &id).unwrap().unwrap().html.contains("Rebate"));
         assert!(live::loose_notes(&conn).unwrap().is_empty());
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("from-notes").is_some() && rt.find("make-meeting").is_none());
+        rt.update(|s, _| s.transcript_open = true);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("transcript-button").is_none() && rt.find("transcript").is_none(), "there never is one");
         wait(&mut rt, |s| s.asked.contains(&id));
 
         rt.update(|s, tx| s.undo(tx));
