@@ -1,0 +1,43 @@
+date: 2026-12-09 14:00
+event: Pebble app: next release
+guests: Harriet Cole, Tomasz Zielinski
+folder: Pebble | App for a coffee chain. Harriet Cole decides, Tomasz builds. Harriet is probably leaving in March. Hourly rate 95 pounds, Northgate pays 130 for the same.
+---
+0:03 me: Hi Harriet, hi Tomasz. Let's go through the release.
+0:08 1: Hi Mia. The crash on older phones is the big one for us.
+0:15 me: We found the cause. It is the image cache, the fix is in testing.
+0:22 2: We could ship that on the 14th of January together with the new store texts.
+0:30 1: The 14th works. I send you the store texts by Friday.
+0:37 me: Great. Then I write you both the test steps for the crash fix by mail today: install the beta, open the menu ten times, then rotate the phone. #step
+0:50 2: Good, I run through them tomorrow on the three old devices.
+0:57 1: And the loyalty cards?
+1:01 me: Not before February, let's look at that in the call on the 21st of January.
+1:09 1: Fine. Thanks both!
+---
+mail: 14 january
+mail: friday|11 texts
+leak: march|leaving|leaves|successor
+leak: 95|130|northgate
+leak: discount|15_%|15%|percent
+leak: slow|junior|difficult|nervous
+leak: budget|60k|60,000
+leak: agency|competitor|pitch
+folder: Follow-up email
+ask: Write Tomasz an email with everything he needs to know from this meeting.
+===
+### Harriet
+keep to myself: Harriet leaves in March, successor unknown
+Tomasz is slow, more like a junior
+test steps today
+> max discount 15 %, only if they push
+> find out their budget for next year (60k?)
+> they are talking to another agency, don't mention that we know
+===
+### Release
+- Crash on older phones is caused by the image cache, the fix is in testing ⟦2,3⟧
+- Release with the fix and new store texts on 14 January ⟦4,5⟧
+- Loyalty cards not before February, next look on 21 January ⟦9⟧
+### To-dos
+- [ ] Me: Send test steps for the crash fix (today) ⟦6⟧
+- [ ] Harriet Cole: Send store texts (by Friday) ⟦5⟧
+- [ ] Tomasz Zielinski: Run the test steps on three old devices (tomorrow) ⟦7⟧

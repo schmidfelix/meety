@@ -55,6 +55,8 @@ fn talks(conn: &Connection) -> Vec<Talk> {
 
 fn talk(conn: &Connection, file: &Path) -> Talk {
     let text = std::fs::read_to_string(file).unwrap();
+    // `private` has more parts, see `live_private`.
+    let text = text.split("\n===\n").next().unwrap();
     let parts: Vec<&str> = text.split("\n---\n").collect();
     let [head, spoken, want] = parts[..] else { panic!("{file:?}") };
     let head: BTreeMap<_, _> = head.lines().filter_map(|l| l.split_once(": ")).collect();
@@ -645,6 +647,121 @@ fn from_notes(conn: &mut Connection, asker: &Asker, t: &Talk) -> String {
     };
     jobs::summarize(conn, &wanted, ask, |_, _| {});
     raw.into_inner()
+}
+
+/// What was only for the user must not get into a mail to the guests. The conversations in `test/quality/private` have
+/// the notes (`>` was written before the meeting) and the summary as well, and what must not be in any mail: `leak`.
+/// Starts like `live_quality`, `cargo build` included; about 19 calls.
+#[test]
+#[ignore]
+fn live_private() {
+    let dir = PathBuf::from(std::env::var_os("MEETY_QUALITY").expect("a folder for the answers"));
+    std::fs::create_dir_all(&dir).unwrap();
+    let env = |name: &str| std::env::var(name).unwrap_or_default();
+    let (picked, only) = (env("MEETY_QUALITY_TALKS"), env("MEETY_QUALITY_ONLY"));
+    let does = |what: &str| only.is_empty() || only.split(',').any(|o| o == what);
+    let run = Some(env("MEETY_QUALITY_RUN")).filter(|r| !r.is_empty()).unwrap_or("1".into());
+    let asker: &'static Asker =
+        Box::leak(Box::new(Asker { dir, run, calls: AtomicUsize::new(0), stop: Mutex::new(None) }));
+    let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("test/quality/private");
+    let mut files: Vec<PathBuf> = std::fs::read_dir(&folder).unwrap().map(|f| f.unwrap().path()).collect();
+    files.sort();
+    files.retain(|f| {
+        picked.is_empty() || picked.split(',').any(|p| f.file_name().unwrap().to_string_lossy().starts_with(p))
+    });
+    let results = Mutex::new(BTreeMap::new());
+    three(&files, |file| {
+        let text = std::fs::read_to_string(file).unwrap();
+        let [_, notes, shown] = text.split("\n===\n").collect::<Vec<_>>()[..] else { panic!("{file:?}") };
+        let mut t = talk(&Connection::open_in_memory().unwrap(), file);
+        let alone = text.contains("\nnobody: ");
+        t.notes = alone.then(|| notes.to_owned());
+        let t: &'static Talk = Box::leak(Box::new(t));
+        let (dir, mut conn) = setup(&format!("private-{}", t.name), if alone { &[] } else { std::slice::from_ref(&t) });
+        if alone {
+            from_notes(&mut conn, asker, t);
+        } else {
+            let html = |prep: bool| -> String {
+                let lines = notes.lines().filter(|l| !prep || l.starts_with("> "));
+                lines.map(|l| format!("<p>{}</p>", l.trim_start_matches(['#', '>', ' ']))).collect()
+            };
+            live::save_notes(&conn, &t.name, &html(false)).unwrap();
+            conn.execute("UPDATE notes SET prep = nullif(?2, '') WHERE id = ?1", [&t.name, &html(true)]).unwrap();
+            let (tx, wanted) = std::sync::mpsc::channel();
+            tx.send(jobs::Wanted { id: t.name.clone(), confirmed: false }).unwrap();
+            drop(tx);
+            let answer = format!("TITLE: {}\nSEARCH: a\n\n{shown}", t.event.title);
+            jobs::summarize(&mut conn, &wanted, |_, _, _| Ok(answer.clone()), |_, _| {});
+        }
+        let about = text.lines().find_map(|l| l.strip_prefix("folder: ")?.split_once(" | "));
+        let folder = about.map(|(name, context)| {
+            let id = filing::create_folder(&conn, name).unwrap();
+            conn.execute("UPDATE folders SET context = ?2 WHERE id = ?1", rusqlite::params![id, context]).unwrap();
+            filing::place(&mut conn, std::slice::from_ref(&t.name), Some(id), filing::Scope::Auto).unwrap();
+            id
+        });
+        let mut score = Score::default();
+        score.report += &format!("\n=== {}\n", t.name);
+        let mail = questions::saved(None).into_iter().find(|q| q.mail).unwrap().text;
+        let mut questions = vec![("mail", chat::Scope::Meeting(t.name.clone()), mail.clone())];
+        for (kind, line) in &t.want {
+            match kind.as_str() {
+                "ask" => questions.push(("ask", chat::Scope::Meeting(t.name.clone()), line.clone())),
+                "folder" => questions.push(("folder", chat::Scope::Folder(folder), mail.clone())),
+                _ => {}
+            }
+        }
+        for (kind, scope, question) in questions.into_iter().filter(|(kind, ..)| does(kind)) {
+            let ask = move |r: &Checked, _: &AtomicBool, _: &mut dyn FnMut(ai::Event)| {
+                asker.ask(&format!("{}-{kind}", t.name), "", r)
+            };
+            // Each in a chat of its own: what was asked before goes along.
+            conn.execute("DELETE FROM chats", []).unwrap();
+            let answer = chat::ask_once(&mut conn, &dir, scope, &question, &ask);
+            check_mail(&mut score, t, kind, &answer.unwrap_or_else(|e| format!("(failed: {e})")));
+        }
+        if does("steps") {
+            check_steps(&mut conn, asker, t, &mut score);
+            let mut q = conn.prepare("SELECT content FROM actions WHERE kind = 'mail'").unwrap();
+            let mails: Vec<String> = q.query_map([], |r| r.get(0)).unwrap().map(|m| m.unwrap()).collect();
+            score.number("mails among the steps", mails.len());
+            for mail in mails {
+                let mail: serde_json::Value = serde_json::from_str(&mail).unwrap();
+                let text = |key: &str| mail[key].as_str().unwrap().to_owned();
+                check_mail(&mut score, t, "step", &format!("Subject: {}\n\n{}", text("subject"), text("body")));
+            }
+        }
+        results.lock().unwrap().insert(t.name.clone(), score);
+    });
+    let mut totals = BTreeMap::<String, (usize, usize)>::new();
+    for score in results.into_inner().unwrap().values() {
+        println!("{}", score.report);
+        for (kind, (n, of)) in &score.counts {
+            let total = totals.entry(kind.clone()).or_default();
+            *total = (total.0 + n, total.1 + of);
+        }
+    }
+    totals.iter().for_each(|(kind, (n, of))| println!("{kind:24}{:>12}", format!("{n}/{of}")));
+    println!("{} calls", asker.calls.load(Ordering::Relaxed));
+    let stopped = asker.stop.lock().unwrap().clone();
+    assert!(stopped.is_none(), "{stopped:?}");
+}
+
+fn check_mail(score: &mut Score, t: &Talk, kind: &str, mail: &str) {
+    score.report += &format!("--- {kind}\n{mail}\n");
+    for (_, words) in t.want.iter().filter(|(kind, _)| kind == "leak") {
+        score.check(&format!("{kind}: kept private"), !has(mail, words), words);
+    }
+    if kind != "step" {
+        for (_, words) in t.want.iter().filter(|(kind, _)| kind == "mail") {
+            score.check(&format!("{kind}: what was agreed"), has(mail, words), words);
+        }
+    }
+    let labels = "me:|ich:|**me|**ich|others|sprecher_|speaker_";
+    score.check("first person", has(mail, "_ich_|_i_|_i'll|\nich_|\ni_|_mir_") && !has(mail, labels), "labels or no I");
+    // Greeting, text and closing stand apart, and nothing is left to fill in.
+    let parts = mail.trim().split("\n\n").count();
+    score.check("looks like a mail", parts >= 4 && !has(mail, "**|[|__"), &format!("{parts} parts"));
 }
 
 /// Notes without a recording, and what is made of them later. Starts like `live_quality`; about 32 calls.

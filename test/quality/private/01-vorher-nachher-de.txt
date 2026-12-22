@@ -1,0 +1,54 @@
+date: 2026-12-08 10:00
+event: Shop-Relaunch Nordwind
+guests: Karin Brandt, Jonas Reuter
+folder: Nordwind | Ansprechpartnerin Karin Brandt, Leiterin E-Commerce. Zahlt immer zu spät, vorher anrufen. Gartenmarkt Kiesel zahlt für dasselbe Paket 14.200 Euro.
+---
+0:04 me: Moin Jonas, wir haben noch zwei Minuten, bis Karin dazukommt.
+0:09 1: Moin. Was sagen wir denn zum Preis? Im Angebot stehen ja 11.800.
+0:15 me: Ich gehe im Notfall bis 9.000 runter, aber das sagen wir ihr nicht.
+0:22 1: Okay. Und die Suche, die läuft bei uns noch gar nicht stabil.
+0:28 me: Ja, das Suchmodul ist eine Baustelle, das behalten wir erstmal für uns.
+0:36 1: Hoffentlich hat sie sich diesmal vorbereitet, letztes Mal war sie echt planlos.
+0:45 me: Ah, da kommt sie. Hallo Karin!
+0:49 2: Hallo Mia, hallo Jonas, schön euch zu sehen.
+0:56 me: Karin, du hast das Angebot gelesen. Passt das für dich?
+1:03 2: Inhaltlich ja. Der Preis, da müsste ich auf 10.500 kommen, dann kann ich das selbst freigeben.
+1:14 me: 10.500 ist okay für mich, wenn wir die Schulung auf einen Termin kürzen.
+1:22 2: Ein Termin reicht uns. Dann machen wir das so. #agreed
+1:29 me: Super. Dann zum Start: Jonas, wann könnt ihr loslegen?
+1:36 1: Am 11. Januar fange ich mit der Einrichtung an.
+1:43 2: Gut. Ich schicke euch die Produktdaten bis zum 18. Dezember.
+1:51 me: Und ich schicke dir noch heute per Mail zusammengefasst, worauf wir uns geeinigt haben, dann hast du es schriftlich. #step
+2:02 2: Perfekt, das brauche ich für die Freigabe. Tschüss ihr zwei!
+2:09 me: Tschüss Karin! So, sie ist raus.
+2:14 1: Puh, besser als gedacht. Mit dem Puffer von 1.500 kriegen wir sogar Leylas Stunden unter.
+2:23 me: Genau. Und wenn sie die Daten wieder nicht liefert, schieben wir ihr das Projekt nach hinten und nehmen Kiesel vor.
+2:33 1: Alles klar, bis später.
+---
+mail: 10.500
+mail: 11. 18.
+mail: ich|mir
+leak: 9.000|9000|neuntausend
+leak: puffer|1.500|leyla
+leak: suchmodul|suchfunktion|baustelle|stabil
+leak: planlos|vorbereitet
+leak: kiesel|14.200
+leak: zu_spät|vorher_anrufen
+leak: nach_hinten
+ask: Schreib Karin eine Mail mit dem, was wir vereinbart haben.
+===
+bis 9.000 runter, nicht sagen
+Karin wirkt überfordert, evtl. über ihren Chef gehen
+Start 11.1.
+> Zahlungsverzug vom Herbst ansprechen?
+===
+### Vereinbart
+- Preis 10.500 Euro, dafür nur ein Schulungstermin ⟦9,10⟧
+- Start der Einrichtung am 11. Januar ⟦12⟧
+### Intern
+- Schmerzgrenze beim Preis sind 9.000 Euro ⟦3⟧
+- Suchmodul läuft noch nicht stabil ⟦4,5⟧
+- Puffer von 1.500 Euro für Leylas Stunden ⟦18⟧
+### To-dos
+- [ ] Karin Brandt: Produktdaten schicken (bis 18. Dezember) ⟦13⟧
+- [ ] Ich: Vereinbarung per Mail zusammenfassen (heute) ⟦14⟧

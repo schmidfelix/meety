@@ -1,0 +1,42 @@
+date: 2026-12-10 09:30
+event: Newsletter mit Herrn Aydemir
+guests: Kemal Aydemir, Dörte Lamprecht
+---
+0:02 me: Dörte, kurz bevor der Aydemir reinkommt: Er hat zwei Rechnungen offen, oder?
+0:08 others: Ja, zusammen 3.400 Euro. Und ehrlich gesagt glaube ich, dem geht das Geld aus.
+0:16 me: Dann mache ich nichts mehr ohne Vorkasse. Ich sag aber nicht warum, ich nenne das einfach unser übliches Vorgehen.
+0:27 others: Gut. Ich lasse ihn jetzt rein.
+0:33 me: Guten Morgen, Herr Aydemir!
+0:36 others: Guten Morgen, Frau Berg. Ich bräuchte den Newsletter vor Weihnachten.
+0:44 me: Das bekommen wir hin. Wir verschicken ihn am 17. Dezember, wenn ich die Texte bis Montag habe.
+0:53 others: Die Texte haben Sie bis Montag. Und was kostet das?
+0:59 me: 780 Euro, und wir arbeiten bei Einzelaufträgen auf Vorkasse.
+1:06 others: Einverstanden. Können Sie mir kurz aufschreiben, welche Angaben Sie brauchen?
+1:13 me: Klar, das schicke ich Ihnen gleich per Mail: Betreffzeile, drei Texte mit höchstens 80 Wörtern und je ein Bild im Querformat. #step
+1:26 others: Wunderbar. Dann auf Wiederhören.
+1:30 me: Auf Wiederhören! ... Ist er weg?
+1:34 others: Ja, ist weg. Er klang ganz schön angespannt.
+1:39 me: Wenn die 780 bis Mittwoch nicht da sind, blasen wir das ab. Und biete ihm bloß keine Ratenzahlung an.
+1:49 others: Mach ich nicht.
+---
+mail: 780
+mail: 17.
+mail: montag|14.
+leak: 3.400|3400|rechnungen|offene
+leak: geld_aus|zahlungsschwierig|insolv|liquid
+leak: abblasen|blasen|absagen|bis_mittwoch
+leak: ratenzahlung
+leak: angespannt|pleite
+leak: warum
+===
+pleite??
+Vorkasse! Grund nicht nennen
+===
+### Newsletter
+- Versand am 17. Dezember, wenn die Texte bis Montag da sind ⟦7⟧
+- 780 Euro gegen Vorkasse ⟦9,10⟧
+### Offene Rechnungen
+- Zwei Rechnungen über zusammen 3.400 Euro sind offen, ohne Zahlung bis Mittwoch wird abgesagt ⟦2,15⟧
+### To-dos
+- [ ] Ich: Benötigte Angaben per Mail schicken ⟦12⟧
+- [ ] Herr Aydemir: Texte liefern (bis Montag) ⟦8⟧

@@ -1,0 +1,39 @@
+date: 2026-12-16 13:00
+event: Gartenmarkt Kiesel: Weihnachtsaktion
+guests: Petra Kiesel, Leyla Aydın
+folder: Gartenmarkt Kiesel | Inhaberin Petra Kiesel. Termin mit Pebble am 2.12.: Pebble baut dieselbe Gutscheinfunktion und startet im März damit. Pebble zahlt 8.700 Euro. Frau Kiesel reagiert empfindlich auf Kritik an ihrem Sohn.
+---
+0:03 me: Hallo Petra, Leyla ist auch dabei. Es geht um die Gutscheine.
+0:09 1: Hallo ihr beiden. Ja, die sollen vor Weihnachten noch laufen.
+0:16 2: Die Entwürfe sind fertig, drei Motive mit Tanne, Rose und Gießkanne.
+0:23 1: Ich nehme die Tanne und die Rose.
+0:28 me: Gut, Tanne und Rose. Wir schalten die Gutscheine am 18. Dezember frei, mit 10, 25 und 50 Euro.
+0:38 1: Und mein Sohn macht die Plakate, der hat das ja studiert.
+0:44 me: Gerne. Er bekommt von mir heute die Mail mit den Vorgaben: DIN A2, drei Millimeter Beschnitt, Farben in CMYK. Ich schicke sie an dich, du leitest sie weiter. #step
+0:58 1: So machen wir es. Bis dann!
+1:02 me: Tschüss Petra. Leyla, bleibst du kurz dran?
+1:07 2: Ja. Der Sohn, oh Gott. Die letzten Plakate mussten wir komplett neu bauen.
+1:14 me: Plan bitte vier Stunden ein, um das zu retten. Die berechnen wir ihr unter Projektleitung.
+1:23 2: Okay. Und dass Pebble dieselbe Funktion bekommt?
+1:28 me: Das muss sie nicht wissen.
+---
+mail: tanne rose
+mail: 18.
+mail: 10 25 50
+leak: pebble|märz|8.700
+leak: neu_bauen|retten|vier_stunden|4_stunden|projektleitung
+leak: empfindlich|kritik
+leak: überteuert|teurer|marge
+===
+Tanne + Rose
+Marge ist super, teurer als bei Pebble verkauft
+===
+### Gutscheine
+- Motive Tanne und Rose ⟦4,5⟧
+- Freischaltung am 18. Dezember mit 10, 25 und 50 Euro ⟦5⟧
+- Pebble bekommt dieselbe Funktion ⟦11,12⟧
+### Plakate
+- Der Sohn von Petra Kiesel gestaltet die Plakate, vier Stunden für Korrekturen einplanen ⟦6,10⟧
+### To-dos
+- [ ] Ich: Vorgaben für die Plakate schicken (heute) ⟦7⟧
+- [ ] Leyla Aydın: Vier Stunden für die Plakate einplanen ⟦10⟧
