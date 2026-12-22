@@ -185,6 +185,10 @@ const MIGRATIONS: &[&str] = &[
     INSERT INTO sqlite_sequence (name, seq) SELECT 'folders', 100 + max(
         (SELECT coalesce(max(id), 0) FROM folders), (SELECT coalesce(max(folder_id), 0) FROM chats));
 ",
+    "
+    -- How often the AI gave no usable answer about a folder when this meeting was among those asked about.
+    ALTER TABLE meetings ADD COLUMN folder_attempts INTEGER NOT NULL DEFAULT 0;
+",
 ];
 
 /// A meeting as it comes from the source.

@@ -444,8 +444,15 @@ fn snippet(conn: &Connection, rowid: i64, query: &[&str]) -> Result<Value> {
         let word = words(&text).into_iter().find(|w| query.iter().any(|q| q.to_lowercase() == w.to_lowercase()))?;
         Some(word.as_ptr() as usize - text.as_ptr() as usize)
     });
-    let at = text[..at.unwrap_or(0)].chars().count();
-    let text = text.replace(MARK, "").replace(['\n', '\r'], " ");
+    let (before, after) = text.split_at(at.unwrap_or(0));
+    let (at, text) = if kind == "participants" {
+        // One guest per line; the index has their addresses, Claude does not get those.
+        let start = before.rfind('\n').map_or(0, |i| i + 1);
+        let end = after.find('\n').map_or(text.len(), |i| before.len() + i);
+        (0, filing::guest_for_ai(&text[start..end].replace(MARK, "")))
+    } else {
+        (before.chars().count(), text.replace(MARK, "").replace(['\n', '\r'], " "))
+    };
     let mut v = json!({ "in": kind, "text": excerpt(&text, at.saturating_sub(80), 240) });
     let start: Option<i64> = conn
         .query_row("SELECT start_ms FROM segments WHERE meeting_id = ?1 AND seq = ?2", params![id, seq], |r| r.get(0))
@@ -712,6 +719,22 @@ mod tests {
         assert_eq!((ids(&list), &list["folders"]), (vec!["m-rabatt"], &json!(["Müller GmbH"])));
         let error = call(&dir, "list_meetings", json!({ "folder": "Meier" })).unwrap_err();
         assert!(error.contains("Available: Müller GmbH"), "{error}");
+    }
+
+    #[test]
+    fn guests_are_found_by_company_but_never_shown_with_their_address() {
+        let (dir, conn) = setup("mcp-gaeste");
+        let guests = "Carla Lind\nanna.hoffmann@nordwind.example\nBen <ben@nordwind.example>";
+        conn.execute("UPDATE meetings SET attendees = ?1 WHERE id = 'm-oel'", [guests]).unwrap();
+        conn.execute("INSERT INTO search (text, meeting_id, kind) VALUES (?1, 'm-oel', 'participants')", [guests])
+            .unwrap();
+        for (query, shown) in
+            [("nordwind", "Anna Hoffmann (name guessed from an address at nordwind.example)"), ("ben", "Ben")]
+        {
+            let found = call(&dir, "search_meetings", json!({ "queries": [query] })).unwrap();
+            assert_eq!(found["meetings"][0]["snippets"][0]["text"], shown);
+            assert!(!found.to_string().contains('@'), "{found}");
+        }
     }
 
     #[test]

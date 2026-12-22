@@ -80,12 +80,23 @@ pub fn guest(raw: &str) -> (String, Option<&str>) {
     if name.is_empty() { (raw.to_owned(), None) } else { (name, Some(domain)) }
 }
 
-/// For the AI, which must not take a guessed name for a certain one.
+/// For the AI, which gets no addresses and must not take a guessed name for a certain one.
 pub fn guest_for_ai(raw: &str) -> String {
     match guest(raw) {
         (name, Some(domain)) => format!("{name} (name guessed from an address at {domain})"),
-        (name, None) => name,
+        (name, None) => without_addresses(&name),
     }
+}
+
+/// Only the name, without where it comes from.
+pub fn guest_name_for_ai(raw: &str) -> String {
+    without_addresses(&guest(raw).0)
+}
+
+/// What a calendar calls a name can be an address or contain one: "Anna <anna@nordwind.example>".
+fn without_addresses(name: &str) -> String {
+    let words: Vec<_> = name.split_whitespace().filter(|w| !w.contains('@')).collect();
+    if words.is_empty() { "Someone without a name".into() } else { words.join(" ") }
 }
 
 fn begin(conn: &mut Connection) -> Result<Transaction<'_>> {

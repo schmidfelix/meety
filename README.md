@@ -4,9 +4,18 @@ Turns the meeting transcripts from Hex into a searchable Mac app. Built in Rust 
 
 Meety summarizes every new meeting through the signed-in `claude` CLI, which sends the transcript to Anthropic, along with the event title and the names of the people invited if a calendar is connected. Summary, title and speaker names can be changed in the app; every bullet point carries its references from the transcript. Meetings are kept in folders and tags, and a series stays in its folder by itself.
 
-Ask questions about one meeting, a folder or all meetings, for example "What is still open from the last call with Nordwind, and how high was the offer?". Answers name the meetings and times they rest on, and a click opens them there. For meetings without a folder, the AI suggests one; nothing moves until you accept. It gets titles, names and web domains of the people invited and the start of the summary for that, not the transcript.
+Ask questions about one meeting, a folder or all meetings, for example "What is still open from the last call with Nordwind, and how high was the offer?". Answers name the meetings and times they rest on, and a click opens them there. For meetings without a folder, the AI suggests one; nothing moves until you accept.
 
-⌘, opens the settings: prompt templates, calendar, the Claude account and the command that connects Claude Code. Templates are only saved locally.
+⌘, opens the settings: prompt templates, calendar, the Claude account and the command that connects Claude Code. Templates are saved on this Mac.
+
+### What is sent to Anthropic
+
+Everything goes through the `claude` CLI and its account. Guests are sent by name, never with their email address; if the calendar only knows the address, a name guessed from it and its web domain go instead.
+
+- **Summary**: transcript with speaker names, date, event title, people invited, your template.
+- **Question about one meeting**: its title, date, transcript and summary, the chat so far, your template.
+- **Question about a folder or all meetings**: the question, the chat so far, your template, and whatever Claude looks up for it: titles, dates, guests, folders, tags, summaries and transcripts.
+- **Folder suggestion**, once per meeting without a folder: its title, event title, people invited and their web domains, tags, search terms and the start of the summary; besides that the names of your folders with up to five meeting titles each, the folder names already suggested and the web domain of your own company. No transcript.
 
 ## Install with Homebrew
 

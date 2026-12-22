@@ -14,6 +14,15 @@ use std::{env, fs, thread};
 const IDLE_TIMEOUT: Duration = Duration::from_secs(180);
 
 pub const CANCELLED: &str = "Cancelled.";
+const DECLINED: &str = "Claude declined the request.";
+const EMPTY: &str = "Claude returned an empty answer. Please try again.";
+const CUT_OFF: &str = "The answer got too long and was cut off.";
+const TOO_LONG: &str = "The text is too long for Claude.";
+
+/// The error comes from what was asked, not from the network, the account or the service.
+pub fn is_about_the_text(error: &str) -> bool {
+    [DECLINED, EMPTY, CUT_OFF, TOO_LONG].iter().any(|e| error.starts_with(e))
+}
 
 pub struct Request<'a> {
     pub system: &'a str,
@@ -221,9 +230,9 @@ impl Parser {
                 return Step::Done(if v["is_error"] == true || s("/subtype") != "success" {
                     Err(message(&self.error, text))
                 } else if s("/stop_reason") == "refusal" {
-                    Err("Claude declined the request.".into())
+                    Err(DECLINED.into())
                 } else if text.trim().is_empty() {
-                    Err("Claude returned an empty answer. Please try again.".into())
+                    Err(EMPTY.into())
                 } else {
                     Ok(text.into())
                 });
@@ -246,8 +255,8 @@ fn message(kind: &str, detail: &str) -> String {
         }
         "overloaded" | "server_error" => "Claude is overloaded or unavailable right now. Try again later.",
         "model_not_found" => "The selected Claude model is not available.",
-        "max_output_tokens" => "The answer got too long and was cut off.",
-        _ if detail.contains("too long") => "The text is too long for Claude.",
+        "max_output_tokens" => CUT_OFF,
+        _ if detail.contains("too long") => TOO_LONG,
         _ => "Claude reported an error.",
     };
     // The original holds details such as when the limit resets.

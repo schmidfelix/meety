@@ -17,12 +17,15 @@ const BATCH: usize = 40;
 /// The import and the calendar go first, they know more about the meetings.
 const START: Duration = Duration::from_secs(20);
 const POLL: Duration = Duration::from_secs(5);
+/// This many answers that make no sense, then a meeting gets no suggestion.
+const MAX_ATTEMPTS: u32 = 3;
 /// After an error; nobody is waiting for this.
 const REST: Duration = Duration::from_secs(60 * 60);
 
 struct Due {
     id: String,
     series: Option<String>,
+    attempts: u32,
     /// What the AI gets to see.
     text: String,
 }
@@ -47,7 +50,7 @@ pub fn watch(conn: &mut Connection, ask: &Ask, done: impl Fn()) {
     }
 }
 
-/// Asks about one batch of meetings. Each is asked about only once, whatever comes out. `false`: nothing to do.
+/// Asks about one batch of meetings, each only once if the answer makes sense. `false`: nothing new.
 fn suggest(conn: &mut Connection, ask: &Ask) -> Result<bool> {
     // One meeting speaks for its series, and what was once said about a series holds for later meetings.
     let inherited = conn.execute(
@@ -59,8 +62,14 @@ fn suggest(conn: &mut Connection, ask: &Ask) -> Result<bool> {
     )? > 0;
     let due = due(conn)?;
     let mut seen = HashSet::new();
-    let batch: Vec<&Due> =
-        due.iter().filter(|d| d.series.as_ref().is_none_or(|s| seen.insert(s))).take(BATCH).collect();
+    // New ones first. After a useless answer in ever smaller groups (40, 10, 2), so that a meeting the AI can’t cope
+    // with does not spoil it for the others.
+    let attempts = due.iter().map(|d| d.attempts).min().unwrap_or_default();
+    let batch: Vec<&Due> = due
+        .iter()
+        .filter(|d| d.attempts == attempts && d.series.as_ref().is_none_or(|s| seen.insert(s)))
+        .take(BATCH >> (2 * attempts))
+        .collect();
     if batch.is_empty() {
         return Ok(inherited);
     }
@@ -73,9 +82,25 @@ fn suggest(conn: &mut Connection, ask: &Ask) -> Result<bool> {
         effort: "low",
         mcp: None,
     };
-    let answer = ask(&request, &AtomicBool::new(false), &mut |_| {})?;
-    let names = parse(&answer, batch.len()).ok_or("The AI did not answer in the agreed form.")?;
+    // The network or the account say nothing about these meetings, so such an error does not count.
+    let names = match ask(&request, &AtomicBool::new(false), &mut |_| {}) {
+        Ok(answer) => parse(&answer, batch.len()),
+        Err(e) if ai::is_about_the_text(&e) => None,
+        Err(e) => return Err(e.into()),
+    };
+    let same = |d: &Due| {
+        let same = due.iter().filter(|o| o.id == d.id || o.series.is_some() && o.series == d.series);
+        same.map(|o| o.id.clone()).collect::<Vec<_>>()
+    };
     let tx = conn.transaction()?;
+    let Some(names) = names else {
+        for id in batch.iter().flat_map(|d| same(d)) {
+            tx.execute("UPDATE meetings SET folder_attempts = ?2 WHERE id = ?1", params![id, attempts + 1])?;
+        }
+        tx.commit()?;
+        eprintln!("Suggesting folders: no usable answer about {} meetings, attempt {}", batch.len(), attempts + 1);
+        return Ok(inherited);
+    };
     let mut known = suggested;
     for (d, name) in batch.iter().zip(names) {
         let (folder, name) = match name.and_then(|n| settle(&n, &folders, &mut known)) {
@@ -83,7 +108,7 @@ fn suggest(conn: &mut Connection, ask: &Ask) -> Result<bool> {
             Some(Target::New(name)) => (None, Some(name)),
             None => (None, None),
         };
-        for id in due.iter().filter(|o| o.id == d.id || o.series.is_some() && o.series == d.series).map(|o| &o.id) {
+        for id in same(d) {
             // The folder may be gone by now.
             tx.execute(
                 "INSERT OR IGNORE INTO suggestions (meeting_id, folder_id, name)
@@ -103,9 +128,11 @@ fn due(conn: &Connection) -> Result<Vec<Due>> {
     let clean = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ").replace('<', " ");
     let short = |s: &str, max: usize| clean(s).chars().take(max).collect::<String>();
     let mut q = conn.prepare(&format!(
-        "SELECT id, series, {}, {}, attendees, companies, tags, html, keywords
+        "SELECT id, series, {}, {}, attendees, companies, tags, html, keywords,
+             (SELECT max(folder_attempts) FROM meetings o WHERE o.id = meetings.id OR o.series = meetings.series)
          FROM meetings JOIN summaries ON meeting_id = id
          WHERE html IS NOT NULL AND {} IS NULL AND NOT folder_by_user AND id NOT IN (SELECT meeting_id FROM suggestions)
+             AND folder_attempts < {MAX_ATTEMPTS}
          ORDER BY started_at_ms DESC, id",
         db::TITLE,
         db::PLANNED,
@@ -115,19 +142,20 @@ fn due(conn: &Connection) -> Result<Vec<Due>> {
         let (title, planned): (String, Option<String>) = (r.get(2)?, r.get(3)?);
         let mut companies = split_lines(r.get(5)?);
         companies.retain(|c| !own.contains(c));
+        let invited = split_lines(r.get(4)?).iter().map(|g| filing::guest_name_for_ai(g)).collect();
         let list = |l: Vec<String>, max| l.into_iter().take(max).collect::<Vec<_>>().join(", ");
         let summary = summary::plain(&r.get::<_, String>(7)?);
         let facts = [
             ("Title", short(&title, 120)),
             ("Calendar", short(&planned.filter(|p| *p != title).unwrap_or_default(), 120)),
-            ("Invited", short(&list(split_lines(r.get(4)?), 8), 200)),
+            ("Invited", short(&list(invited, 8), 200)),
             ("Companies", short(&list(companies, 5), 120)),
             ("Tags", short(&list(split_lines(r.get(6)?), 5), 80)),
             ("Search terms", short(&r.get::<_, String>(8)?, 200)),
             ("Summary", short(&summary, 350)),
         ];
         let text = facts.iter().filter(|(_, v)| !v.is_empty()).map(|(k, v)| format!("{k}: {v}\n")).collect();
-        Ok(Due { id: r.get(0)?, series: r.get(1)?, text })
+        Ok(Due { id: r.get(0)?, series: r.get(1)?, attempts: r.get(9)?, text })
     })?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
@@ -408,10 +436,17 @@ mod tests {
     #[test]
     fn broken_answers_change_nothing() {
         let mut conn = setup("vorschlag-kaputt", 2);
-        for broken in ["", "Sorry, I can’t.", "[{\"meeting\": 1", "] and [", "[1, 2"] {
-            assert!(suggest(&mut conn, &*answer(broken)).is_err(), "{broken}");
+        // No network: that is not the meetings' fault, and they are asked about again later.
+        let offline = |_: &ai::Request, _: &AtomicBool, _: &mut dyn FnMut(ai::Event)| Err("No connection".into());
+        for _ in 0..5 {
+            assert!(suggest(&mut conn, &offline).is_err());
+        }
+        assert_eq!(due(&conn).unwrap().iter().map(|d| d.attempts).collect::<Vec<_>>(), [0, 0]);
+        for broken in ["Sorry, I can’t.", "[{\"meeting\": 1"] {
+            assert!(!suggest(&mut conn, &*answer(broken)).unwrap(), "{broken}");
             assert_eq!(due(&conn).unwrap().len(), 2, "asked again later");
         }
+        assert!(["", "] and [", "[1, 2"].iter().all(|broken| parse(broken, 2).is_none()));
         // Single nonsense counts as no suggestion, and nothing is asked twice.
         let long = "x".repeat(50);
         let odd = format!(
@@ -419,6 +454,39 @@ mod tests {
         );
         suggest(&mut conn, &*answer(&odd)).unwrap();
         assert!(open(&conn).is_empty() && due(&conn).unwrap().is_empty());
+    }
+
+    #[test]
+    fn one_meeting_the_ai_fails_at_does_not_stop_the_others() {
+        let mut conn = setup("vorschlag-stoerer", 50);
+        conn.execute("UPDATE meetings SET ai_title = 'BAD' WHERE id = 'm20'", []).unwrap();
+        static CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let ask = |r: &ai::Request, _: &AtomicBool, _: &mut dyn FnMut(ai::Event)| {
+            CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if r.input.contains("BAD") {
+                return Err("Claude declined the request.".into());
+            }
+            let count = r.input.matches("\nMeeting ").count() + 1;
+            let entries: Vec<_> = (1..=count).map(|i| format!(r#"{{"meeting":{i},"folder":"Nordwind"}}"#)).collect();
+            Ok(format!("[{}]", entries.join(",")))
+        };
+        for _ in 0..30 {
+            suggest(&mut conn, &ask).unwrap();
+        }
+        assert!(due(&conn).unwrap().is_empty());
+        assert!(open(&conn).len() >= 48, "{}", open(&conn).len());
+        assert!(CALLS.load(std::sync::atomic::Ordering::Relaxed) <= 11);
+    }
+
+    #[test]
+    fn the_ai_gets_names_but_no_addresses() {
+        let conn = setup("vorschlag-adressen", 1);
+        let guests =
+            "anna.hoffmann@nordwind.example\nBen Kraus <ben@nordwind.example>\n12345@nordwind.example\nCarla Lind";
+        conn.execute("UPDATE meetings SET attendees = ?1", [guests]).unwrap();
+        let text = &due(&conn).unwrap()[0].text;
+        assert!(text.contains("Invited: Anna Hoffmann, Ben Kraus, Someone without a name, Carla Lind\n"), "{text}");
+        assert!(guests.lines().all(|g| !filing::guest_for_ai(g).contains('@')));
     }
 
     #[test]
