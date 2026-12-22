@@ -236,9 +236,14 @@ pub mod tests {
         let speakers: Vec<_> = lines.iter().map(|l| l.speaker.as_str()).collect();
         assert_eq!(speakers, ["Ich", "Sprecher 1", "Andere"], "nach Zeit sortiert");
 
+        write(&hex, "m1", &MANIFEST.replace("Planung", "Plan"), LINES);
+        assert!(scan(&hex, &mut conn).changed);
+        assert_eq!(db::transcript_version(&conn, "m1").unwrap(), 1, "neuer Titel, gleiches Transkript");
+
         let changed = LINES.replace("Möhren", "Radieschen");
         write(&hex, "m1", MANIFEST, &changed);
         assert!(scan(&hex, &mut conn).changed);
+        assert_eq!(db::transcript_version(&conn, "m1").unwrap(), 2);
         assert_eq!(db::meetings(&conn).unwrap().len(), 1);
         assert_eq!(db::transcript(&conn, "m1").unwrap().len(), 3);
         assert!(db::search(&conn, "Möhren").unwrap().is_empty(), "alter Text ist nicht mehr auffindbar");
@@ -287,14 +292,19 @@ pub mod tests {
         let (hex, mut conn) = setup("suche");
         scan(&hex, &mut conn);
         let hits = |q: &str| db::search(&conn, q).unwrap();
-        for q in ["kürb", "KÜRBISSE", "kurbisse", "u\u{308}bermorgen", "Gemüseg", "über möh", "möhren kürbisse", "20 %"] {
+        for q in ["kürb", "KÜRBISSE", "kurbisse", "u\u{308}bermorgen", "Gemüseg", "über möh", "möhren kürbisse", "20 %"]
+        {
             assert_eq!(hits(q).len(), 1, "{q}");
         }
         for q in ["", " %\"*", "ürbisse", "möhren traktor", "NOT kürbisse"] {
             assert!(hits(q).is_empty(), "{q}");
         }
         let both = &hits("möhren kürbisse 20")[0].snippets;
-        assert_eq!(both.iter().map(|s| s.seq).collect::<Vec<_>>(), [0, 1, 2], "jedes Wort ist mit einer Zeile vertreten");
+        assert_eq!(
+            both.iter().map(|s| s.seq).collect::<Vec<_>>(),
+            [0, 1, 2],
+            "jedes Wort ist mit einer Zeile vertreten"
+        );
         let hit = &hits("kürb")[0];
         let s = &hit.snippets[0];
         assert_eq!((hit.count, s.seq, s.start_ms), (1, 1, 4000));

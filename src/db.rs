@@ -12,7 +12,8 @@ use rusqlite::{Connection, Row, Transaction, TransactionBehavior, params};
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 /// Schritt `i` hebt `user_version` von `i` auf `i + 1`. Neue Etappen hängen nur hinten an.
-const MIGRATIONS: &[&str] = &["
+const MIGRATIONS: &[&str] = &[
+    "
     CREATE TABLE meetings (
         id            TEXT PRIMARY KEY,
         title         TEXT NOT NULL,
@@ -47,7 +48,13 @@ const MIGRATIONS: &[&str] = &["
         text, meeting_id UNINDEXED, kind UNINDEXED, seq UNINDEXED,
         tokenize = 'unicode61 remove_diacritics 2', prefix = '2 3'
     );
-"];
+",
+    "
+    -- Steigt, sobald sich das Transkript ändert. Wer sich eine Zeile (seq) merkt, merkt sich diese
+    -- Version dazu; weicht sie später ab, kann die Zeile woanders stehen.
+    ALTER TABLE meetings ADD COLUMN transcript_version INTEGER NOT NULL DEFAULT 1;
+",
+];
 
 /// Ein Meeting, wie es aus der Quelle kommt.
 pub struct NewMeeting {
@@ -85,6 +92,7 @@ pub struct Meeting {
 
 #[derive(Clone, Debug)]
 pub struct Segment {
+    /// Zeilennummer ab 0; gilt, solange `transcript_version` des Meetings gleich bleibt.
     pub seq: i64,
     pub speaker: String,
     pub start_ms: i64,
@@ -92,6 +100,7 @@ pub struct Segment {
 }
 
 #[derive(Clone, Debug)]
+#[allow(dead_code)] // liest erst Etappe 4
 pub struct Hit {
     pub meeting: Meeting,
     /// Trefferzeilen im Transkript insgesamt; `snippets` zeigt davon die besten.
@@ -100,6 +109,7 @@ pub struct Hit {
 }
 
 #[derive(Clone, Debug)]
+#[allow(dead_code)] // liest erst Etappe 4
 pub struct Snippet {
     pub seq: i64,
     pub start_ms: i64,
@@ -156,6 +166,9 @@ pub fn save(conn: &mut Connection, m: &NewMeeting) -> Result<()> {
 }
 
 fn save_details(tx: &Transaction, m: &NewMeeting) -> Result<()> {
+    if transcript_differs(tx, m)? {
+        tx.execute("UPDATE meetings SET transcript_version = transcript_version + 1 WHERE id = ?1", [&m.id])?;
+    }
     tx.execute("DELETE FROM speakers WHERE meeting_id = ?1", [&m.id])?;
     tx.execute("DELETE FROM segments WHERE meeting_id = ?1", [&m.id])?;
     // ponytail: durchsucht den ganzen Index, weil meeting_id dort nicht indiziert ist. Fällt nur
@@ -178,6 +191,22 @@ fn save_details(tx: &Transaction, m: &NewMeeting) -> Result<()> {
         index.execute(params![s.text, m.id, "segment", seq])?;
     }
     Ok(())
+}
+
+/// Ob das gespeicherte Transkript von `m` abweicht; beim ersten Import gibt es noch keins.
+fn transcript_differs(tx: &Transaction, m: &NewMeeting) -> Result<bool> {
+    let mut q =
+        tx.prepare("SELECT source, speaker, start_ms, end_ms, text FROM segments WHERE meeting_id = ?1 ORDER BY seq")?;
+    let old = q.query_map([&m.id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?;
+    let old: Vec<(String, Option<String>, i64, i64, String)> = old.collect::<rusqlite::Result<_>>()?;
+    let new = m.segments.iter().map(|s| (s.source.into(), s.speaker.clone(), s.start_ms, s.end_ms, s.text.clone()));
+    Ok(!old.is_empty() && !new.eq(old))
+}
+
+/// Aktuelle Version des Transkripts, zusammen mit `Segment::seq` eine überprüfbare Fundstelle.
+#[cfg_attr(not(test), expect(dead_code, reason = "Belege der Zusammenfassung, Etappe 2"))]
+pub fn transcript_version(conn: &Connection, id: &str) -> Result<i64> {
+    Ok(conn.query_row("SELECT transcript_version FROM meetings WHERE id = ?1", [id], |r| r.get(0))?)
 }
 
 const MEETING_COLUMNS: &str = "id, title, app, duration_ms,
@@ -203,8 +232,18 @@ fn meeting(r: &Row) -> rusqlite::Result<Meeting> {
 fn day_label(day: &str, weekday: usize, today: &str, yesterday: &str) -> String {
     const DAYS: [&str; 7] = ["Sonntag", "Montag", "Dienstag", "Mittwoch", "Donnerstag", "Freitag", "Samstag"];
     const MONTHS: [&str; 12] = [
-        "Januar", "Februar", "März", "April", "Mai", "Juni", "Juli", "August", "September", "Oktober",
-        "November", "Dezember",
+        "Januar",
+        "Februar",
+        "März",
+        "April",
+        "Mai",
+        "Juni",
+        "Juli",
+        "August",
+        "September",
+        "Oktober",
+        "November",
+        "Dezember",
     ];
     if day == today {
         return "Heute".into();
@@ -249,6 +288,8 @@ const SNIPPETS_PER_MEETING: usize = 3;
 
 /// Meetings, in denen jedes Suchwort (als Wortanfang) im Titel oder Transkript vorkommt, neueste
 /// zuerst. Die Wörter dürfen in verschiedenen Zeilen stehen.
+/// Werkzeug für die KI-Fragen; die Oberfläche sucht nur in Titeln.
+#[cfg_attr(not(test), expect(dead_code, reason = "KI-Fragen, Etappe 4"))]
 pub fn search(conn: &Connection, input: &str) -> Result<Vec<Hit>> {
     // In Anführungszeichen ist jede Eingabe ein Literal, auch `AND`, `*` oder `"`.
     let terms: Vec<String> = input
@@ -262,7 +303,8 @@ pub fn search(conn: &Connection, input: &str) -> Result<Vec<Hit>> {
     let any = terms.join(" OR ");
 
     // Je Suchwort die Trefferzeilen aller Meetings, beste zuerst. Reine Titeltreffer ergeben leere Listen.
-    let mut ranked = conn.prepare("SELECT meeting_id, rowid, kind = 'segment' FROM search WHERE search MATCH ?1 ORDER BY rank, rowid")?;
+    let mut ranked = conn
+        .prepare("SELECT meeting_id, rowid, kind = 'segment' FROM search WHERE search MATCH ?1 ORDER BY rank, rowid")?;
     let mut rows_for = |query: &str| -> Result<HashMap<String, Vec<i64>>> {
         let mut found: HashMap<String, Vec<i64>> = HashMap::new();
         for row in ranked.query_map([query], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))? {
