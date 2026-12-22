@@ -1,0 +1,24 @@
+event: Harbour Museum website review
+date: 2026-12-16 14:00
+guests: Grace Oduya, Peter Lindqvist
+---
+- Danish goes live Feb 15
+- texts from them by Jan 20
+- I send the accessibility statement by Friday
+- photos: permission?? school class comes out
+- maybe Swedish later
+- Grace asks the director about the logo
+- yellow crane outside, petition, funny
+---
+title: museum|danish|website
+nottitle: und|für
+task Me: accessib|statement | friday
+task Grace: director|logo
+notask: swedish
+notask: crane
+notask: permission
+step any 2026-12-16..2026-12-18: accessib|statement
+stepnot: swedish
+stepnot: director
+brief: accessib|statement
+briefnot: crane

@@ -1,0 +1,11 @@
+date: 2026-12-16 16:40
+---
+also ich hab gerade mit dem herrn mayrhofer telefoniert der will jetzt doch die webseite vom gartenmarkt noch vor weihnachten ändern und zwar die öffnungszeiten am vierundzwanzigsten nur bis zwölf ich mache das morgen früh und er schickt mir heute noch das foto vom neuen gewächshaus ach so und die wartung verlängern wir um ein jahr das hat er zugesagt
+---
+title: gartenmarkt|mayrhofer|öffnungszeiten
+tasks: 2
+task Ich: öffnungszeiten | morgen
+task Mayrhofer|Herr: foto | heute
+notask: petersen
+steps: 1
+step any 2026-12-16..2026-12-17: öffnungszeiten

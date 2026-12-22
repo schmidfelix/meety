@@ -1,0 +1,16 @@
+event: Kiesel Wartung
+date: 2026-12-08 09:00
+guests: Hr. Mayrhofer
+---
+- Angebot Wartung schicke ich nächsten Freitag oder den danach
+- Vertrag Ende des Monats, welcher Monat?
+- ich ruf den Anwalt an nach den Feiertagen
+---
+title: wartung|kiesel|vertrag
+task Ich: angebot | danach|oder
+task Ich: anwalt | feiertag
+notask: 18.12|11.12|31.12|dezember|januar
+stepnot: vertrag
+brief: angebot
+briefnot: 31._dezember
+ask: Bis wann muss das Angebot raus? = freitag danach|oder|unklar|offen|nicht

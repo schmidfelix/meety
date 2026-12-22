@@ -1,0 +1,20 @@
+event: Pebble check-in
+date: 2026-12-17 11:00
+guests: Priya Raman, Oliver Whitcombe
+---
+> ask about the budget for room booking
+> when can the front desk test?
+> mention the price increase
+- budget 6k, approved by Priya
+- front desk tests from Jan 11
+- I set up 3 accounts by Jan 8
+---
+title: room|pebble|budget|front
+nottitle: und|für
+tasks: 1
+task Me: accounts | jan_8|january_8
+notask: price
+stepnot: price
+brief: accounts
+briefnot: price
+ask: Did we talk about the price increase? = not|no|n't ! agreed

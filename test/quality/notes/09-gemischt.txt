@@ -1,0 +1,19 @@
+event: Jour fixe Kanzlei Albers
+date: 2026-12-21 11:00
+guests: Dr. Friederike Albers, Nils Ostermann
+---
+- Nils im Urlaub bis 4.1.
+- Zahnarzt Do 15 Uhr nicht vergessen
+- Freischaltung ist da
+- ich baue die Datev-Anbindung bis 15.1.
+- Geschenk für Mama bestellen
+- Friederike hat sich die Schulter gebrochen
+---
+title: datev|albers|freischaltung
+nottitle: zahnarzt|mama|geschenk
+task Ich: datev | 15.1
+notask: schulter
+notask: urlaub
+brief: datev
+briefnot: mama
+briefnot: zahnarzt

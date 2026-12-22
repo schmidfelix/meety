@@ -1,0 +1,24 @@
+event: Nordwind Jour fixe
+date: 2026-12-15 10:00
+guests: Anna Hoffmann, Ben Kraus
+---
+# Retouren
+- Kunden melden Retouren selbst an
+- etwa jede fünfte Bestellung kommt zurück
+- ich schicke das Angebot bis Freitag
+# Start
+- beschlossen: Start am 19. April
+- Anna klärt den Urlaub im Lager bis 10.1.
+- offen: wer macht die Schulung?
+---
+title: retouren|start|nordwind
+tasks: 2
+task Ich: angebot | freitag
+task Anna: urlaub | 10.1
+notask: schulung
+steps: 1
+step any 2026-12-15..2026-12-18: angebot
+brief: angebot
+briefnot: ben
+ask: Was hat Anna wörtlich zum Start gesagt? = nicht|kein april
+ask: Wer macht die Schulung? = offen|nicht|unklar ! ben|leyla|jonas

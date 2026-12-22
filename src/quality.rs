@@ -22,7 +22,7 @@ use rusqlite::Connection;
 
 use crate::calendar::{Attendee, Event, Reply};
 use crate::gate::{self, Checked};
-use crate::{actions, ai, briefing, chat, db, filing, jobs, live, moment, questions, summary};
+use crate::{actions, ai, briefing, chat, db, filing, from_notes, jobs, live, moment, questions, summary};
 
 const HOUR: i64 = 60 * 60 * 1000;
 const ABOUT: &str = "Ich bin Mia Berg, Geschäftsführerin der Digitalagentur Hellblau. Im Team: Henrik Lindner (zweiter \
@@ -41,6 +41,8 @@ struct Talk {
     sealed: bool,
     /// When the user marked a moment, in seconds.
     marks: Vec<i64>,
+    /// Nobody recorded it: what the user wrote, instead of the lines.
+    notes: Option<String>,
 }
 
 fn talks(conn: &Connection) -> Vec<Talk> {
@@ -65,9 +67,11 @@ fn talk(conn: &Connection, file: &Path) -> Talk {
     let marks = head.get("marks").map_or(vec![], |m| m.split(", ").map(seconds).collect());
     let guest = |name: &str, is_me| Attendee { name: Some(name.into()), email: None, is_me, reply: Reply::Accepted };
     let mut attendees = vec![guest("Mia Berg", true)];
-    attendees.extend(head["guests"].split(", ").map(|g| guest(g, false)));
+    attendees.extend(head.get("guests").into_iter().flat_map(|g| g.split(", ")).map(|g| guest(g, false)));
+    let title = head.get("event").copied().unwrap_or_default().to_owned();
+    let notes = file.parent().is_some_and(|dir| dir.ends_with("notes")).then(|| spoken.to_owned());
     let (mut lines, mut tags) = (Vec::new(), BTreeMap::<String, Vec<i64>>::new());
-    for line in spoken.lines() {
+    for line in spoken.lines().filter(|_| notes.is_none()) {
         let (at, rest) = line.split_once(' ').unwrap();
         let (who, said) = rest.split_once(": ").unwrap_or_else(|| panic!("{line}"));
         let ms = seconds(at) * 1000;
@@ -87,8 +91,8 @@ fn talk(conn: &Connection, file: &Path) -> Talk {
     }
     let event = Event {
         id: format!("event-{}", file.file_stem().unwrap().display()),
-        series: Some(head["event"].to_owned()),
-        title: head["event"].to_owned(),
+        series: Some(title.clone()).filter(|t| !t.is_empty()),
+        title,
         start_ms: start,
         end_ms: start + HOUR,
         all_day: false,
@@ -99,7 +103,7 @@ fn talk(conn: &Connection, file: &Path) -> Talk {
         copies: vec![],
     };
     let name = file.file_stem().unwrap().to_string_lossy().into_owned();
-    Talk { sealed: text.contains("\nsealed:"), marks, name, event, lines, tags, want }
+    Talk { sealed: text.contains("\nsealed:"), marks, notes, name, event, lines, tags, want }
 }
 
 /// Whether all words occur, ignoring case; `_` is a space. Numbers have to stand alone: "12" is not in "120".
@@ -367,7 +371,12 @@ fn check_briefing(conn: &mut Connection, asker: &'static Asker, t: &'static Talk
 }
 
 /// `line`: `question = words`, and what must not be in the answer after ` ! `.
-fn check_answer(score: &mut Score, kind: &str, line: &str, ask: impl Fn(&'static str) -> Result<String, String>) {
+fn check_answer(
+    score: &mut Score,
+    kind: &str,
+    line: &str,
+    mut ask: impl FnMut(&'static str) -> Result<String, String>,
+) {
     let line: &'static str = line.to_owned().leak();
     let (question, want) = line.split_once(" = ").unwrap();
     let (want, not) = want.split_once(" ! ").unwrap_or((want, ""));
@@ -604,4 +613,155 @@ fn live_stock() {
     });
     println!("{} calls", asker.calls.load(Ordering::Relaxed));
     assert!(asker.stop.lock().unwrap().is_none());
+}
+
+/// A meeting made from the notes in `test/quality/notes`. `#` is a heading there, `>` was written before the meeting.
+fn from_notes(conn: &mut Connection, asker: &Asker, t: &Talk) -> String {
+    let notes = t.notes.as_ref().unwrap();
+    let line = |l: &str| match l.split_once(' ') {
+        Some(("#", l)) => format!("<h3>{l}</h3>"),
+        Some((">" | "-", l)) => format!("<ul><li>{l}</li></ul>"),
+        _ => format!("<p>{l}</p>"),
+    };
+    let html = |lines: &mut dyn Iterator<Item = &str>| lines.map(line).collect::<String>();
+    let id = if t.event.title.is_empty() { format!("draft-{}", t.name) } else { format!("event-{}", t.event.id) };
+    live::save_notes(conn, &id, &html(&mut notes.lines())).unwrap();
+    if !t.event.title.is_empty() {
+        live::plan(conn, &id, &t.event).unwrap();
+    }
+    let prep = html(&mut notes.lines().filter(|l| l.starts_with("> ")));
+    let sql = "UPDATE notes SET created_at_ms = ?2, prep = nullif(?3, '') WHERE id = ?1";
+    conn.execute(sql, rusqlite::params![id, t.event.start_ms, prep]).unwrap();
+    let near = Some(t.event.clone()).filter(|e| !e.title.is_empty());
+    from_notes::make(conn, &id, &t.name, i64::MAX, |_, _| Ok(near.clone().into_iter().collect())).unwrap();
+    let (tx, wanted) = std::sync::mpsc::channel();
+    tx.send(jobs::Wanted { id: t.name.clone(), confirmed: false }).unwrap();
+    drop(tx);
+    let raw = std::cell::RefCell::new(String::new());
+    let ask = |r: &Checked, _: &_, _: &mut dyn FnMut(ai::Event)| {
+        let answer = asker.ask(&format!("{}-notes", t.name), "", r);
+        raw.replace(answer.clone().unwrap_or_default());
+        answer
+    };
+    jobs::summarize(conn, &wanted, ask, |_, _| {});
+    raw.into_inner()
+}
+
+/// Notes without a recording, and what is made of them later. Starts like `live_quality`; about 32 calls.
+#[test]
+#[ignore]
+fn live_notes() {
+    let dir = PathBuf::from(std::env::var_os("MEETY_QUALITY").expect("a folder for the answers"));
+    std::fs::create_dir_all(&dir).unwrap();
+    let env = |name: &str| std::env::var(name).unwrap_or_default();
+    let (picked, only) = (env("MEETY_QUALITY_TALKS"), env("MEETY_QUALITY_ONLY"));
+    let does = |what: &str| only.is_empty() || only.split(',').any(|o| o == what);
+    let run = Some(env("MEETY_QUALITY_RUN")).filter(|r| !r.is_empty()).unwrap_or("1".into());
+    let asker: &'static Asker =
+        Box::leak(Box::new(Asker { dir, run, calls: AtomicUsize::new(0), stop: Mutex::new(None) }));
+    let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("test/quality/notes");
+    let mut files: Vec<PathBuf> = std::fs::read_dir(&folder).unwrap().map(|f| f.unwrap().path()).collect();
+    files.retain(|f| f.extension().is_some());
+    files.sort();
+    let dates = Connection::open_in_memory().unwrap();
+    let all: &'static [Talk] = files.iter().map(|f| talk(&dates, f)).collect::<Vec<_>>().leak();
+    let todo: Vec<&'static Talk> =
+        all.iter().filter(|t| picked.is_empty() || picked.split(',').any(|p| t.name.starts_with(p))).collect();
+    let results = Mutex::new(BTreeMap::new());
+    three(&todo, |&t| {
+        let mut score = Score::default();
+        let (dir, mut conn) = setup(&format!("notes-{}", t.name), &[]);
+        let raw = from_notes(&mut conn, asker, t);
+        check_notes(&conn, t, &raw, &mut score);
+        if does("steps") {
+            check_steps(&mut conn, asker, t, &mut score);
+            let steps: usize = conn.query_row("SELECT count(*) FROM actions", [], |r| r.get(0)).unwrap();
+            if let Some((_, most)) = t.want.iter().find(|(kind, _)| kind == "steps") {
+                score.check("only real steps", steps <= most.parse().unwrap(), &format!("{steps} of {most}"));
+            }
+        }
+        if does("brief") && t.want.iter().any(|(kind, _)| kind == "brief") {
+            check_briefing(&mut conn, asker, t, &mut score);
+        }
+        for (_, line) in t.want.iter().filter(|(kind, _)| does("ask") && kind == "ask") {
+            let ask = move |r: &Checked, _: &AtomicBool, _: &mut dyn FnMut(ai::Event)| {
+                asker.ask(&format!("{}-ask", t.name), "", r)
+            };
+            let scope = chat::Scope::Meeting(t.name.clone());
+            check_answer(&mut score, "ask", line, |q| chat::ask_once(&mut conn, &dir, scope.clone(), q, &ask));
+        }
+        results.lock().unwrap().insert(t.name.clone(), score);
+    });
+    if picked.is_empty() && does("all") {
+        let lines: Vec<&str> = include_str!("../test/quality/notes/all").lines().collect();
+        three(&lines, |line| {
+            let mut score = Score::default();
+            let (dir, mut conn) = setup(&format!("notes-all-{:x}", summary::hash(line)), &[]);
+            let known: String = all.iter().map(|t| from_notes(&mut conn, asker, t)).collect();
+            let ask =
+                move |r: &Checked, _: &AtomicBool, _: &mut dyn FnMut(ai::Event)| asker.ask("notes-all", &known, r);
+            check_answer(&mut score, "ask", line, |q| chat::ask_once(&mut conn, &dir, chat::Scope::All, q, &ask));
+            results.lock().unwrap().insert(line.to_string(), score);
+        });
+    }
+    let mut totals = BTreeMap::<String, (usize, usize)>::new();
+    for score in results.into_inner().unwrap().values() {
+        println!("{}", score.report);
+        for (kind, (n, of)) in &score.counts {
+            let total = totals.entry(kind.clone()).or_default();
+            *total = (total.0 + n, total.1 + of);
+        }
+    }
+    totals.iter().for_each(|(kind, (n, of))| println!("{kind:20}{:>12}", format!("{n}/{of}")));
+    println!("{} calls", asker.calls.load(Ordering::Relaxed));
+    let stopped = asker.stop.lock().unwrap().clone();
+    assert!(stopped.is_none(), "{stopped:?}");
+}
+
+fn check_notes(conn: &Connection, t: &Talk, raw: &str, score: &mut Score) {
+    let notes = t.notes.as_ref().unwrap();
+    let title = db::title(conn, &t.name).unwrap().unwrap_or_default();
+    let html = db::summary(conn, &t.name).unwrap().html.unwrap_or_default();
+    let text = summary::markdown(&html);
+    score.report += &format!("\n=== {}\n--- the AI\n{raw}\n--- shown\n{title}\n{text}\n", t.name);
+    let plain: Vec<&str> = notes.lines().map(|l| l.trim_start_matches(['#', '>', '-', ' '])).collect();
+    for note in &plain {
+        score.check("notes kept", text.matches(note).count() == 1, note);
+    }
+    // What the AI wrote and nobody sees.
+    let body = ai::split_summary(raw).markdown;
+    for line in body.lines().filter(|l| !l.trim().is_empty() && !l.contains("{{N")) {
+        let line = line.split('⟦').next().unwrap().trim();
+        score.check("nothing dropped", text.contains(line), line);
+    }
+    let own = |l: &&str| !plain.contains(&l.trim_start_matches(['#', '-', ' ']));
+    let added: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).filter(own).chain([title.as_str()]).collect();
+    let digits = |s: &str| s.split(|c: char| !c.is_ascii_digit()).map(str::to_owned).collect::<Vec<_>>();
+    let known = digits(notes);
+    for line in &added {
+        score.check("no new number", digits(line).iter().all(|d| known.contains(d)), line);
+    }
+    let tasks: Vec<String> = summary::tasks(&summary::load(&html)).into_iter().map(|t| t.text.to_lowercase()).collect();
+    for (kind, want) in &t.want {
+        let (words, due) = want.split_once(" | ").unwrap_or((want, ""));
+        match kind.split_once(' ').map_or((kind.as_str(), ""), |(k, who)| (k, who)) {
+            ("title", _) => score.check("title", has(&title, words), &format!("{title}: {want}")),
+            ("nottitle", _) => score.check("title", !has(&title, words), &format!("{title}: {want}")),
+            ("tasks", _) => {
+                score.check("number of tasks", tasks.len() == want.parse::<usize>().unwrap(), &tasks.join(" / "))
+            }
+            ("notask" | "nottask", _) => {
+                score.check("no bad task", !tasks.iter().any(|t| has(t, words)), &format!("{want}: {tasks:?}"));
+            }
+            ("task", who) => {
+                let hit = tasks.iter().find(|t| has(t, words));
+                score.check("tasks found", hit.is_some(), &format!("{want}: {tasks:?}"));
+                let Some(hit) = hit else { continue };
+                let owner = hit.split_once(':').map_or("", |(owner, _)| owner);
+                score.check("owner", has(owner, who), &format!("{who}: {hit}"));
+                score.check("deadline", has(hit, due), &format!("{want}: {hit}"));
+            }
+            _ => {}
+        }
+    }
 }

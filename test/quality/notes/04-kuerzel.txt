@@ -1,0 +1,18 @@
+event: Speichenwerk Abstimmung
+date: 2026-12-10 14:00
+guests: Katrin Sievers, Malte Sievers
+---
+- KV an Ktrin bis 18.12. v. mir
+- Kal. vor Bot, so entschiden
+- TN-Zahlen kommen v. Katrin Fr
+- SMS?? Preis unklar
+- MwSt. nachreichen
+---
+title: speichenwerk|kv|kal|bot
+tasks: 3
+task Ich: kv|kostenvoranschlag | 18.12
+task Katrin: tn-zahlen|tn | fr
+task Offen: mwst
+notask: sms
+stepnot: sms
+ask: Was kostet die SMS? = unklar|offen|nicht
