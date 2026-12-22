@@ -169,6 +169,7 @@ impl State {
 
     fn leave_notes(&mut self, notes: String, recording: String, tx: &mut Tx) {
         tx.instant();
+        self.calls.passed_over.take_if(|(id, _)| *id == notes);
         let of = self.record.loose.iter_mut().find(|l| l.id == notes);
         if let Some(event) = of.and_then(|l| l.event.as_mut()) {
             event.not_for.push(recording.clone());
@@ -199,9 +200,18 @@ fn allowed(event: &live::Planned, recording: &str) -> bool {
     !event.not_for.iter().any(|id| id == recording)
 }
 
-/// Notes and the recording on this page or going on that may belong together, but nobody can be sure.
-fn maybe<'a>(s: &'a State, open: &Open, m: Option<&Meeting>) -> Option<(&'a Loose, String)> {
+/// Notes and the recording on this page or going on that may belong together, but nobody can be sure. Their title is
+/// only for the page of the recording.
+fn maybe(s: &State, open: &Open, m: Option<&Meeting>) -> Option<(String, Option<String>, String)> {
     let current = s.record.current.as_ref().filter(|r| r.status != Status::Transcribing);
+    let title = |l: &Loose| Some(crate::record::loose_title(l));
+    if let Some((notes, recording)) = &s.calls.passed_over {
+        let here = *notes == open.id && current.is_some_and(|r| r.id == *recording) && !open.is_blank();
+        let there = || s.record.loose.iter().find(|l| l.id == *notes && open.id == *recording);
+        if here || there().is_some() {
+            return Some((notes.clone(), there().and_then(title), recording.clone()));
+        }
+    }
     let (id, start) = match m {
         Some(m) => (&m.id, m.started_at_ms),
         None => current.filter(|r| r.id == open.id || live::is_event(&open.id)).map(|r| (&r.id, r.started_at_ms))?,
@@ -216,7 +226,7 @@ fn maybe<'a>(s: &'a State, open: &Open, m: Option<&Meeting>) -> Option<(&'a Loos
     let own = |l: &&Loose| !live::is_event(&open.id) || l.id == open.id;
     let distance = |l: &&Loose| l.event.as_ref().map(|e| e.start_ms.abs_diff(start));
     let notes = s.record.loose.iter().filter(own).filter(fits).min_by_key(distance)?;
-    Some((notes, id.clone()))
+    Some((notes.id.clone(), title(notes).filter(|_| !live::is_event(&open.id)), id.clone()))
 }
 
 // Views
@@ -305,22 +315,21 @@ pub fn briefing(s: &State, open: &Open, width: f32, k: &Rc<Kit>) -> Option<El> {
     Some(block.child(head).children(points).children(more).children(links))
 }
 
-/// Asks quietly where the notes for an event belong.
+/// Asks quietly where notes for an event belong, or those another recording got ahead of.
 pub fn offer(s: &State, open: &Open, m: Option<&Meeting>, k: &Kit) -> Option<El> {
-    let Some((notes, recording)) = maybe(s, open, m) else { return offer_to_join(s, m?, k) };
+    let Some((notes, title, recording)) = maybe(s, open, m) else { return offer_to_join(s, m?, k) };
     let button = |label: &str, key: &str, variant| {
         Button::new(label).variant(variant).control_size(ControlSize::Regular).build(k).key(key.to_owned())
     };
-    let words = match live::is_event(&open.id) {
-        true => "Hex is recording. Do these notes belong to it?".to_owned(),
-        false => format!("Use your notes for “{}”?", crate::record::loose_title(notes)),
+    let words = match title {
+        None => "Hex is recording. Do these notes belong to it?".to_owned(),
+        Some(title) => format!("Use your notes for “{title}”?"),
     };
-    let (id, of) = (notes.id.clone(), recording.clone());
+    let (id, of) = (notes.clone(), recording.clone());
     let accept = button("Use notes", "use-notes", ButtonVariant::Neutral)
         .on_press(move |s: &mut State, tx: &mut Tx| s.use_notes(&id, of.clone(), tx));
-    let id = notes.id.clone();
     let decline = button("No", "leave-notes", ButtonVariant::GhostMuted)
-        .on_press(move |s: &mut State, tx: &mut Tx| s.leave_notes(id.clone(), recording.clone(), tx));
+        .on_press(move |s: &mut State, tx: &mut Tx| s.leave_notes(notes.clone(), recording.clone(), tx));
     Some(question(words, k).child(accept).child(decline))
 }
 

@@ -275,7 +275,10 @@ impl State {
     /// The draft was written for the recording that now has an id. The page stays as it is, with cursor and undo.
     pub fn adopt(&mut self, draft: &str, id: String, tx: &mut Tx) {
         let mut joined = None;
-        if !live::is_draft(draft) {
+        // The recording may have notes already, unless it has only just begun for this draft.
+        let join = !live::is_draft(draft) || self.calls.passed_over.as_ref().is_some_and(|(notes, _)| notes == draft);
+        self.has_recording(draft);
+        if join {
             // Under the old id, as it was written before the recording.
             self.save();
             joined = self.join_notes(draft, &id);
@@ -286,7 +289,7 @@ impl State {
         }
         let (from, to) = (draft.to_owned(), id.clone());
         if let Some(back) = &self.back {
-            back.store.run(move |conn| match live::adopt_draft(conn, &from, &to) {
+            back.store.run(move |conn| match live::assign(conn, &from, &to, join) {
                 Ok(_) => {}
                 // The text follows below; the draft at least stays among the notes without a recording.
                 Err(e) => eprintln!("Cannot assign notes: {e}"),

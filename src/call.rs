@@ -47,6 +47,10 @@ pub struct Calls {
     answered: Vec<(String, i64)>,
     /// To be recorded as soon as Hex can. There is only ever one.
     waiting: Option<Waiting>,
+    /// Notes that were to be recorded, and the recording that began in Hex instead. The user is asked whether they
+    /// belong together.
+    // ponytail: only until Meety quits; the notes stay in the list.
+    pub passed_over: Option<(String, String)>,
     minutes: Option<i64>,
     /// `None`: not known yet.
     who: Option<Who>,
@@ -382,12 +386,37 @@ impl State {
     /// must never come as a surprise.
     pub fn drop_waiting_for(&mut self, ids: &[String]) {
         let Some(waiting) = &self.calls.waiting else { return };
-        let page = match &waiting.what {
-            What::Notes(id, _) => id.clone(),
-            What::Event(e) => self.notes_for(e).map_or_else(|| live::event_notes(&e.id), |l| l.id.clone()),
-        };
+        let page = self.notes_of(&waiting.what);
         if ids.contains(&page) || self.open.as_ref().is_some_and(|o| ids.contains(&o.id) && self.is_next(Some(o))) {
             self.drop_waiting();
+        }
+    }
+
+    fn notes_of(&self, what: &What) -> String {
+        match what {
+            What::Notes(id, _) => id.clone(),
+            What::Event(e) => self.notes_for(e).map_or_else(|| live::event_notes(&e.id), |l| l.id.clone()),
+        }
+    }
+
+    /// These notes have a recording now.
+    pub fn has_recording(&mut self, notes: &str) {
+        self.calls.waiting.take_if(|w| matches!(&w.what, What::Notes(id, _) if id == notes));
+        self.calls.passed_over.take_if(|(id, _)| id == notes);
+    }
+
+    /// Another recording began before the one that was to be next, which therefore does not start anymore.
+    fn pass_over(&mut self, waiting: Waiting, recording: String, tx: &mut Tx) {
+        // While Hex is being asked for the notes of an event, this may be theirs. The answer tells.
+        let own = matches!(&waiting.what, What::Event(e) if self.records(e));
+        if own || self.record.starting.is_some() {
+            return;
+        }
+        self.calls.passed_over = Some((self.notes_of(&waiting.what), recording));
+        if !waiting.missed {
+            let words = "Another recording has begun in Hex, so yours doesn’t start.";
+            self.record.hud.failed(words);
+            self.failed(words.into(), tx);
         }
     }
 
@@ -400,10 +429,11 @@ impl State {
 
     /// Hex takes a new recording only once it is done with the last one. `clicked`: the user asked for it just now.
     pub fn record_waiting(&mut self, clicked: bool, tx: &mut Tx) {
-        let other =
-            |w: &Waiting| self.recording().is_some_and(|r| !self.record.stopping && w.after.as_ref() != Some(&r.id));
-        if self.calls.waiting.as_ref().is_some_and(other) {
-            self.calls.waiting = None;
+        let other = self.recording().filter(|_| !self.record.stopping).map(|r| r.id.clone());
+        if let Some(other) = other
+            && let Some(waiting) = self.calls.waiting.take_if(|w| w.after.as_ref() != Some(&other))
+        {
+            self.pass_over(waiting, other, tx);
         }
         let recording = self.recording().is_some();
         let (idle, starting) = (self.record.idle(), self.record.starting.is_some());
@@ -556,7 +586,8 @@ mod tests {
     use crate::hud::{Hud, tests::hud};
     use crate::live::Recording;
     use crate::live::tests::{answer, asked, fake};
-    use crate::ui::tests::{opened, wait};
+    use crate::prep::tests::tap;
+    use crate::ui::tests::{opened, wait, write};
     use rune::Runtime;
 
     const MEET: &str = "https://meet.google.com/abc-defg-hij";
@@ -1013,5 +1044,55 @@ mod tests {
         assert!(rt.state.is_next(None));
         rt.update(|s, tx| s.delete(vec![live::event_notes("a")], tx));
         assert!(!rt.state.is_next(None));
+    }
+
+    /// One started in Hex itself gets ahead of the one that is to be next.
+    #[test]
+    fn asks_about_the_notes_another_recording_got_ahead_of() {
+        for (case, own, answer) in
+            [("draft", false, "use-notes"), ("there", true, "use-notes"), ("no", false, "leave-notes")]
+        {
+            let (mut rt, dir, _ai) = opened(&format!("zuvor-{case}"), "Beet");
+            recorded(&mut rt, "7-1", "x", Status::Transcribing);
+            rt.update(|s, tx| s.record(tx));
+            let page = rt.state.open.as_ref().unwrap().id.clone();
+            write(&mut rt, "Agenda");
+            recorded(&mut rt, "7-2", "x", Status::Recording);
+            assert!(rt.state.calls.waiting.is_none() && rt.state.record.starting.is_none(), "one at a time");
+            assert!(rt.state.manage.note.as_ref().unwrap().text.starts_with("Another recording has begun"));
+            assert_eq!(rt.state.open.as_ref().unwrap().id, page, "not without asking");
+            rt.frame(1.0 / 60.0);
+            assert!(rt.find("offer").is_some(), "on the page of the notes");
+            if own {
+                rt.update(|s, tx| s.open("7-2".into(), None, tx));
+                rt.frame(1.0 / 60.0);
+                write(&mut rt, "Own");
+                wait(&mut rt, |s| s.record.loose.iter().any(|l| l.id == page));
+            }
+            tap(&mut rt, answer);
+            assert!(rt.find("offer").is_none());
+            // Nothing is written before the page knows what there is.
+            wait(&mut rt, |s| s.open.as_ref().unwrap().loaded);
+            rt.update(|s, _| s.save());
+            rt.state.back.as_ref().unwrap().store.flush();
+            let conn = db::open(&dir).unwrap();
+            let html = |id: &str| live::notes(&conn, id).unwrap().map_or(String::new(), |n| n.html);
+            let (theirs, left) = (html("7-2"), html(&page));
+            let used = answer == "use-notes";
+            assert_eq!((theirs.contains("Agenda"), left.contains("Agenda")), (used, !used), "{case}");
+            assert_eq!(theirs.contains("Own"), own, "{case}: {theirs}");
+        }
+    }
+
+    #[test]
+    fn an_event_that_is_being_recorded_was_not_passed_over() {
+        let (mut rt, _dir, _ai) = opened("zuvor-termin", "Beet");
+        for (id, title, passed) in [("7-2", "Beet a planen", false), ("7-3", "Etwas anderes", true)] {
+            recorded(&mut rt, "7-1", "x", Status::Transcribing);
+            rt.update(|s, tx| s.record_event(&event("a", 1), tx));
+            recorded(&mut rt, id, title, Status::Recording);
+            assert_eq!(rt.state.calls.passed_over.is_some(), passed, "{title}");
+            recorded(&mut rt, id, title, Status::Finished);
+        }
     }
 }
