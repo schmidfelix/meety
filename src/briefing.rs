@@ -1,5 +1,5 @@
 //! Briefings: what to know before an event of today or the next day of work, from the earlier meetings that belong to
-//! it. Open to-dos are there at once; at most three points by the AI follow shortly before the event, or once the user
+//! it. Open to-dos are there at once; at most two points by the AI follow shortly before the event, or once the user
 //! opens its page on an earlier day. Blocks, so not for the UI thread.
 
 use std::collections::{HashMap, HashSet};
@@ -20,7 +20,8 @@ use crate::ui::fold;
 use crate::{ai, filing, jobs, live, spelling, suggest, summary};
 
 /// Points, and to-dos as long as there are none.
-const MAX_POINTS: usize = 3;
+const MAX_POINTS: usize = 2;
+const MAX_TODOS: usize = 3;
 /// Only the last few meetings count.
 const MEETINGS: usize = 3;
 /// The AI is asked this long before an event at the earliest, by then most things have settled.
@@ -255,7 +256,7 @@ pub fn gather(conn: &Connection, events: &[Event], now: i64) -> Result<Vec<(Upco
             meetings: history.meetings.clone(),
             pending: soon && history.open,
             points: points.unwrap_or_default(),
-            todos: history.todos.iter().take(MAX_POINTS).cloned().collect(),
+            todos: history.todos.iter().take(MAX_TODOS).cloned().collect(),
         };
         all.push((upcoming, history));
     }
