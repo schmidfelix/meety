@@ -272,7 +272,8 @@ fn head(s: &State, k: &Kit) -> El {
             let at = tx.press_point().map(|p| (p.window_x, p.window_y));
             let (x, y) = at.unwrap_or((s.sidebar.width() + 40.0, 90.0));
             tx.instant();
-            s.manage.menu = Some((MenuFor::Todos, x, y));
+            // Below the line, so that the choice stays in view.
+            s.manage.menu = Some((MenuFor::Todos, x, y + 14.0));
         });
     let on = s.todos.with_done;
     let done = pressed_chip(row().child(label("Show done", on)), on, k).key("todo-done").checked(on).on_press(
