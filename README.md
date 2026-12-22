@@ -13,7 +13,7 @@ Meety is a Mac app that turns the meetings [Hex](https://anoma.ly/hex) records i
 - **Notes** you write during a meeting, kept word for word and completed by the AI
 - **Questions** about one meeting, a folder or all meetings, answered with links to where it was said
 - **Next steps** after a meeting: time in the calendar, a reminder or a mail, added with one click
-- **Today**: your next events with what is still open from earlier meetings
+- **Coming up**: your next events, today and tomorrow, with what is still open from earlier meetings
 - **Folders**, tags and series, with suggestions where a meeting belongs
 - **Recording overlay** with the time, a microphone switch and Stop above all windows
 - **MCP server** so that Claude Code can read your meetings
@@ -25,7 +25,7 @@ Transcripts are stored on your Mac, but the AI is Claude: summaries and answers 
 - A Mac with Apple silicon and macOS 14 or later. Hex may need a newer one; its documentation currently says macOS 15.
 - [Hex](https://anoma.ly/hex), which records and transcribes. Meety has no recorder of its own.
 - [Claude Code](https://claude.com/claude-code), signed in once with `claude auth login`. Meety uses its `claude` command and your account.
-- Optional: calendars in the Calendar app of macOS, for titles, guests, series and Today. For Google Calendar, add the account in the Calendar app.
+- Optional: calendars in the Calendar app of macOS, for titles, guests, series and what is coming up. For Google Calendar, add the account in the Calendar app.
 
 ## Install
 
@@ -33,6 +33,7 @@ This repository is private and doubles as the Homebrew tap, so it takes SSH acce
 
 ```sh
 brew tap schmidfelix/meety git@github.com:schmidfelix/meety.git
+brew trust --cask schmidfelix/meety/meety             # Homebrew 7 asks for this once
 brew install --cask schmidfelix/meety/meety
 ```
 
@@ -50,7 +51,7 @@ With nix-darwin and `homebrew.onActivation.cleanup = "zap"`, declare the tap and
 ## First steps
 
 1. Open Hex once, sign in to Claude Code, and only then start Meety. It imports the meetings Hex still has and summarizes all of them, newest first. This starts by itself and sends their transcripts to Anthropic.
-2. Click "Connect calendar" if you want titles, guests and Today from your calendar.
+2. Click "Connect calendar" if you want titles, guests and the next events from your calendar.
 3. Open the settings (⌘,) and write a few lines about yourself: name, role, company, names that are often misspelled.
 4. Press ⌘N to record a meeting, or record in Hex as before. Both show up in Meety.
 
@@ -88,26 +89,26 @@ Every meeting with more than a few sentences gets a summary, a title and a list 
 
 ### Next steps
 
-Below the summary, "Next steps" suggests at most three things to do, such as time for the offer you promised, a reminder or a mail. Where nothing is worth suggesting, there is nothing to see. A card says all there is to it: click a value to change only that one, then "Add" does exactly what the card shows. A mail opens for review first. ⇧⌘A goes to the cards.
+Below the summary, "Next steps" suggests at most three things to do, such as time for the offer you promised, a reminder or a mail. Where nothing is worth suggesting, there is nothing to see. A card says all there is to it: click a value to change only that one, then "Add" does exactly what the card shows. A mail opens for review first. As long as there are any, the line below the title says how many; a click on it or ⇧⌘A goes to the cards.
 
-Suggestions come by themselves for meetings of the last 24 hours; for older ones, "Suggest next steps" is behind "…". Free time is looked up within your working hours. These are in the settings, along with the calendar for blocks and the list for reminders. On "Automatic", blocks go to the calendar you added one to last, else to the one macOS uses for new events, and reminders to the default list of macOS. Another calendar chosen on a card is only for that card.
+Suggestions come by themselves for meetings of the last 24 hours; for older ones, "Suggest next steps" is behind "…". Free time is looked up within your working hours. These are in the settings under "Calendar & next steps", along with the calendar for blocks and the list for reminders. On "Automatic", blocks go to the calendar you added one to last, else to the one macOS uses for new events, and reminders to the default list of macOS. Another calendar chosen on a card is only for that card.
 
-### Today and preparing a meeting
+### Coming up and preparing a meeting
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/home-dark.webp">
-  <img src="docs/home-light.webp" alt="The home page: the events of today with open tasks from earlier meetings, below them the list of meetings with their folders">
+  <img src="docs/home-light.webp" alt="The home page: the next events with open tasks from earlier meetings, a line for those of tomorrow, and below them the list of meetings with their folders">
 </picture>
 
-With a calendar, the next three events of today are above the list, the rest behind "more", with what is still open from the earlier meetings that belong to them. A click opens the page of an event before it begins, with room for notes to prepare it; ⌘J asks about those meetings. Record on this page keeps the notes, and the summary sets apart what you had noted but nobody brought up.
+With a calendar, the next three events of today are above the list, the rest behind "more", with what is still open from the earlier meetings that belong to them. The next day of work with events, up to a week ahead, is one line below and unfolds by itself once nothing is left today or your working hours are over. A click opens the page of an event before it begins, with room for notes to prepare it; ⌘J asks about those meetings. On the day itself, Record on this page keeps the notes, and the summary sets apart what you had noted but nobody brought up.
 
-If Hex begins to record by itself, the notes only join on their own if the recording carries the name of the event at its time; otherwise Meety asks. Notes for an event that was never recorded stay in the list, under its title and date.
+If Hex begins to record by itself, the notes only join on their own if the recording carries the name of an event of today at its time; otherwise Meety asks. Notes for an event that was never recorded stay in the list, under its title and date.
 
 ### Questions
 
 Ask about one meeting, a folder or all meetings, for example "What is still open from the last call with Northwind, and how high was the offer?". Answers name the meetings and times they rest on, and a click opens them there. A chat about a folder never sees other meetings. If a single transcript is longer than about six hours of talking, the chat about it leaves out the middle.
 
-The chat floats above the page: ⇧⌘J makes it large and small again, Esc hides it, ⌘J brings it back. "/" in the empty field offers saved questions such as "Follow-up email"; they are answered in the language of the meeting and can be changed in the settings.
+The chat floats above the page: ⇧⌘J makes it large and small again, Esc hides it, ⌘J brings it back. "/" in the empty field offers saved questions such as "Follow-up email"; they are answered in the language of the meeting and can be changed in the settings under "Chat".
 
 If you turn it on, the chat also looks things up in Missive, Gmail, Google Calendar, Google Drive, Notion and Asana, as far as they are connected to your Claude account: "What did the client write after the call?" It can only read there, see [Other services in the chat](#other-services-in-the-chat).
 
@@ -156,7 +157,7 @@ That corrects the transcript of this meeting, also after a new import, and leave
 | ⌘, | everywhere | settings |
 | ⌘Q | everywhere | quit; closing the window does not |
 
-While the settings are open, only ⌘K, ⌘F, ⌘N, ⇧⌘S, ⇧⌘B, ⌘Q, ⌘[ and Esc work.
+While the settings are open, ↑ and ↓ change between their areas, and of the others only ⌘K, ⌘F, ⌘N, ⇧⌘S, ⇧⌘B, ⌘Q, ⌘[ and Esc work.
 
 ## Privacy
 
@@ -170,7 +171,7 @@ Everything goes through the `claude` CLI and its account. Without a signed-in CL
 
 - **Summary**, once per transcript, and again if you ask for it, also after changing your notes: transcript with speaker names, date, event title, people invited, your notes from the meeting, your template, and the tasks you ticked off if there was a summary before. Recordings with less than about 20 seconds of talking are left out.
 - **Folder suggestion**, once per meeting without a folder: its title, event title, people invited and their web domains, tags, search terms and the start of the summary; besides that the names of your folders with up to five meeting titles each, the folder names already suggested and the web domain of your own company. No transcript.
-- **Briefing**, for events of the next three hours that have earlier meetings: title and guests of the event, and the summaries of its last three meetings with their titles, dates and the transcript lines they refer to. Once per event, at most three times if those meetings change.
+- **Briefing**, for events of today within the next three hours that have earlier meetings, and for one of another day only when you open its page: title, date and guests of the event, and the summaries of its last three meetings with their titles, dates and the transcript lines they refer to. Once per event, at most three times if those meetings change.
 - **Suggested actions** (next steps), once per transcript after the summary of a meeting of the last 24 hours and otherwise on request: title, date, transcript and summary, names of the people invited, the folder's context, and the titles of suggestions already dealt with. Free time, calendars and addresses are looked up on this Mac and never sent.
 
 If a request was interrupted or its answer cannot be used, Meety may repeat it by itself, at most three times in all.
@@ -321,7 +322,7 @@ Real meeting content does not belong in the repository, not even as a screenshot
 - `src/folder.rs`: emoji and color of a folder, its context for the AI and its template
 - `src/suggest.rs`: folder suggestions by the AI. `live_suggestions` checks them with the real AI, only on request
 - `src/briefing.rs`: what to know before an event, from its earlier meetings. `live_briefing` checks it with the real AI, only on request
-- `src/today.rs`: the next events above the list, with their briefing
+- `src/today.rs`: "Coming up", the next events above the list, with their briefing
 - `src/prep.rs`: the page of an event before its recording, and which recording its notes belong to
 - `src/trash.rs`: deleting meetings and passages of a transcript, undo, and erasing them for good
 - `src/find.rs`: search in the transcript of the open meeting
@@ -337,7 +338,7 @@ Real meeting content does not belong in the repository, not even as a screenshot
 - `src/ui.rs`: state, list, search, keys
 - `src/detail.rs`: page of a meeting
 - `src/manage.rs`: sidebar folders, pickers, menus and notices for filing
-- `src/settings.rs`: settings
+- `src/settings.rs`: settings, divided into areas
 - `src/calendar.rs`: read events from macOS and match meetings, add blocks and reminders. With `MEETY_TEST_CALENDAR`, a debug build reads made-up events from that file and writes to `….created.json` next to it; `MEETY_TEST_REMINDERS` is `not-asked` or `denied`
 - `DESIGN.md`: design rules
 - `Meety.icon`: the app icon, opens in Icon Composer (part of Xcode)
