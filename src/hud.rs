@@ -880,7 +880,7 @@ fn view(h: &Hud, _: &mut Cx<Hud>) -> El {
         let words = col().gap(2.0).max_w(PANEL - 40.0);
         let words = words.child(line(&what, k.ty.ui, k.c.text_base)).child(line(next, k.ty.small, k.c.text_muted));
         let hint = bubble("hint").hit().role("button").label(format!("{what}. {next} Dismiss"));
-        let close = icon(&glyphs::CLOSE, 12.0).color(k.c.text_faint);
+        let close = icon(&glyphs::CLOSE, 12.0).color(k.c.icon_muted);
         let hint = hint.pr(12.0).gap(10.0).hover(Color::srgb_u8(32, 32, 32)).child(words).child(close);
         hint.on_press(|h: &mut Hud| h.hint = None)
     });
@@ -965,7 +965,7 @@ fn mic(h: &Hud, shown: &Shown) -> El {
         .on_press(move |h: &mut Hud| h.ask(Some(!out)));
     let idle = h.mic.switching || shown.stopping;
     let entry = entry.disabled(idle).opacity(if idle { 0.5 } else { 1.0 });
-    let line = text("Others in the call still hear you").font(k.ty.small).color(k.c.text_faint);
+    let line = text("Others in the call still hear you").font(k.ty.small).color(k.c.text_muted);
     col().key("mic").child(entry).child(row().h(LINE).pl(34.0).child(line))
 }
 
