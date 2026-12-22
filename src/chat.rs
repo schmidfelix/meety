@@ -716,7 +716,12 @@ fn input(
                     (live::transcript(hex_dir, id), String::new())
                 }
             };
-            input += &ai::block("transcript", &shortened(&spoken(&transcript.lines)));
+            if meeting.as_ref().is_some_and(|m| m.from_notes) {
+                input += "Nobody recorded this meeting, so there is no transcript and there are no timestamps. The \
+                          summary only puts the user's notes in order. What they do not say is not known; say so.\n";
+            } else {
+                input += &ai::block("transcript", &shortened(&spoken(&transcript.lines)));
+            }
             let summary = summary::markdown(&summary);
             if !summary.trim().is_empty() {
                 input += &ai::block("summary", &summary);

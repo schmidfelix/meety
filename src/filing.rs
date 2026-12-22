@@ -134,7 +134,7 @@ fn begin(conn: &mut Connection) -> Result<Transaction<'_>> {
     Ok(conn.transaction_with_behavior(TransactionBehavior::Immediate)?)
 }
 
-fn finish(tx: Transaction) -> Result<()> {
+pub fn finish(tx: Transaction) -> Result<()> {
     db::index_filing(&tx)?;
     Ok(tx.commit()?)
 }
@@ -394,8 +394,14 @@ pub fn tag(conn: &mut Connection, ids: &[String], name: &str, on: bool) -> Resul
 /// Records which event a meeting belongs to. Only the user changes a choice of the user.
 pub fn link(conn: &mut Connection, id: &str, event: Option<&Event>, by_user: bool) -> Result<()> {
     let tx = begin(conn)?;
+    link_in(&tx, id, event, by_user)?;
+    finish(tx)
+}
+
+/// The same as part of something bigger; `finish` has to follow.
+pub fn link_in(tx: &Transaction, id: &str, event: Option<&Event>, by_user: bool) -> Result<()> {
     let series = match event {
-        Some(e) => known_series(&tx, e.all_series())?.or(e.series.clone()),
+        Some(e) => known_series(tx, e.all_series())?.or(e.series.clone()),
         None => None,
     };
     let title = event.map(|e| clean(&e.title)).filter(|t| !t.is_empty());
@@ -411,21 +417,20 @@ pub fn link(conn: &mut Connection, id: &str, event: Option<&Event>, by_user: boo
         params![id, event.map(|e| &e.id), title, attendees, series, by_user, event.map(companies)],
     )?;
     if let Some(own) = event.and_then(|e| e.attendees.iter().find(|a| a.is_me)?.email.as_deref()) {
-        suggest::company(own).map_or(Ok(()), |own| suggest::remember_own_domain(&tx, &own))?;
+        suggest::company(own).map_or(Ok(()), |own| suggest::remember_own_domain(tx, &own))?;
     }
     // What the user said about the event before there was a meeting.
     if let Some(event) = event
-        && let Some(notes) = gate::of_event(&tx, event)?
+        && let Some(notes) = gate::of_event(tx, event)?
     {
         // Unless its recording knew that already, and AI may have been turned on for it since.
         let sql = "SELECT event_id FROM notes WHERE id = ?1";
         let known: Option<String> = tx.query_row(sql, [id], |r| r.get(0)).optional()?.flatten();
         if !known.is_some_and(|e| event.is(&e)) {
-            gate::hand_over(&tx, &notes, id)?;
+            gate::hand_over(tx, &notes, id)?;
         }
     }
-    db::index_title(&tx, id)?;
-    finish(tx)
+    db::index_title(tx, id)
 }
 
 /// The one of these series that meetings or a folder already use, so that copies of an event in several

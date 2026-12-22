@@ -14,7 +14,7 @@ use crate::chat::Ask;
 use crate::db::{self, Meeting, Result};
 use crate::gate::{self, About};
 use crate::ui::fold;
-use crate::{ai, filing, folder, jobs, suggest, summary, trash};
+use crate::{ai, filing, folder, from_notes, jobs, suggest, summary, trash};
 
 const MAX_ACTIONS: usize = 3;
 const MINUTE: i64 = 60_000;
@@ -300,9 +300,9 @@ pub fn suggest(conn: &mut Connection, ask: &Ask, id: &str, now: i64) -> Result<(
     let Some(meeting) = db::meetings(conn)?.into_iter().find(|m| m.id == id) else { return Ok(()) };
     let state: String =
         conn.query_row(&format!("SELECT {} FROM (SELECT ?1 AS meeting_id)", db::TRANSCRIPT_STATE), [id], |r| r.get(0))?;
-    let transcript = db::transcript(conn, id)?;
+    let lines = if meeting.from_notes { from_notes::lines(conn, id)? } else { db::transcript(conn, id)?.lines };
     let handled = handled(conn, id)?;
-    let (system, input) = prompt(conn, &meeting, &transcript.lines, &handled, now)?;
+    let (system, input) = prompt(conn, &meeting, &lines, &handled, now)?;
     // Counted before, so that a crash costs a call as well.
     let begun = conn.execute(
         "INSERT INTO action_runs (meeting_id, state, calls) SELECT id, ?2, 1 FROM meetings WHERE id = ?1
@@ -323,7 +323,7 @@ pub fn suggest(conn: &mut Connection, ask: &Ask, id: &str, now: i64) -> Result<(
     };
     let about = About { meetings: &[id.to_owned()], folder: meeting.folder, others: None, confirmed: false };
     let answer = match gate::ask(ask, conn, &about, request, &AtomicBool::new(false), &mut |_| {}) {
-        Ok(answer) => parse(conn, &answer, &meeting, &transcript.lines, now)?,
+        Ok(answer) => parse(conn, &answer, &meeting, &lines, now)?,
         Err(e) if ai::is_about_the_text(&e) => None,
         Err(e) => {
             fail(conn, 1, &e)?;
@@ -401,7 +401,8 @@ fn prompt(
     now: i64,
 ) -> Result<(String, String)> {
     let about = ai::about(db::setting(conn, ai::ABOUT)?.as_deref());
-    let system = about + &folder::for_ai(conn, m.folder)?.0 + include_str!("../prompts/actions.md");
+    let notes = if m.from_notes { include_str!("../prompts/actions-notes.rules.md") } else { "" };
+    let system = about + &folder::for_ai(conn, m.folder)?.0 + include_str!("../prompts/actions.md") + notes;
 
     let (met, today) = (date(conn, m.started_at_ms)?, date(conn, now)?);
     let mut days = format!("Today is {today}, the meeting was on {met}.\n");
@@ -908,7 +909,8 @@ pub fn list(conn: &Connection, planner: &Planner, meeting: &str, now: i64) -> Re
         _ => State::NotAsked,
     };
     let mut q = conn.prepare(&format!(
-        "SELECT id, content, sources, status = 'done' FROM actions
+        "SELECT id, content, CASE WHEN (SELECT from_notes FROM meetings WHERE id = meeting_id) THEN '[]'
+             ELSE sources END, status = 'done' FROM actions
          WHERE meeting_id = ?1 AND status <> 'dismissed' AND content IS NOT NULL AND {} ORDER BY id",
         db::holds()
     ))?;

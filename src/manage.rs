@@ -174,6 +174,11 @@ pub enum Revert {
         batch: i64,
         id: String,
     },
+    /// Turns a meeting back into the notes it was made from.
+    Made {
+        id: String,
+        notes: String,
+    },
 }
 
 /// `task` of the meeting `id` was ticked, or its tick taken off.
@@ -558,6 +563,7 @@ impl State {
                 },
             ),
             Some(Revert::Step { id, added }) => self.undo_step(id, added),
+            Some(Revert::Made { id, notes }) => self.unmake_meeting(id, notes),
             Some(Revert::Passage { batch, id }) => self.take_back(
                 Revert::Passage { batch, id },
                 move |conn| trash::restore_lines(conn, batch),
@@ -599,7 +605,7 @@ impl State {
     }
 
     /// Like `change`. If it fails, the offer to undo comes back and stays until it is closed.
-    fn take_back<T: Send + 'static>(
+    pub fn take_back<T: Send + 'static>(
         &mut self,
         undo: Revert,
         work: impl FnOnce(&mut rusqlite::Connection) -> db::Result<T> + Send + 'static,
@@ -1765,6 +1771,7 @@ fn note_bar(note: &Note, k: &Kit) -> El {
                 | Revert::Ticks(_)
                 | Revert::Spelling { .. }
                 | Revert::Step { .. }
+                | Revert::Made { .. }
                 | Revert::Passage { .. } => None,
             });
             s.place(ids.clone(), folder, scope, before);

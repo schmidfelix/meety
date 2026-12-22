@@ -135,7 +135,7 @@ pub struct Open {
     doc_changed: bool,
     save_at: Option<f64>,
     /// Counts edits and saves. Anything loaded that was requested before is outdated.
-    edits: u64,
+    pub edits: u64,
     /// Position in the text under the pointer.
     hover: Option<usize>,
     pub overlay: Option<Overlay>,
@@ -432,6 +432,7 @@ impl State {
                 if let Some(library) = library {
                     s.set_library(library);
                 }
+                s.join_recordings();
                 s.stay_on_top(tx);
                 if let Some((summary, notes, id, edits, leftovers, off)) = loaded {
                     if let Some(open) = s.open.as_mut().filter(|o| o.id == id) {
@@ -1614,6 +1615,8 @@ fn transcript(s: &State, open: &Open, k: &Rc<Kit>) -> El {
                 "Listening…"
             } else if t.version == 0 {
                 "There is no transcript yet."
+            } else if s.meetings.iter().any(|m| m.id == open.id && m.from_notes) {
+                "This meeting was not recorded. Its summary is from your notes."
             } else {
                 "Hex didn’t detect any speech in this meeting."
             };

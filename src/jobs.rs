@@ -200,7 +200,11 @@ fn generate(
     let (written, prep) = written.map(|n| (n.html, n.prep.unwrap_or_default())).unwrap_or_default();
     let notes = moment::own_words(&summary::markdown(&written));
     let document = |text: &str, done| {
-        let lines = ai::lines(ai::split_summary(text).markdown, &notes, seqs.len(), done);
+        let markdown = ai::split_summary(text).markdown;
+        let lines = match meeting.from_notes {
+            true => ai::arranged(markdown, &notes, done),
+            false => ai::lines(markdown, &notes, seqs.len(), done),
+        };
         summary::document(&lines, transcript.version, &seqs)
     };
     let mut so_far = String::new();
@@ -217,22 +221,28 @@ fn generate(
     let done = summary::tasks(&current).into_iter().filter(|t| t.done && !gone(t));
     let done: Vec<_> = done.map(|t| t.text).collect();
     let numbered = ai::numbered(&notes, &summary::markdown(&prep));
+    if meeting.from_notes && numbered.is_empty() {
+        db::fail_summary(conn, id, ai::NO_NOTES)?;
+        return Ok(true);
+    }
     if !numbered.is_empty() {
         system.push((ai::Prompt::Notes, own_notes.as_deref()));
         input += &ai::block("notes", numbered.trim_end());
     }
-    let mut system = about + &context + &ai::system(&system);
+    let system = if meeting.from_notes { ai::from_notes(own.as_deref()) } else { ai::system(&system) };
+    let mut system = about + &context + &system;
     if !done.is_empty() {
         system += include_str!("../prompts/done.rules.md");
         input += &ai::block("done", &done.join("\n"));
     }
     let marked = moment::for_ai(&written, meeting.started_at_ms, &transcript.lines);
-    if !marked.is_empty() {
+    if !marked.is_empty() && !meeting.from_notes {
         system += include_str!("../prompts/marked.rules.md");
         input += &marked;
     }
     // Last, as a template and details in another language otherwise win over the rules now and then.
-    if let Some(code) = language::of(transcript.lines.iter().map(|l| l.text.as_str())) {
+    let words = if meeting.from_notes { notes.lines().collect() } else { said(&transcript.lines) };
+    if let Some(code) = language::of(words.into_iter()) {
         input += &format!("Language: {code}. Title and notes are in this language, whatever the template is in.\n");
     }
     let request = ai::Request { system: &system, input: &input, model: "sonnet", effort: "low", mcp: None };
@@ -277,6 +287,10 @@ fn generate(
     }
 }
 
+fn said(lines: &[db::Segment]) -> Vec<&str> {
+    lines.iter().map(|l| l.text.as_str()).collect()
+}
+
 /// Transcript lines as the AI gets them: "[mm:ss] Speaker: Text".
 pub fn spoken(lines: &[db::Segment]) -> Vec<String> {
     let line = |l: &db::Segment| {
@@ -299,7 +313,8 @@ pub fn planned(m: &db::Meeting) -> String {
 
 fn prompt(m: &db::Meeting, lines: &[db::Segment]) -> String {
     let transcript = ai::numbered_transcript(spoken(lines).iter().map(String::as_str));
-    format!("{}Date: {}\n{}", planned(m), m.day, ai::block("transcript", &transcript))
+    let transcript = if m.from_notes { String::new() } else { ai::block("transcript", &transcript) };
+    format!("{}Date: {}\n{transcript}", planned(m), m.day)
 }
 
 /// The real call.

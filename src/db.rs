@@ -368,6 +368,12 @@ const MIGRATIONS: &[&str] = &[
     -- NULL: not known, as for answers from before.
     ALTER TABLE turns ADD COLUMN read TEXT;
 ",
+    "
+    -- Nobody recorded it, the user made it from their notes; see from_notes.rs.
+    ALTER TABLE meetings ADD COLUMN from_notes INTEGER NOT NULL DEFAULT 0;
+    -- For one from notes: ids of the meetings around it when it was made.
+    ALTER TABLE meetings ADD COLUMN known TEXT;
+",
 ];
 
 /// A meeting as it comes from the source.
@@ -425,6 +431,10 @@ pub struct Meeting {
     pub steps: usize,
     /// Nothing of it goes to Claude; see gate.rs.
     pub no_ai: bool,
+    /// Made from the user's notes, without a recording; see from_notes.rs.
+    pub from_notes: bool,
+    /// The recording of the same event that came later, which such a meeting is to become part of.
+    pub recording: Option<String>,
 }
 
 /// Speaker key of the user's own microphone.
@@ -601,6 +611,7 @@ pub struct Brief {
     pub tags: Vec<String>,
     pub series: Option<String>,
     pub attendees: Vec<String>,
+    pub from_notes: bool,
     /// Start in local time, `YYYY-MM-DD HH:MM`.
     pub date: String,
     /// Current version of the summary as HTML.
@@ -611,7 +622,7 @@ pub struct Brief {
 pub fn briefs(conn: &Connection, from: &str, to: &str) -> Result<Vec<Brief>> {
     let mut q = conn.prepare(&format!(
         "SELECT id, {TITLE}, strftime('%Y-%m-%d %H:%M', started_at_ms / 1000, 'unixepoch', 'localtime') AS date, html,
-             {PLANNED}, (SELECT name FROM folders WHERE id = {FOLDER}), tags, series, attendees
+             {PLANNED}, (SELECT name FROM folders WHERE id = {FOLDER}), tags, series, attendees, from_notes
          FROM meetings LEFT JOIN summaries ON meeting_id = id
          WHERE substr(date, 1, 10) BETWEEN ?1 AND ?2 AND id NOT IN (SELECT id FROM no_ai) ORDER BY started_at_ms DESC, id"
     ))?;
@@ -626,6 +637,7 @@ pub fn briefs(conn: &Connection, from: &str, to: &str) -> Result<Vec<Brief>> {
             tags: split_lines(r.get(6)?),
             series: r.get(7)?,
             attendees: split_lines(r.get(8)?),
+            from_notes: r.get(9)?,
         })
     })?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -658,18 +670,13 @@ pub fn save(conn: &mut Connection, m: &NewMeeting) -> Result<()> {
              duration_ms = excluded.duration_ms, source_stamp = excluded.source_stamp",
         params![m.id, m.title, m.default_title, m.app, m.started_at_ms, m.ended_at_ms, m.duration_ms, m.source_stamp],
     )?;
-    // Handed over once, so that a title removed later does not come back.
-    tx.execute(
-        "UPDATE meetings SET user_title = n.title FROM notes n
-         WHERE meetings.id = ?1 AND n.id = ?1 AND n.title IS NOT NULL",
-        [&m.id],
-    )?;
-    let filed = tx.execute(
-        "UPDATE meetings SET folder_id = n.folder_id, folder_by_user = 1 FROM notes n
-         WHERE meetings.id = ?1 AND n.id = ?1 AND n.folder_id IS NOT NULL",
-        [&m.id],
-    )?;
-    tx.execute("UPDATE notes SET title = NULL, folder_id = NULL WHERE id = ?1", [&m.id])?;
+    // Hex finished a recording after all that the user had given up on: now there is more than their notes.
+    if m.segments.iter().map(|s| s.text.chars().count() as i64).sum::<i64>() >= MIN_CHARS {
+        let sql = "UPDATE meetings SET from_notes = 0, transcript_version = transcript_version + 1
+                   WHERE id = ?1 AND from_notes";
+        tx.execute(sql, [&m.id])?;
+    }
+    let filed = take_over_notes(&tx, &m.id)?;
     // Tags from Hex only count while Meety knows none; otherwise removed ones would come back.
     let tags = m.tags.join("\n");
     let tagged =
@@ -680,6 +687,23 @@ pub fn save(conn: &mut Connection, m: &NewMeeting) -> Result<()> {
     save_details(&tx, m, new)?;
     tx.commit()?;
     Ok(())
+}
+
+/// Title and folder the user gave the notes are those of their meeting. Returns how many were filed.
+pub fn take_over_notes(tx: &Transaction, id: &str) -> Result<usize> {
+    // Handed over once, so that a title removed later does not come back.
+    tx.execute(
+        "UPDATE meetings SET user_title = n.title FROM notes n
+         WHERE meetings.id = ?1 AND n.id = ?1 AND n.title IS NOT NULL",
+        [id],
+    )?;
+    let filed = tx.execute(
+        "UPDATE meetings SET folder_id = n.folder_id, folder_by_user = 1 FROM notes n
+         WHERE meetings.id = ?1 AND n.id = ?1 AND n.folder_id IS NOT NULL",
+        [id],
+    )?;
+    tx.execute("UPDATE notes SET title = NULL, folder_id = NULL WHERE id = ?1", [id])?;
+    Ok(filed)
 }
 
 fn save_details(tx: &Transaction, m: &NewMeeting, new: bool) -> Result<()> {
@@ -888,6 +912,8 @@ fn meeting(r: &Row) -> rusqlite::Result<Meeting> {
         started_at_ms: r.get(17)?,
         steps: r.get(18)?,
         no_ai: r.get(19)?,
+        from_notes: r.get(20)?,
+        recording: r.get(21)?,
     })
 }
 
@@ -968,6 +994,15 @@ fn day_label(day: &str, weekday: usize, today: &str, yesterday: &str) -> String 
     if today.starts_with(&format!("{year:04}")) { label } else { format!("{label}, {year}") }
 }
 
+/// For a meeting from notes: the recording of its event that was imported after the user made it. One that was there
+/// before is another meeting to them, and so is one they said these notes are not for.
+const RECORDING: &str = "(SELECT r.id FROM meetings r
+    WHERE r.event_id = meetings.event_id AND NOT r.from_notes
+        AND r.id NOT IN (SELECT value FROM json_each(meetings.known)) AND NOT EXISTS
+        (SELECT 1 FROM notes n WHERE n.id = meetings.id
+             AND instr(char(10) || n.not_for || char(10), char(10) || r.id || char(10)))
+    ORDER BY r.started_at_ms LIMIT 1)";
+
 /// All meetings, newest first.
 pub fn meetings(conn: &Connection) -> Result<Vec<Meeting>> {
     let mut q = conn.prepare(&format!(
@@ -977,7 +1012,7 @@ pub fn meetings(conn: &Connection) -> Result<Vec<Meeting>> {
                   LEFT JOIN folders f ON f.id = s.folder_id OR f.name = s.name
                   WHERE s.meeting_id = meetings.id AND NOT s.dismissed LIMIT 1) END, started_at_ms,
              (SELECT count(*) FROM actions WHERE meeting_id = meetings.id AND status = 'open' AND {}),
-             id IN (SELECT id FROM no_ai)
+             id IN (SELECT id FROM no_ai), from_notes, CASE WHEN from_notes THEN {RECORDING} END
          FROM meetings ORDER BY started_at_ms DESC, id",
         holds()
     ))?;
@@ -1062,7 +1097,7 @@ pub struct Summary {
     turned: i64,
     others: i64,
     pub error: Option<String>,
-    /// The transcript has enough in it for a summary.
+    /// The transcript has enough in it for a summary, or there are notes instead of one.
     pub worthwhile: bool,
     /// The AI will still get to it by itself.
     pub pending: bool,
@@ -1089,7 +1124,7 @@ impl Summary {
 }
 
 /// Setting in which `turned` is kept for a summary.
-fn turned_key(id: &str) -> String {
+pub fn turned_key(id: &str) -> String {
     format!("version-turned/{id}")
 }
 
@@ -1099,7 +1134,10 @@ const MIN_CHARS: i64 = 250;
 const MAX_ATTEMPTS: i64 = 3;
 
 fn worthwhile() -> String {
-    format!("(SELECT total(length(text)) FROM segments WHERE meeting_id = m.id) >= {MIN_CHARS}")
+    format!(
+        "((SELECT total(length(text)) FROM segments WHERE meeting_id = m.id) >= {MIN_CHARS}
+          OR m.from_notes AND EXISTS (SELECT 1 FROM notes n WHERE n.id = m.id AND n.html <> ''))"
+    )
 }
 
 /// One attempt per transcript version, see `fail_summary` for those that do not count. The length of the transcript
@@ -1221,12 +1259,18 @@ pub fn finish_summary(
 }
 
 /// When a version behind the current one is shown.
-enum Next {
+pub enum Next {
     First,
     Last,
 }
 
-fn add_version(tx: &Transaction, meeting: &str, html: &str, (by_user, stale): (bool, bool), next: Next) -> Result<()> {
+pub fn add_version(
+    tx: &Transaction,
+    meeting: &str,
+    html: &str,
+    (by_user, stale): (bool, bool),
+    next: Next,
+) -> Result<()> {
     if summary::plain(html).trim().is_empty() {
         return Ok(());
     }

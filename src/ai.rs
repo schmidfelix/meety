@@ -19,10 +19,11 @@ const DECLINED: &str = "Claude declined the request.";
 const EMPTY: &str = "Claude returned an empty answer. Please try again.";
 const CUT_OFF: &str = "The answer got too long and was cut off.";
 const TOO_LONG: &str = "The text is too long for Claude.";
+pub const NO_NOTES: &str = "There is nothing in your notes to summarize.";
 
 /// The error comes from what was asked, not from the network, the account or the service.
 pub fn is_about_the_text(error: &str) -> bool {
-    [DECLINED, EMPTY, CUT_OFF, TOO_LONG].iter().any(|e| error.starts_with(e))
+    [DECLINED, EMPTY, CUT_OFF, TOO_LONG, NO_NOTES].iter().any(|e| error.starts_with(e))
 }
 
 pub struct Request<'a> {
@@ -416,6 +417,12 @@ pub fn system(parts: &[(Prompt, Option<&str>)]) -> String {
     templates.chain(parts.iter().map(|(prompt, _)| format!("\n{}", prompt.rules()))).collect()
 }
 
+/// The same for a summary of nothing but the user's notes.
+pub fn from_notes(own: Option<&str>) -> String {
+    let text = own.filter(|t| !t.trim().is_empty()).unwrap_or(Prompt::Summary.template());
+    argument("template", text, MAX_TEMPLATE_CHARS) + "\n" + include_str!("../prompts/from-notes.rules.md")
+}
+
 /// What the user wrote about themselves, for the beginning of a system prompt. Empty if there is nothing.
 pub fn about(text: Option<&str>) -> String {
     match text.filter(|t| !t.trim().is_empty()) {
@@ -573,6 +580,16 @@ pub fn lines(markdown: &str, notes: &str, transcript_len: usize, done: bool) -> 
         }
     }
     out
+}
+
+/// The same for a summary of nothing but the notes: the AI only puts them in order. Of its own lines, headings stay and
+/// tasks that name the note they are from. Notes are no transcript lines, so nothing refers to them in the end.
+pub fn arranged(markdown: &str, notes: &str, done: bool) -> Vec<Line> {
+    let mut lines = lines(markdown, notes, note_lines(notes).len(), done);
+    let task = |l: &Line| l.text.trim_start().starts_with("- [ ] ") && !l.sources.is_empty();
+    lines.retain(|l| l.own || l.text.trim().is_empty() || l.text.starts_with('#') || task(l));
+    lines.iter_mut().for_each(|l| l.sources.clear());
+    lines
 }
 
 /// "- Text ⟦3,7-9⟧" -> ("- Text", [2, 6, 7, 8]). Unreadable parts and invalid numbers are dropped.

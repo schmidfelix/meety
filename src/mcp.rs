@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 
 use crate::db::{self, Brief, Result};
 use crate::ui::fold;
-use crate::{filing, summary};
+use crate::{filing, live, summary};
 
 /// From this version on, every request carries the version and `initialize` is gone.
 const MODERN: &str = "2026-07-28";
@@ -230,7 +230,8 @@ fn tools() -> Value {
             "get_transcript",
             "Read transcript",
             "The wording of a meeting as lines \"[mm:ss] Speaker: Text\", in full or from start to end. Long \
-             transcripts come in parts: if the answer contains next_start, continue there with start.",
+             transcripts come in parts: if the answer contains next_start, continue there with start. \
+             Nobody recorded a meeting with from_notes: it has the user's own notes instead, without times.",
             json!({ "id": id, "start": { "type": "string", "description": "mm:ss or h:mm:ss" },
                     "end": { "type": "string", "description": "mm:ss or h:mm:ss" } }),
             &["id"],
@@ -254,6 +255,9 @@ fn brief(m: &Brief) -> Value {
         if let Some(value) = value {
             v[key] = value.as_str().into();
         }
+    }
+    if m.from_notes {
+        v["from_notes"] = true.into();
     }
     let invited = m.attendees.iter().map(|raw| filing::guest_for_ai(raw)).collect();
     for (key, list) in [("tags", &m.tags), ("invited", &invited)] {
@@ -560,6 +564,10 @@ fn get_transcript(source: Source, arguments: Value) -> Result<Value> {
         last = Some(second);
     }
     result["transcript"] = text.trim_end().into();
+    if result["from_notes"] == true {
+        let notes = live::notes(&conn, &a.id)?.map(|n| summary::markdown(&n.html));
+        result["notes"] = notes.unwrap_or_default().trim().into();
+    }
     Ok(result)
 }
 
@@ -817,6 +825,16 @@ mod tests {
         assert_eq!((&list["total"], &list["meetings"][0]["summary"]), (&json!(3), &json!("Von Hand")));
         let second = call(&dir, "list_meetings", json!({ "limit": 1, "offset": 1 })).unwrap();
         assert_eq!(ids(&second), ["m-garten"]);
+    }
+
+    #[test]
+    fn a_meeting_from_notes_has_them_in_place_of_a_transcript() {
+        let dir = crate::hex::tests::temp_dir("mcp-notes");
+        let mut conn = db::open(&dir).unwrap();
+        live::save_notes(&conn, "draft-1", "<p>Rebate of 5 %</p>").unwrap();
+        crate::from_notes::make(&mut conn, "draft-1", "notes-1", i64::MAX, |_, _| Ok(vec![])).unwrap();
+        let read = call(&dir, "get_transcript", json!({ "id": "notes-1" })).unwrap();
+        assert_eq!((&read["transcript"], &read["notes"]), (&json!(""), &json!("Rebate of 5 %")));
     }
 
     #[test]
