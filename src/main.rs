@@ -111,7 +111,7 @@ fn main() {
         ask: Arc::new(jobs::ask_claude),
         planner: Arc::new(calendar::Planner::current()),
     });
-    let overlay = back.as_ref().map(|back| hud::Overlay::new(&mut app, back, force_dark)).unwrap_or_default();
+    let overlay = back.as_ref().map(|back| hud::Overlay::new(&mut app, back)).unwrap_or_default();
     let app = record::menu(false).into_iter().fold(app, |app, item| app.menu_item(item));
     let init = move || {
         let mut s = ui::State::new(reader, back, force_dark);

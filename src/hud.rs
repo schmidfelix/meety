@@ -1,21 +1,24 @@
-//! The recording overlay: a small capsule above all windows with the time, a switch for the user's own microphone and
-//! a button to stop. It never takes the focus, and it does nothing while nothing is recorded.
+//! The recording overlay: a small capsule above all windows with the time, which opens into a switch for the user's own
+//! microphone and a button to stop. It never takes the focus, and it does nothing while nothing is recorded. Measures,
+//! colours and springs are those of Hex's own capsule, which it stands in for.
 
 use std::path::Path;
 use std::rc::Rc;
-use std::sync::Mutex;
+use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
 
 use rune::{
-    App, AppHandle, Color, Cx, Display, El, KeyPolicy, LiveRegion, OverlayHandle, OverlayInput, OverlayOptions,
-    OverlayPlacement, OverlaySpec, Phase, SystemMaterial, Tx, WakeKey, col, el, icon, row, text,
+    Align, App, AppHandle, Color, Cx, Cycle, Display, DotCycle, DotCycleDot, El, Icon, KeyPolicy, LiveRegion,
+    OverlayHandle, OverlayInput, OverlayOptions, OverlayPlacement, OverlaySpec, Phase, Spring, Tx, WakeKey, col, el,
+    icon, row, text,
 };
 use rune_kit::{Button, ButtonVariant, ControlSize, Kit, glyphs};
 
 use crate::db;
+use crate::detail::line_icon;
 use crate::live::{Hex, Status};
-use crate::record::{dot, now, time};
-use crate::ui::{self, BODY, Back, State, card};
+use crate::record::now;
+use crate::ui::{self, BODY, Back, State, card, clock};
 use crate::unsaved::Place;
 
 /// Setting: "off" if the user does not want the overlay.
@@ -25,18 +28,32 @@ const PLACE: &str = "recording_overlay_place";
 /// Setting: whether Hex showed its own indicator before Meety turned it off. Without it, Meety has not touched it.
 const BEFORE: &str = "hex_indicator_before";
 
-/// Dot and time. They sit in the middle of the window and never move; the rest unfolds towards the middle of the
+/// Threads and time. They sit in the middle of the window and never move; the rest opens towards the middle of the
 /// screen, so a click on the time can't hit a button that just came up.
-const LEAD: f32 = 92.0;
-const HEIGHT: f32 = 34.0;
-/// Room for what unfolds, on either side.
-const REST: f32 = 230.0;
-/// Room for a sentence above or below.
-const NOTE: f32 = 88.0;
-const SIZE: (f32, f32) = (LEAD + 2.0 * REST, HEIGHT + 2.0 * NOTE);
+const LEAD: f32 = 150.0;
+const HEIGHT: f32 = 36.0;
+/// The capsule when it is open.
+const PANEL: f32 = 252.0;
+const RADIUS: f32 = 14.0;
+const PAD: f32 = 6.0;
+const ROW: f32 = 32.0;
+const GAP: f32 = 2.0;
+/// The line under the switch for the microphone.
+const LINE: f32 = 18.0;
+/// Room for what opens and for a sentence, on every side.
+const REST: (f32, f32) = (PANEL - LEAD + 16.0, 240.0);
+const SIZE: (f32, f32) = (LEAD + 2.0 * REST.0, HEIGHT + 2.0 * REST.1);
 /// Least distance to the edge of the screen.
 const MARGIN: f32 = 12.0;
-const FADE: Duration = Duration::from_millis(100);
+const FADE: Duration = Duration::from_millis(160);
+const OPEN: Spring = Spring::new(0.28, 0.0);
+const CLOSE: Spring = Spring::new(0.24, 0.0);
+/// How rows come and go.
+const ENTER: Spring = Spring::new(0.2, 0.0);
+const EXIT: Spring = Spring::new(0.16, 0.0);
+static STOP: Icon = line_icon("stop", r#"<rect x="3" y="3" width="10" height="10" rx="1" fill="currentColor"/>"#);
+static SHOW: Icon =
+    line_icon("show", r#"<path d="M7 2.5H2.5V13.5H13.5V9M9.5 2.5H13.5V6.5M13.5 2.5L8 8" stroke="currentColor"/>"#);
 const TICK: WakeKey = WakeKey::new(1);
 /// Seconds between two looks at the microphone switch. Each one is a process of about 15 ms.
 const LOOK: i64 = 3;
@@ -65,11 +82,11 @@ struct Shown {
 }
 
 impl Overlay {
-    pub fn new(app: &mut App<State>, back: &Back, force_dark: Option<bool>) -> Self {
+    pub fn new(app: &mut App<State>, back: &Back) -> Self {
         let read = db::open(&back.dir).and_then(|conn| Ok((db::setting(&conn, KEY)?, db::setting(&conn, PLACE)?)));
         let (on, place) = read.unwrap_or_default();
         let place = place.and_then(|p| p.split_once(',').and_then(|(x, y)| Some([x.parse().ok()?, y.parse().ok()?])));
-        let hud = Hud::new(back.app.clone(), back.hex.clone(), force_dark, place);
+        let hud = Hud::new(back.app.clone(), back.hex.clone(), place);
         let options = OverlayOptions {
             keys: KeyPolicy::None,
             input: OverlayInput::Regions,
@@ -215,15 +232,13 @@ struct Hud {
     app: AppHandle<State>,
     hex: Hex,
     me: Option<OverlayHandle<Hud>>,
-    kits: [Rc<Kit>; 2],
-    force_dark: Option<bool>,
+    kit: Rc<Kit>,
     /// Stays until it has faded out.
     shown: Option<Shown>,
     expected: bool,
     second: i64,
     hovered: bool,
     mic: Mic,
-    on_mic: bool,
     /// Since when Stop asks to be clicked again.
     armed: Option<f64>,
     note: Option<(String, f64)>,
@@ -235,7 +250,7 @@ struct Hud {
     /// The pointer was here, so the user may have moved it.
     touched: bool,
     dragging: bool,
-    /// The rest unfolds to the left, a sentence shows above.
+    /// It opens to the left, and upwards.
     left: bool,
     above: bool,
 }
@@ -256,19 +271,18 @@ struct Mic {
 }
 
 impl Hud {
-    fn new(app: AppHandle<State>, hex: Hex, force_dark: Option<bool>, place: Option<[f32; 2]>) -> Self {
+    fn new(app: AppHandle<State>, hex: Hex, place: Option<[f32; 2]>) -> Self {
         Hud {
             app,
             hex,
             me: None,
-            kits: ui::kits(),
-            force_dark,
+            // Dark on any screen, as in Hex.
+            kit: ui::kits()[1].clone(),
             shown: None,
             expected: false,
             second: 0,
             hovered: false,
             mic: Mic::default(),
-            on_mic: false,
             armed: None,
             note: None,
             place,
@@ -287,7 +301,7 @@ impl Hud {
         self.expected = true;
         if before.is_none() {
             self.mic = Mic { asked: self.mic.asked + 1, ..Mic::default() };
-            (self.armed, self.note, self.hovered, self.on_mic, self.touched) = (None, None, false, false, false);
+            (self.armed, self.note, self.hovered, self.touched) = (None, None, false, false);
             self.settle(&rune::displays());
         }
         if new.recording && before.is_none_or(|b| !b.recording) {
@@ -318,7 +332,6 @@ impl Hud {
             self.settle(&rune::displays());
         }
         self.touched = self.hovered;
-        tx.instant();
         true
     }
 
@@ -375,7 +388,6 @@ impl Hud {
         if let Some(error) = error {
             self.say(error, tx);
         }
-        tx.instant();
         !same
     }
 
@@ -386,11 +398,11 @@ impl Hud {
     }
 
     fn hover(&mut self, on: bool, tx: &mut Tx) {
-        tx.instant();
+        tx.motion(if on { OPEN } else { CLOSE });
         self.hovered = on;
         self.touched |= on;
         if !on {
-            (self.armed, self.on_mic) = (None, false);
+            self.armed = None;
         } else if self.mic.known {
             self.ask(None);
         }
@@ -443,25 +455,27 @@ fn spot(wanted: Option<[f32; 2]>, screens: &[[f32; 4]]) -> Option<([f32; 2], [f3
     near.or(screens.first()).map(|s| (inside(s), *s))
 }
 
-fn view(h: &Hud, cx: &mut Cx<Hud>) -> El {
-    let k = &h.kits[h.force_dark.unwrap_or(cx.system_dark()) as usize];
+fn view(h: &Hud, _: &mut Cx<Hud>) -> El {
+    let k = &h.kit;
     let window = el().w_full().h_full();
     let Some(shown) = &h.shown else { return window };
-    let glass = !cx.system_reduced_transparency();
-    let edge = if k.dark { Color::WHITE.alpha(0.16) } else { Color::BLACK.alpha(0.12) };
-    let surface = |radius: f32| {
-        let veil = if glass { k.c.layer_01.alpha(if k.dark { 0.75 } else { 0.7 }) } else { k.c.layer_01 };
-        let base = el().radius(radius).fill(k.c.layer_01).shadow(3.0, 10.0, Color::BLACK.alpha(0.22));
-        let base = if glass { base.system_material(SystemMaterial::Glass) } else { base };
-        (base, el().radius(radius).fill(veil).border(0.5, edge))
+    // No glass: Hex's capsule is one opaque colour, so the text reads the same above any window.
+    let surface = |e: El| {
+        let base = e.radius(RADIUS).fill(Color::srgb_u8(22, 22, 22)).border(0.5, Color::srgb_u8(58, 58, 58));
+        base.shadow(8.0, 16.0, Color::BLACK.alpha(0.25)).shadow(1.0, 3.0, Color::BLACK.alpha(0.2))
     };
     let ms = (now() - shown.started_at_ms).max(0);
+    // From one hour on, the time takes its room from the threads.
+    let digits = if ms < 3_600_000 { 38.0 } else { 50.0 };
+    let elapsed = text(clock(ms)).font(k.ty.ui_medium.features("'tnum' 1")).color(k.c.text_muted);
     let lead = row()
         .key("time")
         .w(LEAD)
         .h(HEIGHT)
-        .gap(8.0)
-        .center()
+        .pl(12.0)
+        .pr(16.0)
+        .gap(6.0)
+        .center_y()
         .role("button")
         .label("Show the recording in Meety")
         .on_screen_layout(|h: &mut Hud, [x, y, w, height]| h.seen = [x + w / 2.0, y + height / 2.0])
@@ -474,85 +488,131 @@ fn view(h: &Hud, cx: &mut Cx<Hud>) -> El {
             _ => {}
         })
         .on_press(|h: &mut Hud| h.open())
-        .child(dot(k))
-        .child(time(ms, k));
+        .child(threads(h, shown, FIELD + 38.0 - digits))
+        .child(elapsed.w(digits).align(Align::End));
     let out = h.mic.out == Some(true);
-    let quiet = |s: &str| text(s.to_owned()).font(k.ty.ui).color(k.c.text_muted);
-    let unfolded = h.hovered || h.armed.is_some();
-    let rest = if shown.stopping {
-        Some(row().px(10.0).child(quiet("Stopping…")))
-    } else if unfolded {
-        // Stop is next to the time, so it does not move when the other label changes.
-        let (mic, stop) = (h.mic.known.then(|| mic(h, k)), Some(stop(h, k)));
-        let buttons = if h.left { [mic, stop] } else { [stop, mic] };
-        Some(row().gap(4.0).px(6.0).center_y().children(buttons.into_iter().flatten()))
-    } else {
-        // Without the pointer too: it must not go unnoticed that something is missing from the recording.
-        out.then(|| {
-            let sign = icon(&glyphs::MIC, 13.0).color(k.c.icon_muted);
-            row().px(10.0).gap(5.0).center_y().child(sign).child(quiet("Not recording you"))
-        })
+    // Without the pointer too: it must not go unnoticed that something is missing from the recording.
+    let missing = out.then(|| {
+        let words = text("Not recording you").font(k.ty.small).color(k.c.text_muted);
+        let from = if h.left { 16.0 } else { -6.0 };
+        el().key("missing")
+            .size(PANEL - LEAD, HEIGHT)
+            .child(row().absolute(from, 0.0).h(HEIGHT).center_y().child(words))
+    });
+    let open = h.hovered || h.armed.is_some() || shown.stopping;
+    let known = h.mic.known;
+    let (stop, mic) = (stop(h, shown), known.then(|| mic(h, shown)));
+    let show = entry(k, &SHOW, "Open in Meety", k.c.text_muted).on_press(|h: &mut Hud| h.open()).key("show");
+    // Stop is next to the time, whichever way it opens.
+    let rows = if h.above { [mic, Some(show), Some(stop)] } else { [Some(stop), mic, Some(show)] };
+    let (above, below) = if h.above { (PAD, 0.0) } else { (0.0, PAD) };
+    let rows = col().key("rows").w(PANEL).px(PAD).pt(above).pb(below).gap(GAP).children(rows.into_iter().flatten());
+    // They are there before it opens: a row that only arrives with the edge would travel with it, over the time.
+    let rows = rows.opacity(if open { 1.0 } else { 0.0 }).opacity_motion(if open { ENTER } else { EXIT });
+    let rows = if open { rows } else { rows.inert().a11y_hidden() };
+    let full = HEIGHT + PAD + 2.0 * ROW + GAP + if known { ROW + LINE + GAP } else { 0.0 };
+    let (width, height) = (if open || out { PANEL } else { LEAD }, if open { full } else { HEIGHT });
+
+    // What is inside keeps its place on the screen, only the edge moves over it.
+    let pin = |e: El, x: f32, y: f32| {
+        let (left, right) = if h.left { (None, Some(x)) } else { (Some(x), None) };
+        let (top, bottom) = if h.above { (None, Some(y)) } else { (Some(y), None) };
+        e.pin(left, top, right, bottom)
     };
-    let (lead, rest) = (Some(lead), rest.map(|r| r.h(HEIGHT).key("rest")));
-    let (base, face) = surface(HEIGHT / 2.0);
-    let parts = if h.left { [rest, lead] } else { [lead, rest] };
-    let side = (SIZE.0 - LEAD) / 2.0;
-    let (from_left, from_right) = if h.left { (None, Some(side)) } else { (Some(side), None) };
-    let capsule = base
-        .key("capsule")
-        .pin(from_left, Some(NOTE), from_right, None)
+    let header = pin(row().key("header").h(HEIGHT).center_y(), 0.0, 0.0);
+    let header = if h.left { header.children(missing).child(lead) } else { header.child(lead).children(missing) };
+    // Clipped one level further in, as the clip would take the shadow too.
+    let inside = el().size(width, height).clip_rounded(RADIUS).child(header).child(pin(rows, 0.0, HEIGHT));
+    let capsule = surface(pin(el().key("capsule"), REST.0, REST.1).size(width, height))
         .hit()
         .window_drag_only()
         .on_hover_change(|h: &mut Hud, on, tx| h.hover(on, tx))
-        .child(face.child(row().h(HEIGHT).center_y().children(parts.into_iter().flatten())));
-
-    let hint = match (&h.note, out) {
-        (Some((note, _)), _) => Some((note.as_str(), true)),
-        (None, true) if unfolded => Some(("Not recording you, others still hear you.", false)),
-        (None, false) if h.on_mic => {
-            Some(("Leaves your voice out of the recording only. Others in the call still hear you.", false))
-        }
-        _ => None,
-    };
-    let hint = hint.filter(|_| !shown.stopping || h.note.is_some()).map(|(hint, problem)| {
-        let (base, face) = surface(12.0);
-        let color = if problem { k.c.danger.fg } else { k.c.text_base };
-        let line = text(hint.to_owned()).font(k.ty.ui).color(color).wrap().max_w(LEAD + REST - 40.0);
-        let gap = Some(NOTE + HEIGHT + 8.0);
-        let (top, bottom) = if h.above { (None, gap) } else { (gap, None) };
-        base.key("hint").pin(from_left, top, from_right, bottom).child(face.px(12.0).py(7.0).child(line))
+        .child(inside);
+    let note = h.note.as_ref().map(|(note, _)| {
+        let line = text(note.clone()).font(k.ty.ui).color(k.c.danger.fg).wrap().max_lines(4).max_w(PANEL - 32.0);
+        surface(pin(row().key("note"), REST.0, REST.1 + height + 8.0)).px(16.0).py(9.0).child(line)
     });
-    window.child(capsule).children(hint)
+    window.child(capsule).children(note)
 }
 
-/// It says what happens to the recording: a crossed-out microphone would look like being muted in the call.
-fn mic(h: &Hud, k: &Rc<Kit>) -> El {
+fn entry(k: &Kit, glyph: &'static Icon, label: &str, ink: Color) -> El {
+    let words = text(label.to_owned()).font(k.ty.ui).color(ink).a11y_hidden();
+    let entry = row().h(ROW).px(10.0).gap(8.0).center_y().radius(RADIUS - PAD).role("button").label(label);
+    entry.hover(k.c.hover).child(icon(glyph, 16.0).color(ink)).child(words)
+}
+
+/// It says what happens to the recording, and below that what does not: "Mute" and a crossed-out microphone would look
+/// like being muted in the call.
+fn mic(h: &Hud, shown: &Shown) -> El {
+    let k = &h.kit;
     let out = h.mic.out == Some(true);
-    let button = Button::new(if out { "Record me again" } else { "Leave me out" })
-        .variant(ButtonVariant::GhostMuted)
-        .control_size(ControlSize::Small)
-        .icon(&glyphs::MIC)
-        .on_press(move |h: &mut Hud, tx: &mut Tx| {
-            tx.instant();
-            h.ask(Some(!out));
-        });
-    let label = if out { "Record my microphone again" } else { "Leave my microphone out of the recording" };
-    let button = button.build(k).radius(11.0).key("mic").label(label);
-    button.opacity(if h.mic.switching { 0.5 } else { 1.0 }).on_hover_change(|h: &mut Hud, on, tx| {
-        tx.instant();
-        h.on_mic = on;
-    })
+    let entry = entry(k, &glyphs::MIC, if out { "Record me again" } else { "Leave me out" }, k.c.text_muted)
+        .label(if out { "Record my microphone again" } else { "Leave my microphone out of the recording" })
+        .on_press(move |h: &mut Hud| h.ask(Some(!out)));
+    let idle = h.mic.switching || shown.stopping;
+    let entry = entry.disabled(idle).opacity(if idle { 0.5 } else { 1.0 });
+    let line = text("Others in the call still hear you").font(k.ty.small).color(k.c.text_faint);
+    col().key("mic").child(entry).child(row().h(LINE).pl(34.0).child(line))
 }
 
-fn stop(h: &Hud, k: &Rc<Kit>) -> El {
-    let (label, variant) =
-        if h.armed.is_some() { ("Stop now?", ButtonVariant::Danger) } else { ("Stop", ButtonVariant::Neutral) };
-    let button = Button::new(label)
-        .variant(variant)
-        .control_size(ControlSize::Small)
-        .on_press(|h: &mut Hud, tx: &mut Tx| h.stop(tx));
-    // As wide as the question, so that it stays under the pointer.
-    button.build(k).radius(11.0).min_w(82.0).key("stop")
+fn stop(h: &Hud, shown: &Shown) -> El {
+    let k = &h.kit;
+    let (label, ink) = match h.armed {
+        _ if shown.stopping => ("Stopping…", k.c.text_muted),
+        Some(_) => ("Stop now? Click again", k.c.danger.fg),
+        None => ("Stop", k.c.text_strong),
+    };
+    entry(k, &STOP, label, ink).key("stop").disabled(shown.stopping).on_press(|h: &mut Hud, tx: &mut Tx| h.stop(tx))
+}
+
+const FIELD: f32 = 78.0;
+const TURNS: usize = 24;
+
+/// Two threads of light that wind around each other at an even pace, on the grid of dots Hex shows the voices on. Hex
+/// tells nobody else how loud it is, so they are always equally high and never react to anything.
+fn threads(h: &Hud, shown: &Shown, width: f32) -> El {
+    static DOTS: LazyLock<[&[DotCycleDot]; 2]> = LazyLock::new(|| [dots(false), dots(true)]);
+    let runs = shown.recording && !shown.stopping && h.note.is_none();
+    // The others are still being recorded, only less is. Just below 1, as Rune hands a fully opaque grid to Core
+    // Animation, which moves each dot at the full rate of the screen for as long as the recording takes.
+    let light = if runs && h.mic.out != Some(true) { 0.98 } else { 0.4 };
+    let grid = DotCycle {
+        view: FIELD,
+        color: Color::srgb_u8(241, 236, 226),
+        fps: 12.0,
+        dots: DOTS[runs as usize],
+        essential: false,
+    };
+    // The grid is square, its rows are in the middle.
+    let grid =
+        el().key("threads").pin(Some(0.0), Some((HEIGHT - width) / 2.0), None, None).size(width, width).dot_cycle(grid);
+    el().size(width, HEIGHT).child(grid.opacity(light)).a11y_hidden()
+}
+
+/// Computed once and kept.
+fn dots(moving: bool) -> &'static [DotCycleDot] {
+    const PITCH: f32 = 2.6;
+    let light = |x: f32, y: f32, turn: f32| {
+        use std::f32::consts::{PI, TAU};
+        let lens = (PI * x).sin().max(0.0);
+        let thread = |side: f32| {
+            let angle = TAU * (1.5 * x - turn) + side;
+            let away = y - 2.4 * lens * angle.sin();
+            (-away * away / 0.6).exp() * (0.72 + 0.28 * angle.cos())
+        };
+        (0.07 + thread(0.0).max(thread(PI))).min(1.0) * lens.powf(0.6)
+    };
+    let dots = (0..30 * 7).map(|i| {
+        let (column, line) = ((i % 30) as f32, (i / 30) as f32 - 3.0);
+        let at = |turn: usize| light((column + 0.5) / 30.0, line, turn as f32 / TURNS as f32);
+        let cycle = moving.then(|| {
+            let stops: Vec<_> = (0..=TURNS).map(|t| (t as f32 / TURNS as f32, at(t % TURNS))).collect();
+            Cycle { period: 8.0, phase: 0.0, stops: stops.leak(), still: at(0), fps: 12.0 }
+        });
+        let (x, y) = (column * PITCH + 0.3, FIELD / 2.0 + line * PITCH - 1.0);
+        DotCycleDot { x, y, size: 2.0, radius: 1.0, still: at(0), cycle }
+    });
+    dots.collect::<Vec<_>>().leak()
 }
 
 /// The part of the settings page.
@@ -600,7 +660,7 @@ mod tests {
 
     fn hud() -> Runtime<Hud> {
         let hex = Hex { dir: "/nowhere".into(), cli: None };
-        let hud = Hud::new(App::new(ui::spec()).handle(), hex, None, None);
+        let hud = Hud::new(App::new(ui::spec()).handle(), hex, None);
         let mut rt = Runtime::new(hud, view, SIZE, Env { system_dark: false, scale: 1.0 });
         let shown = Shown { id: "7-1".into(), started_at_ms: now() - 61_000, recording: true, stopping: false };
         rt.update(|h, tx| h.show(shown, tx));
@@ -608,26 +668,26 @@ mod tests {
         rt
     }
 
-    fn click(rt: &mut Runtime<Hud>, x: f32, wait: f64) {
-        rt.pointer_move(x, SIZE.1 / 2.0);
+    /// On the row next to the time, above it.
+    fn click_stop(rt: &mut Runtime<Hud>, wait: f64) {
+        let (x, y) = (SIZE.0 / 2.0, (SIZE.1 - HEIGHT - ROW) / 2.0);
+        rt.pointer_move(x, y);
         rt.frame(wait);
-        rt.pointer_down(x, SIZE.1 / 2.0);
-        rt.pointer_up(x, SIZE.1 / 2.0);
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
         rt.frame(0.01);
     }
 
     #[test]
     fn stops_only_after_a_second_deliberate_click() {
         let mut rt = hud();
-        // Right next to the time, on the left of it.
-        let stop = (SIZE.0 - LEAD) / 2.0 - 45.0;
-        click(&mut rt, stop, 0.1);
-        assert!(!rt.state.hovered && rt.state.armed.is_none(), "folded, there is nothing to hit");
+        click_stop(&mut rt, 0.1);
+        assert!(!rt.state.hovered && rt.state.armed.is_none(), "closed, there is nothing to hit");
         rt.pointer_move(SIZE.0 / 2.0, SIZE.1 / 2.0);
         rt.frame(0.1);
         assert!(rt.state.hovered);
-        click(&mut rt, stop, 0.1);
-        click(&mut rt, stop, 0.1);
+        click_stop(&mut rt, 0.1);
+        click_stop(&mut rt, 0.1);
         assert!(rt.state.armed.is_some(), "a double click only asks");
         assert!(!rt.state.shown.as_ref().unwrap().stopping);
         rt.pointer_move(5.0, 5.0);
@@ -635,9 +695,73 @@ mod tests {
         assert!(rt.state.armed.is_none(), "leaving takes it back");
         rt.pointer_move(SIZE.0 / 2.0, SIZE.1 / 2.0);
         rt.frame(0.1);
-        click(&mut rt, stop, 0.1);
-        click(&mut rt, stop, 0.8);
+        click_stop(&mut rt, 0.1);
+        click_stop(&mut rt, 0.8);
         assert!(rt.state.shown.as_ref().unwrap().stopping);
+    }
+
+    /// Frames in four seconds, for a host that draws only when there is something to draw.
+    fn frames(rt: &mut Runtime<Hud>) -> usize {
+        // What the change before set in motion comes to rest first.
+        (0..60).for_each(|_| _ = rt.frame(1.0 / 60.0));
+        let end = rt.clock() + 4.0;
+        let mut count = 0;
+        while rt.clock() < end {
+            let wait = if rt.animating() { Some(1.0 / 60.0) } else { rt.next_wake().map(|d| d.as_secs_f64()) };
+            let Some(wait) = wait else { break };
+            rt.frame(wait.max(0.001));
+            count += 1;
+        }
+        count
+    }
+
+    #[test]
+    fn moves_slowly_and_only_while_recording() {
+        let mut rt = hud();
+        assert!((40..=70).contains(&frames(&mut rt)), "about twelve per second");
+        rt.set_system_reduced_motion(true);
+        assert!(frames(&mut rt) <= 8, "still");
+        rt.set_system_reduced_motion(false);
+        rt.update(|h, tx| h.say("busy".into(), tx));
+        assert!(frames(&mut rt) <= 8, "something is wrong");
+        rt.update(|h, _| h.note = None);
+        assert!(frames(&mut rt) >= 40);
+        rt.update(|h, _| h.shown.as_mut().unwrap().stopping = true);
+        assert!(frames(&mut rt) <= 8);
+        rt.update(|h, _| h.shown = None);
+        assert_eq!(frames(&mut rt), 0, "nothing is recorded");
+    }
+
+    #[test]
+    fn the_next_second_does_not_cut_the_opening() {
+        let mut rt = hud();
+        rt.pointer_move(SIZE.0 / 2.0, SIZE.1 / 2.0);
+        rt.frame(0.01);
+        assert!(rt.state.hovered && rt.animating());
+        rt.state.second -= 1;
+        rt.update(|h, tx| _ = h.tick(tx));
+        rt.frame(0.01);
+        assert!(rt.animating());
+        (0..60).for_each(|_| _ = rt.frame(1.0 / 60.0));
+        assert!(!rt.animating());
+    }
+
+    #[test]
+    fn the_time_never_moves() {
+        let mut rt = hud();
+        rt.set_window_origin((300.0, 200.0));
+        rt.frame(0.1);
+        let seen = rt.state.seen;
+        assert_eq!(seen, [300.0 + SIZE.0 / 2.0, 200.0 + SIZE.1 / 2.0]);
+        for (left, above) in [(true, true), (true, false), (false, true), (false, false)] {
+            rt.update(|h, tx| {
+                (h.left, h.above, h.hovered) = (left, above, true);
+                (h.mic.known, h.mic.out) = (true, Some(true));
+                h.say("A long sentence about what went wrong, as Hex tells it in its own words. ".repeat(2), tx);
+            });
+            rt.frame(1.0);
+            assert_eq!(rt.state.seen, seen);
+        }
     }
 
     #[test]
