@@ -1,0 +1,35 @@
+{
+  "manifest_version": 3,
+  "name": "Meety: names from Google Meet",
+  "version": "1.0",
+  "description": "Tells the Meety app on this Mac who speaks when in Google Meet. Names and times only, no sound and no text.",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAsf7wSZYi9anVbkh1sObDhdaCnYuH8kDWoBng40aQpfHMvbqoJOzJEwzzRtGH8fdqwQBt721/0+rFkHbKigg5pN3WLSZpJeoeJxmBm/QH2HkHz7+L9UJlt8+qYj/sKkPilIZ/RQrU0ad0burTWScPx+Kh3tYLsjpP9wCDclroEdOUhdgrYl7BTcoTWiN0ENT6YGPrI4GkJrrdO9muE5K4IX5rWwOWLREKn1d7R8xExs+lixgrGs7mx5Nf+/JDW9+4yDyqyjcT+HW9MfSNyGFQ2s8UqdOiBdnSMF8aQJR4YtS3D1CVRdFf3WH57Bqp4mRuLJKKxm711kMAcFT9hymjWQIDAQAB",
+  "minimum_chrome_version": "122",
+  "permissions": [
+    "nativeMessaging"
+  ],
+  "background": {
+    "service_worker": "worker.js"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://meet.google.com/*"
+      ],
+      "js": [
+        "hook.js"
+      ],
+      "run_at": "document_start",
+      "world": "MAIN"
+    },
+    {
+      "matches": [
+        "https://meet.google.com/*"
+      ],
+      "js": [
+        "content.js"
+      ],
+      "run_at": "document_start"
+    }
+  ]
+}
