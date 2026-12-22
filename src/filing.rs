@@ -723,6 +723,61 @@ mod tests {
         list.iter().map(|s| s.to_string()).collect()
     }
 
+    /// Only changes are written to the index. It has to be the same as if it were built anew.
+    #[test]
+    fn the_index_follows_every_change() {
+        let mut conn = setup("index-folgt", 6);
+        let check = |conn: &Connection, after: &str| {
+            let rows = |sql: &str| {
+                let mut q = conn.prepare(sql).unwrap();
+                let rows = q.query_map([], |r| Ok([r.get(0)?, r.get(1)?, r.get(2)?])).unwrap();
+                rows.collect::<rusqlite::Result<Vec<[String; 3]>>>().unwrap()
+            };
+            let index = rows(
+                "SELECT kind, meeting_id, text FROM search WHERE kind IN ('folder', 'tags', 'participants') ORDER BY 1, 2, 3",
+            );
+            let anew = rows(&format!(
+                "SELECT 'folder', m.id, f.name FROM (SELECT id, {} AS folder FROM meetings) m
+                     JOIN folders f ON f.id = m.folder
+                 UNION ALL SELECT 'tags', id, tags FROM meetings WHERE tags <> ''
+                 UNION ALL SELECT 'participants', id, attendees FROM meetings WHERE attendees <> '' ORDER BY 1, 2, 3",
+                db::FOLDER
+            ));
+            assert_eq!(index, anew, "{after}");
+            conn.execute("INSERT INTO search (search) VALUES ('integrity-check')", []).expect(after);
+            index
+        };
+        let (garden, pond) = (create_folder(&conn, "Garden").unwrap(), create_folder(&conn, "Pond").unwrap());
+        for day in 1..=4 {
+            link(&mut conn, &format!("m{day}"), Some(&event(day, (day < 4).then_some("weekly"))), false).unwrap();
+            check(&conn, "event");
+        }
+        place(&mut conn, &ids(&["m1"]), Some(garden), Scope::Series).unwrap();
+        assert_eq!(check(&conn, "folder of a series").iter().filter(|r| r[0] == "folder").count(), 3);
+        let (back, _) = place(&mut conn, &ids(&["m2", "m5"]), Some(pond), Scope::Single).unwrap();
+        check(&conn, "folder of single meetings");
+        undo(&mut conn, &back).unwrap();
+        assert_eq!(check(&conn, "undone").iter().filter(|r| r[0] == "folder").count(), 3);
+        tag(&mut conn, &ids(&["m1", "m6"]), "Beet", true).unwrap();
+        tag(&mut conn, &ids(&["m1"]), "Zaun", true).unwrap();
+        check(&conn, "tags");
+        tag(&mut conn, &ids(&["m1", "m6"]), "Beet", false).unwrap();
+        assert_eq!(check(&conn, "a tag less").iter().filter(|r| r[0] == "tags").count(), 1);
+        rename_folder(&mut conn, garden, "Greenhouse").unwrap();
+        assert!(check(&conn, "renamed").iter().any(|r| r[2] == "Greenhouse"));
+        crate::trash::delete(&mut conn, &ids(&["m1", "m2"]), 1).unwrap();
+        check(&conn, "deleted");
+        rename_folder(&mut conn, garden, "Garden").unwrap();
+        crate::trash::restore(&mut conn, 1).unwrap();
+        assert_eq!(check(&conn, "brought back").iter().filter(|r| r[2] == "Garden").count(), 3);
+        let back = delete_folder(&mut conn, garden).unwrap();
+        assert!(check(&conn, "folder deleted").iter().all(|r| r[0] != "folder"));
+        undo(&mut conn, &back).unwrap();
+        assert_eq!(check(&conn, "folder back").iter().filter(|r| r[0] == "folder").count(), 3);
+        link(&mut conn, "m1", None, true).unwrap();
+        check(&conn, "no event");
+    }
+
     #[test]
     fn addresses_become_readable_names() {
         let names = [

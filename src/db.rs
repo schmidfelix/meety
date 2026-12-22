@@ -1,7 +1,7 @@
 //! Data layer: SQLite file with meetings, transcript lines and full-text index.
 //! Every function blocks and therefore does not belong on the UI thread.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::Path;
 use std::time::Duration;
@@ -769,19 +769,31 @@ pub fn split_lines(s: Option<String>) -> Vec<String> {
 }
 
 /// Makes folders, tags and guests of all meetings searchable.
-// ponytail: always rebuilds all, since one folder name or series affects many meetings at once. That costs
-// one pass over the index per change; see `save_details` for the limit.
+// ponytail: compares all, since one folder name or series affects many meetings at once, but only writes what changed.
 pub fn index_filing(tx: &Transaction) -> Result<()> {
     gate::follow(tx)?;
-    tx.execute_batch(&format!(
-        "DELETE FROM search WHERE kind IN ('folder', 'tags', 'participants');
-         INSERT INTO search (text, meeting_id, kind)
-             SELECT f.name, m.id, 'folder' FROM (SELECT id, {FOLDER} AS folder FROM meetings) m
-             JOIN folders f ON f.id = m.folder;
-         INSERT INTO search (text, meeting_id, kind) SELECT tags, id, 'tags' FROM meetings WHERE tags <> '';
-         INSERT INTO search (text, meeting_id, kind)
-             SELECT attendees, id, 'participants' FROM meetings WHERE attendees <> '';"
-    ))?;
+    let filed = tx
+        .prepare(&format!(
+            "SELECT f.name, m.id, 'folder' FROM (SELECT id, {FOLDER} AS folder FROM meetings) m
+             JOIN folders f ON f.id = m.folder
+             UNION ALL SELECT tags, id, 'tags' FROM meetings WHERE tags <> ''
+             UNION ALL SELECT attendees, id, 'participants' FROM meetings WHERE attendees <> ''"
+        ))?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut missing: BTreeSet<(String, String, String)> = filed;
+    let sql = "SELECT text, meeting_id, kind, rowid FROM search WHERE kind IN ('folder', 'tags', 'participants')";
+    let mut q = tx.prepare(sql)?;
+    let known = q.query_map([], |r| Ok(((r.get(0)?, r.get(1)?, r.get(2)?), r.get(3)?)))?;
+    let known: Vec<(_, i64)> = known.collect::<rusqlite::Result<_>>()?;
+    for (row, at) in known {
+        if !missing.remove(&row) {
+            tx.execute("DELETE FROM search WHERE rowid = ?1", [at])?;
+        }
+    }
+    for (text, id, kind) in missing {
+        tx.execute("INSERT INTO search (text, meeting_id, kind) VALUES (?1, ?2, ?3)", [text, id, kind])?;
+    }
     Ok(())
 }
 
