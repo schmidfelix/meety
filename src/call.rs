@@ -10,6 +10,7 @@ use rusqlite::Connection;
 
 use crate::calendar::{self, Access, Event};
 use crate::db::{self, Result};
+use crate::detail::Open;
 use crate::hud::{self, Prompt};
 use crate::live::{self, Hex, Status};
 use crate::manage;
@@ -45,12 +46,25 @@ pub struct Calls {
     due: Vec<Event>,
     /// Those the user has answered, by identifier and start.
     answered: Vec<(String, i64)>,
-    /// To be recorded as soon as Hex can, and when the user said so.
-    waiting: Option<(Event, i64)>,
+    /// To be recorded as soon as Hex can. There is only ever one.
+    waiting: Option<Waiting>,
     minutes: Option<i64>,
     replace: Option<bool>,
     /// `None`: not known yet.
     who: Option<Who>,
+}
+
+/// A recording the user wants while Hex is still busy with the last one.
+struct Waiting {
+    what: What,
+    /// When the user said so.
+    since: i64,
+}
+
+enum What {
+    Event(Event),
+    /// A page of notes that is already open, and the folder it goes into.
+    Notes(String, Option<i64>),
 }
 
 /// Who reminds of calls.
@@ -273,8 +287,54 @@ impl State {
 
     fn record_soon(&mut self, event: &Event, tx: &mut Tx) {
         self.calls.answered.push((event.id.clone(), event.start_ms));
-        self.calls.waiting = Some((event.clone(), now()));
+        self.wait_for_hex(What::Event(event.clone()), tx);
+    }
+
+    fn wait_for_hex(&mut self, what: What, tx: &mut Tx) {
+        self.calls.waiting = Some(Waiting { what, since: now() });
         self.record_waiting(tx);
+        self.refresh_hud();
+    }
+
+    /// Hex is not done with the last recording and refuses another one until then, so this one is put down to be next.
+    /// Its page is there right away. `false`: Hex is not in the way.
+    pub fn record_next(&mut self, event: Option<&Event>, folder: Option<i64>, tx: &mut Tx) -> bool {
+        if !self.record.is_finishing() {
+            return false;
+        }
+        if let Some(event) = event {
+            // Clicking again changes nothing, another event takes the place.
+            if !self.waits_for(event) {
+                self.open_event(event, tx);
+                self.record_soon(event, tx);
+            }
+            return true;
+        }
+        match self.calls.waiting.as_ref().map(|w| &w.what) {
+            Some(What::Notes(id, _)) => self.open_recording(id.clone(), tx),
+            Some(What::Event(event)) => self.open_event(&event.clone(), tx),
+            None => {
+                let draft = live::draft_id();
+                self.open_recording(draft.clone(), tx);
+                self.wait_for_hex(What::Notes(draft, folder), tx);
+            }
+        }
+        true
+    }
+
+    fn waits_for(&self, event: &Event) -> bool {
+        self.calls.waiting.as_ref().is_some_and(|w| matches!(&w.what, What::Event(e) if e.id == event.id))
+    }
+
+    /// A recording is put down to be next: for this page, or for any if `None`.
+    pub fn is_next(&self, page: Option<&Open>) -> bool {
+        let Some(waiting) = &self.calls.waiting else { return false };
+        page.is_none_or(|open| match &waiting.what {
+            What::Notes(id, _) => open.id == *id,
+            What::Event(event) => {
+                open.id == live::event_notes(&event.id) || open.event.as_ref().is_some_and(|u| u.event.id == event.id)
+            }
+        })
     }
 
     pub fn dismiss_call(&mut self, event: &Event) {
@@ -292,18 +352,27 @@ impl State {
         if self.recording().is_some_and(|_| !self.record.stopping) {
             self.calls.waiting = None;
         }
-        let Some((event, at)) = self.calls.waiting.clone().filter(|_| self.record.idle()) else { return };
-        if now() - at > PATIENCE || now() >= event.end_ms {
-            self.calls.waiting = None;
-        } else {
-            self.record_event(&event, tx);
+        let Some(waiting) = self.calls.waiting.take_if(|_| self.record.idle()) else { return };
+        let over = matches!(&waiting.what, What::Event(event) if now() >= event.end_ms);
+        if over || now() - waiting.since > PATIENCE {
+            // Nobody counts on it anymore, and a recording must never come as a surprise.
+            self.record.hud.failed("Hex took too long with the last recording, so this one has not started.");
+            return;
         }
+        match &waiting.what {
+            What::Event(event) => self.record_event(event, tx),
+            What::Notes(id, folder) => self.start(id.clone(), *folder, None),
+        }
+        // Until Hex has confirmed it.
+        self.calls.waiting = Some(waiting);
     }
 
     /// It did not work, so the capsule offers it again.
     pub fn call_failed(&mut self) {
-        let Some((event, _)) = self.calls.waiting.take() else { return };
-        self.calls.answered.retain(|(id, start)| !event.is(id) || *start != event.start_ms);
+        let Some(waiting) = self.calls.waiting.take() else { return };
+        if let What::Event(event) = waiting.what {
+            self.calls.answered.retain(|(id, start)| !event.is(id) || *start != event.start_ms);
+        }
         self.refresh_hud();
     }
 
@@ -553,6 +622,57 @@ mod tests {
         assert_eq!(reminds(&hex), Ok(false), "it does not even run");
         answer(&hex, 1, "");
         assert!(reminds(&hex).is_err());
+    }
+
+    #[test]
+    fn a_new_recording_waits_until_hex_is_done() {
+        let (mut rt, _dir, _ai) = opened("naechste", "Beet");
+        let hex = fake("naechste-hex");
+        answer(&hex, 0, r#"{"version":6,"status":"done","changed":true,"id":"7-2"}"#);
+        rt.state.back.as_mut().unwrap().hex = hex.clone();
+        let is_waiting = |rt: &Runtime<State>| matches!(rt.state.call_prompt(), Some(Prompt::Waiting { .. }));
+        recorded(&mut rt, "7-1", "Etwas anderes", Status::Recording);
+        rt.update(|s, tx| s.record(tx));
+        assert!(!is_waiting(&rt) && rt.state.open.as_ref().unwrap().id == "7-1", "it is still being recorded");
+
+        recorded(&mut rt, "7-1", "Etwas anderes", Status::Transcribing);
+        rt.update(|s, tx| s.record(tx));
+        let page = rt.state.open.as_ref().unwrap().id.clone();
+        assert!(is_waiting(&rt) && live::is_draft(&page) && rt.state.is_next(rt.state.open.as_ref()));
+        rt.update(|s, _| s.drop_waiting());
+        assert!(!is_waiting(&rt));
+        rt.update(|s, tx| s.record(tx));
+        let page = rt.state.open.as_ref().unwrap().id.clone();
+        rt.update(|s, tx| s.back(tx));
+        rt.update(|s, tx| s.record(tx));
+        assert_eq!(rt.state.open.as_ref().unwrap().id, page, "again: only shows it");
+        assert_eq!(asked(&hex), "", "Hex would refuse");
+
+        recorded(&mut rt, "7-1", "Etwas anderes", Status::Finished);
+        // More news from Hex while it is starting.
+        rt.update(|s, tx| s.record_waiting(tx));
+        rt.update(|s, tx| s.record(tx));
+        wait(&mut rt, |s| s.record.is_current("7-2"));
+        assert_eq!(asked(&hex).matches("record|").count(), 1);
+        assert!(rt.state.call_prompt().is_none() && rt.state.open.as_ref().unwrap().id == "7-2");
+
+        // Much later it would come as a surprise.
+        recorded(&mut rt, "7-2", "Beet", Status::Transcribing);
+        rt.update(|s, tx| s.record(tx));
+        rt.state.calls.waiting.as_mut().unwrap().since -= PATIENCE + 1;
+        recorded(&mut rt, "7-2", "Beet", Status::Finished);
+        assert!(rt.state.call_prompt().is_none() && rt.state.record.starting.is_none());
+    }
+
+    #[test]
+    fn records_the_event_of_the_page_next() {
+        let (mut rt, _dir, _ai) = opened("naechster-termin", "Beet");
+        let (a, b) = (event("a", 1), event("b", 1));
+        recorded(&mut rt, "7-1", "Etwas anderes", Status::Transcribing);
+        rt.update(|s, tx| s.record_event(&a, tx));
+        assert!(rt.state.waits_for(&a) && rt.state.is_next(rt.state.open.as_ref()));
+        rt.update(|s, tx| s.record_event(&b, tx));
+        assert!(rt.state.waits_for(&b) && !rt.state.waits_for(&a), "the last word counts");
     }
 
     fn recorded(rt: &mut Runtime<State>, id: &str, title: &str, status: Status) {

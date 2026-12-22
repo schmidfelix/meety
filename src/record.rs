@@ -68,6 +68,11 @@ impl Recorder {
         self.current.is_none() && self.starting.is_none()
     }
 
+    /// Hex is busy with a recording that is over.
+    pub fn is_finishing(&self) -> bool {
+        self.current.as_ref().is_some_and(|r| self.stopping || r.status == Status::Transcribing)
+    }
+
     /// How long this recording has been going on; `None` if it is not being recorded.
     pub fn elapsed(&self, id: &str) -> Option<i64> {
         let r = self.current.as_ref().filter(|r| r.id == id && r.status != Status::Transcribing)?;
@@ -111,16 +116,20 @@ impl Recorder {
 impl State {
     /// Starts a recording and opens its page, ready for notes. If there is one already, shows it.
     pub fn record(&mut self, tx: &mut Tx) {
-        if let Some(id) = self.record.current.as_ref().map(|r| r.id.clone()).or(self.record.starting.clone()) {
-            return self.open_recording(id, tx);
-        }
-        if let Some(event) = self.due().cloned() {
-            return self.record_event(&event, tx);
-        }
         let folder = match self.manage.place {
             manage::Place::Folder(id) => Some(id),
             manage::Place::All => None,
         };
+        let due = self.due().cloned();
+        if self.record_next(due.as_ref(), folder, tx) {
+            return;
+        }
+        if let Some(id) = self.record.current.as_ref().map(|r| r.id.clone()).or(self.record.starting.clone()) {
+            return self.open_recording(id, tx);
+        }
+        if let Some(event) = due {
+            return self.record_event(&event, tx);
+        }
         let draft = live::draft_id();
         self.open_recording(draft.clone(), tx);
         self.start(draft, folder, None);
@@ -138,6 +147,9 @@ impl State {
 
     /// Records right from an event: it has its title, and it gets assigned to it even if it starts at another time.
     pub fn record_event(&mut self, event: &calendar::Event, tx: &mut Tx) {
+        if self.record_next(Some(event), None, tx) {
+            return;
+        }
         if !self.record.idle() {
             return self.record(tx);
         }
@@ -161,7 +173,7 @@ impl State {
     }
 
     /// The title on the page goes along to Hex.
-    fn start(&mut self, draft: String, folder: Option<i64>, event: Option<String>) {
+    pub fn start(&mut self, draft: String, folder: Option<i64>, event: Option<String>) {
         self.stop_listening();
         let title = self.open.as_ref().filter(|o| o.id == draft).map(Open::title);
         let Some(back) = &self.back else { return };
@@ -373,6 +385,9 @@ impl State {
     }
 
     fn discard_notes(&mut self, tx: &mut Tx) {
+        if self.is_next(self.open.as_ref()) {
+            self.drop_waiting();
+        }
         let id = self.open.as_ref().map(|o| o.id.clone());
         self.delete(id.into_iter().collect(), tx);
     }
@@ -439,12 +454,27 @@ pub fn toolbar(s: &State, k: &Kit) -> Option<El> {
     let event = page.and_then(|o| Some(o.event.as_ref().filter(|u| u.day.is_none())?.event.clone()));
     let join = event.as_ref().and_then(|e| call::join_button(s, e, k));
     let beside = |el: El| row().gap(6.0).center_y().children(join).child(el);
-    let Some(r) = &s.record.current else {
+    let here = |id: &str| s.settings.is_none() && s.open.as_ref().is_some_and(|o| o.id == id);
+    // Hex is not done with the last one, which is no reason not to begin the next.
+    let last = s.record.current.as_ref().filter(|r| s.record.is_finishing() && !here(&r.id));
+    if last.is_some() && s.is_next(None) {
+        let words = text("Not recording yet").font(k.ty.ui_medium).color(k.c.text_base);
+        let chip = chip(k, vec![words]).key("next").label("Not recording yet. Show the next recording");
+        let chip = chip.help("Starts when Hex is done with the last recording");
+        return Some(beside(chip.on_press(|s: &mut State, tx: &mut Tx| _ = s.record_next(None, None, tx))));
+    }
+    let Some(r) = s.record.current.as_ref().filter(|_| last.is_none()) else {
+        let last = last.map(|r| {
+            let id = r.id.clone();
+            let words = text("Transcribing…").font(k.ty.ui).color(k.c.text_muted);
+            let chip = chip(k, vec![words]).key("recording").label("Show the last recording");
+            chip.on_press(move |s: &mut State, tx: &mut Tx| s.open_recording(id.clone(), tx))
+        });
         // On a page of its own it would only distract; ⌘N works there as well.
         let home = s.open.is_none() && s.settings.is_none();
         let starting = s.record.starting.is_some();
         let call = event.as_ref().is_some_and(|e| calendar::join_link(e).is_some());
-        return ((home || event.is_some()) && s.back.is_some()).then(|| {
+        let begin = ((home || event.is_some()) && s.back.is_some()).then(|| {
             let due = s.due().filter(|_| !starting && home);
             let label = match due {
                 // The event itself has "Join & record" then.
@@ -473,8 +503,12 @@ pub fn toolbar(s: &State, k: &Kit) -> Option<El> {
                 }
             }
         });
+        return match (last, begin) {
+            (Some(last), begin) => Some(row().gap(6.0).center_y().child(last).children(begin)),
+            (None, begin) => begin,
+        };
     };
-    let here = s.settings.is_none() && s.open.as_ref().is_some_and(|o| o.id == r.id);
+    let here = here(&r.id);
     let state = match s.record.elapsed(&r.id) {
         Some(ms) => vec![dot(k), time(ms, k)],
         None => vec![text("Transcribing…").font(k.ty.ui).color(k.c.text_muted)],
@@ -521,6 +555,13 @@ pub fn status(s: &State, open: &Open, k: &Kit) -> Option<El> {
     let r = &s.record;
     if r.starting.as_deref() == Some(&open.id) {
         return busy("Starting the recording in Hex…");
+    }
+    if s.is_next(Some(open)) {
+        let words = "Not recording yet. It starts when Hex is done with the last recording.";
+        let words = text(words).font(BODY).color(k.c.text_base).wrap();
+        let button = Button::new("Don’t record").variant(ButtonVariant::Neutral).control_size(ControlSize::Regular);
+        let button = button.on_press(|s: &mut State, _: &mut Tx| s.drop_waiting()).build(k).key("drop-next");
+        return Some(row().w_full().gap(12.0).center_y().pb(16.0).child(words.grow(1.0).min_w(0.0)).child(button));
     }
     if r.elapsed(&open.id).is_some() {
         return None;

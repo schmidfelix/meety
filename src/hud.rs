@@ -119,9 +119,7 @@ impl Prompt {
                 let seconds = ((at - now()).max(0) + 999) / 1000;
                 ("Call seems over".into(), format!("Stopping in {seconds} s"))
             }
-            Prompt::Waiting { .. } => {
-                ("Your next recording is waiting".into(), "Hex is still finishing the last one".into())
-            }
+            Prompt::Waiting { .. } => ("Not recording yet".into(), "Starts when Hex is done with the last one".into()),
             Prompt::Call { event, recording: true } => {
                 let next = format!("Next call {}", call::when(event.start_ms, now()));
                 (next, "This recording goes on until you stop it".into())
