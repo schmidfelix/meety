@@ -125,9 +125,9 @@ impl Prompt {
                 let seconds = ((at - now()).max(0) + 999) / 1000;
                 ("Call seems over".into(), format!("Stopping in {seconds} s"))
             }
-            Prompt::Ready { steps: 0 } => ("Notes ready".into(), String::new()),
-            Prompt::Ready { steps: 1 } => ("Notes ready".into(), "1 next step".into()),
-            Prompt::Ready { steps } => ("Notes ready".into(), format!("{steps} next steps")),
+            Prompt::Ready { steps: 0 } => ("Summary ready".into(), String::new()),
+            Prompt::Ready { steps: 1 } => ("Summary ready".into(), "1 next step".into()),
+            Prompt::Ready { steps } => ("Summary ready".into(), format!("{steps} next steps")),
             Prompt::Missed => ("Not recording".into(), "Hex took too long with the last one".into()),
             Prompt::Waiting { .. } => ("Not recording yet".into(), "Starts when Hex is done with the last one".into()),
             Prompt::Call { event, recording: true, .. } => {
@@ -758,7 +758,7 @@ fn view(h: &Hud, _: &mut Cx<Hud>) -> El {
             let label = match &h.prompt {
                 Some(Prompt::Call { event, .. }) => call::when(event.start_ms, now()),
                 Some(Prompt::Waiting { starting: true }) => "Starting…".into(),
-                Some(Prompt::Ready { .. }) => "Notes ready".into(),
+                Some(Prompt::Ready { .. }) => "Summary ready".into(),
                 Some(Prompt::Missed) => "Not recording".into(),
                 _ => "Waiting for Hex".into(),
             };
