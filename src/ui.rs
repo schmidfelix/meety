@@ -293,9 +293,10 @@ impl State {
         self.manage.set_access(access);
         self.scanned = true;
         self.problems = problems;
+        // Also at midnight, when the notes without a meeting are no longer from today.
+        self.reload();
         if changed {
             self.load_transcript(tx);
-            self.reload();
             self.load_choices();
             self.reload_talks();
             self.refresh_today();

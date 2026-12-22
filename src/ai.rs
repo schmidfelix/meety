@@ -4,7 +4,7 @@
 use serde_json::Value;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{RecvTimeoutError, channel};
@@ -241,6 +241,30 @@ fn account_from(status: &[u8]) -> Account {
         Ok(v) if v["loggedIn"] == false => Account::SignedOut,
         _ => Account::Unknown("Claude Code gave no clear answer. An update may help.".into()),
     }
+}
+
+/// What the process says until its end, for commands that should take a moment at most. Ends it after `limit`.
+pub fn finish(mut child: Child, limit: Duration) -> std::io::Result<(ExitStatus, Vec<u8>)> {
+    let end = Instant::now() + limit;
+    let mut stdout = child.stdout.take().expect("piped");
+    let (tx, rx) = channel();
+    thread::spawn(move || {
+        let mut output = Vec::new();
+        let _ = stdout.read_to_end(&mut output);
+        let _ = tx.send(output);
+    });
+    if let Ok(output) = rx.recv_timeout(limit) {
+        loop {
+            match child.try_wait()? {
+                Some(status) => return Ok((status, output)),
+                None if Instant::now() > end => break,
+                None => thread::sleep(Duration::from_millis(2)),
+            }
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    Err(std::io::ErrorKind::TimedOut.into())
 }
 
 fn terminate(pid: u32) {

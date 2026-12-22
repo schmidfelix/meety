@@ -6,7 +6,7 @@ use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Command, ExitStatus, Stdio};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
@@ -19,6 +19,9 @@ use crate::{ai, hex, summary, trash};
 const POLL: Duration = Duration::from_secs(1);
 /// If a recording writes nothing for this long, ask Hex whether it still exists.
 const QUIET: Duration = Duration::from_secs(30);
+
+/// The CLI gives up by itself after 15 seconds. This is for when it does not.
+const PATIENCE: Duration = Duration::from_secs(if cfg!(test) { 3 } else { 20 });
 
 /// Setting of Hex.
 const INDICATOR: &str = "meetings.show_recording_indicator";
@@ -107,8 +110,7 @@ impl Hex {
     /// The installed version can leave the microphone out of a recording. Only asks for the help text.
     pub fn can_mute(&self) -> bool {
         let Some(cli) = &self.cli else { return false };
-        let help = Command::new(cli).args(["meetings", "mute", "--help"]).stdin(Stdio::null()).output();
-        help.is_ok_and(|o| o.status.success())
+        run(Command::new(cli).args(["meetings", "mute", "--help"])).is_ok_and(|(status, _)| status.success())
     }
 
     /// Leaves the microphone out of exactly this recording, or takes it back in. The call itself goes on unchanged.
@@ -138,21 +140,22 @@ impl Hex {
         self.call(&["settings", "set", INDICATOR, value, "--json"]).map(|_| ()).map_err(|e| e.message)
     }
 
-    // ponytail: relies on the CLI giving up by itself after 15 seconds, as documented.
     pub fn call(&self, args: &[&str]) -> std::result::Result<Value, Refusal> {
         let refusal = |code: &str, message: String| Refusal { code: code.into(), message };
         let Some(cli) = &self.cli else {
             let hint = "Hex was not found. Install it (https://anoma.ly/hex) and open it once.";
             return Err(refusal("missing", hint.into()));
         };
-        let output = Command::new(cli).args(args).stdin(Stdio::null()).output();
-        let output = output.map_err(|e| refusal("missing", format!("Hex could not be reached: {e}")))?;
-        let reply: Value = serde_json::from_slice(&output.stdout).unwrap_or_default();
+        let (status, output) = run(Command::new(cli).args(args)).map_err(|e| match e.kind() {
+            std::io::ErrorKind::TimedOut => refusal("silent", "Hex does not answer. Try again in a moment.".into()),
+            _ => refusal("missing", format!("Hex could not be reached: {e}")),
+        })?;
+        let reply: Value = serde_json::from_slice(&output).unwrap_or_default();
         let detail = reply["message"].as_str().unwrap_or_default();
         let code = match reply["code"].as_str() {
             Some(code) => code,
-            None if output.status.success() && reply["status"].is_string() => return Ok(reply),
-            None if output.status.code() == Some(3) => "not-running",
+            None if status.success() && reply["status"].is_string() => return Ok(reply),
+            None if status.code() == Some(3) => "not-running",
             None => "",
         };
         let message = match code {
@@ -180,6 +183,11 @@ impl Hex {
             Err(e) => e.code != "not-running",
         }
     }
+}
+
+fn run(command: &mut Command) -> std::io::Result<(ExitStatus, Vec<u8>)> {
+    let command = command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+    ai::finish(command.spawn()?, PATIENCE)
 }
 
 pub struct Refusal {
@@ -659,6 +667,20 @@ pub mod tests {
             })
         });
         out
+    }
+
+    #[test]
+    fn a_hex_that_hangs_is_given_up_on() {
+        let hex = fake("haengt");
+        let cli = hex.cli.clone().unwrap();
+        // What it started keeps the output open.
+        fs::write(cli.with_extension("new"), "#!/bin/sh\nsleep 9 &\nsleep 9\n").unwrap();
+        fs::set_permissions(cli.with_extension("new"), fs::Permissions::from_mode(0o755)).unwrap();
+        fs::rename(cli.with_extension("new"), &cli).unwrap();
+        let start = std::time::Instant::now();
+        assert!(hex.start(None).unwrap_err().contains("does not answer"));
+        assert!(!hex.can_mute());
+        assert!(start.elapsed() < PATIENCE * 3, "{:?}", start.elapsed());
     }
 
     #[test]

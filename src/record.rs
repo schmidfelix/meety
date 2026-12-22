@@ -741,6 +741,21 @@ mod tests {
     }
 
     #[test]
+    fn notes_move_on_to_yesterday_at_midnight() {
+        let (mut rt, dir, _say) = opened("mitternacht", "Text");
+        let conn = db::open(&dir).unwrap();
+        live::save_notes(&conn, "draft-1", "<p>spät</p>").unwrap();
+        rt.update(|s, _| s.reload());
+        wait(&mut rt, |s| s.record.loose.first().is_some_and(|l| l.day == "Today"));
+        let yesterday = "unixepoch('now', 'localtime', 'start of day', '-1 minute', 'utc') * 1000";
+        conn.execute(&format!("UPDATE notes SET created_at_ms = {yesterday}"), []).unwrap();
+        // What the import reports when the date changes, although no meeting has.
+        let library = filing::library(&conn).unwrap();
+        rt.update(|s, tx| s.imported(Some(library), Access::Denied, false, vec![], tx));
+        wait(&mut rt, |s| s.record.loose[0].day == "Yesterday");
+    }
+
+    #[test]
     fn a_draft_finds_its_recording_after_a_restart() {
         let (mut rt, dir, _say) = opened("neustart", "Text");
         let conn = db::open(&dir).unwrap();
