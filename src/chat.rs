@@ -973,6 +973,16 @@ impl State {
         true
     }
 
+    /// In a chat of its own, not after what was asked before.
+    pub fn ask_anew(&mut self, question: String, tx: &mut Tx) {
+        if self.waiting().is_none() {
+            self.drop_talk(tx);
+        }
+        if !self.ask_for(question.clone(), tx) {
+            *self.draft() = TextEdit::new(question);
+        }
+    }
+
     fn talk_mut(&mut self) -> Option<&mut Talk> {
         match &mut self.open {
             Some(open) => open.talk.as_mut(),

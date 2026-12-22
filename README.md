@@ -140,7 +140,7 @@ A meeting is in one folder at most and can have several tags; the home page offe
 
 ### Search
 
-⌘K finds meetings by title as you type. In a narrow window, the field is on the page instead of in the sidebar. From three letters on, "In meetings" below them lists others in which the words occur in the summary, your notes or the transcript, each with the best line and, for the transcript, who said it and when. Return or a click opens that very place. All words have to occur in the meeting; "quotes" keep words together, parts of words count, and case and accents do not matter. The search always covers all folders and stays on this Mac.
+⌘K finds meetings by title as you type. In a narrow window, the field is on the page instead of in the sidebar. From three letters on, "In meetings" below them lists others in which the words occur in the summary, your notes or the transcript, each with the best line and, for the transcript, who said it and when. Return or a click opens that very place. All words have to occur in the meeting; "quotes" keep words together, parts of words count, and case and accents do not matter. The search always covers all folders and stays on this Mac. If you type a whole question and nothing matches, "Ask Claude" takes it to the chat.
 
 Guests of the event and speakers you gave a name count as well, together with other words or alone: "anna price" finds the meeting Anna was invited to in which the price came up, and the row says who matches. Names match from the start of a word.
 

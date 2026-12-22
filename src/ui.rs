@@ -441,6 +441,13 @@ impl State {
         self.query_changed(tx);
     }
 
+    /// What was typed into the search goes to a new chat about all meetings.
+    fn ask_instead(&mut self, tx: &mut Tx) {
+        let question = self.query.text.trim().to_owned();
+        self.go(Place::All, tx);
+        self.ask_anew(question, tx);
+    }
+
     /// When quitting: everything onto the disk before the process ends.
     pub fn quit(&mut self) {
         self.settle();
@@ -885,6 +892,13 @@ fn home(s: &State, k: &Rc<Kit>, (width, height): (f32, f32), glass: bool) -> El 
             format!("No title{from} matches “{query}”. From three letters on, Meety also looks inside the meetings.")
         };
         let message = message(k, "No meetings found", &body);
+        // Typed as a question, which this search can't answer.
+        let asks = s.query.text.split_whitespace().nth(2).is_some() && s.back.is_some();
+        let message = message.children(asks.then(|| {
+            let ask = Button::new("Ask Claude").variant(ButtonVariant::Neutral).control_size(ControlSize::Regular);
+            let ask = ask.help("Asks about all your meetings, in the chat").build(k).key("ask-instead").mt(4.0);
+            ask.on_press(|s: &mut State, tx: &mut Tx| s.ask_instead(tx))
+        }));
         // The time has to stay in reach.
         if !s.searches_here() && period.is_none() {
             return message;
@@ -1254,6 +1268,27 @@ pub mod tests {
         rt.frame(1.0 / 60.0);
         rt.key(KeyEvent { key: Key::Text(text.into()), mods: Default::default() });
         rt.frame(1.0 / 60.0);
+    }
+
+    #[test]
+    fn a_question_in_the_search_leads_to_the_chat() {
+        let (mut rt, _dir, _say) = opened("ask-instead", "Text");
+        rt.update(|s, tx| s.back(tx));
+        let mut search = |words: &str| {
+            let query = TextEdit::new(words);
+            rt.update(|s, tx| {
+                s.query = query;
+                s.query_changed(tx);
+            });
+            wait(&mut rt, |s| !s.inside.looking);
+            rt.frame(1.0 / 60.0);
+            rt.find("ask-instead").is_some()
+        };
+        assert!(!search("Quarzig"), "no question");
+        assert!(search("What did Quarzig say?"));
+        crate::steps::tests::click(&mut rt, "ask-instead");
+        assert_eq!(rt.state.talk().unwrap().question(), "What did Quarzig say?");
+        assert!(!rt.state.searching());
     }
 
     #[test]
