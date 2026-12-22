@@ -224,6 +224,16 @@ pub fn open(data_dir: &Path) -> Result<Connection> {
     let mut conn = Connection::open(data_dir.join("meety.db"))?;
     conn.busy_timeout(Duration::from_secs(5))?;
     conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;")?;
+    let version: usize = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    // A new database has nothing to lose yet.
+    if (1..MIGRATIONS.len()).contains(&version) {
+        back_up(&conn, data_dir, version).map_err(|e| {
+            format!(
+                "This version of Meety has to update its database, but could not back it up first. Nothing was \
+                 changed. Make sure there is enough free disk space and start Meety again. ({e})"
+            )
+        })?;
+    }
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let version: usize = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     if version > MIGRATIONS.len() {
@@ -235,6 +245,40 @@ pub fn open(data_dir: &Path) -> Result<Connection> {
     }
     tx.commit()?;
     Ok(conn)
+}
+
+/// Copies the database to `backups/` before its schema changes and keeps the last three copies. To go back, quit
+/// Meety, remove `meety.db-wal` and `meety.db-shm` and put a copy in the place of `meety.db`.
+fn back_up(conn: &Connection, data_dir: &Path, version: usize) -> Result<()> {
+    const KEEP: usize = 3;
+    let dir = data_dir.join("backups");
+    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir)?;
+    let now: String = conn.query_row("SELECT strftime('%Y%m%d-%H%M%S', 'now', 'localtime')", [], |r| r.get(0))?;
+    // Under its name only once it is complete.
+    let partial = dir.join("meety-partial.tmp");
+    match std::fs::remove_file(&partial) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+        _ => {}
+    }
+    conn.execute("VACUUM INTO ?1", [partial.to_str().ok_or("The path of the data folder is not valid text.")?])?;
+    std::fs::File::open(&partial)?.sync_all()?;
+    std::fs::rename(&partial, dir.join(format!("meety-{now}-v{version}.db")))?;
+
+    // Only our own files, recognized by the exact form of the name; the time comes first, so they sort by age.
+    let digits = |s: &str, n: usize| s.len() == n && s.bytes().all(|b| b.is_ascii_digit());
+    let ours = |name: &String| {
+        let parts: Vec<&str> = name.split('-').collect();
+        matches!(parts[..], ["meety", day, time, v] if digits(day, 8) && digits(time, 6)
+            && v.strip_prefix('v').and_then(|v| v.strip_suffix(".db")).is_some_and(|v| v.parse::<u32>().is_ok()))
+    };
+    let mut copies: Vec<String> =
+        std::fs::read_dir(&dir)?.flatten().filter_map(|e| e.file_name().into_string().ok()).filter(ours).collect();
+    copies.sort();
+    for old in copies.iter().rev().skip(KEEP) {
+        // Too many copies do no harm.
+        let _ = std::fs::remove_file(dir.join(old));
+    }
+    Ok(())
 }
 
 /// Opens the existing database only for reading, also next to the running app. Creates nothing and does not
@@ -763,6 +807,55 @@ pub mod tests {
         let conn = open(&dir).unwrap();
         assert_eq!(hits(&conn, "tenrun"), 1);
         assert_eq!(hits(&conn, "kurbis"), 1);
+    }
+
+    #[test]
+    fn migrating_makes_a_backup_first_or_does_not_happen() {
+        let dir = crate::hex::tests::temp_dir("backup");
+        let backups = dir.join("backups");
+        let files = || {
+            let mut all: Vec<String> =
+                std::fs::read_dir(&backups).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+            all.sort();
+            all
+        };
+        drop(open(&dir).unwrap());
+        assert!(!backups.exists(), "nothing to back up in a new database");
+
+        std::fs::remove_file(dir.join("meety.db")).unwrap();
+        let old = Connection::open(dir.join("meety.db")).unwrap();
+        old.execute_batch(MIGRATIONS[0]).unwrap();
+        old.execute_batch(
+            "INSERT INTO meetings (id, title, started_at_ms, source_stamp) VALUES ('m1', 'x', 1, 'x');
+             PRAGMA user_version = 1;",
+        )
+        .unwrap();
+        drop(old);
+
+        // No backup, no migration.
+        std::fs::write(&backups, "in the way").unwrap();
+        assert!(open(&dir).unwrap_err().to_string().contains("Nothing was changed"));
+        let version = |path: &Path| -> usize {
+            Connection::open(path).unwrap().query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap()
+        };
+        assert_eq!(version(&dir.join("meety.db")), 1);
+        std::fs::remove_file(&backups).unwrap();
+
+        std::fs::create_dir(&backups).unwrap();
+        let foreign = ["meety-20200101-000000-v1 copy.db", "meety-mine.db", "notes.txt"];
+        let own = ["meety-20200101-000000-v1.db", "meety-20210101-000000-v2.db", "meety-20220101-000000-v3.db"];
+        foreign.iter().chain(&own).for_each(|f| std::fs::write(backups.join(f), "").unwrap());
+        drop(open(&dir).unwrap());
+        let now = files();
+        assert!(foreign.iter().chain(&own[1..]).all(|f| now.contains(&f.to_string())), "{now:?}");
+        assert!(now.len() == 6 && !now.contains(&own[0].to_string()), "{now:?}");
+        let new = backups.join(now.iter().find(|f| f.ends_with("-v1.db") && !f.contains("2020")).unwrap());
+        assert_eq!(version(&new), 1);
+        let count: i64 =
+            Connection::open(&new).unwrap().query_row("SELECT count(*) FROM meetings", [], |r| r.get(0)).unwrap();
+        assert_eq!((count, version(&dir.join("meety.db"))), (1, MIGRATIONS.len()));
+        drop(open(&dir).unwrap());
+        assert_eq!(files().len(), 6, "nothing to migrate, no further copy");
     }
 
     #[test]
