@@ -98,6 +98,11 @@ pub fn plain(html: &str) -> String {
     load(html).text.replace(LABEL, "")
 }
 
+/// Weder Text noch Symbole.
+pub fn is_blank(edit: &TextEdit) -> bool {
+    edit.text.trim().is_empty()
+}
+
 fn paragraph(edit: &TextEdit, byte: usize) -> Range<usize> {
     let text = &edit.text;
     let start = text[..byte].rfind('\n').map_or(0, |i| i + 1);
@@ -203,12 +208,12 @@ mod tests {
         let blocks = [h, b, Block::Bullet(1), b, h, Block::Paragraph];
         assert_eq!(e.paragraphs().iter().map(|p| p.block).collect::<Vec<_>>(), blocks);
 
-        let html = e.to_html();
-        let back = load(&html);
+        let saved = e.to_html();
+        let back = load(&saved);
         assert_eq!(shown(&back), lines);
-        assert_eq!(back.to_html(), html);
+        assert_eq!(back.to_html(), saved);
         assert_eq!(back.pills().filter(|(_, id)| *id == TODO).count(), 1);
-        assert!(plain(&html).starts_with("Beete\nMöhren säen\n"), "{:?}", plain(&html));
+        assert!(plain(&saved).starts_with("Beete\nMöhren säen\n"), "{:?}", plain(&saved));
         for bad in ["", "q", "q1", "q1:zz:1", "q1:ff:", "q1:ff:1,x", "todo"] {
             assert_eq!(Source::parse(bad), None, "{bad}");
         }

@@ -3,6 +3,7 @@
 #[allow(dead_code)] // Werkzeuge und Notizen folgen in Etappe 4 und 5.
 mod ai;
 mod db;
+mod detail;
 mod hex;
 mod jobs;
 mod summary;
@@ -10,9 +11,12 @@ mod ui;
 
 use std::env;
 use std::path::PathBuf;
+use std::sync::mpsc::channel;
 use std::sync::{Arc, Mutex};
 
 use rune::{App, Chrome, ColorScheme};
+
+use crate::jobs::Store;
 
 fn main() {
     let data_dir = dir("MEETY_DATA_DIR", "Meety");
@@ -38,14 +42,28 @@ fn main() {
     if let Some(dark) = force_dark {
         handle.set_color_scheme(if dark { ColorScheme::Dark } else { ColorScheme::Light });
     }
-    app.init(move || ui::State::new(reader, force_dark))
+    let (wanted, requests) = channel();
+    let mut requests = Some(requests);
+    let back = db::open(&data_dir).ok().map(|conn| ui::Back { app: handle.clone(), store: Store::start(conn), wanted });
+    app.init(move || ui::State::new(reader, back, force_dark))
         .chrome(Chrome { full_size_content: true, traffic_lights: Some((18.0, 25.0)), drag_regions: true })
         .transparent(true)
         .centered()
+        .on_quit(|s, _| s.quit())
+        .on_close(|s, _| s.quit())
         .on_ready(move |_| {
             if !can_import {
                 return;
             }
+            let Some(requests) = requests.take() else { return };
+            let (app, dir) = (handle.clone(), data_dir.clone());
+            std::thread::spawn(move || match db::open(&dir) {
+                Ok(mut conn) => jobs::summarize(&mut conn, &requests, jobs::ask_claude, |id, progress| {
+                    let id = id.to_owned();
+                    app.update(move |s, _| s.progress(&id, progress));
+                }),
+                Err(e) => eprintln!("Zusammenfassen nicht möglich: {e}"),
+            });
             let (handle, hex_dir, data_dir) = (handle.clone(), hex_dir.clone(), data_dir.clone());
             std::thread::spawn(move || {
                 let mut conn = match db::open(&data_dir) {

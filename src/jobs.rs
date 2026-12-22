@@ -33,7 +33,9 @@ impl Store {
     /// Wartet, bis alles bisher Beauftragte auf der Platte ist, etwa beim Beenden.
     pub fn flush(&self) {
         let (tx, rx) = channel();
-        self.run(move |_| drop(tx.send(())));
+        self.run(move |_| {
+            let _ = tx.send(());
+        });
         let _ = rx.recv_timeout(Duration::from_secs(5));
     }
 }
@@ -46,6 +48,7 @@ pub struct Run {
     pub touched: Arc<AtomicBool>,
 }
 
+#[allow(clippy::large_enum_variant)] // Wird einzeln verschickt, nie gesammelt.
 pub enum Progress {
     Started(Run),
     /// Bisheriger Text.

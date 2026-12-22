@@ -1,0 +1,1021 @@
+//! Seite eines Meetings: Zusammenfassung als Editor, Transkript als Spalte daneben, Belege.
+
+use std::borrow::Cow;
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::Rc;
+use std::sync::atomic::Ordering;
+
+use rune::{
+    Block, Color, El, Icon, InlineImage, Key, KeyEvent, LineLayout, Mark, Pixels, RichStyle, Span, TextEdit, Tx, col,
+    el, row, text, text_input,
+};
+use rune_kit::{
+    Button, ButtonVariant, Callout, ControlSize, IconButton, IconButtonVariant, Kit, Placement, Popover, Spinner,
+    TextInput, glyphs,
+};
+
+use crate::ai;
+use crate::db::{self, Meeting, Segment, Transcript};
+use crate::jobs::{Progress, Run};
+use crate::summary::{self, Source};
+use crate::ui::{Answer, BODY, QUICK, State, TIME, TITLE, clock, duration, enter, pressable, rows, scroller};
+
+/// So lange bleibt eine angesprungene Transkriptstelle hervorgehoben.
+const MARK_SECONDS: f64 = 2.5;
+/// So lange nach der letzten Eingabe wird gespeichert.
+const SAVE_SECONDS: f64 = 0.6;
+const DOC: &str = "zusammenfassung";
+const TITLE_FIELD: &str = "titel";
+const NAME_FIELD: &str = "sprechername";
+const SYMBOL_WIDTH: f32 = 22.0;
+const AGAIN: &str = "neu";
+
+const fn line_icon(name: &'static str, body: &'static str) -> Icon {
+    Icon { name, view: 16.0, body }
+}
+static QUOTE: Icon = line_icon(
+    "beleg",
+    r#"<path d="M3 4.5C3 3.67 3.67 3 4.5 3H11.5C12.33 3 13 3.67 13 4.5V9.5C13 10.33 12.33 11 11.5 11H7.5L4.75 13.25V11H4.5C3.67 11 3 10.33 3 9.5V4.5Z M5.75 6H10.25 M5.75 8.25H8.75" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/>"#,
+);
+static BOX: Icon =
+    line_icon("offen", r#"<rect x="2.5" y="2.5" width="11" height="11" rx="3.25" stroke="currentColor"/>"#);
+static BOX_DONE: Icon = line_icon(
+    "erledigt",
+    r#"<rect x="2.5" y="2.5" width="11" height="11" rx="3.25" stroke="currentColor"/><path d="M5.25 8.25L7.25 10.25L10.75 6" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/>"#,
+);
+static HEADING: Icon =
+    line_icon("ueberschrift", r#"<path d="M4 3V13 M12 3V13 M4 8H12" stroke="currentColor" stroke-linecap="round"/>"#);
+static LIST: Icon = line_icon(
+    "liste",
+    r#"<path d="M6.5 4.5H13 M6.5 8H13 M6.5 11.5H13 M3.25 4.5H3.26 M3.25 8H3.26 M3.25 11.5H3.26" stroke="currentColor" stroke-linecap="round"/>"#,
+);
+static BOLD: Icon = line_icon(
+    "fett",
+    r#"<path d="M4.75 3H8.5C9.88 3 11 4.01 11 5.4C11 6.79 9.88 7.8 8.5 7.8H4.75V3Z M4.75 7.8H9C10.52 7.8 11.75 8.9 11.75 10.4C11.75 11.9 10.52 13 9 13H4.75V7.8Z" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/>"#,
+);
+static SWAP: Icon = line_icon(
+    "andere-fassung",
+    r#"<path d="M3 3.25V6H5.75 M3.3 6C4.1 4.2 5.9 3 8 3C10.76 3 13 5.24 13 8C13 10.76 10.76 13 8 13C5.9 13 4.1 11.8 3.3 10 M8 5.5V8L9.75 9.25" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/>"#,
+);
+static TRANSCRIPT: Icon = line_icon(
+    "transkript",
+    r#"<path d="M2.5 4.5C2.5 3.4 3.4 2.5 4.5 2.5H11.5C12.6 2.5 13.5 3.4 13.5 4.5V11.5C13.5 12.6 12.6 13.5 11.5 13.5H4.5C3.4 13.5 2.5 12.6 2.5 11.5V4.5Z M9 2.75V13.25 M10.9 5.5H11.6 M10.9 8H11.6 M10.9 10.5H11.6" stroke="currentColor" stroke-linecap="round"/>"#,
+);
+
+/// Das geöffnete Meeting.
+pub struct Open {
+    pub id: String,
+    /// Transkriptstelle (`Segment::seq`), zu der noch zu springen ist.
+    target: Option<i64>,
+    /// Hervorgehobene Stelle und wann ihre Markierung wieder verblasst.
+    pub marked: Option<(i64, f64)>,
+    /// Die Überschrift ist weggescrollt; dann steht der Titel in der Werkzeugleiste.
+    title_hidden: bool,
+    pub transcript: Option<Answer<Transcript>>,
+    /// Kennung und Name der Sprecher in der Reihenfolge ihres ersten Beitrags.
+    people: Vec<(String, String)>,
+
+    title: TextEdit,
+    pub doc: TextEdit,
+    pub summary: Option<Answer<db::Summary>>,
+    title_changed: bool,
+    doc_changed: bool,
+    save_at: Option<f64>,
+    save_error: Option<String>,
+    /// Zählt Eingaben. Geladenes, das vor der letzten Eingabe angefordert wurde, ist überholt.
+    edits: u64,
+    /// Textstelle unter dem Mauszeiger.
+    hover: Option<usize>,
+    pub overlay: Option<Overlay>,
+    /// Während der Nutzer schrieb, kam eine neue KI-Fassung an.
+    fresh_version: bool,
+}
+
+#[allow(clippy::large_enum_variant)] // Es gibt immer nur eins.
+pub enum Overlay {
+    /// `id` ist die Kennung des Belegs im Text; `writing`: Der Cursor stand im Text und soll dorthin zurück.
+    Sources {
+        rect: [f32; 4],
+        id: String,
+        source: Source,
+        changed: bool,
+        writing: bool,
+    },
+    Rename {
+        anchor: String,
+        key: String,
+        name: TextEdit,
+    },
+    Regenerate,
+}
+
+/// Die Zusammenfassung, an der die KI gerade schreibt.
+pub struct Live {
+    pub id: String,
+    run: Run,
+    text: Option<TextEdit>,
+}
+
+impl Open {
+    pub fn new(id: String, target: Option<i64>, title: &str) -> Self {
+        Open {
+            id,
+            target,
+            marked: None,
+            title_hidden: false,
+            transcript: None,
+            people: Vec::new(),
+            title: TextEdit::new(title),
+            doc: summary::load(""),
+            summary: None,
+            title_changed: false,
+            doc_changed: false,
+            save_at: None,
+            save_error: None,
+            edits: 0,
+            hover: None,
+            overlay: None,
+            fresh_version: false,
+        }
+    }
+
+    fn lines(&self) -> &[Segment] {
+        self.transcript.as_ref().and_then(|t| t.as_ref().ok()).map_or(&[], |t| &t.lines)
+    }
+
+    fn is_blank(&self) -> bool {
+        summary::is_blank(&self.doc)
+    }
+}
+
+impl State {
+    /// Öffnet ein Meeting, mit `target` direkt an einer Transkriptstelle.
+    pub fn open(&mut self, id: String, target: Option<i64>, tx: &mut Tx) {
+        self.transcript_open |= target.is_some();
+        if let Some(open) = self.open.as_mut().filter(|o| o.id == id) {
+            open.target = target;
+            return self.reveal(tx);
+        }
+        self.close();
+        let title = self.meetings.iter().find(|m| m.id == id).map_or("", |m| &m.title);
+        self.open = Some(Open::new(id, target, title));
+        self.load_transcript();
+        self.reload();
+    }
+
+    /// Verlässt das offene Meeting; Ungespeichertes geht vorher auf den Weg.
+    pub fn close(&mut self) {
+        self.save();
+        self.open = None;
+    }
+
+    /// Springt zur gewünschten Stelle, sobald das Transkript geladen ist.
+    fn reveal(&mut self, tx: &mut Tx) {
+        if let Some(open) = &mut self.open
+            && open.transcript.is_some()
+            && let Some(seq) = open.target.take()
+        {
+            let until = tx.clock() + MARK_SECONDS;
+            open.marked = Some((seq, until));
+            tx.wake_at(until);
+            tx.scroll_center_in_instant(transcript_key(&open.id), line_key(seq));
+        }
+    }
+
+    pub fn transcript_loaded(&mut self, id: &str, transcript: Answer<Transcript>, tx: &mut Tx) {
+        let Some(open) = self.open.as_mut().filter(|o| o.id == id) else { return };
+        open.people.clear();
+        for line in transcript.iter().flat_map(|t| &t.lines) {
+            if !open.people.iter().any(|(key, _)| *key == line.key) {
+                open.people.push((line.key.clone(), line.speaker.clone()));
+            }
+        }
+        open.transcript = Some(transcript);
+        self.reveal(tx);
+    }
+
+    /// Liest Titel und, falls eins offen ist, die Zusammenfassung neu ein.
+    pub fn reload(&self) {
+        let Some(back) = &self.back else { return };
+        let open = self.open.as_ref().map(|o| (o.id.clone(), o.edits));
+        let app = back.app.clone();
+        back.store.run(move |conn| {
+            let meetings = db::meetings(conn).ok();
+            let loaded = open.map(|(id, edits)| {
+                let summary = db::summary(conn, &id).map_err(|e| e.to_string());
+                (id, edits, summary)
+            });
+            app.update(move |s, _| {
+                if let Some(meetings) = meetings {
+                    s.set_meetings(meetings);
+                }
+                if let Some((id, edits, summary)) = loaded {
+                    s.loaded(&id, edits, summary);
+                }
+            });
+        });
+    }
+
+    fn loaded(&mut self, id: &str, edits: u64, summary: Answer<db::Summary>) {
+        let title = self.meetings.iter().find(|m| m.id == id).map(|m| m.title.clone());
+        let Some(open) = self.open.as_mut().filter(|o| o.id == id) else { return };
+        if open.edits != edits {
+            return self.reload();
+        }
+        if let Some(title) = title.filter(|t| *t != open.title.text && !open.title_changed) {
+            open.title = TextEdit::new(&title);
+        }
+        if let Ok(new) = &summary
+            && !open.doc_changed
+        {
+            let html = new.html.as_deref().unwrap_or_default();
+            // Unverändertes stehen lassen: sonst wären Cursor und Rückgängig-Schritte weg.
+            if html != open.doc.to_html() {
+                open.doc = summary::load(html);
+                open.overlay = None;
+            }
+        }
+        open.summary = Some(summary);
+    }
+
+    fn doc_edited(&mut self, tx: &mut Tx) {
+        let Some(open) = &mut self.open else { return };
+        open.doc_changed = true;
+        open.overlay = None;
+        if let Some(live) = self.live.as_ref().filter(|l| l.id == open.id) {
+            live.run.touched.store(true, Ordering::SeqCst);
+        }
+        self.edited(tx);
+    }
+
+    fn edited(&mut self, tx: &mut Tx) {
+        if let Some(open) = &mut self.open {
+            open.edits += 1;
+            open.save_at = Some(tx.clock() + SAVE_SECONDS);
+            tx.wake_at(tx.clock() + SAVE_SECONDS);
+        }
+    }
+
+    /// Schickt Ungespeichertes an den Schreiber.
+    pub fn save(&mut self) {
+        let (Some(open), Some(back)) = (&mut self.open, &self.back) else { return };
+        open.save_at = None;
+        let title = std::mem::take(&mut open.title_changed).then(|| open.title.text.clone());
+        let html = std::mem::take(&mut open.doc_changed).then(|| open.doc.to_html());
+        if title.is_none() && html.is_none() {
+            return;
+        }
+        if html.is_some()
+            && let Some(Ok(summary)) = &mut open.summary
+        {
+            summary.edited = true;
+        }
+        let (id, app, renamed) = (open.id.clone(), back.app.clone(), title.is_some());
+        back.store.run(move |conn| {
+            let result = title
+                .as_ref()
+                .map_or(Ok(()), |t| db::rename_meeting(conn, &id, t))
+                .and(html.as_ref().map_or(Ok(()), |h| db::save_summary(conn, &id, h)));
+            let error = result.err().map(|e| e.to_string());
+            app.update(move |s, _| s.saved(&id, title.is_some(), html.is_some(), error));
+        });
+        if renamed {
+            self.reload();
+        }
+    }
+
+    fn saved(&mut self, id: &str, title: bool, doc: bool, error: Option<String>) {
+        if let Some(open) = self.open.as_mut().filter(|o| o.id == id) {
+            // Nicht gespeichert: bleibt vorgemerkt und geht mit der nächsten Eingabe oder beim Verlassen mit.
+            open.title_changed |= title && error.is_some();
+            open.doc_changed |= doc && error.is_some();
+            open.save_error = error;
+        } else if let Some(error) = error {
+            self.problems.push(format!("Eine Änderung ließ sich nicht speichern: {error}"));
+        }
+    }
+
+    /// Läuft in jedem Bild. `true`: Es hat sich etwas geändert.
+    pub fn tick(&mut self, now: f64) -> bool {
+        let Some(open) = &mut self.open else { return false };
+        let faded = open.marked.is_some_and(|(_, until)| now >= until);
+        if faded {
+            open.marked = None;
+        }
+        if open.save_at.is_some_and(|at| now >= at) {
+            self.save();
+        }
+        faded
+    }
+
+    pub fn progress(&mut self, id: &str, progress: Progress) {
+        match progress {
+            Progress::Started(run) => self.live = Some(Live { id: id.to_owned(), run, text: None }),
+            Progress::Text(text) => {
+                if let Some(live) = self.live.as_mut().filter(|l| l.id == id) {
+                    live.text = Some(text);
+                }
+            }
+            Progress::Done => {
+                let touched = self.live.take().is_some_and(|l| l.run.touched.load(Ordering::SeqCst));
+                if let Some(open) = self.open.as_mut().filter(|o| o.id == id) {
+                    open.fresh_version = touched;
+                }
+                self.reload();
+            }
+        }
+    }
+
+    /// Lässt neu zusammenfassen; eine bearbeitete Fassung nur nach Rückfrage.
+    pub fn regenerate(&mut self, confirmed: bool, tx: &mut Tx) {
+        self.save();
+        let (Some(open), Some(back)) = (&mut self.open, &self.back) else { return };
+        let edited = matches!(&open.summary, Some(Ok(s)) if s.edited);
+        if edited && !open.is_blank() && !confirmed {
+            tx.instant();
+            open.overlay = Some(Overlay::Regenerate);
+            return;
+        }
+        open.overlay = None;
+        if let Some(Ok(summary)) = &mut open.summary {
+            (summary.pending, summary.error) = (true, None);
+        }
+        let _ = back.wanted.send(open.id.clone());
+    }
+
+    /// Holt die andere Fassung nach vorn.
+    pub fn swap(&mut self) {
+        self.save();
+        let (Some(open), Some(back)) = (&mut self.open, &self.back) else { return };
+        open.fresh_version = false;
+        let (id, app) = (open.id.clone(), back.app.clone());
+        back.store.run(move |conn| {
+            if let Err(e) = db::swap_summary(conn, &id) {
+                let e = e.to_string();
+                app.update(move |s, _| s.saved(&id, false, false, Some(e)));
+            }
+        });
+        self.reload();
+    }
+
+    /// Zeigt die Belege der Zeile an `byte`.
+    fn show_sources(&mut self, byte: usize, rect: [f32; 4], tx: &mut Tx) {
+        let Some(open) = &mut self.open else { return };
+        let mut found = summary::sources_at(&open.doc, byte);
+        // Mehrere Symbole hat nur eine zusammengelegte Zeile; dann zählt das nächstliegende.
+        found.sort_by_key(|(range, _)| range.start.abs_diff(byte));
+        if let Some(((range, id), source)) = found.iter().find_map(|(r, id)| Some(((r, id), Source::parse(id)?))) {
+            let changed = summary::is_changed(&open.doc, range, &source);
+            tx.instant();
+            let (id, writing) = (id.clone(), open.doc.focused);
+            open.overlay = Some(Overlay::Sources { rect, id, source, changed, writing });
+        }
+    }
+
+    fn rename(&mut self, anchor: String, key: String, tx: &mut Tx) {
+        let Some(open) = &mut self.open else { return };
+        let Some((_, name)) = open.people.iter().find(|(k, _)| *k == key) else { return };
+        let mut name = TextEdit::new(name);
+        name.set_selection(0, name.text.len());
+        tx.instant();
+        tx.focus_when_shown(NAME_FIELD, false);
+        open.overlay = Some(Overlay::Rename { anchor, key, name });
+    }
+
+    fn renamed(&mut self, tx: &mut Tx) {
+        let (Some(open), Some(back)) = (&mut self.open, &self.back) else { return };
+        let Some(Overlay::Rename { key, name, .. }) = open.overlay.take() else { return };
+        tx.instant();
+        let (id, name, app) = (open.id.clone(), name.text.clone(), back.app.clone());
+        back.store.run(move |conn| {
+            let error = db::rename_speaker(conn, &id, &key, &name).err().map(|e| e.to_string());
+            app.update(move |s, _| {
+                s.saved(&id, false, false, error);
+                s.load_transcript();
+            });
+        });
+    }
+
+    fn toggle_transcript(&mut self, tx: &mut Tx) {
+        tx.instant();
+        self.transcript_open = !self.transcript_open;
+    }
+}
+
+fn close_overlay(s: &mut State, tx: &mut Tx) {
+    tx.instant();
+    if let Some(open) = &mut s.open {
+        open.overlay = None;
+    }
+}
+
+/// Tasten der Seite, auch während im Text geschrieben wird.
+pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if ev.is_command('t') {
+        s.toggle_transcript(tx);
+    } else if ev.is_command('r') {
+        s.regenerate(false, tx);
+    } else if ev.is_command('e') {
+        // Belege der Zeile, in der der Cursor steht.
+        tx.read_reveal_caret(DOC, |s: &mut State, rect, tx| {
+            if let (Some(rect), Some(byte)) = (rect, s.open.as_ref().map(|o| o.doc.range().1)) {
+                s.show_sources(byte, rect, tx);
+            }
+        });
+    } else {
+        return false;
+    }
+    true
+}
+
+fn doc_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if on_key(s, ev, tx) {
+        return true;
+    }
+    let Some(open) = &mut s.open else { return false };
+    if ev.key == Key::Escape {
+        tx.blur();
+        return true;
+    }
+    if summary::before_key(&mut open.doc, ev) {
+        s.doc_edited(tx);
+        return true;
+    }
+    false
+}
+
+pub fn page_key(id: &str) -> String {
+    format!("meeting-{id}")
+}
+
+pub fn transcript_key(id: &str) -> String {
+    format!("transkript-{id}")
+}
+
+pub fn line_key(seq: i64) -> String {
+    format!("zeile-{seq}")
+}
+
+/// Schmaler passt die Transkriptspalte nicht neben die Zusammenfassung; dann ersetzt sie sie.
+const SPLIT_MIN: f32 = 700.0;
+
+/// `width`: Breite der Inhaltskarte.
+pub fn view(s: &State, open: &Open, k: &Rc<Kit>, width: f32, glass: bool, layer: &mut Vec<El>) -> El {
+    let Some(m) = s.meetings.iter().find(|m| m.id == open.id) else {
+        return crate::ui::message(k, "Meeting nicht gefunden", "Es ist nicht mehr in der Meety-Datenbank.");
+    };
+    if let Some(overlay) = &open.overlay {
+        overlay_view(open, overlay, k, glass, layer);
+    }
+    let main = k.scroll_bar(scroller(page_key(&open.id), summary_page(s, open, m, k)));
+    if !s.transcript_open {
+        return main.key("seite");
+    }
+    let column = |width: Option<f32>| {
+        let head = row()
+            .w_full()
+            .px(40.0)
+            .pt(8.0)
+            .pb(6.0)
+            .center_y()
+            .child(text("Transkript").font(k.ty.ui_medium).color(k.c.text_muted).role("heading"));
+        let list = k.scroll_bar(scroller(transcript_key(&open.id), transcript(open, k)).key(transcript_key(&open.id)));
+        let column =
+            col().key("transkript").h_full().child(head).child(col().w_full().grow(1.0).min_h(0.0).child(list));
+        match width {
+            Some(w) => row()
+                .w(w)
+                .h_full()
+                .child(row().w(1.0).h_full().fill(k.c.border_muted))
+                .child(column.grow(1.0).min_w(0.0)),
+            None => column.w_full(),
+        }
+    };
+    if width < SPLIT_MIN {
+        return column(None).key("seite");
+    }
+    row().key("seite").w_full().h_full().child(col().grow(1.0).min_w(0.0).h_full().child(main)).child(enter(
+        column(Some((width * 0.42).clamp(300.0, 440.0))),
+        10.0,
+        0.0,
+    ))
+}
+
+pub fn toolbar(s: &State, k: &Kit) -> El {
+    let Some(open) = &s.open else { return row() };
+    let button = |icon: &'static Icon, help: &str, key: &str| {
+        IconButton::new(icon)
+            .variant(IconButtonVariant::GhostMuted)
+            .control_size(ControlSize::Large)
+            .help(help.to_owned())
+            .build(k)
+            .key(key.to_owned())
+    };
+    let mut bar = row().gap(2.0).center_y().motion(QUICK);
+    if open.doc.focused {
+        let block = open.doc.current_block();
+        let format = |icon, help, key, on: bool, act: fn(&mut TextEdit)| {
+            let color = if on { k.c.text_accent } else { k.c.icon_muted };
+            row()
+                .key(key)
+                .size(28.0, 28.0)
+                .radius(8.0)
+                .center()
+                .role("button")
+                .label(help)
+                .checked(on)
+                .child(rune::icon(icon, 16.0).color(color))
+                .keyboard_focus_only()
+                .on_press(move |s: &mut State, tx: &mut Tx| {
+                    if let Some(open) = &mut s.open {
+                        act(&mut open.doc);
+                    }
+                    s.doc_edited(tx);
+                    tx.focus(DOC, false);
+                })
+        };
+        bar = bar
+            .child(k.interactive(format(
+                &HEADING,
+                "Überschrift",
+                "format-h",
+                matches!(block, Block::Heading(_)),
+                |d| d.toggle_block(Block::Heading(3)),
+            )))
+            .child(k.interactive(format(&LIST, "Liste", "format-liste", matches!(block, Block::Bullet(_)), |d| {
+                d.toggle_block(Block::Bullet(0))
+            })))
+            .child(k.interactive(format(&BOLD, "Fett", "format-fett", open.doc.has_mark(&Mark::Bold), |d| {
+                d.toggle_mark(Mark::Bold)
+            })))
+            .child(el().size(1.0, 16.0).mx(6.0).fill(k.c.border_base));
+    }
+    if let Some(Ok(summary)) = &open.summary {
+        if summary.has_previous {
+            bar = bar
+                .child(button(&SWAP, "Andere Fassung zeigen", "andere").on_press(|s: &mut State, _: &mut Tx| s.swap()));
+        }
+        if summary.worthwhile && !summary.pending && !is_live(s, open) && !open.is_blank() {
+            bar = bar.child(
+                button(&glyphs::SPARKLE, "Neu zusammenfassen  ⌘R", AGAIN)
+                    .on_press(|s: &mut State, tx: &mut Tx| s.regenerate(false, tx)),
+            );
+        }
+    }
+    let on = s.transcript_open;
+    let label = if on { "Transkript ausblenden  ⌘T" } else { "Transkript einblenden  ⌘T" };
+    bar.child(
+        IconButton::new(&TRANSCRIPT)
+            .variant(IconButtonVariant::GhostMuted)
+            .control_size(ControlSize::Large)
+            .help(label)
+            .pressed(on)
+            .build(k)
+            .key("transkript-knopf")
+            .on_press(|s: &mut State, tx: &mut Tx| s.toggle_transcript(tx)),
+    )
+}
+
+/// Der Titel für die Werkzeugleiste, solange die Überschrift nicht zu sehen ist.
+pub fn toolbar_title(s: &State) -> Option<String> {
+    s.open.as_ref().filter(|o| o.title_hidden).map(|o| o.title.text.clone())
+}
+
+fn is_live(s: &State, open: &Open) -> bool {
+    s.live.as_ref().is_some_and(|l| l.id == open.id)
+}
+
+fn summary_page(s: &State, open: &Open, m: &Meeting, k: &Rc<Kit>) -> El {
+    let facts = [Some(m.day.clone()), Some(format!("{} Uhr", m.time)), m.duration_ms.map(duration), m.app.clone()];
+    let title = text_input(&open.title, TITLE)
+        .key(TITLE_FIELD)
+        .label("Titel")
+        .w_full()
+        .color(k.c.text_base)
+        .caret_color(k.c.text_accent)
+        .placeholder("Ohne Titel", k.c.text_faint)
+        .on_edit_opt(|s: &mut State| s.open.as_mut().map(|o| &mut o.title))
+        .on_input_change(|s: &mut State, tx: &mut Tx| {
+            if let Some(open) = &mut s.open {
+                open.title_changed = true;
+                // Eine Zeile, auch wenn mehrere eingefügt wurden.
+                if open.title.text.contains('\n') {
+                    open.title = TextEdit::new(open.title.text.replace('\n', " "));
+                }
+            }
+            s.edited(tx);
+        })
+        .on_submit(|_: &mut State, tx: &mut Tx| tx.blur())
+        .on_visible(|s: &mut State, visible, _: &mut Tx| {
+            if let Some(open) = &mut s.open {
+                open.title_hidden = !visible;
+            }
+        });
+    let mut people = row().key("personen").w_full().flex_wrap().gap(6.0).pt(12.0).ml(-8.0);
+    for (i, (key, name)) in open.people.iter().enumerate() {
+        let dot = row().size(8.0, 8.0).radius(4.0).fill(speaker_color(i, key, k));
+        let chip = row()
+            .key(format!("person-{key}"))
+            .gap(6.0)
+            .px(8.0)
+            .py(3.0)
+            .radius(10.0)
+            .center_y()
+            .child(dot)
+            .child(text(name.clone()).font(k.ty.ui).color(k.c.text_base));
+        people = people.child(renamable(chip, format!("person-{key}"), key, k));
+    }
+    let mut page = col()
+        .child(title)
+        .child(
+            text(facts.into_iter().flatten().collect::<Vec<_>>().join(" · "))
+                .font(k.ty.ui)
+                .color(k.c.text_muted)
+                .wrap()
+                .pt(4.0),
+        )
+        .children((!open.people.is_empty()).then_some(people))
+        .child(el().h(22.0));
+    if let Some(error) = &open.save_error {
+        let note = Callout::danger().title("Deine Änderung ist noch nicht gespeichert").description(error.clone());
+        page = page.child(note.build(k).mb(16.0));
+    }
+    let live = s.live.as_ref().filter(|l| l.id == open.id);
+    let summary = match &open.summary {
+        None => return page,
+        Some(Err(e)) => {
+            let note = Callout::danger().title("Die Zusammenfassung lässt sich nicht laden").description(e.clone());
+            return page.child(note.build(k));
+        }
+        Some(Ok(summary)) => summary,
+    };
+    let blank = open.is_blank();
+    let status = status(open, summary, live.is_some(), blank, k).map(|el| el.key("stand"));
+    match live.and_then(|l| l.text.as_ref()) {
+        // Solange noch nichts Eigenes da ist, schreibt die KI sichtbar mit. Der Fortschritt steht
+        // darunter, damit am Ende nichts springt.
+        Some(text) if blank => {
+            page.child(doc_input(text, open, true, k).key("entwurf")).child(el().h(12.0)).children(status)
+        }
+        _ if blank && (live.is_some() || summary.pending) => page.children(status),
+        _ => page.children(status).child(editor(open, k)),
+    }
+}
+
+/// Was über der Zusammenfassung steht: Fortschritt, Fehler oder ein Angebot.
+fn status(open: &Open, summary: &db::Summary, live: bool, blank: bool, k: &Kit) -> Option<El> {
+    let line = |label: &str| {
+        row()
+            .w_full()
+            .gap(10.0)
+            .center_y()
+            .pb(16.0)
+            .min_h(28.0)
+            .child(text(label.to_owned()).font(BODY).color(k.c.text_muted).wrap().shrink())
+    };
+    let button = |label: &str, key: &str| {
+        Button::new(label)
+            .variant(ButtonVariant::Neutral)
+            .control_size(ControlSize::Regular)
+            .build(k)
+            .key(key.to_owned())
+    };
+    let start = |label: &str| button(label, "starten").on_press(|s: &mut State, tx: &mut Tx| s.regenerate(true, tx));
+    if live {
+        let label = if blank { "Zusammenfassung entsteht …" } else { "Neue Fassung entsteht …" };
+        let label = text(label).font(BODY).color(k.c.text_muted);
+        let cancel = Button::new("Abbrechen").variant(ButtonVariant::GhostMuted).build(k).key("abbrechen").on_press(
+            |s: &mut State, _: &mut Tx| {
+                if let Some(live) = &s.live {
+                    live.run.cancel.store(true, Ordering::Relaxed);
+                }
+            },
+        );
+        let spinner = Spinner::new().size(14.0).color(k.c.text_muted).build(k);
+        return Some(row().w_full().gap(10.0).center_y().pb(16.0).child(spinner).child(label).child(cancel));
+    }
+    if summary.pending {
+        return Some(line(if blank {
+            "Die Zusammenfassung ist gleich an der Reihe."
+        } else {
+            "Eine neue Fassung ist gleich an der Reihe."
+        }));
+    }
+    if open.fresh_version && summary.has_previous && summary.error.is_none() {
+        let show = button("Ansehen", "ansehen").on_press(|s: &mut State, _: &mut Tx| s.swap());
+        return Some(line("Eine neue Fassung liegt bereit. Dein Text ist unverändert.").child(show));
+    }
+    match &summary.error {
+        Some(e) if e == ai::CANCELLED && blank => {
+            Some(line("Zusammenfassung abgebrochen.").child(start("Zusammenfassen")))
+        }
+        Some(e) if e == ai::CANCELLED => None,
+        Some(e) => Some(
+            col()
+                .w_full()
+                .gap(10.0)
+                .pb(16.0)
+                .items_start()
+                .child(
+                    Callout::danger().title("Die Zusammenfassung hat nicht geklappt").description(e.clone()).build(k),
+                )
+                .child(start("Erneut versuchen")),
+        ),
+        None if blank && !summary.worthwhile => {
+            Some(line("In diesem Meeting wurde zu wenig gesprochen, um es zusammenzufassen."))
+        }
+        None if blank => Some(line("Noch keine Zusammenfassung.").child(start("Zusammenfassen"))),
+        None => None,
+    }
+}
+
+fn editor(open: &Open, k: &Kit) -> El {
+    doc_input(&open.doc, open, false, k)
+        .key(DOC)
+        .placeholder("Eigene Notizen", k.c.text_faint)
+        .return_inserts_newline(true)
+        .line_home_end(true)
+        .on_edit_opt(|s: &mut State| s.open.as_mut().map(|o| &mut o.doc))
+        .on_input_change(|s: &mut State, tx: &mut Tx| s.doc_edited(tx))
+        .on_key_preview(doc_key)
+        .on_pointer_move_local(|_: &mut State, at, tx: &mut Tx| {
+            tx.text_offset_at(DOC, at.window_x, at.window_y, |s: &mut State, byte, _| {
+                if let Some(open) = &mut s.open {
+                    open.hover = byte;
+                }
+            });
+        })
+        .on_hover_change(|s: &mut State, inside, _: &mut Tx| {
+            if let Some(open) = s.open.as_mut().filter(|_| !inside) {
+                open.hover = None;
+            }
+        })
+        .on_pill_press(|_: &mut State, id, at, tx| {
+            let is_todo = !id.starts_with('q');
+            tx.text_offset_at(DOC, at.x, at.y, move |s: &mut State, byte, tx| {
+                let Some(byte) = byte else { return };
+                if !is_todo {
+                    return s.show_sources(byte, [at.x - 8.0, at.y - 8.0, 16.0, 16.0], tx);
+                }
+                if let Some(open) = &mut s.open {
+                    summary::toggle_todo(&mut open.doc, byte);
+                }
+                s.doc_edited(tx);
+            });
+            true
+        })
+}
+
+/// Ein Symbol als Bild, 22 mal 16 Punkte: nur Bilder nehmen im Text Klicks an.
+fn symbol(icon: &'static Icon, color: Color) -> Pixels {
+    thread_local!(static DRAWN: RefCell<HashMap<(&'static str, [u8; 4]), Pixels>> = RefCell::default());
+    let byte = |v: f32| (v * 255.0).round() as u8;
+    let srgb = |v: f32| if v <= 0.0031308 { v * 12.92 } else { 1.055 * v.powf(1.0 / 2.4) - 0.055 };
+    let [r, g, b] = [color.r, color.g, color.b].map(|v| byte(srgb(v)));
+    let color = [r, g, b, byte(color.a)];
+    let draw = || {
+        let svg = format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="22" height="16" viewBox="{} 0 22 16" fill="none">{}</svg>"#,
+            // Ein Kästchen steht links bündig über dem Text, ein Beleg mit etwas Abstand dahinter.
+            if icon.name == QUOTE.name { -3 } else { 1 },
+            icon.body
+        );
+        let options = rune_svg::SvgOptions { current_color: color, ..Default::default() };
+        rune_svg::render_svg_rgba(svg.as_bytes(), 44, &options)
+            .map_or_else(|_| Pixels::new(), |(w, h, _, rgba)| Pixels::from_rgba(w, h, rgba))
+    };
+    DRAWN.with_borrow_mut(|drawn| drawn.entry((icon.name, color)).or_insert_with(draw).clone())
+}
+
+/// Der gesetzte Text. Symbole der Zeile unter Zeiger oder Cursor treten hervor, die übrigen zurück.
+fn doc_input(doc: &TextEdit, open: &Open, read_only: bool, k: &Kit) -> El {
+    let caret = doc.focused.then(|| doc.range().1);
+    let shown = open.overlay.as_ref().and_then(|o| match o {
+        Overlay::Sources { id, .. } => Some(id.clone()),
+        _ => None,
+    });
+    let near: Vec<String> = [open.hover, caret]
+        .into_iter()
+        .flatten()
+        .filter(|_| !read_only)
+        .flat_map(|byte| summary::sources_at(doc, byte))
+        .map(|(_, id)| id)
+        .chain(shown)
+        .collect();
+    let (rest, strong, accent) = (k.c.text_faint.alpha(0.45), k.c.text_muted, k.c.text_accent);
+    let paragraphs = doc.paragraphs();
+    // Aufgaben: der Umbruch rückt hinter das Kästchen, Erledigtes tritt zurück.
+    let (mut done, mut layouts) = (Vec::new(), vec![LineLayout::default(); paragraphs.len()]);
+    for (range, id) in doc.pills().filter(|(_, id)| [summary::TODO, summary::DONE].contains(id)) {
+        let Some(p) = paragraphs.iter().find(|p| p.range.contains(&range.start)) else { continue };
+        layouts[p.index].wrap_x = SYMBOL_WIDTH;
+        if id == summary::DONE {
+            done.push(Span::new(p.range.start, p.range.end).color(k.c.text_faint));
+        }
+    }
+    let mut input = text_input(doc, BODY)
+        .label("Zusammenfassung")
+        .w_full()
+        .read_only(read_only)
+        .color(k.c.text_base)
+        .caret_color(k.c.text_accent)
+        .line_layouts(layouts)
+        .rich_style(RichStyle { marker: Some(k.c.text_faint), link: k.c.text_accent, ..RichStyle::default() })
+        .spans(done)
+        .pill_inline_image(move |id| {
+            let (icon, color, label) = match id {
+                summary::TODO => (&BOX, strong, "Offen"),
+                summary::DONE => (&BOX_DONE, accent, "Erledigt"),
+                _ if near.iter().any(|n| n == id) => (&QUOTE, strong, "Belege"),
+                _ => (&QUOTE, rest, "Belege"),
+            };
+            let image = InlineImage::new(symbol(icon, color), SYMBOL_WIDTH, 13.0, 3.0).label(label);
+            Some(if label == "Belege" { image.help("Belege  ⌘E") } else { image })
+        })
+        .pill_copy_text(|id| {
+            Some(match id {
+                summary::TODO => "☐ ".into(),
+                summary::DONE => "☑ ".into(),
+                _ => String::new(),
+            })
+        });
+    // Luft über jeder Zwischenüberschrift.
+    for p in paragraphs.iter().filter(|p| p.index > 0 && matches!(p.block, Block::Heading(_))) {
+        input = input.line_widget(p.range.start - 1, 14.0, el());
+    }
+    input
+}
+
+fn overlay_view(open: &Open, overlay: &Overlay, k: &Rc<Kit>, glass: bool, layer: &mut Vec<El>) {
+    let popover = |key: &str, label: &str| {
+        let p = Popover::new(key).label(label).open(true).on_close_tx(close_overlay).padding(8.0);
+        // Liegt im Fenster über dem Inhalt; natives Glas gibt es nur hinter dem Fenster.
+        if glass { p.backdrop_blur(28.0).surface_fill(k.c.layer_01.alpha(if k.dark { 0.72 } else { 0.78 })) } else { p }
+    };
+    let note = |s: &str| text(s.to_owned()).font(k.ty.ui).color(k.c.text_muted).wrap().px(10.0).py(6.0);
+    match overlay {
+        Overlay::Sources { rect, source, changed, writing, .. } => {
+            let mut body = col().w_full().gap(1.0);
+            let current = matches!(&open.transcript, Some(Ok(t)) if t.version == source.version);
+            if !current {
+                body = body.child(note(
+                    "Dieser Beleg ist veraltet: Das Transkript wurde seitdem neu erstellt, die Stelle lässt sich nicht \
+                     mehr sicher zuordnen.",
+                ));
+            } else {
+                if *changed {
+                    body = body.child(note("Du hast die Zeile geändert. Belegt ist die ursprüngliche Fassung."));
+                }
+                for l in source.seqs.iter().filter_map(|seq| open.lines().iter().find(|l| l.seq == *seq)) {
+                    body = body.child(quote(open, l, k));
+                }
+            }
+            popover("belege", "Belege")
+                .anchor_rect(*rect)
+                .placement(Placement::BottomEnd)
+                .focus_return_key(if *writing { DOC } else { AGAIN })
+                .width(380.0)
+                .child(col().w_full().max_h(340.0).scroll(Default::default()).child(body))
+                .build_overlay(k, layer);
+        }
+        Overlay::Rename { anchor, name, .. } => {
+            let field = TextInput::new(name)
+                .label("Name des Sprechers")
+                .placeholder("Name")
+                .width(Some(220.0))
+                .on_edit_opt(|s: &mut State| match s.open.as_mut()?.overlay.as_mut()? {
+                    Overlay::Rename { name, .. } => Some(name),
+                    _ => None,
+                })
+                .on_submit(|s: &mut State, tx: &mut Tx| s.renamed(tx))
+                .build(k)
+                .key(NAME_FIELD);
+            let save = Button::new("Sichern")
+                .variant(ButtonVariant::Contrast)
+                .on_press(|s: &mut State, tx: &mut Tx| s.renamed(tx))
+                .build(k);
+            popover("umbenennen", "Sprecher umbenennen")
+                .anchor_key(anchor.clone())
+                .placement(Placement::BottomStart)
+                .max_width(340.0)
+                .child(row().gap(8.0).center_y().child(field).child(save))
+                .child(note("Gilt für dieses Meeting und seine nächsten Zusammenfassungen."))
+                .build_overlay(k, layer);
+        }
+        Overlay::Regenerate => {
+            let go = Button::new("Neu zusammenfassen")
+                .variant(ButtonVariant::Contrast)
+                .on_press(|s: &mut State, tx: &mut Tx| {
+                    tx.instant();
+                    s.regenerate(true, tx);
+                })
+                .build(k)
+                .key("bestaetigen");
+            let no = Button::new("Abbrechen").variant(ButtonVariant::Ghost).on_press(close_overlay).build(k);
+            popover("rueckfrage", "Neu zusammenfassen")
+                .anchor_key(AGAIN)
+                .placement(Placement::BottomEnd)
+                .width(320.0)
+                .child(note("Du hast diese Zusammenfassung bearbeitet. Deine Fassung bleibt erhalten und lässt sich zurückholen."))
+                .child(row().w_full().gap(6.0).justify_end().pt(4.0).child(no).child(go))
+                .build_overlay(k, layer);
+        }
+    }
+}
+
+/// Eine belegte Aussage; ein Klick springt ins Transkript.
+fn quote(open: &Open, l: &Segment, k: &Kit) -> El {
+    let (id, seq) = (open.id.clone(), l.seq);
+    let head = row()
+        .gap(8.0)
+        .center_y()
+        .child(text(l.speaker.clone()).font(k.ty.ui_medium).color(color_of(open, l, k)))
+        .child(text(clock(l.start_ms)).font(TIME).color(k.c.text_faint));
+    pressable(col(), false, k)
+        .mx(0.0)
+        .py(7.0)
+        .gap(1.0)
+        .key(format!("beleg-{seq}"))
+        .child(head)
+        .child(text(l.text.clone()).font(BODY).color(k.c.text_base).wrap())
+        .on_press(move |s: &mut State, tx: &mut Tx| {
+            close_overlay(s, tx);
+            s.open(id.clone(), Some(seq), tx);
+        })
+}
+
+/// Öffnet auf Klick das Umbenennen. „Ich“ bleibt „Ich“: daran erkennt die KI, für wen sie schreibt.
+fn renamable(name: El, anchor: String, key: &str, k: &Kit) -> El {
+    if key == db::ME {
+        return name;
+    }
+    let key = key.to_owned();
+    k.focus_ring(k.interactive(name.role("button").focusable(true)), 2.0, 0.0)
+        .help("Umbenennen")
+        .on_press(move |s: &mut State, tx: &mut Tx| s.rename(anchor.clone(), key.clone(), tx))
+}
+
+fn transcript(open: &Open, k: &Rc<Kit>) -> El {
+    match &open.transcript {
+        None => col(),
+        Some(Err(e)) => {
+            Callout::danger().title("Das Transkript lässt sich nicht laden").description(e.clone()).build(k)
+        }
+        Some(Ok(t)) if t.lines.is_empty() => {
+            text("Hex hat in diesem Meeting nichts Gesprochenes erkannt.").font(BODY).color(k.c.text_muted).wrap()
+        }
+        Some(Ok(t)) => {
+            let kit = k.clone();
+            rows(
+                t.lines.len(),
+                30.0,
+                |s, i| Cow::Owned(line(s, i).map_or_else(String::new, |(_, l, _)| line_key(l.seq))),
+                move |s, i| line(s, i).map_or_else(col, |(open, l, first)| line_row(open, l, first, &kit)),
+            )
+        }
+    }
+}
+
+/// Transkriptzeile `i` und ob mit ihr ein neuer Sprecherwechsel beginnt.
+fn line(s: &State, i: usize) -> Option<(&Open, &Segment, bool)> {
+    let open = s.open.as_ref()?;
+    let lines = open.lines();
+    let l = lines.get(i)?;
+    Some((open, l, i == 0 || lines[i - 1].speaker != l.speaker))
+}
+
+fn line_row(open: &Open, l: &Segment, first: bool, k: &Kit) -> El {
+    let speaker = first.then(|| {
+        let anchor = format!("sprecher-{}", l.seq);
+        let name = text(l.speaker.clone()).font(k.ty.ui_medium).color(color_of(open, l, k));
+        let name = row().key(anchor.clone()).px(6.0).mx(-6.0).py(1.0).radius(7.0).child(name);
+        row()
+            .gap(8.0)
+            .pt(14.0)
+            .pb(2.0)
+            .center_y()
+            .child(renamable(name, anchor, &l.key, k))
+            .child(text(clock(l.start_ms)).font(TIME).color(k.c.text_faint))
+    });
+    let mut said = text(l.text.clone()).font(BODY).color(k.c.text_base).py(1.0).wrap().selectable(true);
+    if open.marked.is_some_and(|(seq, _)| seq == l.seq) {
+        said = said.radius(8.0).px(8.0).mx(-8.0).fill(k.c.bg_accent.alpha(0.2));
+    }
+    col().w_full().children(speaker).child(said)
+}
+
+fn color_of(open: &Open, l: &Segment, k: &Kit) -> Color {
+    speaker_color(open.people.iter().position(|(key, _)| *key == l.key).unwrap_or(0), &l.key, k)
+}
+
+fn speaker_color(i: usize, key: &str, k: &Kit) -> Color {
+    match key {
+        db::ME => return k.c.text_accent,
+        db::OTHERS => return k.c.text_muted,
+        _ => {}
+    }
+    const HUES: [f32; 5] = [250.0, 40.0, 320.0, 190.0, 85.0];
+    let (lightness, chroma) = if k.dark { (0.78, 0.09) } else { (0.5, 0.11) };
+    rune::oklch(lightness, chroma, HUES[i % HUES.len()])
+}

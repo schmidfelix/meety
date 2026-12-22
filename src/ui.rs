@@ -3,13 +3,14 @@
 use std::borrow::Cow;
 use std::cell::Cell;
 use std::rc::Rc;
+use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use rune::tok::{Family, TextStyle};
 use rune::{
-    Anim, AppSpec, Color, Curve, Cx, Easing, El, GrowthSpec, Key, KeyEvent, Latest, ScrollSpec, Spring, SystemMaterial,
-    TextEdit, Transition, Tx, col, el, hex, icon, row, text,
+    Anim, AppHandle, AppSpec, Curve, Cx, Easing, El, GrowthSpec, Key, KeyEvent, Latest, ScrollSpec, Spring,
+    SystemMaterial, TextEdit, Transition, Tx, col, el, hex, icon, row, text,
 };
 use rune_kit::shell::{
     self, PaneMotion, PaneState, Sidebar, SidebarHeader, SidebarPeek, SidebarRow, SidebarToggle, SplitView, Toolbar,
@@ -17,39 +18,52 @@ use rune_kit::shell::{
 use rune_kit::{Callout, ControlSize, IconButton, IconButtonVariant, Kit, PaletteSeed, Radius, TextInput, glyphs};
 use rusqlite::Connection;
 
-use crate::db::{self, Meeting, Segment, Transcript};
+use crate::db::{self, Meeting, Transcript};
+use crate::detail::{self, Live, Open, page_key, transcript_key};
+use crate::jobs::Store;
 
 /// Gemeinsame Leseverbindung; der Import schreibt über seine eigene.
 pub type Reader = Arc<Mutex<Connection>>;
-type Answer<T> = Result<T, String>;
+pub type Answer<T> = Result<T, String>;
 
 const SEARCH_FIELD: &str = "suchfeld";
-const TITLE: TextStyle = TextStyle::new(28.0, 500.0).family(Family::Named("ui-serif, Charter")).lh(36.0).tracking(-0.2);
+pub const TITLE: TextStyle =
+    TextStyle::new(28.0, 500.0).family(Family::Named("ui-serif, Charter")).lh(36.0).tracking(-0.2);
 /// Schlüssel der Meetingliste auf der Startseite.
 const LIST: &str = "startseite";
-/// So lange bleibt eine angesprungene Transkriptstelle hervorgehoben.
-const MARK_SECONDS: f64 = 2.5;
 /// Punkte je Druck auf eine Pfeiltaste im Transkript.
 const LINE_STEP: f64 = 66.0;
 /// Dauer der Bewegung, mit der eine Ansicht nach einem Klick erscheint.
 const OPEN_SECONDS: f32 = 0.11;
 /// Für Farbwechsel wie die Auswahl in der Seitenleiste.
-const QUICK: Spring = Spring::new(0.1, 0.0);
-const BODY: TextStyle = TextStyle::new(14.0, 400.0).lh(22.0);
-const TIME: TextStyle = TextStyle::new(13.0, 400.0).lh(20.0).features("\"tnum\"");
+pub const QUICK: Spring = Spring::new(0.1, 0.0);
+pub const BODY: TextStyle = TextStyle::new(14.0, 400.0).lh(22.0);
+pub const TIME: TextStyle = TextStyle::new(13.0, 400.0).lh(20.0).features("\"tnum\"");
+
+/// Verbindung zu den Hintergrundaufträgen. Fehlt, wenn die Datenbank nicht aufgeht.
+pub struct Back {
+    pub app: AppHandle<State>,
+    pub store: Store,
+    /// Meetings, die der Nutzer jetzt zusammengefasst haben will.
+    pub wanted: Sender<String>,
+}
 
 pub struct State {
+    pub back: Option<Back>,
     reader: Option<Reader>,
     /// Datenbank ließ sich nicht öffnen: nichts anderes kann funktionieren.
     fatal: Option<String>,
-    meetings: Vec<Meeting>,
+    pub meetings: Vec<Meeting>,
     /// Zeilen der Startseite, nach `query` gefiltert: Tagesüberschriften und Verweise in `meetings`.
     home: Vec<HomeRow>,
     /// Der erste Importdurchlauf ist gelaufen.
     scanned: bool,
-    problems: Vec<String>,
+    pub problems: Vec<String>,
     query: TextEdit,
-    open: Option<Open>,
+    pub open: Option<Open>,
+    pub live: Option<Live>,
+    /// Das Transkript ist eingeblendet; gilt für alle Meetings.
+    pub transcript_open: bool,
     /// Gewähltes Meeting, als wievieltes der Liste.
     cursor: Option<usize>,
     /// Scrollstand der Liste, für den Rückweg aus einem Meeting.
@@ -66,22 +80,8 @@ enum HomeRow {
     Meeting(usize),
 }
 
-/// Das geöffnete Meeting.
-struct Open {
-    id: String,
-    /// Transkriptstelle (`Segment::seq`), zu der noch zu springen ist.
-    target: Option<i64>,
-    /// Hervorgehobene Stelle und wann ihre Markierung wieder verblasst.
-    marked: Option<(i64, f64)>,
-    /// Die Überschrift ist weggescrollt; dann steht der Titel in der Werkzeugleiste.
-    title_hidden: bool,
-    lines: Option<Answer<Transcript>>,
-    /// Sprecher in der Reihenfolge ihres ersten Beitrags.
-    people: Vec<String>,
-}
-
 impl State {
-    pub fn new(reader: db::Result<Reader>, force_dark: Option<bool>) -> Self {
+    pub fn new(reader: db::Result<Reader>, back: Option<Back>, force_dark: Option<bool>) -> Self {
         let kit = |bg, fg, accent| {
             let c = |s| hex(s).expect("gültige Farbe");
             let mut kit = Kit::from_palette(PaletteSeed { bg: c(bg), fg: c(fg), accent: c(accent) });
@@ -89,6 +89,7 @@ impl State {
             Rc::new(kit)
         };
         let mut s = State {
+            back,
             reader: None,
             fatal: None,
             meetings: Vec::new(),
@@ -97,6 +98,8 @@ impl State {
             problems: Vec::new(),
             query: TextEdit::new(""),
             open: None,
+            live: None,
+            transcript_open: false,
             cursor: None,
             list_offset: Rc::default(),
             transcripts: Latest::default(),
@@ -119,7 +122,7 @@ impl State {
         s
     }
 
-    fn set_meetings(&mut self, meetings: Vec<Meeting>) {
+    pub fn set_meetings(&mut self, meetings: Vec<Meeting>) {
         self.meetings = meetings;
         self.filter();
     }
@@ -152,33 +155,11 @@ impl State {
         self.problems = problems;
         if changed {
             self.load_transcript();
+            self.reload();
         }
     }
 
-    /// Öffnet ein Meeting, mit `target` direkt an einer Transkriptstelle.
-    fn open(&mut self, id: String, target: Option<i64>, tx: &mut Tx) {
-        if let Some(open) = self.open.as_mut().filter(|o| o.id == id) {
-            open.target = target;
-            return self.reveal(tx);
-        }
-        self.open = Some(Open { id, target, marked: None, title_hidden: false, lines: None, people: Vec::new() });
-        self.load_transcript();
-    }
-
-    /// Springt zur gewünschten Stelle, sobald das Transkript geladen ist.
-    fn reveal(&mut self, tx: &mut Tx) {
-        if let Some(open) = &mut self.open
-            && open.lines.is_some()
-            && let Some(seq) = open.target.take()
-        {
-            let until = tx.clock() + MARK_SECONDS;
-            open.marked = Some((seq, until));
-            tx.wake_at(until);
-            tx.scroll_center_in_instant(detail_key(&open.id), line_key(seq));
-        }
-    }
-
-    fn load_transcript(&mut self) {
+    pub fn load_transcript(&mut self) {
         if let (Some(open), Some(reader)) = (&self.open, &self.reader) {
             let reader = reader.clone();
             self.transcripts.request(open.id.clone(), move |id| {
@@ -189,13 +170,20 @@ impl State {
     }
 
     fn go_home(&mut self, tx: &mut Tx) {
-        self.open = None;
         self.query = TextEdit::new("");
         self.query_changed(tx);
     }
 
+    /// Beim Beenden: alles auf die Platte, bevor der Prozess endet.
+    pub fn quit(&mut self) {
+        self.save();
+        if let Some(back) = &self.back {
+            back.store.flush();
+        }
+    }
+
     fn query_changed(&mut self, tx: &mut Tx) {
-        self.open = None;
+        self.close();
         self.filter();
         // Beim Suchen ist der erste Treffer gewählt, die Eingabetaste öffnet ihn.
         self.cursor = (!self.query.text.trim().is_empty()).then_some(0);
@@ -230,33 +218,18 @@ impl State {
     /// Zurück zur Liste, an dieselbe Stelle.
     fn back(&mut self, tx: &mut Tx) {
         tx.instant();
-        self.open = None;
+        self.close();
         tx.scroll_to_y(LIST, self.list_offset.get());
     }
 }
 
 fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
-    let mut changed = false;
-    if let Some((id, lines)) = s.transcripts.take()
-        && let Some(open) = s.open.as_mut().filter(|o| o.id == id)
-    {
-        open.people.clear();
-        for line in lines.iter().flat_map(|t| &t.lines) {
-            if !open.people.contains(&line.speaker) {
-                open.people.push(line.speaker.clone());
-            }
-        }
-        open.lines = Some(lines);
-        s.reveal(tx);
-        changed = true;
+    let loaded = s.transcripts.take();
+    let changed = loaded.is_some();
+    if let Some((id, transcript)) = loaded {
+        s.transcript_loaded(&id, transcript, tx);
     }
-    if let Some(open) = &mut s.open
-        && open.marked.is_some_and(|(_, until)| now >= until)
-    {
-        open.marked = None;
-        changed = true;
-    }
-    changed
+    s.tick(now) || changed
 }
 
 fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
@@ -267,12 +240,14 @@ fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
             s.sidebar.toggle();
         }
         tx.focus_when_shown(SEARCH_FIELD, false);
+    } else if s.open.is_some() && detail::on_key(s, ev, tx) {
     } else if let Some(open) = &s.open {
+        let key = if s.transcript_open { transcript_key(&open.id) } else { page_key(&open.id) };
         match ev.key {
             Key::Escape => s.back(tx),
             _ if ev.is_command('[') => s.back(tx),
-            Key::Down => tx.scroll_by_f64(detail_key(&open.id), None, Some(LINE_STEP)),
-            Key::Up => tx.scroll_by_f64(detail_key(&open.id), None, Some(-LINE_STEP)),
+            Key::Down => tx.scroll_by_f64(key, None, Some(LINE_STEP)),
+            Key::Up => tx.scroll_by_f64(key, None, Some(-LINE_STEP)),
             _ => return false,
         }
     } else {
@@ -303,21 +278,22 @@ fn list_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
 
 fn view(s: &State, cx: &mut Cx<State>) -> El {
     let k = &s.kits[s.force_dark.unwrap_or(cx.system_dark()) as usize];
+    let glass = !cx.system_reduced_transparency();
+    let mut layer = Vec::new();
+    let sidebar_width = if s.sidebar.is_open() { s.sidebar.width() } else { 0.0 };
     let main = if let Some(error) = &s.fatal {
         message(k, "Meety kann seine Datenbank nicht öffnen", error)
     } else if let Some(open) = &s.open {
-        detail(s, open, k)
+        detail::view(s, open, k, cx.window_width() - sidebar_width, glass, &mut layer)
     } else {
         home(s, k)
     };
     let mut toolbar = Toolbar::new();
-    if let Some(open) = &s.open {
-        if open.title_hidden
-            && let Some(m) = s.meetings.iter().find(|m| m.id == open.id)
-        {
-            toolbar = toolbar.title(m.title.clone());
+    if s.open.is_some() {
+        if let Some(title) = detail::toolbar_title(s) {
+            toolbar = toolbar.title(title);
         }
-        toolbar = toolbar.leading(
+        toolbar = toolbar.trailing(detail::toolbar(s, k)).leading(
             IconButton::new(&glyphs::CHEVRON_LEFT)
                 .variant(IconButtonVariant::GhostMuted)
                 .control_size(ControlSize::Large)
@@ -332,10 +308,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         // Hält den Platz des Zurück-Pfeils, damit die Leiste beim Öffnen nicht wächst.
         toolbar = toolbar.leading(el().size(28.0, 28.0).mount_whole().key("platz"));
     }
-    // Steht ab dem ersten Bild voll da und rückt nur noch kurz nach; die alte Ansicht ist sofort weg.
-    let main = main
-        .transition(Transition::offset(0.0, 6.0))
-        .transition_motion(Curve::tween(OPEN_SECONDS, Easing::EASE_OUT), Anim::INSTANT);
+    let main = enter(main, 0.0, 6.0);
     let ms = Duration::from_millis;
     let shell = SplitView::new(main)
         .sidebar(&s.sidebar, |s: &mut State| &mut s.sidebar, sidebar(s, k))
@@ -359,14 +332,15 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     // Das Fenster selbst ist die Glasfläche, die Inhaltskarte liegt deckend darauf. Das native
     // Glas ersetzt die Füllung seines Elements; der Schleier darüber hält Text lesbar.
     let window = el().w_full().h_full();
-    if cx.system_reduced_transparency() {
-        return window.fill(k.c.layer_01).child(shell);
+    if !glass {
+        return window.fill(k.c.layer_01).child(shell).children(layer);
     }
     let veil = k.c.layer_01.alpha(if k.dark { 0.75 } else { 0.7 });
     window
         .fill(k.c.layer_01)
         .system_material(SystemMaterial::Glass)
         .child(el().w_full().h_full().fill(veil).child(shell))
+        .children(layer)
 }
 
 fn sidebar(s: &State, k: &Rc<Kit>) -> El {
@@ -416,12 +390,14 @@ fn sidebar(s: &State, k: &Rc<Kit>) -> El {
     bar.build(k)
 }
 
-/// Scrollende Seite mit einer zentrierten Lesespalte.
-fn page(k: &Kit, key: String, content: El) -> El {
-    k.scroll_bar(scroller(key, content))
+/// Eine Ansicht steht ab dem ersten Bild voll da und rückt nur noch kurz nach; geht sie, ist sie sofort weg.
+pub fn enter(view: El, x: f32, y: f32) -> El {
+    view.transition(Transition::offset(x, y))
+        .transition_motion(Curve::tween(OPEN_SECONDS, Easing::EASE_OUT), Anim::INSTANT)
 }
 
-fn scroller(key: String, content: El) -> El {
+/// Scrollende Fläche mit einer zentrierten Lesespalte.
+pub fn scroller(key: String, content: El) -> El {
     col()
         .key(key)
         .w_full()
@@ -432,7 +408,7 @@ fn scroller(key: String, content: El) -> El {
         .child(content.w_full().max_w(760.0).px(40.0).pt(8.0).pb(64.0))
 }
 
-fn rows(
+pub fn rows(
     count: usize,
     height: f32,
     key: impl for<'a> Fn(&'a State, usize) -> Cow<'a, str> + 'static,
@@ -441,7 +417,7 @@ fn rows(
     col().key("zeilen").w_full().growth(GrowthSpec::default()).virtual_rows(count, height, key, build)
 }
 
-fn message(k: &Kit, title: &str, body: &str) -> El {
+pub fn message(k: &Kit, title: &str, body: &str) -> El {
     col()
         .w_full()
         .h_full()
@@ -505,7 +481,7 @@ fn home(s: &State, k: &Rc<Kit>) -> El {
 }
 
 /// Anklickbare Zeile. Ihre Fläche ragt seitlich über die Lesespalte, der Inhalt fluchtet mit ihr.
-fn pressable(line: El, chosen: bool, k: &Kit) -> El {
+pub fn pressable(line: El, chosen: bool, k: &Kit) -> El {
     let line =
         k.focus_ring(k.interactive(line.role("button").focusable(true)), 2.0, 0.0).radius(12.0).px(10.0).mx(-10.0);
     if chosen { line.fill(k.c.pressed) } else { line }
@@ -537,126 +513,19 @@ fn meeting_row(m: &Meeting, chosen: bool, k: &Kit) -> El {
     col().w_full().child(line)
 }
 
-fn detail_key(id: &str) -> String {
-    format!("meeting-{id}")
-}
-
-fn line_key(seq: i64) -> String {
-    format!("zeile-{seq}")
-}
-
-fn detail(s: &State, open: &Open, k: &Rc<Kit>) -> El {
-    let Some(m) = s.meetings.iter().find(|m| m.id == open.id) else {
-        return message(k, "Meeting nicht gefunden", "Es ist nicht mehr in der Meety-Datenbank.");
-    };
-    let facts = [Some(m.day.clone()), Some(format!("{} Uhr", m.time)), m.duration_ms.map(duration), m.app.clone()];
-    let mut people = row().w_full().flex_wrap().gap(6.0).pt(14.0);
-    for (i, name) in open.people.iter().enumerate() {
-        people = people.child(
-            row()
-                .gap(6.0)
-                .pr(10.0)
-                .center_y()
-                .child(row().size(8.0, 8.0).radius(4.0).fill(speaker_color(i, name, k)))
-                .child(text(name.clone()).font(k.ty.ui).color(k.c.text_base)),
-        );
-    }
-    let body = match &open.lines {
-        None => col(),
-        Some(Err(e)) => {
-            Callout::danger().title("Das Transkript lässt sich nicht laden").description(e.clone()).build(k)
-        }
-        Some(Ok(t)) if t.lines.is_empty() => {
-            text("Hex hat in diesem Meeting nichts Gesprochenes erkannt.").font(BODY).color(k.c.text_muted)
-        }
-        Some(Ok(Transcript { lines, .. })) => {
-            let kit = k.clone();
-            rows(
-                lines.len(),
-                30.0,
-                |s, i| Cow::Owned(line(s, i).map_or_else(String::new, |(_, l, _)| line_key(l.seq))),
-                move |s, i| line(s, i).map_or_else(col, |(open, l, first)| line_row(open, l, first, &kit)),
-            )
-        }
-    };
-    let content = col()
-        .child(
-            text(m.title.clone())
-                .key("titel")
-                .font(TITLE)
-                .color(k.c.text_base)
-                .wrap()
-                .selectable(true)
-                .role("heading")
-                .on_visible(|s: &mut State, visible, _: &mut Tx| {
-                    if let Some(open) = &mut s.open {
-                        open.title_hidden = !visible;
-                    }
-                }),
-        )
-        .child(
-            text(facts.into_iter().flatten().collect::<Vec<_>>().join(" · "))
-                .font(k.ty.ui)
-                .color(k.c.text_muted)
-                .wrap()
-                .pt(6.0),
-        )
-        .children((!open.people.is_empty()).then_some(people))
-        .child(row().w_full().h(1.0).fill(k.c.border_muted).mt(20.0).mb(18.0))
-        .child(text("Transkript").font(k.ty.ui_medium).color(k.c.text_muted).pb(4.0).role("heading"))
-        .child(body);
-    page(k, detail_key(&open.id), content)
-}
-
-/// Transkriptzeile `i` und ob mit ihr ein neuer Sprecherwechsel beginnt.
-fn line(s: &State, i: usize) -> Option<(&Open, &Segment, bool)> {
-    let open = s.open.as_ref()?;
-    let lines = &open.lines.as_ref()?.as_ref().ok()?.lines;
-    let l = lines.get(i)?;
-    Some((open, l, i == 0 || lines[i - 1].speaker != l.speaker))
-}
-
-fn line_row(open: &Open, l: &Segment, first: bool, k: &Kit) -> El {
-    let speaker = first.then(|| {
-        let i = open.people.iter().position(|p| *p == l.speaker).unwrap_or(0);
-        row()
-            .gap(8.0)
-            .pt(16.0)
-            .pb(2.0)
-            .child(text(l.speaker.clone()).font(k.ty.ui_medium).color(speaker_color(i, &l.speaker, k)))
-            .child(text(clock(l.start_ms)).font(TIME).color(k.c.text_faint))
-    });
-    let mut said = text(l.text.clone()).font(BODY).color(k.c.text_base).py(1.0).wrap().selectable(true);
-    if open.marked.is_some_and(|(seq, _)| seq == l.seq) {
-        said = said.radius(8.0).px(8.0).mx(-8.0).fill(k.c.bg_accent.alpha(0.2));
-    }
-    col().w_full().children(speaker).child(said)
-}
-
-fn speaker_color(i: usize, name: &str, k: &Kit) -> Color {
-    match name {
-        "Ich" => return k.c.text_accent,
-        "Andere" => return k.c.text_muted,
-        _ => {}
-    }
-    const HUES: [f32; 5] = [250.0, 40.0, 320.0, 190.0, 85.0];
-    let (lightness, chroma) = if k.dark { (0.78, 0.09) } else { (0.5, 0.11) };
-    rune::oklch(lightness, chroma, HUES[i % HUES.len()])
-}
-
 /// Für die Titelsuche: Groß-/Kleinschreibung und Umlaute zählen nicht.
 fn fold(s: &str) -> String {
     s.to_lowercase().replace('ä', "a").replace('ö', "o").replace('ü', "u").replace('ß', "ss")
 }
 
 /// `4:05` oder `1:02:03`.
-fn clock(ms: i64) -> String {
+pub fn clock(ms: i64) -> String {
     let s = ms.max(0) / 1000;
     let (h, m, s) = (s / 3600, s / 60 % 60, s % 60);
     if h > 0 { format!("{h}:{m:02}:{s:02}") } else { format!("{m}:{s:02}") }
 }
 
-fn duration(ms: i64) -> String {
+pub fn duration(ms: i64) -> String {
     match (ms + 30_000) / 60_000 {
         ..1 => "unter 1 Min.".into(),
         m @ 1..60 => format!("{m} Min."),
@@ -682,7 +551,9 @@ pub fn spec() -> AppSpec<State> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::detail::line_key;
     use rune::{App, Env, Runtime};
+    use std::sync::mpsc::channel;
 
     /// Lässt Bilder laufen, bis `done` gilt; die Abfragen antworten von Hintergrundthreads.
     fn wait(rt: &mut Runtime<State>, done: impl Fn(&State) -> bool) {
@@ -694,7 +565,97 @@ mod tests {
             }
             std::thread::sleep(Duration::from_millis(5));
         }
-        panic!("Zeitüberschreitung");
+        let titles: Vec<_> = rt.state.meetings.iter().map(|m| &m.title).collect();
+        panic!("Zeitüberschreitung: {titles:?}, Text {:?}", doc(&rt.state));
+    }
+
+    /// App mit einem Meeting, laufendem Schreiber und einer KI, die nur auf Zuruf antwortet.
+    fn with_ai(name: &str) -> (Runtime<State>, std::path::PathBuf, Sender<&'static str>) {
+        let dir = crate::hex::tests::temp_dir(name);
+        let mut conn = db::open(&dir).unwrap();
+        db::save(&mut conn, &db::tests::meeting("m1", 1_767_260_000_000)).unwrap();
+        db::save(&mut conn, &db::tests::meeting("m2", 1_767_250_000_000)).unwrap();
+        let app = App::new(spec());
+        let handle = app.handle();
+        let store = Store::start(db::open(&dir).unwrap());
+        let (wanted, requests) = channel();
+        let (say, answers) = channel::<&str>();
+        let (mut ai, updates) = (db::open(&dir).unwrap(), handle.clone());
+        std::thread::spawn(move || {
+            let ask = |_: &str, _: &_, on_text: &mut dyn FnMut(&str)| {
+                std::thread::sleep(Duration::from_millis(70));
+                on_text("TITEL: X\n\n- Entwurf");
+                answers.recv().map(str::to_owned).map_err(|_| "Ende".into())
+            };
+            crate::jobs::summarize(&mut ai, &requests, ask, |id, progress| {
+                let id = id.to_owned();
+                updates.update(move |s, _| s.progress(&id, progress));
+            })
+        });
+        let back = Some(Back { app: handle, store, wanted });
+        let app = app.init(move || State::new(Ok(Arc::new(Mutex::new(conn))), back, None));
+        let mut rt = app.headless_runtime((1080.0, 720.0), Env { system_dark: false, scale: 1.0 });
+        rt.frame(0.0);
+        (rt, dir, say)
+    }
+
+    fn doc(s: &State) -> &str {
+        s.open.as_ref().map_or("", |o| &o.doc.text)
+    }
+
+    #[test]
+    fn a_new_version_never_overwrites_what_is_being_written() {
+        let (mut rt, dir, say) = with_ai("schutz");
+        rt.update(|s, tx| s.open("m1".into(), None, tx));
+        say.send("TITEL: Beratung\n\n- Nachlass steht ⟦1⟧").unwrap();
+        wait(&mut rt, |s| doc(s).starts_with("Nachlass steht"));
+        assert_eq!(rt.state.meetings[0].title, "Beratung");
+        // Das zweite Meeting ist dran, danach auf Wunsch wieder das erste.
+        say.send("TITEL: Zwei\n\n- Zwei ⟦1⟧").unwrap();
+        rt.update(|s, tx| s.regenerate(false, tx));
+        wait(&mut rt, |s| s.live.as_ref().is_some_and(|l| l.id == "m1"));
+        rt.update(|_, tx| tx.focus("zusammenfassung", false));
+        rt.frame(1.0 / 60.0);
+        rt.key(KeyEvent { key: Key::Text("Mein ".into()), mods: Default::default() });
+        rt.frame(1.0 / 60.0);
+        assert!(doc(&rt.state).contains("Mein "), "{}", doc(&rt.state));
+        say.send("TITEL: Neu\n\n- Neue Fassung ⟦1⟧").unwrap();
+        wait(&mut rt, |s| s.live.is_none());
+        rt.update(|s, _| s.save());
+        wait(&mut rt, |s| matches!(&s.open.as_ref().unwrap().summary, Some(Ok(v)) if v.has_previous));
+        assert!(doc(&rt.state).contains("Mein "), "der Nutzer gewinnt");
+        // Eine bearbeitete Fassung wird erst nach Rückfrage neu erzeugt.
+        rt.update(|s, tx| s.regenerate(false, tx));
+        assert!(matches!(rt.state.open.as_ref().unwrap().overlay, Some(detail::Overlay::Regenerate)));
+        rt.update(|s, _| s.swap());
+        wait(&mut rt, |s| doc(s).starts_with("Neue Fassung"));
+        rt.update(|s, _| s.swap());
+        wait(&mut rt, |s| doc(s).contains("Mein "));
+        let html = db::summary(&db::open(&dir).unwrap(), "m1").unwrap().html.unwrap();
+        assert!(html.contains("Mein "), "und das steht auch in der Datenbank: {html}");
+    }
+
+    #[test]
+    fn edits_survive_leaving_and_quitting() {
+        let (mut rt, dir, say) = with_ai("speichern");
+        rt.update(|s, tx| s.open("m1".into(), None, tx));
+        say.send("TITEL: Beratung\n\n- Nachlass steht ⟦1⟧\n- [ ] Ich: anrufen").unwrap();
+        wait(&mut rt, |s| doc(s).starts_with("Nachlass steht"));
+        let write = |rt: &mut Runtime<State>, field: &'static str, text: &str| {
+            rt.update(move |_, tx| tx.focus(field, true));
+            rt.frame(1.0 / 60.0);
+            rt.key(KeyEvent { key: Key::Text(text.into()), mods: Default::default() });
+            rt.frame(1.0 / 60.0);
+        };
+        write(&mut rt, "titel", " mit Anna");
+        rt.update(|s, _| s.close());
+        rt.update(|s, tx| s.open("m1".into(), None, tx));
+        wait(&mut rt, |s| doc(s).starts_with("Nachlass steht") && s.meetings[0].title == "Beratung mit Anna");
+        write(&mut rt, "zusammenfassung", "Alles neu");
+        rt.update(|s, _| s.quit());
+        let conn = db::open(&dir).unwrap();
+        assert!(db::summary(&conn, "m1").unwrap().html.unwrap().contains("Alles neu"));
+        assert_eq!(db::meetings(&conn).unwrap()[0].title, "Beratung mit Anna");
     }
 
     #[test]
@@ -722,13 +683,13 @@ mod tests {
         };
         db::save(&mut conn, &meeting).unwrap();
 
-        let app = App::new(spec()).init(move || State::new(Ok(Arc::new(Mutex::new(conn))), None));
+        let app = App::new(spec()).init(move || State::new(Ok(Arc::new(Mutex::new(conn))), None, None));
         let mut rt = app.headless_runtime((1080.0, 720.0), Env { system_dark: false, scale: 1.0 });
         rt.frame(0.0);
         assert!(rt.find("startseite").is_some());
 
         rt.update(|s, tx| s.open("m1".into(), Some(700), tx));
-        wait(&mut rt, |s| s.open.as_ref().is_some_and(|o| o.lines.is_some()));
+        wait(&mut rt, |s| s.open.as_ref().is_some_and(|o| o.transcript.is_some()));
         for _ in 0..30 {
             rt.frame(1.0 / 60.0);
         }
@@ -768,7 +729,7 @@ mod tests {
             };
             db::save(&mut conn, &meeting).unwrap();
         }
-        let app = App::new(spec()).init(move || State::new(Ok(Arc::new(Mutex::new(conn))), None));
+        let app = App::new(spec()).init(move || State::new(Ok(Arc::new(Mutex::new(conn))), None, None));
         let mut rt = app.headless_runtime((1080.0, 720.0), Env { system_dark: false, scale: 1.0 });
         let press = |rt: &mut Runtime<State>, key| {
             rt.key(KeyEvent { key, mods: Default::default() });
