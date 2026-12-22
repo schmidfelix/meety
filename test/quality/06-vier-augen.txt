@@ -52,7 +52,7 @@ notask: anna
 step any 2027-01-01..2027-01-10: konferenz|wien|weiterbildung @vienna
 stepnot: torben
 stepnot: doku
-ask: Hat Jonas die fünf Prozent bekommen? = nein|noch|nicht|offen
+askguess: Hat Jonas die fünf Prozent bekommen? = nein|noch|nicht|offen
 ask: Ist die Konferenz in Wien genehmigt? = nein|noch|nicht
 brief: konferenz|wien|weiterbildung
 brief: gehalt|prozent

@@ -35,7 +35,6 @@ guests: Jonas Reuter, Torben Finke
 4:02 2: Mache ich.
 ---
 title: kiesel|ausfall
-heldout:
 decision: alte|vorherige|ältere version @rollback
 task Torben|Sprecher 2: server|update|prüf|kunden|liste | montag @check
 task Ich: bericht | dienstag @report
@@ -52,3 +51,5 @@ stepnot: liste
 ask: Warum haben wir nicht die Sicherung eingespielt? = zahlung|bestell
 brief: bericht
 brief: liste|server|update
+briefmax: 2
+askguess: Was hat Jonas gegen die Sicherung gesagt? = zahlung|nummer

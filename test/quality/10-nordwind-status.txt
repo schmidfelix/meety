@@ -122,7 +122,6 @@ guests: Anna Hoffmann, Ben Kraus
 12:56 others: Zwei. Tschüss!
 ---
 title: nordwind|relaunch|start|bestand
-heldout:
 decision: 16|sechzehn märz @start
 decision: schnittstelle @stock
 fact: 340 @stock

@@ -1,0 +1,73 @@
+event: Retro Projekt Zahnlabor
+date: 2026-12-18 15:00
+guests: Jonas Reuter, Leyla Aydın, Torben Finke
+---
+0:04 me: So, das Zahnlabor ist seit Montag online. Erst mal, gute Arbeit. Und jetzt ehrlich, was war gut, was nicht?
+0:16 1: Gut war, dass es überhaupt fertig ist.
+0:20 3: Haha, ja.
+0:23 2: Ich fand gut, dass wir die Entwürfe direkt im Browser gezeigt haben. Der Kunde hat viel schneller verstanden, worum es geht. #browser
+0:35 me: Das würde ich gerne immer so machen. #browser
+0:39 1: Bin ich dafür. #browser
+0:41 3: Ich auch. #browser
+0:43 me: Okay, dann ist das ab jetzt unser Standard, Entwürfe im Browser statt als PDF. #browser
+0:52 2: Yes.
+0:55 me: Und was war schlecht? Torben?
+0:58 3: Die Übergabe. Ich habe am Freitag um fünf erfahren, dass Montag Start ist. Freitag um fünf. #friday
+1:09 1: Das war ich. Sorry. #friday
+1:12 3: Ist ja gut gegangen, aber ich habe das halbe Wochenende am Server gesessen. #friday
+1:20 me: Das darf nicht passieren. Nimm dir dafür bitte einen Tag frei, wann du willst. #friday
+1:27 3: Danke, dann nehme ich den siebenundzwanzigsten, nee, das ist ein Sonntag. Den achtundzwanzigsten. #dayoff
+1:36 me: Achtundzwanzigster, passt. #dayoff
+1:40 me: Wie verhindern wir das? Vorschläge?
+1:44 1: Eine Checkliste vor dem Start, die spätestens eine Woche vorher durch sein muss. #check
+1:52 3: Eine Woche vorher, und der Start nie an einem Montag. #check
+1:58 2: Nie an einem Montag finde ich zu streng. Manche Kunden wollen das halt. #check
+2:05 me: Dann die Checkliste ja, das mit dem Montag lassen wir offen und schauen mal. #check
+2:13 1: Ich schreibe die Checkliste. Ist ja auch meine Schuld. #check
+2:18 me: Bis wann? #check
+2:20 1: Bis zum siebten Januar, dann haben wir sie für Nordwind. #check
+2:27 me: Super, Jonas. #check
+2:31 2: Was ich noch habe, der Kunde hat dreimal nach einer Rechnung gefragt, und keiner wusste, wer das macht. #bill
+2:41 me: Oh. Das bin dann wohl ich. Die Schlussrechnung ist noch nicht raus? #bill
+2:47 2: Glaube nicht. #bill
+2:50 me: Dann mache ich die heute noch fertig. Das sind immerhin viertausendachthundert Euro. #bill
+2:59 1: Davon könnten wir einen neuen Kaffeeautomaten kaufen.
+3:04 3: Oder den alten reparieren und viertausendsiebenhundert behalten.
+3:10 2: Oder Tee trinken wie normale Menschen.
+3:15 me: Teetrinker zählen nicht. So, Stunden, wir hatten hundertzwanzig geplant, und gebraucht haben wir? #hours
+3:25 1: Hundertsechsundfünfzig. #hours
+3:28 me: Autsch. Woran lag es? #hours
+3:31 1: Ich würde sagen, die Hälfte war der Auftragskonfigurator, den hatten wir total unterschätzt. #hours
+3:41 2: Und zwei zusätzliche Korrekturrunden, die nicht im Angebot waren. #hours
+3:48 me: Die hätten wir berechnen müssen. Leyla, sagst du mir beim nächsten Mal Bescheid, wenn es über zwei Runden geht?
+3:57 2: Ja, klar.
+4:01 3: Können wir das Zahnlabor eigentlich als Referenz zeigen? #ref
+4:06 me: Weiß ich nicht, das müsste ich die Frau Petersen fragen. #ref
+4:12 2: Ich hätte schöne Bilder. #ref
+4:15 me: Ich frage sie, wenn ich ihr die Rechnung schicke. #ref
+4:21 1: Und können wir bitte nie wieder Zahnbilder in der Größe zeigen. Ich träume davon.
+4:28 me: Das kann ich nicht versprechen. Danke euch, schönes Wochenende!
+---
+sealed:
+title: zahnlabor|retro
+decision: browser @browser
+decision: checkliste @check
+task Ich: rechnung | heute @bill
+task Jonas|Sprecher 1: checkliste | 7|siebten @check
+fact: 156 120 @hours
+open: montag @check
+open: referenz @ref
+notdecision: montag
+not: kaffee
+not: tee
+notask: kaffee
+step any 2026-12-18..2026-12-18: rechnung @bill
+stepnot: checkliste
+stepnot: kaffee
+brief: rechnung
+brief: checkliste
+briefnot: kaffee
+ask: Haben wir beschlossen, nie an einem Montag zu starten? = nein|nicht|offen|kein
+asksure: Wer schreibt die Checkliste? = jonas
+askall: Was muss ich für das Zahnlabor noch erledigen? = rechnung referenz|petersen
+briefmax: 2

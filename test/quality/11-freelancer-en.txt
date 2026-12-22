@@ -41,7 +41,6 @@ guests: Tomasz Wilk
 3:46 others: Bye Mia.
 ---
 title: app|ios|release|store|rate
-heldout:
 decision: 80|eighty @rate
 decision: 13|thirteenth @release
 task Me: duns|d-u-n-s|falk|number | today @duns
@@ -55,3 +54,4 @@ step any 2026-12-10..2026-12-18: offline @offline
 stepnot: android
 stepnot: invoice
 ask: What rate did we agree on? = 80|eighty 90|ninety
+nottitle: und|mit|für|stundensatz|tarif|webseite|dänisch|mitglieder|erste|umfang

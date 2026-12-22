@@ -328,3 +328,4 @@ stepnot: brief
 stepnot: yacht
 ask: Ab wann und für wen gelten welche Stundensätze? = 120 115 april
 ask: Stellen wir jemanden ein? = 12 quartal|märz|april
+asksure: Wer schreibt den Brief an die Bestandskunden und bis wann? = dörte 8

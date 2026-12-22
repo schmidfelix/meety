@@ -1,0 +1,70 @@
+event: Jour fixe Kanzlei Albers
+date: 2026-12-14 11:00
+guests: Dr. Friederike Albers, Nils Ostermann
+---
+0:03 me: Hallo zusammen. Seid ihr beide dran?
+0:07 1: Ja, Friederike Albers, guten Morgen. Und Nils ist auch da.
+0:13 2: Morgen.
+0:16 me: Morgen Nils. Ich habe zwei Themen, das Mandantenportal und die Karriereseite. Womit fangen wir an?
+0:26 1: Karriereseite, das brennt. Wir haben seit Oktober keine einzige Bewerbung für die Steuerfachangestellten. #career
+0:39 me: Ich habe mir das angeschaut. Das Formular hat vierzehn Pflichtfelder, und auf dem Handy bricht das nach dem Hochladen ab. #form
+0:54 2: Vierzehn? Das habe ich gebaut. Also, na ja, zusammengeklickt.
+1:01 1: Nils, das ist nicht schlimm.
+1:05 me: Mein Vorschlag wäre, nur noch Name, Telefon und eine Frage. Lebenslauf optional. #form
+1:15 1: Ohne Lebenslauf? Hm. Mein Vater würde sich im Grab umdrehen. #form
+1:22 2: Also ich finde es gut. Die Leute rufen wir doch sowieso an. #form
+1:29 1: Ja. Gut, dann machen wir das so, drei Felder, Lebenslauf freiwillig. #form
+1:37 me: Schön. Das stelle ich euch bis Donnerstag um. #formtask
+1:44 1: Diesen Donnerstag? Das wäre toll, wir schalten nämlich am Freitag die Anzeige in der Zeitung. #formtask
+1:53 me: Diesen Donnerstag, ja. #formtask
+1:58 2: Kostet die Anzeige eigentlich immer noch so viel?
+2:03 1: Elfhundert Euro. Frag nicht. #ad
+2:09 2: Dafür kriegt man ja ein halbes Fahrrad.
+2:13 me: Ein gutes Drittel, bei den Preisen heute.
+2:20 1: Und dann das Portal. Die Mandanten sollen da ihre Belege hochladen können, das ist ja der ganze Sinn. #portal
+2:31 me: Genau. Wir sind mit dem Hochladen fertig, was fehlt ist die Anbindung an die Daddev. #datev
+2:41 2: Datev, ja. Da brauchen wir so eine Freischaltung, die muss die Kanzlei beantragen, nicht ihr. #datev
+2:52 me: Richtig. Nils, machst du das? #datev
+2:55 2: Ja, mache ich, aber ich bin ab Mittwoch im Urlaub. Also dann morgen. #datev
+3:04 me: Morgen ist super. Die brauchen da meistens drei Wochen für. #datev
+3:12 1: Dann wird das nichts mehr mit dem ersten Januar. #launch
+3:16 me: Nein. Ich würde sagen, realistisch ist der erste Februar. #launch
+3:23 1: Also gut, erster Februar. Aber das sage ich den Mandanten erst, wenn die Freischaltung da ist. #launch
+3:33 me: Das ist vernünftig. #launch
+3:38 2: Sollen wir nicht gleich noch eine Chatfunktion einbauen? Hat der Kollege in Kiel auch. #chat
+3:46 1: Nein, Nils. Bitte nicht. #chat
+3:49 me: Man kann das später immer noch machen. #chat
+3:55 1: Später heißt nie, das ist mir ganz recht. #chat
+4:02 me: Datenschutz, da brauche ich noch von euch, also ob die Belege zehn Jahre liegen bleiben sollen oder nach dem Import gelöscht werden. #retention
+4:16 1: Puh. Da muss ich nachdenken. Eigentlich haben wir die ja dann in der Datev. #retention
+4:25 2: Ich würde löschen. #retention
+4:28 1: Das entscheide ich nicht jetzt, da frage ich erst die Kammer. #retention
+4:35 me: Klar. Bis wann weißt du das? Wir müssen es vor dem Start wissen. #retention
+4:41 1: Bis zum fünfzehnten Januar. #retention
+4:46 me: Gut, dann war es das von mir. Schönen Urlaub, Nils, wo geht es hin?
+4:52 2: Teneriffa. Drei Bücher, null Mandanten.
+4:57 1: Er hat es sich verdient. Tschüss!
+---
+sealed:
+title: karriere|bewerb|portal|albers|formular
+decision: lebenslauf|felder|drei|3 @form
+decision: februar @launch
+decision: chat @chat
+task Ich: formular|bewerb|karriere | donnerstag @formtask
+task Nils|Sprecher 2: datev|freischaltung | morgen @datev
+task Friederike|Sprecher 1: beleg|aufbewahr|lösch|kammer|datenschutz | 15|fünfzehn @retention
+open: beleg|aufbewahr|lösch @retention
+not: daddev
+notdecision: löschen
+not: teneriffa
+notask: chat
+step any 2026-12-14..2026-12-17: formular|bewerb|karriere @formtask
+stepnot: datev
+stepnot: kammer
+brief: formular|bewerb|karriere
+brief: datev|freischaltung
+briefnot: anzeige
+ask: Wann startet das Portal und warum nicht früher? = februar datev|freischaltung
+asksure: Wer beantragt die Freischaltung? = nils
+askall: Was ist bei der Kanzlei Albers noch offen? = datev|freischaltung beleg|kammer|lösch
+briefmax: 3

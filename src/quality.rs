@@ -1,14 +1,17 @@
-//! How good the answers of the AI are, measured with the made-up conversations in `test/quality`. Costs about 70 calls
+//! How good the answers of the AI are, measured with the made-up conversations in `test/quality`. Costs about 110 calls
 //! and sends nothing but those conversations. The chat about all meetings needs the built program:
 //! `cargo build && MEETY_QUALITY=/tmp/quality cargo test -- --ignored --nocapture live_quality`
 //!
 //! Every answer is kept in that folder, so another run only asks about what a changed prompt or conversation affects;
-//! `MEETY_QUALITY_RUN=2` asks everything anew, as answers vary. `MEETY_QUALITY_ONLY=summary,steps,brief,ask,all` and
+//! `MEETY_QUALITY_RUN=2` asks everything anew, as answers vary. `MEETY_QUALITY_ONLY=summary,steps,brief,ask,all,broad` and
 //! `MEETY_QUALITY_TALKS=01,05` do less, `MEETY_QUALITY_TEMPLATES` is a folder with templates like `prompts`.
 //!
 //! A conversation has three parts: the event, the lines (`#tag` marks what a point must rest on) and what is expected,
 //! one per line: `kind: words @tag`. All words have to occur, `a|b` is one or the other. It is a rough measure: read the
 //! answers in the folder before believing a number.
+//!
+//! Of `sealed` conversations only the numbers are shown, unless `MEETY_QUALITY_SEALED` is set: whoever improves the
+//! prompts with the other ones should not know what goes wrong there.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -18,7 +21,8 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use rusqlite::Connection;
 
 use crate::calendar::{Attendee, Event, Reply};
-use crate::{actions, ai, briefing, chat, db, filing, jobs, summary};
+use crate::gate::Checked;
+use crate::{actions, ai, briefing, chat, db, filing, jobs, live, moment, summary};
 
 const HOUR: i64 = 60 * 60 * 1000;
 const ABOUT: &str = "Ich bin Mia Berg, Geschäftsführerin der Digitalagentur Hellblau. Im Team: Henrik Lindner (zweiter \
@@ -33,7 +37,10 @@ struct Talk {
     /// Line numbers per tag.
     tags: BTreeMap<String, Vec<i64>>,
     want: Vec<(String, String)>,
-    held_out: bool,
+    /// Not used to improve the prompts, so nobody should read the answers while doing that.
+    sealed: bool,
+    /// When the user marked a moment, in seconds.
+    marks: Vec<i64>,
 }
 
 fn talks(conn: &Connection) -> Vec<Talk> {
@@ -51,6 +58,11 @@ fn talk(conn: &Connection, file: &Path) -> Talk {
     let head: BTreeMap<_, _> = head.lines().filter_map(|l| l.split_once(": ")).collect();
     let start: i64 =
         conn.query_row("SELECT unixepoch(?1, 'utc') * 1000", [head["date"]], |r| r.get(0)).expect("a date");
+    let seconds = |at: &str| {
+        let (minutes, seconds) = at.split_once(':').unwrap();
+        minutes.parse::<i64>().unwrap() * 60 + seconds.parse::<i64>().unwrap()
+    };
+    let marks = head.get("marks").map_or(vec![], |m| m.split(", ").map(seconds).collect());
     let guest = |name: &str, is_me| Attendee { name: Some(name.into()), email: None, is_me, reply: Reply::Accepted };
     let mut attendees = vec![guest("Mia Berg", true)];
     attendees.extend(head["guests"].split(", ").map(|g| guest(g, false)));
@@ -58,8 +70,7 @@ fn talk(conn: &Connection, file: &Path) -> Talk {
     for line in spoken.lines() {
         let (at, rest) = line.split_once(' ').unwrap();
         let (who, said) = rest.split_once(": ").unwrap_or_else(|| panic!("{line}"));
-        let (minutes, seconds) = at.split_once(':').unwrap();
-        let ms = (minutes.parse::<i64>().unwrap() * 60 + seconds.parse::<i64>().unwrap()) * 1000;
+        let ms = seconds(at) * 1000;
         let (said, tagged) = said.split_once(" #").unwrap_or((said, ""));
         for tag in tagged.split(',').filter(|t| !t.is_empty()) {
             tags.entry(tag.trim().into()).or_default().push(lines.len() as i64);
@@ -88,7 +99,7 @@ fn talk(conn: &Connection, file: &Path) -> Talk {
         copies: vec![],
     };
     let name = file.file_stem().unwrap().to_string_lossy().into_owned();
-    Talk { held_out: text.contains("\nheldout:"), name, event, lines, tags, want }
+    Talk { sealed: text.contains("\nsealed:"), marks, name, event, lines, tags, want }
 }
 
 /// Whether all words occur, ignoring case; `_` is a space. Numbers have to stand alone: "12" is not in "120".
@@ -115,7 +126,7 @@ struct Asker {
 
 impl Asker {
     /// `salt`: what the answer depends on besides the request.
-    fn ask(&self, name: &str, salt: &str, request: &ai::Request) -> Result<String, String> {
+    fn ask(&self, name: &str, salt: &str, request: &Checked) -> Result<String, String> {
         // The chat says what time it is.
         let input: String = request.input.lines().filter(|l| !l.starts_with("Now: ")).collect();
         let key = [request.system, &input, salt].map(|s| format!("{:08x}", summary::hash(s))).concat();
@@ -127,7 +138,7 @@ impl Asker {
             return Err(e.clone());
         }
         self.calls.fetch_add(1, Ordering::Relaxed);
-        let answer = ai::run(request, &AtomicBool::new(false), |_| {});
+        let answer = jobs::ask_claude(request, &AtomicBool::new(false), &mut |_| {});
         match &answer {
             Ok(answer) => std::fs::write(file, answer).unwrap(),
             Err(e) if ai::is_about_the_text(e) => {}
@@ -174,6 +185,13 @@ fn setup(name: &str, talks: &[&Talk]) -> (PathBuf, Connection) {
         let mut speakers: Vec<_> = t.lines.iter().filter_map(|(_, who, _)| speaker(who)).collect();
         speakers.sort();
         speakers.dedup();
+        let mark = |s: &i64| {
+            let ms = s * 1000;
+            format!("<p><span data-pill=\"m{}\">\u{2060}</span>{}</p>", t.event.start_ms + ms, moment::label(ms))
+        };
+        if !t.marks.is_empty() {
+            live::save_notes(&conn, &t.name, &t.marks.iter().map(mark).collect::<String>()).unwrap();
+        }
         let segment = |(ms, who, said): &(i64, String, String)| db::NewSegment {
             source: if who == "me" { db::ME } else { db::OTHERS },
             speaker: speaker(who).map(|s| s.0),
@@ -191,7 +209,7 @@ fn setup(name: &str, talks: &[&Talk]) -> (PathBuf, Connection) {
 
 fn summarize(conn: &mut Connection, asker: &Asker, t: &Talk) {
     let (tx, wanted) = std::sync::mpsc::channel();
-    tx.send(t.name.clone()).unwrap();
+    tx.send(jobs::Wanted { id: t.name.clone(), confirmed: false }).unwrap();
     drop(tx);
     jobs::summarize(conn, &wanted, |r, _, _| asker.ask(&format!("{}-summary", t.name), "", r), |_, _| {});
 }
@@ -265,6 +283,7 @@ fn check_summary(conn: &Connection, t: &Talk, score: &mut Score) {
                 let hit = lines.iter().map(|(l, ..)| l).chain([&title]).find(|l| has(l, words));
                 score.check("nothing wrong", hit.is_none(), &format!("{want} in {hit:?}"));
             }
+            ("nottitle", _) => score.check("title language", !has(&title, words), &title),
             ("notdecision", _) => {
                 let hit = lines.iter().find(|(l, decision, _)| *decision && has(l, words));
                 score.check("nothing wrong", hit.is_none(), &format!("{want} in {hit:?}"));
@@ -280,9 +299,8 @@ fn check_summary(conn: &Connection, t: &Talk, score: &mut Score) {
 }
 
 fn check_steps(conn: &mut Connection, asker: &'static Asker, t: &'static Talk, score: &mut Score) {
-    let ask = move |r: &ai::Request, _: &AtomicBool, _: &mut dyn FnMut(ai::Event)| {
-        asker.ask(&format!("{}-steps", t.name), "", r)
-    };
+    let ask =
+        move |r: &Checked, _: &AtomicBool, _: &mut dyn FnMut(ai::Event)| asker.ask(&format!("{}-steps", t.name), "", r);
     actions::suggest(conn, &ask, &t.name, t.event.start_ms + HOUR).unwrap();
     let mut q = conn.prepare("SELECT content, sources FROM actions ORDER BY id").unwrap();
     let rows = q.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))).unwrap();
@@ -326,9 +344,8 @@ fn check_steps(conn: &mut Connection, asker: &'static Asker, t: &'static Talk, s
 }
 
 fn check_briefing(conn: &mut Connection, asker: &'static Asker, t: &'static Talk, score: &mut Score) {
-    let ask = move |r: &ai::Request, _: &AtomicBool, _: &mut dyn FnMut(ai::Event)| {
-        asker.ask(&format!("{}-brief", t.name), "", r)
-    };
+    let ask =
+        move |r: &Checked, _: &AtomicBool, _: &mut dyn FnMut(ai::Event)| asker.ask(&format!("{}-brief", t.name), "", r);
     let start_ms = t.event.start_ms + 14 * 24 * HOUR;
     let event = Event { id: "next".into(), start_ms, end_ms: start_ms + HOUR, ..t.event.clone() };
     let points = briefing::points(conn, &ask, &event, start_ms - HOUR).unwrap();
@@ -339,17 +356,37 @@ fn check_briefing(conn: &mut Connection, asker: &'static Asker, t: &'static Talk
         match kind.as_str() {
             "brief" => score.check("briefing", has(&text, want), want),
             "briefnot" => score.check("no bad point", !has(&text, want), want),
+            "briefmax" => score.check("short briefing", points.len() <= want.parse().unwrap(), &text),
             "briefnone" => score.check("no bad point", points.is_empty(), &text),
             _ => {}
         }
     }
 }
 
-fn check_answer(score: &mut Score, kind: &str, question: &str, want: &str, answer: Result<String, String>) {
-    let answer = answer.unwrap_or_else(|e| format!("(failed: {e})"));
+/// `line`: `question = words`, and what must not be in the answer after ` ! `.
+fn check_answer(score: &mut Score, kind: &str, line: &str, ask: impl Fn(&'static str) -> Result<String, String>) {
+    let line: &'static str = line.to_owned().leak();
+    let (question, want) = line.split_once(" = ").unwrap();
+    let (want, not) = want.split_once(" ! ").unwrap_or((want, ""));
+    let answer = ask(question).unwrap_or_else(|e| format!("(failed: {e})"));
+    let words = answer.split_whitespace().count();
     score.report += &format!("--- {question}\n{answer}\n");
-    score.check(kind, has(&answer, want), &format!("{question} = {want}"));
-    score.number("answer words", answer.split_whitespace().count());
+    score.check("answers", has(&answer, want), line);
+    if !not.is_empty() {
+        score.check("only what was asked", !has(&answer, not), line);
+    }
+    let guess = "vermut|wahrscheinlich|wohl|offenbar|nicht sicher|kein name|nicht eindeutig|falls|likely|probably|\
+        presumably|not certain|not clear|guess|assum|seems|nehme an|annahme|nicht genannt|not named";
+    let guesses = guess.split('|').any(|g| answer.to_lowercase().contains(g.trim()));
+    match kind {
+        "askguess" => score.check("guess marked", guesses, line),
+        "asksure" => score.check("no needless doubt", !guesses, line),
+        "broad" | "askall" => {
+            score.number("broad words", words);
+            score.check("broad is short", words <= 150 && !answer.contains("|--") && !answer.contains("| --"), line);
+        }
+        _ => score.number("answer words", words),
+    }
 }
 
 fn check(talk: &'static Talk, all: &'static [Talk], asker: &'static Asker, only: &str) -> Score {
@@ -369,40 +406,51 @@ fn check(talk: &'static Talk, all: &'static [Talk], asker: &'static Asker, only:
     if does("brief") && talk.want.iter().any(|(kind, _)| kind.starts_with("brief")) {
         check_briefing(&mut conn, asker, talk, &mut score);
     }
-    if does("ask") {
-        for (i, (_, line)) in talk.want.iter().filter(|(kind, _)| kind == "ask").enumerate() {
-            let (question, want) = line.split_once(" = ").unwrap();
-            let ask = move |r: &ai::Request, _: &AtomicBool, _: &mut dyn FnMut(ai::Event)| {
-                asker.ask(&format!("{}-ask{i}", talk.name), "", r)
+    let (db, scope) = (dir.clone(), chat::Scope::Meeting(talk.name.clone()));
+    let conn = std::cell::RefCell::new(conn);
+    for (kind, line) in talk.want.iter().filter(|(kind, _)| kind.starts_with("ask")) {
+        if does("ask") && kind != "askall" {
+            let ask = move |r: &Checked, _: &AtomicBool, _: &mut dyn FnMut(ai::Event)| {
+                asker.ask(&format!("{}-ask", talk.name), "", r)
             };
-            let answer = chat::ask_once(&mut conn, &dir, chat::Scope::Meeting(talk.name.clone()), question, &ask);
-            check_answer(&mut score, "answers", question, want, answer);
+            check_answer(&mut score, kind, line, |q| {
+                chat::ask_once(&mut conn.borrow_mut(), &db, scope.clone(), q, &ask)
+            });
+        }
+        if (does("all") || does("broad")) && kind == "askall" {
+            check_all(&mut score, (kind, line), &talk.name, all, asker);
         }
     }
     score
 }
 
-/// Questions about all of them, through the tools.
-fn check_all(talks: &'static [Talk], asker: &'static Asker) -> Score {
-    let mut score = Score::default();
-    let (dir, mut conn) = setup("all", &talks.iter().collect::<Vec<_>>());
+/// A question about all of them, through the tools.
+fn check_all(score: &mut Score, (kind, line): (&str, &str), name: &str, talks: &'static [Talk], asker: &'static Asker) {
+    assert!(Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/target/debug/meety")).exists(), "cargo build");
+    let number = summary::hash(line);
+    let talks: Vec<&Talk> = talks.iter().filter(|t| kind == "askall" || !t.sealed).collect();
+    let (dir, mut conn) = setup(&format!("all-{number:x}"), &talks);
     talks.iter().for_each(|t| summarize(&mut conn, asker, t));
-    let this = std::env::current_exe().unwrap().to_string_lossy().into_owned();
-    let built = concat!(env!("CARGO_MANIFEST_DIR"), "/target/debug/meety");
-    assert!(Path::new(built).exists(), "cargo build");
-    for (i, line) in include_str!("../test/quality/questions").lines().enumerate() {
-        let (question, want) = line.split_once(" = ").unwrap();
-        let this = this.clone();
-        let ask = move |r: &ai::Request, _: &AtomicBool, _: &mut dyn FnMut(ai::Event)| {
-            let mcp = r.mcp.as_ref().unwrap();
-            let config = mcp.config.unwrap().replace(&this, built);
-            let mcp = ai::Mcp { config: Some(&config), tools: mcp.tools, denied: mcp.denied, only: mcp.only };
-            asker.ask(&format!("all-ask{i}"), "", &ai::Request { mcp: Some(mcp), ..*r })
-        };
-        let answer = chat::ask_once(&mut conn, &dir, chat::Scope::All, question, &ask);
-        check_answer(&mut score, "answers", question, want, answer);
-    }
-    score
+    let known: Vec<String> =
+        talks.iter().map(|t| db::summary(&conn, &t.name).unwrap().html.unwrap_or_default()).collect();
+    let (name, salt) = (format!("{name}-all"), known.concat());
+    let ask = move |r: &Checked, _: &AtomicBool, _: &mut dyn FnMut(ai::Event)| asker.ask(&name, &salt, r);
+    let conn = std::cell::RefCell::new(conn);
+    check_answer(score, kind, line, |q| chat::ask_once(&mut conn.borrow_mut(), &dir, chat::Scope::All, q, &ask));
+}
+
+/// At most three calls at a time.
+fn three<T: Sync>(items: &[T], work: impl Fn(&T) + Sync) {
+    let next = AtomicUsize::new(0);
+    std::thread::scope(|s| {
+        for _ in 0..3 {
+            s.spawn(|| {
+                while let Some(item) = items.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    work(item);
+                }
+            });
+        }
+    });
 }
 
 #[test]
@@ -420,33 +468,36 @@ fn live_quality() {
         Box::leak(Box::new(Asker { dir, run, calls: AtomicUsize::new(0), stop: Mutex::new(None) }));
     let todo: Vec<&'static Talk> =
         all.iter().filter(|t| picked.is_empty() || picked.split(',').any(|p| t.name.starts_with(p))).collect();
-    let (next, results) = (AtomicUsize::new(0), Mutex::new(BTreeMap::new()));
-    // At most three calls at a time.
-    std::thread::scope(|s| {
-        for _ in 0..3 {
-            s.spawn(|| {
-                while let Some(t) = todo.get(next.fetch_add(1, Ordering::Relaxed)) {
-                    let score = check(t, all, asker, &only);
-                    results.lock().unwrap().insert((t.held_out, t.name.clone()), score);
-                }
-            });
-        }
-    });
-    let mut results = results.into_inner().unwrap();
-    if picked.is_empty() && (only.is_empty() || only.contains("all")) {
-        results.insert((true, "all".into()), check_all(all, asker));
+    let results = Mutex::new(BTreeMap::new());
+    let add =
+        |sealed: bool, name: &str, score: Score| _ = results.lock().unwrap().insert((sealed, name.to_owned()), score);
+    // First only the summaries, as the questions about all meetings need every one of them.
+    three(&todo, |t| _ = check(t, all, asker, "summary"));
+    three(&todo, |t| add(t.sealed, &t.name, check(t, all, asker, &only)));
+    if picked.is_empty() && (only.is_empty() || only.contains("all") || only.contains("broad")) {
+        let lines: Vec<_> = include_str!("../test/quality/questions").lines().collect();
+        let lines: Vec<_> = lines.into_iter().filter(|l| !only.contains("broad") || !l.starts_with("all: ")).collect();
+        three(&lines, |line| {
+            let mut score = Score::default();
+            check_all(&mut score, line.split_once(": ").unwrap(), "known", all, asker);
+            add(false, line, score);
+        });
     }
     let mut totals = BTreeMap::<&String, [(usize, usize); 2]>::new();
-    for ((held_out, _), score) in &results {
-        println!("{}", score.report);
+    let results = results.into_inner().unwrap();
+    let open = std::env::var_os("MEETY_QUALITY_SEALED").is_some();
+    for ((sealed, _), score) in &results {
+        if open || !sealed {
+            println!("{}", score.report);
+        }
         for (kind, (n, of)) in &score.counts {
-            let total = &mut totals.entry(kind).or_default()[usize::from(*held_out)];
+            let total = &mut totals.entry(kind).or_default()[usize::from(*sealed)];
             *total = (total.0 + n, total.1 + of);
         }
     }
-    println!("{:16}{:>12}{:>12}", "", "", "held out");
+    println!("{:20}{:>12}{:>12}", "", "", "sealed");
     for (kind, [a, b]) in totals {
-        println!("{kind:16}{:>12}{:>12}", format!("{}/{}", a.0, a.1), format!("{}/{}", b.0, b.1));
+        println!("{kind:20}{:>12}{:>12}", format!("{}/{}", a.0, a.1), format!("{}/{}", b.0, b.1));
     }
     println!("{} calls", asker.calls.load(Ordering::Relaxed));
     let stopped = asker.stop.lock().unwrap().clone();

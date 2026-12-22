@@ -366,7 +366,7 @@ mod tests {
         assert_eq!(of("find_cli(\"claude\")"), ["ai"]);
         assert_eq!(of("ai::run("), ["jobs"], "in `ask_claude`");
         assert_eq!(of("ai::bare("), ["connectors"], "asks which services are there, without any content");
-        assert_eq!(of("jobs::ask_claude"), ["main"]);
+        assert_eq!(of("jobs::ask_claude"), ["main", "quality"], "the second only in tests, with made-up meetings");
         let known = ["actions", "briefing", "chat", "jobs", "suggest"];
         assert_eq!(of("gate::ask("), known, "a new one has to be in `nothing_without_ai_reaches_claude` as well");
         assert_eq!(of("db::briefs("), ["mcp"], "what other programs get to see");

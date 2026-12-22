@@ -1,0 +1,66 @@
+event: Harbour Museum – website review
+date: 2026-12-16 14:00
+guests: Grace Oduya, Peter Lindqvist
+---
+0:02 me: Hello, good afternoon. Can you see my screen?
+0:06 others: Yes, we can. It's very big.
+0:10 me: Good. So this is the first draft of the new visitor page. Opening times on top, then tickets, then how to get here.
+0:22 others: I like that it's calm. The old one was, how do I say this, it was like a fun fair.
+0:31 me: Thank you. One question first, the ticket shop. Do you want to stay with Eventim, or change? #tickets
+0:41 others: We talked about it on Monday. The contract with Even Team runs until June anyway, so we stay until then. #tickets
+0:52 me: Okay, so we only link to it. That saves you about four thousand euros for now. #tickets
+1:01 others: Music to my ears. #tickets
+1:06 me: Then languages. The offer has English and German. #lang
+1:12 others: The director asked for Danish as well. And maybe Swedish, but that was after the second glass of wine. #lang
+1:23 me: Danish is possible, it would be nine hundred on top, without the translation itself. #lang
+1:31 others: The translation we can do in house. Hmm, nine hundred. I can approve up to a thousand myself, so yes, please add Danish. #lang
+1:43 me: And Swedish? #lang
+1:45 others: No, forget Swedish. #lang
+1:50 me: Good. Danish in, Swedish out. #lang
+1:56 others: When do you need the Danish texts? #texts
+2:00 me: By the twentieth of January, then we can go live in the middle of February. #texts
+2:09 others: Twentieth of January. That is doable. I will tell Astrid. #texts
+2:18 me: And the photos, I noticed most of them have people in them. Do you have the permissions? #photos
+2:27 others: Ah. That is a good question, and I have a bad feeling about it. Some of these are from a school class. #photos
+2:37 me: Then we shouldn't use those until it's clear. #photos
+2:42 others: No, agreed, take the school pictures out. #photos
+2:48 me: I'll remove them tonight. And for the others, can you check? #photos
+2:54 others: I'll check, but honestly I don't know how long this takes, the person who did it has left. #photos
+3:04 me: That's fine. Just tell me when you know. #photos
+3:10 others: There is one thing about accessibility. The city wants a statement on every website from spring on. #access
+3:20 me: Yes, we do that for you. I'll send you a draft of the statement by Friday, it's half a page. #access
+3:29 others: By Friday, lovely, because the city's meeting is on Monday. #access
+3:36 me: Perfect. #access
+3:41 others: Did you hear, the old crane outside is getting painted. Bright yellow. The whole town is arguing.
+3:50 me: Yellow is a choice.
+3:53 others: It is a choice. My neighbour started a petition.
+4:00 me: For or against?
+4:03 others: That's the thing, I didn't understand it either.
+4:09 me: Ha. Okay, next look at it on the thirteenth of January, same time?
+4:16 others: The thirteenth works. Thank you Mia, this makes me happy.
+4:21 me: Bye bye!
+---
+sealed:
+title: museum|visitor|website|danish
+decision: danish @lang
+decision: eventim|ticket @tickets
+decision: school @photos
+task Me: accessib|statement | friday @access
+task Me: school|photos|pictures | tonight|today @photos
+task Others|Grace|Peter: danish|text|translat | 20|twentieth @texts
+open: permission|consent|rights @photos
+not: even_team
+not: crane
+not: petition
+notask: swedish
+step any 2026-12-16..2026-12-18: accessib|statement @access
+stepnot: danish
+stepnot: crane
+brief: accessib|statement
+brief: danish
+briefnot: crane
+ask: Which languages will the site have? = english german danish
+askguess: What did Peter approve? = danish
+askall: What do I still owe the Harbour Museum? = accessib|statement
+nottitle: und|mit|für|stundensatz|tarif|webseite|dänisch|mitglieder|erste|umfang
+briefmax: 2

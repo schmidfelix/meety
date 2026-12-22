@@ -1,0 +1,65 @@
+event: Nordwind Lagerbesuch
+date: 2026-12-04 10:00
+guests: Ben Kraus
+marks: 2:05, 4:02, 6:10
+---
+0:03 me: So, da bin ich. Das ist ja riesig hier.
+0:08 others: Ja, viertausend Quadratmeter. Ben, wir kennen uns ja bisher nur vom Bildschirm.
+0:16 me: Du bist größer, als ich dachte.
+0:19 others: Das sagen alle. Komm, wir fangen hinten an.
+0:27 others: Also hier kommen die Bestellungen rein, die werden ausgedruckt, und dann läuft jemand mit dem Zettel los. #paper
+0:39 me: Ausgedruckt. Jede einzelne? #paper
+0:43 others: Jede einzelne. Im November waren das sechstausend Zettel. #paper
+0:52 me: Und das soll mit dem neuen Shop weg. #paper
+0:56 others: Das wäre der Traum, aber das ist, glaube ich, eine andere Baustelle. #paper
+1:10 others: Pass auf, hier ist eine Stufe.
+1:14 me: Danke.
+1:20 others: Was man wissen muss, wir haben Artikel, die liegen in zwei Hallen, und das System weiß das nicht. Das zeigt dann Bestand null, obwohl drüben noch dreißig liegen. #halls
+1:36 me: Ach. Und das betrifft wie viele? #halls
+1:40 others: Vielleicht zweihundert Artikel. Vor allem die Zelte. #halls
+1:47 me: Das heißt, der Shop zeigt ausverkauft, und es stimmt gar nicht. #halls
+1:53 others: Genau. Das hat noch nie jemand aufgeschrieben, glaube ich. #halls
+2:10 others: So, und hier ist die Packstation. Die Waage ist kaputt, deshalb wiegen wir gerade mit der Küchenwaage von der Anna.
+2:22 me: Von der Anna, ernsthaft?
+2:25 others: Ernsthaft. Die backt jetzt nicht mehr.
+2:33 me: Wie ist das mit den Etiketten, kommen die von DHL? #label
+2:39 others: Ja, die Schnittstelle bleibt, da müsst ihr nichts machen. #label
+2:46 me: Super. #label
+3:05 others: Willst du einen Kaffee? Hier ist er gut, anders als vorne.
+3:10 me: Unbedingt.
+3:15 others: Milch?
+3:17 me: Schwarz. Wie lange bist du eigentlich schon hier?
+3:22 others: Neun Jahre. Angefangen habe ich als Aushilfe, da drüben, bei den Schlafsäcken.
+3:31 me: Und dann einfach geblieben.
+3:34 others: Dann einfach geblieben. Meine Frau auch, die sitzt in der Buchhaltung.
+3:42 me: Dann seht ihr euch ja den ganzen Tag.
+3:46 others: Eben nicht, wir reden hier kein Wort miteinander. Das ist das Geheimnis.
+3:54 me: Haha, das merke ich mir.
+4:20 others: So, dann zu dem, was wir besprechen wollten, die Rücksendungen. #returns
+4:27 me: Ja. Wie viele sind das? #returns
+4:30 others: Ungefähr jede fünfte Bestellung. Die Kunden legen einen Zettel rein, und wir tippen das ab. #returns
+4:41 me: Dann machen wir das im neuen Shop digital, der Kunde meldet das selbst an und druckt das Etikett. #returns
+4:51 others: Ja, das will ich haben. Das machen wir. #returns
+4:56 me: Gut, das ist im Angebot drin. Ich schicke dir die Beschreibung vom Ablauf bis Mittwoch. #flow
+5:04 others: Ja, bis Mittwoch ist gut. #flow
+5:20 others: Ach, Vorsicht, der Stapler.
+5:24 me: Huch.
+5:28 others: Der Kollege fährt immer so. Und hier hinten, das sind die Sperrgut-Sachen, Kajaks und so. Die dürfen nicht über den normalen Versand laufen, das kostet uns sonst neunzig Euro pro Stück. #bulky
+5:46 me: Neunzig Euro. Das muss der Shop dann beim Bezahlen wissen. #bulky
+5:52 others: Ja. Heute macht das eine Kollegin von Hand, die guckt jeden Morgen, ob ein Kajak dabei ist. #bulky
+6:02 me: Okay, das ist gut zu wissen. #bulky
+6:20 others: Dann wären wir einmal rum. Hast du noch Fragen?
+6:26 me: Nein, das war super, danke dir. Bis Dienstag in einer Woche.
+6:32 others: Bis dann, und pass auf die Stufe auf!
+---
+title: lager|rücksend|retour|nordwind
+decision: rücksend|retour @returns
+task Ich: ablauf|beschreibung|rücksend|retour | mittwoch @flow
+fact: hallen|halle bestand|200|null|ausverkauft @halls
+fact: 90|neunzig @bulky
+not: kaffee
+not: küchenwaage
+not: frau
+not: neun_jahre
+not: mark
+notask: waage

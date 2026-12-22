@@ -627,7 +627,9 @@ fn tools(dir: &Path, scope: &Scope, event: Option<&Upcoming>) -> Result<(serde_j
     if let Scope::Folder(id) = scope {
         args.extend(["--folder".into(), id.ok_or("The folder of this chat no longer exists.")?.to_string()]);
     }
-    let server = json!({ "command": std::env::current_exe()?, "args": args,
+    // A test is no server.
+    let built = cfg!(test).then(|| concat!(env!("CARGO_MANIFEST_DIR"), "/target/debug/meety").into());
+    let server = json!({ "command": built.map_or_else(std::env::current_exe, Ok)?, "args": args,
                          "env": { "MEETY_DATA_DIR": std::path::absolute(dir)? } });
     let tools = ["search_meetings", "list_meetings", "get_transcript", "get_summary"];
     Ok((json!({ "mcpServers": { "meety": server } }), tools.map(|t| format!("mcp__meety__{t}")).into()))

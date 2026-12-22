@@ -54,3 +54,4 @@ ask: Was kostet die Wartung und was ist enthalten? = 260 vier|4 samstag
 ask: Bis wann muss der Vertrag da sein? = 3|dritte
 brief: vertrag
 brief: rechnung
+briefmax: 2
