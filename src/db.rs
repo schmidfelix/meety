@@ -1,7 +1,7 @@
 //! Datenschicht: SQLite-Datei mit Meetings, Transkriptzeilen und Volltextindex.
 //! Alle Funktionen blockieren und gehören deshalb nicht auf den UI-Thread.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::os::unix::fs::DirBuilderExt;
 use std::path::Path;
@@ -87,7 +87,6 @@ pub struct Meeting {
 pub struct Segment {
     pub seq: i64,
     pub speaker: String,
-    pub is_me: bool,
     pub start_ms: i64,
     pub text: String,
 }
@@ -237,8 +236,8 @@ pub fn transcript(conn: &Connection, id: &str) -> Result<Vec<Segment>> {
         let name: Option<String> = r.get(2)?;
         Ok(Segment {
             seq: r.get(0)?,
+            // `system` ohne Zuordnung: Hex konnte die anderen Stimmen nicht trennen.
             speaker: if is_me { "Ich".into() } else { name.unwrap_or_else(|| "Andere".into()) },
-            is_me,
             start_ms: r.get(3)?,
             text: r.get(4)?,
         })
@@ -262,25 +261,22 @@ pub fn search(conn: &Connection, input: &str) -> Result<Vec<Hit>> {
     }
     let any = terms.join(" OR ");
 
-    let mut found: Option<Vec<String>> = None;
-    let mut ids = conn.prepare("SELECT DISTINCT meeting_id FROM search WHERE search MATCH ?1")?;
-    for term in &terms {
-        let with_term = ids.query_map([term], |r| r.get(0))?.collect::<rusqlite::Result<Vec<String>>>()?;
-        found = Some(match found {
-            None => with_term,
-            Some(prev) => prev.into_iter().filter(|id| with_term.contains(id)).collect(),
-        });
-    }
-    let found = found.unwrap_or_default();
-
-    let mut rows_by_meeting: HashMap<String, Vec<i64>> = HashMap::new();
-    let mut ranked = conn.prepare(
-        "SELECT rowid, meeting_id FROM search WHERE search MATCH ?1 AND kind = 'segment' ORDER BY rank, rowid",
-    )?;
-    for row in ranked.query_map([&any], |r| Ok((r.get(0)?, r.get(1)?)))? {
-        let (rowid, id) = row?;
-        rows_by_meeting.entry(id).or_default().push(rowid);
-    }
+    // Je Suchwort die Trefferzeilen aller Meetings, beste zuerst. Reine Titeltreffer ergeben leere Listen.
+    let mut ranked = conn.prepare("SELECT meeting_id, rowid, kind = 'segment' FROM search WHERE search MATCH ?1 ORDER BY rank, rowid")?;
+    let mut rows_for = |query: &str| -> Result<HashMap<String, Vec<i64>>> {
+        let mut found: HashMap<String, Vec<i64>> = HashMap::new();
+        for row in ranked.query_map([query], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))? {
+            let (id, rowid, in_transcript): (String, i64, bool) = row?;
+            let rows = found.entry(id).or_default();
+            if in_transcript {
+                rows.push(rowid);
+            }
+        }
+        Ok(found)
+    };
+    let by_term = terms.iter().map(|t| rows_for(t)).collect::<Result<Vec<_>>>()?;
+    let by_all = rows_for(&terms.join(" AND "))?;
+    let by_any = rows_for(&any)?;
 
     let mut excerpt = conn.prepare(
         "SELECT snippet(search, 0, char(1), char(2), '…', 24), g.seq, g.start_ms
@@ -288,17 +284,25 @@ pub fn search(conn: &Connection, input: &str) -> Result<Vec<Hit>> {
          WHERE search MATCH ?1 AND search.rowid = ?2",
     )?;
     let mut hits = Vec::new();
-    for meeting in meetings(conn)?.into_iter().filter(|m| found.contains(&m.id)) {
-        let rows = rows_by_meeting.remove(&meeting.id).unwrap_or_default();
+    for meeting in meetings(conn)?.into_iter().filter(|m| by_term.iter().all(|t| t.contains_key(&m.id))) {
+        let rows = |found: &HashMap<String, Vec<i64>>| found.get(&meeting.id).cloned().unwrap_or_default();
+        // Zeilen mit allen Wörtern, dann je Wort die beste, dann der Rest.
+        let mut best = rows(&by_all);
+        best.extend(by_term.iter().filter_map(|t| rows(t).first().copied()));
+        let any_rows = rows(&by_any);
+        best.extend(&any_rows);
+        let mut seen = HashSet::new();
+        best.retain(|rowid| seen.insert(*rowid));
+
         let mut snippets = Vec::new();
-        for rowid in rows.iter().take(SNIPPETS_PER_MEETING) {
+        for rowid in best.iter().take(SNIPPETS_PER_MEETING) {
             snippets.push(excerpt.query_row(params![any, rowid], |r| {
                 let (text, marks) = split_marks(&r.get::<_, String>(0)?);
                 Ok(Snippet { seq: r.get(1)?, start_ms: r.get(2)?, text, marks })
             })?);
         }
         snippets.sort_by_key(|s| s.seq);
-        hits.push(Hit { meeting, count: rows.len(), snippets });
+        hits.push(Hit { meeting, count: any_rows.len(), snippets });
     }
     Ok(hits)
 }

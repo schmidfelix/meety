@@ -131,7 +131,9 @@ fn import(dir: &Path, id: &str, known: &HashMap<String, String>, conn: &mut Conn
 }
 
 fn meeting(id: &str, source_stamp: String, m: Manifest, segments: Vec<NewSegment>) -> NewMeeting {
-    let filled = |s: Option<String>| s.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
+    // Fasst auch geschützte Leerzeichen zusammen, die Hex aus Fenstertiteln übernimmt.
+    let filled =
+        |s: Option<String>| s.map(|s| s.split_whitespace().collect::<Vec<_>>().join(" ")).filter(|s| !s.is_empty());
     // „default“ heißt: Hex kannte nur App und Uhrzeit. Dann sagt der Titel der Kurzfassung mehr.
     let default_title = m.title_source.as_deref() == Some("default");
     let (title, note_title) = (filled(m.title), filled(m.notes.and_then(|n| n.title)));
@@ -291,6 +293,8 @@ pub mod tests {
         for q in ["", " %\"*", "ürbisse", "möhren traktor", "NOT kürbisse"] {
             assert!(hits(q).is_empty(), "{q}");
         }
+        let both = &hits("möhren kürbisse 20")[0].snippets;
+        assert_eq!(both.iter().map(|s| s.seq).collect::<Vec<_>>(), [0, 1, 2], "jedes Wort ist mit einer Zeile vertreten");
         let hit = &hits("kürb")[0];
         let s = &hit.snippets[0];
         assert_eq!((hit.count, s.seq, s.start_ms), (1, 1, 4000));
