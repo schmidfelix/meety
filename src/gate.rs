@@ -463,6 +463,48 @@ mod tests {
         }
     }
 
+    /// Summaries that failed without network are caught up on by themselves, but not where AI was turned off since.
+    #[test]
+    fn catching_up_leaves_out_what_is_without_ai() {
+        let mut conn = db::open(&temp_dir("gate-catching-up")).unwrap();
+        let closed = filing::create_folder(&conn, "Closed").unwrap();
+        set_folder(&conn, closed, true).unwrap();
+        let ids = ["open", "single", "moved", "series", "back", "late"];
+        for (i, id) in ids.into_iter().enumerate() {
+            add(&mut conn, id, i as i64, &format!("{id}-text"), false);
+            // Fails without network, one run each as the queue pauses.
+            db::begin_summary(&conn, id, 1).unwrap();
+            db::fail_summary(&conn, id, "No connection to Claude.").unwrap();
+        }
+        assert_eq!(db::all_pending(&conn).unwrap().len(), ids.len());
+        // Each way of turning it off: itself, moved, by its series, deleted and brought back.
+        set_meeting(&conn, "single", true).unwrap();
+        place(&mut conn, &["moved".into()], Some(closed), Scope::Single).unwrap();
+        filing::link(&mut conn, "series", Some(&event("series", NOW - HOUR)), true).unwrap();
+        place(&mut conn, &["series".into()], Some(closed), Scope::Series).unwrap();
+        crate::trash::delete(&mut conn, &["back".into()], 1).unwrap();
+        crate::trash::restore(&mut conn, 1).unwrap();
+        place(&mut conn, &["back".into()], Some(closed), Scope::Single).unwrap();
+
+        let (path, asked) =
+            (Path::new(conn.path().unwrap()).parent().unwrap().to_owned(), std::sync::Arc::new(Mutex::new(vec![])));
+        let log = asked.clone();
+        let ask = move |r: &Checked, _: &AtomicBool, _: &mut dyn FnMut(ai::Event)| {
+            log.lock().unwrap().push(r.input.to_owned());
+            // Turned off just before its turn, or while others are at work.
+            set_meeting(&db::open(&path).unwrap(), "late", true).unwrap();
+            Ok("TITLE: Done\n\n- Done".into())
+        };
+        summarize(&mut conn, &[], &ask);
+        let asked = asked.lock().unwrap();
+        assert!(asked.len() == 1 && asked[0].contains("open-text"), "{asked:?}");
+        assert!(ids[1..].iter().all(|id| !asked[0].contains(&format!("{id}-text"))));
+        assert!(db::all_pending(&conn).unwrap().is_empty());
+        for id in &ids[1..] {
+            assert_eq!(db::summary(&conn, id).unwrap().html, None, "{id}");
+        }
+    }
+
     #[test]
     fn a_confirmed_summary_is_the_only_exception() {
         let mut conn = db::open(&temp_dir("gate-once")).unwrap();
