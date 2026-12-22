@@ -269,6 +269,16 @@ const MIGRATIONS: &[&str] = &[
         PRIMARY KEY (meeting_id, heard)
     ) WITHOUT ROWID;
 ",
+    "
+    -- Passages removed from a transcript for good: only when they were said, never what; see trash.rs.
+    CREATE TABLE removed (
+        meeting_id TEXT NOT NULL REFERENCES meetings(id) ON DELETE CASCADE,
+        source     TEXT NOT NULL,
+        start_ms   INTEGER NOT NULL,
+        end_ms     INTEGER NOT NULL,
+        PRIMARY KEY (meeting_id, source, start_ms, end_ms)
+    ) WITHOUT ROWID;
+",
 ];
 
 /// A meeting as it comes from the source.
