@@ -1,6 +1,5 @@
 #![deny(unsafe_code)] // calendar.rs is the only exception
 
-#[allow(dead_code)] // The interface follows.
 mod actions;
 mod ai;
 mod briefing;
@@ -23,6 +22,7 @@ mod questions;
 mod record;
 mod settings;
 mod spelling;
+mod steps;
 mod suggest;
 mod summary;
 mod today;
@@ -102,6 +102,7 @@ fn main() {
         dir: data_dir.clone(),
         hex: live::Hex::new(&hex_dir),
         ask: Arc::new(jobs::ask_claude),
+        planner: Arc::new(calendar::Planner::current()),
     });
     let overlay = back.as_ref().map(|back| hud::Overlay::new(&mut app, back, force_dark)).unwrap_or_default();
     let app = record::menu(false).into_iter().fold(app, |app, item| app.menu_item(item));
@@ -152,6 +153,14 @@ fn main() {
                     app.update(move |s: &mut ui::State, _| s.set_today(list));
                 }),
                 Err(e) => eprintln!("Cannot prepare for events: {e}"),
+            });
+            let (app, dir) = (handle.clone(), data_dir.clone());
+            std::thread::spawn(move || match db::open(&dir) {
+                Ok(mut conn) => actions::watch(&mut conn, &jobs::ask_claude, |id| {
+                    let id = id.to_owned();
+                    app.update(move |s: &mut ui::State, _| s.steps_changed(&id));
+                }),
+                Err(e) => eprintln!("Cannot suggest actions: {e}"),
             });
             let (app, recorder) = (handle.clone(), live::Hex::new(&hex_dir));
             std::thread::spawn(move || {

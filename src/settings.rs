@@ -4,8 +4,9 @@ use std::rc::Rc;
 
 use rune::tok::{Family, TextStyle};
 use rune::{El, Key, KeyEvent, TextEdit, Tx, col, el, icon, row, text};
-use rune_kit::{Button, ButtonVariant, Callout, ControlSize, Kit, TextArea, glyphs};
+use rune_kit::{Button, ButtonVariant, Callout, ControlSize, Kit, TextArea, TextInput, glyphs};
 
+use crate::actions::WorkHours;
 use crate::ai::{self, Account, Prompt};
 use crate::calendar::Access;
 use crate::connectors::{self, Chosen, SERVICES, Status};
@@ -13,6 +14,7 @@ use crate::db;
 use crate::hud;
 use crate::manage;
 use crate::questions::{self, Editing};
+use crate::steps;
 use crate::ui::{BODY, State, TITLE, card, card_row, scroller};
 use crate::unsaved::{self, Place};
 
@@ -44,6 +46,8 @@ pub struct Settings {
     copied: bool,
     /// What the user wrote about themselves, as saved and as being edited. `None`: not read yet.
     about: Option<(String, TextEdit)>,
+    /// Hours of work as saved, and their start and end as being edited. `None`: not read yet.
+    hours: Option<(WorkHours, [TextEdit; 2])>,
     pub question: Option<Editing>,
     /// The saved questions have changed since they were last written.
     questions_changed: bool,
@@ -79,11 +83,16 @@ impl State {
             let own = own.map_err(|e| e.to_string());
             let services = db::setting(conn, connectors::KEY).ok();
             let about = db::setting(conn, ai::ABOUT).ok();
+            let hours = WorkHours::load(conn).ok();
             app.update(move |s: &mut State, tx: &mut Tx| {
                 s.templates_loaded(own, tx);
                 let unsaved = s.unsaved.value(&Place::Setting(connectors::KEY)).cloned();
                 let about = s.unsaved.value(&Place::Setting(ai::ABOUT)).cloned().or(about);
                 if let Some(settings) = &mut s.settings {
+                    settings.hours = hours.map(|h| {
+                        let edits = [h.start, h.end].map(|m| TextEdit::new(format!("{}:{:02}", m / 60, m % 60)));
+                        (h, edits)
+                    });
                     settings.about = about.map(|a| a.unwrap_or_default()).map(|a| (a.clone(), TextEdit::new(a)));
                     settings.services = unsaved.or(services).map(|json| connectors::chosen(json.as_deref()));
                 }
@@ -113,6 +122,8 @@ impl State {
         self.save_template();
         self.settings = None;
         self.dismiss();
+        // Hours of work may be others now.
+        self.load_steps();
         self.restore(tx);
     }
 
@@ -203,6 +214,16 @@ impl State {
         tx.wake_at(tx.clock() + SAVE_SECONDS);
     }
 
+    /// Saves the hours of work once they make sense; until then the page says why not.
+    fn save_hours(&mut self) {
+        let Some((saved, edits)) = self.settings.as_mut().and_then(|s| s.hours.as_mut()) else { return };
+        let Ok(new) = typed_hours(saved, edits) else { return };
+        if new != *saved {
+            saved.clone_from(&new);
+            self.change(move |conn| new.save(conn), |_, (), _| {});
+        }
+    }
+
     fn reset_template(&mut self, i: usize) {
         let Some(settings) = &mut self.settings else { return };
         if let Some((_, edit)) = settings.editing.as_mut().filter(|(open, _)| *open == i) {
@@ -219,6 +240,8 @@ impl State {
         if settings.save_at.take().is_none() {
             return;
         }
+        self.save_hours();
+        let Some(settings) = &mut self.settings else { return };
         let questions = std::mem::take(&mut settings.questions_changed);
         let mut about = None;
         if let Some((saved, edit)) = &mut settings.about {
@@ -376,6 +399,11 @@ pub fn page(s: &State, settings: &Settings, k: &Rc<Kit>) -> El {
         .child(calendar)
         .child(heading("Recording overlay"))
         .child(hud::setting(s, k))
+        .child(heading("Working hours"))
+        .child(note("Next steps after a meeting only suggest time within them."))
+        .child(
+            el().key("hours").w_full().children(settings.hours.as_ref().map(|(saved, edits)| hours(saved, edits, k))),
+        )
         .child(heading("Claude"))
         .child(note("Writes the summaries and answers your questions. Transcripts are sent to Anthropic for that."))
         .child(line(text(claude).font(BODY).color(k.c.text_base).wrap(), again.then_some(check)))
@@ -393,6 +421,57 @@ pub fn page(s: &State, settings: &Settings, k: &Rc<Kit>) -> El {
             Some(copy),
         ));
     k.scroll_bar(scroller(PAGE.into(), page.pb(64.0)))
+}
+
+/// What the fields say, or why that can’t be. The days are saved at once.
+fn typed_hours(saved: &WorkHours, edits: &[TextEdit; 2]) -> std::result::Result<WorkHours, String> {
+    let [Some(start), Some(end)] = [0, 1].map(|i| steps::parse_time(&edits[i].text)) else {
+        return Err("Please enter times such as 7:30 and 16:00.".into());
+    };
+    let new = WorkHours { days: saved.days, start, end };
+    new.check().map_err(|e| e.to_string())?;
+    Ok(new)
+}
+
+fn hours(saved: &WorkHours, edits: &[TextEdit; 2], k: &Kit) -> El {
+    const DAYS: [&str; 7] = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"];
+    let days = (0..7).map(|i| {
+        let on = saved.days[i];
+        // Without any day there would be nothing to suggest.
+        let last = on && saved.days.iter().filter(|d| **d).count() == 1;
+        let color = if on { k.c.text_accent } else { k.c.text_muted };
+        let day = row().w(44.0).h(28.0).center().radius(8.0).role("checkbox").focusable(!last).checked(on);
+        let day = if on { day.fill(k.c.text_accent.alpha(0.12)) } else { day.fill(k.c.layer_02) };
+        let day = day.child(text(&DAYS[i][..3]).font(k.ty.ui).color(color)).label(DAYS[i]).key(format!("work-day-{i}"));
+        if last {
+            return day.help("At least one day is needed");
+        }
+        k.focus_ring(k.interactive(day), 2.0, 0.0).on_press(move |s: &mut State, _: &mut Tx| {
+            let Some((saved, _)) = s.settings.as_mut().and_then(|s| s.hours.as_mut()) else { return };
+            saved.days[i] = !saved.days[i];
+            let new = saved.clone();
+            s.change(move |conn| new.save(conn), |_, (), _| {});
+        })
+    });
+    let field = |i: usize, label: &str, key: &'static str| {
+        TextInput::new(&edits[i])
+            .label(label)
+            .width(Some(76.0))
+            .on_edit_opt(move |s: &mut State| Some(&mut s.settings.as_mut()?.hours.as_mut()?.1[i]))
+            .on_change(|s: &mut State, tx: &mut Tx| s.settings_changed("work-hours", tx))
+            .build(k)
+            .key(key)
+    };
+    let to = text("to").font(k.ty.ui).color(k.c.text_muted);
+    let times = row().gap(8.0).center_y();
+    let times =
+        times.child(field(0, "Start of work", "work-start")).child(to).child(field(1, "End of work", "work-end"));
+    // Not while something is still being typed.
+    let wrong = typed_hours(saved, edits).err().filter(|_| !edits.iter().any(|e| e.focused));
+    let wrong = wrong.map(|e| text(e).font(k.ty.ui).color(k.c.danger.fg).wrap().px(14.0).pb(10.0).key("work-error"));
+    let line = row().w_full().px(14.0).py(10.0).gap(12.0).flex_wrap().center_y();
+    let line = line.child(row().gap(4.0).children(days.collect::<Vec<_>>())).child(times);
+    card(k).child(line).children(wrong)
 }
 
 fn services(settings: &Settings, k: &Kit) -> El {
@@ -665,5 +744,33 @@ mod tests {
         rt.update(|s, tx| s.edit_template(0, tx));
         wait(&mut rt, |s| s.settings.as_ref().unwrap().error.is_some());
         assert!(rt.state.settings.as_ref().unwrap().editing.is_none() && rt.find("error").is_some());
+    }
+
+    #[test]
+    fn working_hours_are_saved_once_they_make_sense() {
+        let (mut rt, dir, _say) = with_ai("hours");
+        let saved = || WorkHours::load(&db::open(&dir).unwrap()).unwrap();
+        rt.update(|s, tx| s.open_settings(tx));
+        wait(&mut rt, |s| s.settings.as_ref().is_some_and(|s| s.hours.is_some()));
+        let mut set = |i: usize, text: &'static str| {
+            rt.update(move |s, tx| {
+                s.settings.as_mut().unwrap().hours.as_mut().unwrap().1[i] = TextEdit::new(text);
+                s.settings_changed("work-hours", tx);
+                s.save_template();
+            });
+            // Writes one after the other, so this one is through as well.
+            rt.update(|s, _| s.change(|_| Ok(()), |s, (), _| s.manage.reviewing = true));
+            wait(&mut rt, |s| s.manage.reviewing);
+            rt.update(|s, _| s.manage.reviewing = false);
+        };
+        set(1, "16.00");
+        set(0, "7:30");
+        assert_eq!((saved().start, saved().end), (450, 960));
+        set(0, "18:00");
+        assert_eq!((saved().start, saved().end), (450, 960), "not before the end");
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("work-error").is_some());
+        let day = rt.state.settings.as_ref().unwrap().hours.as_ref().unwrap().0.days;
+        assert_eq!(day, [true, true, true, true, true, false, false]);
     }
 }

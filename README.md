@@ -10,13 +10,15 @@ Closing the window leaves Meety running, so imports, summaries and answers go on
 
 Meety summarizes every new meeting through the signed-in `claude` CLI, which sends the transcript to Anthropic, along with the event title and the names of the people invited if a calendar is connected. Summary, title and speaker names can be changed in the app; every bullet point carries its references from the transcript. ⇧⌘C copies the summary, formatted for mail and documents and as Markdown for the rest, without references; a selection and the answers in a chat can be copied the same way. Meetings are kept in folders and tags, and a series stays in its folder by itself. A folder can have an emoji and a color, a few sentences for the AI about the client or project, and its own template for summaries.
 
+Below the summary, "Next steps" suggests at most three things to do, such as time for the offer you promised, a reminder or a mail. A card says all there is to it: click a value to change only that one, then "Add" does exactly what the card shows. A mail opens for review first. ⇧⌘A goes to them, and where nothing is worth suggesting there is nothing to see. For older meetings, "Suggest next steps" is behind "…". Free time is looked up within your working hours, which are in the settings.
+
 Ask questions about one meeting, a folder or all meetings, for example "What is still open from the last call with Nordwind, and how high was the offer?". Answers name the meetings and times they rest on, and a click opens them there. The chat floats above the page; ⇧⌘J makes it large and small again, Esc hides it, ⌘J brings it back. "/" in the empty field offers saved questions such as "Follow-up email"; they are answered in the language of the meeting. For meetings without a folder, the AI suggests one; nothing moves until you accept.
 
 Tasks in a summary can be ticked, and a tick stays when the summary is written again.
 
 If you turn it on, the chat also looks things up in Missive, Gmail, Google Calendar, Google Drive, Notion and Asana, as far as they are connected to your Claude account: "What did the client write after the call?" It can only read there.
 
-⌘, opens the settings: a few lines about you (name, role, company, spellings), prompt templates, saved questions, calendar, the recording overlay, other services, the Claude account and the command that connects Claude Code. All of it is saved on this Mac.
+⌘, opens the settings: a few lines about you (name, role, company, spellings), prompt templates, saved questions, calendar, the recording overlay, working hours, other services, the Claude account and the command that connects Claude Code. All of it is saved on this Mac.
 
 ### Deleting meetings and passages
 
@@ -112,6 +114,8 @@ open -W --stdout /tmp/calendar.txt target/bundle/Meety.app --args calendar reque
 | `MEETY_HEX_CLI` | debug only, together with `MEETY_HEX_DIR`: script that stands in for the `hex` CLI | none |
 | `MEETY_APPEARANCE` | force `light` or `dark` | same as the system |
 | `MEETY_TEST_CALENDAR` | debug only: `not-asked`, `denied` or a JSON file with made-up events; the macOS dialog then never appears | real calendar |
+| `MEETY_TEST_REMINDERS` | debug only, with `MEETY_TEST_CALENDAR`: `not-asked` or `denied` | allowed |
+| `MEETY_TEST_OPEN` | debug only, with `MEETY_TEST_CALENDAR`: file for the link that would open in the mail program or System Settings, which are never opened then | nothing opens |
 | `MEETY_TEST_ANSWER` | debug only: file used instead of the AI's answer; if it starts with `ERROR`, the call fails | real AI |
 
 ## Meetings in Claude Code (MCP)
@@ -178,6 +182,7 @@ Real meeting content does not belong in the repository, not even as a screenshot
 - `src/trash.rs`: deleting meetings and passages of a transcript, undo, and erasing them for good
 - `src/passage.rs`: what one can do with selected text in the transcript, and cleaning up after a removed passage
 - `src/actions.rs`: suggestions for what to do after a meeting. `live_actions` checks them with the real AI, only on request
+- `src/steps.rs`: these suggestions as cards below the summary
 - `src/unsaved.rs`: what the user wrote and the database does not have yet; retries, and quitting waits for it
 - `src/chat.rs`: questions and answers, references to meetings
 - `src/questions.rs`: saved questions, their defaults are in `prompts/questions.json`

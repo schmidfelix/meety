@@ -67,7 +67,7 @@ impl WorkHours {
         db::set_setting(conn, WORK, (*self != Self::default()).then_some(&json))
     }
 
-    fn check(&self) -> Result<()> {
+    pub fn check(&self) -> Result<()> {
         if !self.days.contains(&true) {
             return Err("Please choose at least one day.".into());
         }
@@ -468,7 +468,7 @@ fn has_link(text: &str, domains: &[String]) -> bool {
     })
 }
 
-fn date(conn: &Connection, ms: i64) -> Result<String> {
+pub fn date(conn: &Connection, ms: i64) -> Result<String> {
     Ok(conn.query_row("SELECT date(?1 / 1000, 'unixepoch', 'localtime')", [ms], |r| r.get(0))?)
 }
 
@@ -479,7 +479,7 @@ fn plus(conn: &Connection, day: &str, days: i64) -> Result<(String, usize)> {
 }
 
 /// So many minutes after midnight on this day, by the clock.
-fn at(conn: &Connection, day: &str, minutes: i64) -> Result<i64> {
+pub fn at(conn: &Connection, day: &str, minutes: i64) -> Result<i64> {
     let sql = "SELECT unixepoch(date(?1, ?2 || ' days') || printf(' %02d:%02d', ?3, ?4), 'utc') * 1000";
     let of_day = minutes % (24 * 60);
     Ok(conn.query_row(sql, params![day, minutes / (24 * 60), of_day / 60, of_day % 60], |r| r.get(0))?)

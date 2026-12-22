@@ -119,14 +119,14 @@ pub fn access() -> Access {
 }
 
 /// The same for Reminders, a permission of its own.
-#[allow(dead_code)] // The interface follows.
 pub fn reminders_access() -> Access {
     #[cfg(debug_assertions)]
-    if invented().is_some() {
+    if cfg!(test) || invented().is_some() {
         // For trying out the interface: `not-asked` or `denied`.
         return match std::env::var("MEETY_TEST_REMINDERS").as_deref() {
             Ok("not-asked") => Access::NotAsked,
             Ok("denied") => Access::Denied,
+            Err(_) if cfg!(test) => Access::Denied,
             _ => Access::Granted,
         };
     }
@@ -149,17 +149,16 @@ fn status(of: EKEntityType) -> Access {
 /// only in response to a click. `done` runs on some other thread.
 pub fn request_access(done: impl Fn(Access) + Send + 'static) {
     #[cfg(debug_assertions)]
-    if invented().is_some() {
+    if cfg!(test) || invented().is_some() {
         return done(Access::Denied);
     }
     request(EKEntityType::Event, done);
 }
 
 /// The same for Reminders.
-#[allow(dead_code)] // The interface follows.
 pub fn request_reminders(done: impl Fn(Access) + Send + 'static) {
     #[cfg(debug_assertions)]
-    if invented().is_some() {
+    if cfg!(test) || invented().is_some() {
         return done(Access::Denied);
     }
     request(EKEntityType::Reminder, done);
@@ -598,7 +597,6 @@ pub enum Planner {
 
 impl Planner {
     /// Like `events`, the invented calendar if there is one.
-    #[allow(dead_code)] // The interface follows.
     pub fn current() -> Self {
         #[cfg(debug_assertions)]
         if let Some(path) = invented() {

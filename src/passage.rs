@@ -212,6 +212,7 @@ impl State {
             move |s, (id, count, from, to), tx| {
                 s.load_transcript(tx);
                 s.reload_talks();
+                s.load_steps();
                 let text = format!(
                     "Removed {}, {}–{}. Hex and backups still have the original.",
                     lines(count),

@@ -20,7 +20,7 @@ use rune_kit::shell::{
 use rune_kit::{Callout, ControlSize, IconButton, IconButtonVariant, Kit, PaletteSeed, Radius, TextInput, glyphs};
 use rusqlite::Connection;
 
-use crate::calendar::Access;
+use crate::calendar::{Access, Planner};
 use crate::chat;
 use crate::copy;
 use crate::db::{self, Meeting, Transcript};
@@ -69,6 +69,8 @@ pub struct Back {
     pub dir: PathBuf,
     pub hex: live::Hex,
     pub ask: Arc<chat::Ask>,
+    /// Where blocks and reminders go.
+    pub planner: Arc<Planner>,
 }
 
 pub struct State {
@@ -290,7 +292,9 @@ impl State {
             self.set_library(library);
             self.stay_on_top(tx);
         }
-        self.manage.set_access(access);
+        if self.manage.set_access(access) {
+            self.load_steps();
+        }
         self.scanned = true;
         self.problems = problems;
         // Also at midnight, when the notes without a meeting are no longer from today.
@@ -772,7 +776,11 @@ pub fn pressable(line: El, chosen: bool, k: &Kit) -> El {
 
 fn meeting_row(m: &Meeting, chosen: bool, folder: Option<El>, k: &Kit) -> El {
     let id = m.id.clone();
-    let facts = [m.duration_ms.map(duration), m.app.clone()].into_iter().flatten().collect::<Vec<_>>().join(" · ");
+    // Only while it is fresh, or the list fills up with things to do.
+    let fresh = m.steps > 0 && ["Today", "Yesterday"].contains(&&*m.day);
+    let steps = fresh.then(|| if m.steps == 1 { "1 next step".into() } else { format!("{} next steps", m.steps) });
+    let facts =
+        [m.duration_ms.map(duration), m.app.clone(), steps].into_iter().flatten().collect::<Vec<_>>().join(" · ");
     let line = list_row(&glyphs::FILE_TEXT, m.title.clone(), facts, folder, &m.time, chosen, k)
         .on_press(move |s: &mut State, tx: &mut Tx| s.row_pressed(id.clone(), tx));
     col().w_full().child(manage::row_actions(line, m))
@@ -924,8 +932,16 @@ pub mod tests {
             if r.input.contains("wait") { Err(ai::CANCELLED.into()) } else { Ok("Yes [m1@00:00] [00:00].".into()) }
         };
         let hex = live::Hex { dir: dir.join("hex"), cli: Some(dir.join("hex-cli")) };
-        let back =
-            Some(Back { app: handle, store, wanted, dir: dir.clone(), hex, today: channel().0, ask: Arc::new(ask) });
+        let back = Some(Back {
+            app: handle,
+            store,
+            wanted,
+            dir: dir.clone(),
+            hex,
+            today: channel().0,
+            ask: Arc::new(ask),
+            planner: Arc::new(Planner::Invented(dir.join("calendar.json"))),
+        });
         let app = app.init(move || State::new(Ok(Arc::new(Mutex::new(conn))), back, None));
         let mut rt = app.headless_runtime((1080.0, 720.0), Env { system_dark: false, scale: 1.0 });
         rt.frame(0.0);

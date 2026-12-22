@@ -1,0 +1,1118 @@
+//! "Next steps" below the summary: what `actions.rs` suggests, as cards. A card shows every value; a click on one
+//! changes only that one, and "Add" does exactly what the card says.
+
+use rune::{El, Icon, Key, KeyEvent, TextEdit, Tx, col, el, icon, row, text};
+use rune_kit::{Button, ButtonVariant, ControlSize, Kit, Placement, TextArea, TextInput, glyphs};
+use rusqlite::Connection;
+
+use crate::actions::{self, Change, Draft, Recipient};
+use crate::calendar::{self, Access, Planner, Target};
+use crate::db::{self, Result};
+use crate::detail::{self, Open, Overlay, line_icon};
+use crate::manage::{Note, Revert, pressed_chip, short_day, small};
+use crate::ui::{State, card, clock};
+
+const FIELD: &str = "step-field";
+const MINUTES: [i64; 6] = [15, 30, 45, 60, 90, 120];
+const REMINDERS: &str = "Meety isn’t allowed to add reminders. Turn it on in System Settings under Privacy & Security, \
+                         Reminders, then try again.";
+
+static BELL: Icon = line_icon(
+    "bell",
+    r#"<path d="M4 7A4 4 0 0 1 12 7C12 9.6 13 10.4 13 11.25H3C3 10.4 4 9.6 4 7Z M6.75 13.25H9.25" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/>"#,
+);
+static MAIL: Icon = line_icon(
+    "mail",
+    r#"<path d="M4 3.75H12C12.7 3.75 13.25 4.3 13.25 5V11C13.25 11.7 12.7 12.25 12 12.25H4C3.3 12.25 2.75 11.7 2.75 11V5C2.75 4.3 3.3 3.75 4 3.75Z M3 5L8 8.75L13 5" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/>"#,
+);
+
+#[derive(Default)]
+pub struct Steps {
+    cards: Vec<Card>,
+    /// Calendars for a block. Empty: no access.
+    targets: Vec<Target>,
+    /// The next days, `YYYY-MM-DD` and to show. The first one is today.
+    days: Vec<(String, String)>,
+    state: Option<actions::State>,
+    /// The user asked for suggestions and there is no answer yet.
+    asked: bool,
+}
+
+struct Card {
+    id: i64,
+    sources: Vec<(String, i64)>,
+    shown: Shown,
+    /// The user changed something, so loading again must not take it back.
+    changed: bool,
+    /// Being added.
+    busy: bool,
+    error: Option<String>,
+}
+
+/// A draft with everything about it in words.
+#[derive(Clone)]
+struct Shown {
+    draft: Draft,
+    overlaps: bool,
+    late: bool,
+    /// The time is another one because of the last change.
+    moved: bool,
+    alternatives: Vec<(i64, String)>,
+    /// `YYYY-MM-DD`.
+    date: Option<String>,
+    day: String,
+    time: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Value {
+    Title,
+    Minutes,
+    Day,
+    Time,
+    Calendar,
+}
+
+/// One value being changed, right at its place.
+pub struct Editing {
+    id: i64,
+    value: Value,
+    field: TextEdit,
+    cursor: usize,
+    error: Option<String>,
+}
+
+/// The whole mail.
+pub struct Mail {
+    id: i64,
+    to: TextEdit,
+    subject: TextEdit,
+    body: TextEdit,
+    error: Option<String>,
+}
+
+#[derive(Clone)]
+enum Choice {
+    Change(Change),
+    /// On this day, minutes after midnight.
+    At(String, i64),
+    Calendar(String),
+    Title(String),
+}
+
+fn now() -> i64 {
+    std::time::UNIX_EPOCH.elapsed().unwrap_or_default().as_millis() as i64
+}
+
+fn shown(
+    conn: &Connection,
+    planner: &Planner,
+    draft: &Draft,
+    others: &[Draft],
+    change: Option<Change>,
+) -> Result<Shown> {
+    let new = actions::adjust(conn, planner, draft, others, change, now())?;
+    let start = |draft: &Draft| match draft {
+        Draft::Block { start_ms, .. } => *start_ms,
+        Draft::Reminder { due_ms, .. } => *due_ms,
+        Draft::Mail { .. } => None,
+    };
+    let when = |ms: i64| -> Result<(String, String)> { Ok((short_day(&db::day_of(conn, ms)?, true), time(conn, ms)?)) };
+    let ms = start(&new.draft);
+    let (day, mut hours) = ms.map(when).transpose()?.unwrap_or_default();
+    if let (Draft::Block { minutes, .. }, Some(ms)) = (&new.draft, ms) {
+        hours = format!("{hours}–{}", time(conn, ms + minutes * 60_000)?);
+    }
+    let alternative = |ms: i64| when(ms).map(|(day, time)| (ms, format!("{day}, {time}")));
+    Ok(Shown {
+        moved: false,
+        overlaps: new.overlaps,
+        late: new.late,
+        alternatives: new.alternatives.into_iter().map(alternative).collect::<Result<_>>()?,
+        date: ms.map(|ms| actions::date(conn, ms)).transpose()?,
+        day,
+        time: hours,
+        draft: new.draft,
+    })
+}
+
+fn time(conn: &Connection, ms: i64) -> Result<String> {
+    Ok(conn.query_row("SELECT strftime('%H:%M', ?1 / 1000, 'unixepoch', 'localtime')", [ms], |r| r.get(0))?)
+}
+
+/// "45", "1:15", "1 h 30", "1.5 h" or "90 min" as minutes.
+fn parse_minutes(s: &str) -> Option<i64> {
+    let s = s.trim().to_lowercase().replace(',', ".");
+    let split = s.split_once(['h', ':']).or_else(|| Some(("0", &*s)).filter(|(_, m)| !m.contains('.')));
+    let (hours, minutes) = split?;
+    let minutes = minutes.trim_start_matches("ours").trim_start_matches("our").trim();
+    let minutes = minutes.trim_end_matches(|c: char| c.is_alphabetic() || c == '.').trim();
+    let minutes: i64 = if minutes.is_empty() { 0 } else { minutes.parse().ok()? };
+    let hours: f64 = hours.trim().parse().ok()?;
+    let all = (hours * 60.0).round() as i64 + minutes;
+    (hours >= 0.0 && minutes >= 0 && (1..=24 * 60).contains(&all)).then_some(all)
+}
+
+/// "7:30", "7.30", "730" or "7" as minutes after midnight, up to 24:00.
+pub fn parse_time(s: &str) -> Option<i64> {
+    let s = s.trim();
+    if !s.chars().all(|c| c.is_ascii_digit() || c == ':' || c == '.') {
+        return None;
+    }
+    let (hours, minutes) = match s.split_once([':', '.']) {
+        Some((_, m)) if m.len() != 2 => return None,
+        Some(parts) => parts,
+        None if (3..=4).contains(&s.len()) => s.split_at(s.len() - 2),
+        None => (s, "0"),
+    };
+    let (hours, minutes): (i64, i64) = (hours.parse().ok()?, minutes.parse().ok()?);
+    (minutes < 60 && hours * 60 + minutes <= 24 * 60).then_some(hours * 60 + minutes)
+}
+
+/// "2026-12-24", "24.12.", "24.12.2026" or "Dec 24" as `YYYY-MM-DD`; without a year the next one from `today` on.
+fn parse_day(s: &str, today: &str) -> Option<String> {
+    const MONTHS: [&str; 12] = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"];
+    let s = s.trim().to_lowercase();
+    let parts: Vec<&str> = s.split(|c: char| !c.is_alphanumeric()).filter(|p| !p.is_empty()).collect();
+    let number = |s: &str| s.parse::<u32>().ok();
+    let month = |s: &str| MONTHS.iter().position(|m| s.starts_with(m)).map(|i| i as u32 + 1);
+    let (year, month, day) = match parts[..] {
+        [y, m, d] if y.len() == 4 => (number(y), number(m)?, number(d)?),
+        [m, d, ref y @ ..] if month(m).is_some() => (y.first().and_then(|y| number(y)), month(m)?, number(d)?),
+        [d, m, ref y @ ..] => (y.first().and_then(|y| number(y)), number(m).or(month(m))?, number(d)?),
+        _ => return None,
+    };
+    let of = |year: u32| format!("{year:04}-{month:02}-{day:02}");
+    let this = number(today.get(..4)?)?;
+    Some(match year {
+        Some(y) => of(if y < 100 { 2000 + y } else { y }),
+        None if of(this).as_str() < today => of(this + 1),
+        None => of(this),
+    })
+}
+
+fn length(minutes: i64) -> String {
+    match (minutes / 60, minutes % 60) {
+        (0, m) => format!("{m} min"),
+        (h, 0) => format!("{h} h"),
+        (h, m) => format!("{h} h {m} min"),
+    }
+}
+
+/// Only for a click of the user: mail program and System Settings. A build for trying things out never does.
+pub fn open_outside(address: &str) -> std::io::Result<()> {
+    #[cfg(debug_assertions)]
+    if cfg!(test) || std::env::var_os("MEETY_TEST_CALENDAR").is_some() {
+        return match std::env::var_os("MEETY_TEST_OPEN") {
+            Some(file) => std::fs::write(file, address),
+            None => Ok(()),
+        };
+    }
+    std::process::Command::new("/usr/bin/open").arg(address).spawn().map(drop)
+}
+
+impl Steps {
+    fn card(&self, id: i64) -> Option<&Card> {
+        self.cards.iter().find(|c| c.id == id)
+    }
+
+    /// The other drafts, whose times are taken as well.
+    fn others(&self, id: i64) -> Vec<Draft> {
+        self.cards.iter().filter(|c| c.id != id).map(|c| c.shown.draft.clone()).collect()
+    }
+
+    fn set(&mut self, new: Loaded) {
+        let mut old = std::mem::take(&mut self.cards);
+        self.cards = new.cards;
+        for card in &mut self.cards {
+            if let Some(i) = old.iter().position(|o| o.id == card.id && (o.changed || o.busy)) {
+                *card = old.swap_remove(i);
+            }
+        }
+        (self.targets, self.days) = (new.targets, new.days);
+        self.asked &= new.state == actions::State::Waiting;
+        self.state = Some(new.state);
+    }
+
+    /// What there is to choose from for this value.
+    fn options(&self, id: i64, value: Value) -> Vec<(String, Choice)> {
+        let Some(card) = self.card(id) else { return vec![] };
+        match value {
+            Value::Title => vec![],
+            Value::Minutes => MINUTES.map(|m| (length(m), Choice::Change(Change::Minutes(m)))).into(),
+            Value::Day => {
+                self.days.iter().map(|(d, name)| (name.clone(), Choice::Change(Change::Day(d.clone())))).collect()
+            }
+            Value::Time => {
+                let all = card.shown.alternatives.iter();
+                all.map(|(ms, name)| (name.clone(), Choice::Change(Change::Time(*ms)))).collect()
+            }
+            Value::Calendar => {
+                let name = |t: &Target| {
+                    if t.account.is_empty() { t.title.clone() } else { format!("{} ({})", t.title, t.account) }
+                };
+                self.targets.iter().map(|t| (name(t), Choice::Calendar(t.id.clone()))).collect()
+            }
+        }
+    }
+
+    fn typed(&self, editing: &Editing) -> std::result::Result<Choice, &'static str> {
+        let typed = editing.field.text.trim();
+        match editing.value {
+            Value::Title if typed.is_empty() => Err("Please enter a title."),
+            Value::Title => Ok(Choice::Title(typed.to_owned())),
+            Value::Minutes => {
+                let minutes = parse_minutes(typed).ok_or("Please enter a duration such as 50 or 1:15.")?;
+                Ok(Choice::Change(Change::Minutes(minutes)))
+            }
+            Value::Day => {
+                let today = self.days.first().map_or("", |(d, _)| d);
+                let day = parse_day(typed, today).ok_or("Please enter a day such as Dec 24.")?;
+                Ok(Choice::Change(Change::Day(day)))
+            }
+            Value::Time => {
+                let time = parse_time(typed).filter(|t| *t < 24 * 60).ok_or("Please enter a time such as 14:30.")?;
+                let day = self.card(editing.id).and_then(|c| c.shown.date.clone());
+                Ok(Choice::At(day.or(self.days.first().map(|d| d.0.clone())).unwrap_or_default(), time))
+            }
+            Value::Calendar => Err("Please choose a calendar."),
+        }
+    }
+}
+
+struct Loaded {
+    cards: Vec<Card>,
+    targets: Vec<Target>,
+    days: Vec<(String, String)>,
+    state: actions::State,
+}
+
+fn load(conn: &Connection, planner: &Planner, meeting: &str) -> Result<Loaded> {
+    let list = actions::list(conn, planner, meeting, now())?;
+    let open: Vec<_> = list.actions.into_iter().filter(|a| !a.done).collect();
+    let mut cards = Vec::new();
+    for action in &open {
+        let others: Vec<_> = open.iter().filter(|o| o.id != action.id).map(|o| o.draft.clone()).collect();
+        let shown = shown(conn, planner, &action.draft, &others, None)?;
+        let sources = action.sources.clone();
+        cards.push(Card { id: action.id, sources, shown, changed: false, busy: false, error: None });
+    }
+    let blocks = open.iter().any(|a| matches!(a.draft, Draft::Block { .. }));
+    let targets = if blocks { planner.targets().map(|t| t.0).unwrap_or_default() } else { vec![] };
+    let day = |i: i64| -> Result<(String, String)> {
+        let sql = "SELECT date('now', 'localtime', ?1 || ' days'),
+                       unixepoch(date('now', 'localtime', ?1 || ' days') || ' 12:00', 'utc') * 1000";
+        let (day, noon): (String, i64) = conn.query_row(sql, [i], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok((day, short_day(&db::day_of(conn, noon)?, true)))
+    };
+    let days = if open.is_empty() { vec![] } else { (0..7).map(day).collect::<Result<_>>()? };
+    Ok(Loaded { cards, targets, days, state: list.state })
+}
+
+impl State {
+    /// Reads the suggestions for the open meeting. What the user has changed on a card stays.
+    pub fn load_steps(&self) {
+        let (Some(open), Some(back)) = (&self.open, &self.back) else { return };
+        let (id, app, planner) = (open.id.clone(), back.app.clone(), back.planner.clone());
+        back.store.run(move |conn| match load(conn, &planner, &id) {
+            Ok(new) => app.update(move |s: &mut State, tx: &mut Tx| {
+                let Some(open) = s.open.as_mut().filter(|o| o.id == id) else { return };
+                let asked = open.steps.asked;
+                open.steps.set(new);
+                // One that is gone can’t be edited any more.
+                let edited = match &open.overlay {
+                    Some(Overlay::Step(e)) => Some(e.id),
+                    Some(Overlay::Mail(m)) => Some(m.id),
+                    _ => None,
+                };
+                if edited.is_some_and(|id| open.steps.card(id).is_none()) {
+                    open.overlay = None;
+                }
+                if asked && open.steps.cards.is_empty() && open.steps.state == Some(actions::State::Ready) {
+                    let text = "Nothing in this meeting calls for a next step.".into();
+                    s.note(Note { text, undo: None, instead: None, next: None, until: 0.0 }, tx);
+                }
+            }),
+            Err(e) => eprintln!("Next steps: {e}"),
+        });
+    }
+
+    /// The AI has looked at a meeting.
+    pub fn steps_changed(&mut self, id: &str) {
+        // The home page says which meetings have some.
+        self.reload();
+        if self.open.as_ref().is_some_and(|o| o.id == id) {
+            self.load_steps();
+        }
+    }
+
+    pub fn can_suggest_steps(&self) -> bool {
+        self.open.as_ref().is_some_and(|o| {
+            matches!(&o.summary, Some(Ok(s)) if s.html.is_some() && !s.pending)
+                && !o.steps.asked
+                && o.steps.state.as_ref().is_some_and(|s| *s != actions::State::Waiting)
+        })
+    }
+
+    pub fn suggest_steps(&mut self, tx: &mut Tx) {
+        let Some(open) = &mut self.open else { return };
+        tx.instant();
+        open.steps.asked = true;
+        let id = open.id.clone();
+        self.change(move |conn| actions::request(conn, &id), |s, (), _| s.load_steps());
+    }
+
+    /// Moves the focus to the first suggestion.
+    pub fn go_to_steps(&self, tx: &mut Tx) {
+        if let Some(card) = self.open.as_ref().filter(|o| !o.notes).and_then(|o| o.steps.cards.first()) {
+            let key = format!("step-{}-title", card.id);
+            tx.scroll_into_view("steps");
+            tx.focus(key, true);
+        }
+    }
+
+    fn step_card(&mut self, id: i64) -> Option<&mut Card> {
+        self.open.as_mut()?.steps.cards.iter_mut().find(|c| c.id == id)
+    }
+
+    fn edit_step(&mut self, id: i64, value: Value, tx: &mut Tx) {
+        let Some(open) = &self.open else { return };
+        let Some(card) = open.steps.card(id).filter(|c| !c.busy) else { return };
+        let field = TextEdit::new(if value == Value::Title { title(&card.shown.draft) } else { "" });
+        let current = match &card.shown.draft {
+            Draft::Block { minutes, calendar, .. } => match value {
+                Value::Minutes => MINUTES.iter().position(|m| m == minutes),
+                Value::Calendar => open.steps.targets.iter().position(|t| Some(&t.id) == calendar.as_ref()),
+                Value::Day => open.steps.days.iter().position(|(d, _)| Some(d) == card.shown.date.as_ref()),
+                _ => None,
+            },
+            _ => open.steps.days.iter().position(|(d, _)| Some(d) == card.shown.date.as_ref()),
+        };
+        let editing = Editing { id, value, field, cursor: current.unwrap_or(0), error: None };
+        tx.focus_when_shown(FIELD, false);
+        self.show(Overlay::Step(editing), tx);
+    }
+
+    /// Return in the field: what was typed, else the marked option.
+    fn step_entered(&mut self, tx: &mut Tx) {
+        tx.instant();
+        let Some(open) = &mut self.open else { return };
+        let Some(Overlay::Step(editing)) = &mut open.overlay else { return };
+        let option = open.steps.options(editing.id, editing.value).into_iter().nth(editing.cursor);
+        let choice = match option.filter(|_| editing.field.text.trim().is_empty()) {
+            Some((_, choice)) => Ok(choice),
+            None => open.steps.typed(editing),
+        };
+        match choice {
+            Ok(choice) => {
+                let id = editing.id;
+                self.choose(id, choice, tx);
+            }
+            Err(e) => editing.error = Some(e.into()),
+        }
+    }
+
+    fn choose(&mut self, id: i64, choice: Choice, tx: &mut Tx) {
+        detail::close_overlay(self, tx);
+        let Some(others) = self.open.as_ref().map(|o| o.steps.others(id)) else { return };
+        let back = self.back.as_ref().map(|b| (b.app.clone(), b.planner.clone()));
+        let Some(card) = self.step_card(id) else { return };
+        (card.changed, card.error) = (true, None);
+        let (day, change) = match choice {
+            Choice::Title(new) => {
+                if let Draft::Block { title, .. } | Draft::Reminder { title, .. } = &mut card.shown.draft {
+                    *title = new;
+                }
+                return;
+            }
+            Choice::Calendar(new) => {
+                if let Draft::Block { calendar, .. } = &mut card.shown.draft {
+                    *calendar = Some(new);
+                }
+                return;
+            }
+            Choice::Change(change) => (None, change),
+            Choice::At(day, minutes) => (Some(day), Change::Time(minutes)),
+        };
+        // Nothing can be added until the time is known.
+        card.busy = true;
+        let (draft, meeting) = (card.shown.draft.clone(), self.open.as_ref().map(|o| o.id.clone()));
+        let (Some((app, planner)), Some(back)) = (back, &self.back) else { return };
+        back.store.run(move |conn| {
+            let change = match (change, day) {
+                (Change::Time(minutes), Some(day)) => actions::at(conn, &day, minutes).map(Change::Time),
+                (change, _) => Ok(change),
+            };
+            // Asked for by the user, so no surprise.
+            let expected = !matches!(change, Ok(Change::Minutes(_)));
+            let new = change.and_then(|c| shown(conn, &planner, &draft, &others, Some(c))).map_err(|e| e.to_string());
+            app.update(move |s: &mut State, tx: &mut Tx| {
+                if s.open.as_ref().map(|o| &o.id) != meeting.as_ref() {
+                    return;
+                }
+                tx.instant();
+                let Some(card) = s.step_card(id) else { return };
+                card.busy = false;
+                match new {
+                    Ok(new) => {
+                        let start = |time: &str| time.split('–').next().map(str::to_owned);
+                        let same = card.shown.date == new.date && start(&card.shown.time) == start(&new.time);
+                        card.shown = Shown { moved: !expected && !same && new.date.is_some(), ..new };
+                    }
+                    Err(e) => card.error = Some(e),
+                }
+            });
+        });
+    }
+
+    /// Does what the card says.
+    fn add_step(&mut self, id: i64, tx: &mut Tx) {
+        let Some(back) = &self.back else { return };
+        let app = back.app.clone();
+        let Some(card) = self.step_card(id).filter(|c| !c.busy && c.shown.is_complete()) else { return };
+        (card.busy, card.error) = (true, None);
+        let (draft, day, time) = (card.shown.draft.clone(), card.shown.day.clone(), card.shown.time.clone());
+        tx.instant();
+        // macOS only asks now that there is something to add.
+        if matches!(draft, Draft::Reminder { .. }) {
+            let granted = move |access: Access| {
+                let (draft, text) = (draft.clone(), format!("Added a reminder for {day}, {time}."));
+                app.update(move |s: &mut State, _: &mut Tx| {
+                    if access == Access::Granted {
+                        return s.accept_step(id, draft, text, false);
+                    }
+                    if let Some(card) = s.step_card(id) {
+                        (card.busy, card.error) = (false, Some(REMINDERS.into()));
+                    }
+                });
+            };
+            std::thread::spawn(move || match calendar::reminders_access() {
+                Access::NotAsked => calendar::request_reminders(granted),
+                access => granted(access),
+            });
+            return;
+        }
+        let calendar = match &draft {
+            Draft::Block { calendar, .. } => self.open.as_ref().and_then(|o| o.steps.calendar(calendar.as_deref())),
+            _ => None,
+        };
+        let text = format!("Added to {}: {day}, {time}.", calendar.unwrap_or("the calendar"));
+        self.accept_step(id, draft, text, false);
+    }
+
+    /// `opens`: a mail goes on in the mail program.
+    fn accept_step(&mut self, id: i64, draft: Draft, text: String, opens: bool) {
+        let Some(back) = &self.back else { return };
+        let Some(meeting) = self.open.as_ref().map(|o| o.id.clone()) else { return };
+        let (app, planner) = (back.app.clone(), back.planner.clone());
+        back.store.run(move |conn| {
+            let done = actions::accept(conn, &planner, id, &draft, now()).and_then(|link| {
+                if let Some(link) = link.filter(|_| opens)
+                    && let Err(e) = open_outside(&link)
+                {
+                    actions::undo(conn, &planner, id)?;
+                    return Err(format!("Your mail program can’t be opened: {e}").into());
+                }
+                Ok(())
+            });
+            let done = done.map_err(|e| e.to_string());
+            app.update(move |s: &mut State, tx: &mut Tx| {
+                tx.instant();
+                match done {
+                    Ok(()) => {
+                        s.remove_step(id, tx);
+                        let undo = Some(Revert::Step { id, added: true });
+                        s.note(Note { text, undo, instead: None, next: None, until: 0.0 }, tx);
+                        s.steps_changed(&meeting);
+                    }
+                    Err(e) => match s.step_card(id) {
+                        Some(card) => (card.busy, card.error) = (false, Some(e)),
+                        None => s.failed(e, tx),
+                    },
+                }
+            });
+        });
+    }
+
+    fn remove_step(&mut self, id: i64, tx: &mut Tx) {
+        let Some(open) = &mut self.open else { return };
+        let Some(i) = open.steps.cards.iter().position(|c| c.id == id) else { return };
+        open.steps.cards.remove(i);
+        // The keyboard goes on with the next one.
+        if let Some(next) = open.steps.cards.get(i).or(open.steps.cards.last()) {
+            tx.focus(format!("step-{}-title", next.id), false);
+        }
+    }
+
+    fn dismiss_step(&mut self, id: i64, tx: &mut Tx) {
+        tx.instant();
+        self.remove_step(id, tx);
+        self.change(
+            move |conn| actions::dismiss(conn, id, true),
+            move |s, (), tx| {
+                let (text, undo) = ("Dismissed the suggestion.".into(), Some(Revert::Step { id, added: false }));
+                s.note(Note { text, undo, instead: None, next: None, until: 0.0 }, tx);
+            },
+        );
+    }
+
+    pub fn undo_step(&mut self, id: i64, added: bool) {
+        let Some(planner) = self.back.as_ref().map(|b| b.planner.clone()) else { return };
+        self.change(
+            move |conn| if added { actions::undo(conn, &planner, id) } else { actions::dismiss(conn, id, false) },
+            |s, (), _| s.load_steps(),
+        );
+    }
+
+    fn review_mail(&mut self, id: i64, tx: &mut Tx) {
+        let Some(card) = self.step_card(id).filter(|c| !c.busy) else { return };
+        let Draft::Mail { to, subject, body } = &card.shown.draft else { return };
+        let to: Vec<&str> = to.iter().filter_map(|r| r.email.as_deref()).collect();
+        let field = |s: &str| TextEdit::new(s);
+        let mail =
+            Mail { id, to: field(&to.join(", ")), subject: field(subject), body: field(body.as_str()), error: None };
+        tx.focus_when_shown("mail-body", false);
+        self.show(Overlay::Mail(mail), tx);
+    }
+
+    /// The card takes over what was written, so that nothing is lost when the text closes.
+    fn mail_changed(&mut self) {
+        let Some(open) = &mut self.open else { return };
+        let Some(Overlay::Mail(mail)) = &mut open.overlay else { return };
+        mail.error = None;
+        let Some(card) = open.steps.cards.iter_mut().find(|c| c.id == mail.id) else { return };
+        let Draft::Mail { to, subject, body } = &mut card.shown.draft else { return };
+        let known = std::mem::take(to);
+        let typed = mail.to.text.split([',', ';', ' ', '\n']).map(str::trim).filter(|a| !a.is_empty());
+        *to = typed
+            .map(|email| {
+                let name = known.iter().find(|r| r.email.as_deref() == Some(email)).map(|r| r.name.clone());
+                Recipient { name: name.unwrap_or_else(|| email.to_owned()), email: Some(email.to_owned()) }
+            })
+            // Whoever has no address yet is still named on the card.
+            .chain(known.iter().filter(|r| r.email.is_none()).cloned())
+            .collect();
+        (*subject, *body) = (mail.subject.text.clone(), mail.body.text.clone());
+        card.changed = true;
+    }
+
+    fn mail_done(&mut self, opens: bool, tx: &mut Tx) {
+        self.mail_changed();
+        let Some(Overlay::Mail(mail)) = self.open.as_mut().and_then(|o| o.overlay.as_mut()) else { return };
+        tx.instant();
+        let wrong = mail.to.text.split([',', ';', ' ', '\n']).find(|a| !a.is_empty() && !actions::is_address(a));
+        if let Some(wrong) = wrong {
+            mail.error = Some(format!("“{wrong}” is not a valid address."));
+            return;
+        }
+        let (id, body) = (mail.id, mail.body.text.clone());
+        let Some(card) = self.step_card(id).filter(|c| !c.busy) else { return };
+        card.busy = true;
+        let draft = card.shown.draft.clone();
+        detail::close_overlay(self, tx);
+        let text = if opens {
+            "Opened as a draft in your mail program."
+        } else {
+            tx.copy(body);
+            "Copied the text of the mail."
+        };
+        self.accept_step(id, draft, text.into(), opens);
+    }
+}
+
+fn title(draft: &Draft) -> &str {
+    match draft {
+        Draft::Block { title, .. } | Draft::Reminder { title, .. } => title,
+        Draft::Mail { subject, .. } => subject,
+    }
+}
+
+impl Shown {
+    /// Every value is there, so that nothing happens the card does not show.
+    fn is_complete(&self) -> bool {
+        match &self.draft {
+            Draft::Block { start_ms, calendar, .. } => start_ms.is_some() && calendar.is_some(),
+            Draft::Reminder { due_ms, .. } => due_ms.is_some(),
+            Draft::Mail { .. } => true,
+        }
+    }
+}
+
+impl Steps {
+    fn calendar(&self, id: Option<&str>) -> Option<&str> {
+        self.targets.iter().find(|t| Some(&*t.id) == id).map(|t| &*t.title)
+    }
+}
+
+// Views
+
+/// Below the summary, `None` if there is nothing to suggest.
+pub fn section(s: &State, open: &Open, k: &Kit) -> Option<El> {
+    let steps = &open.steps;
+    let quiet = |s: &str| text(s.to_owned()).font(k.ty.ui).color(k.c.text_muted).wrap();
+    let content = if !steps.cards.is_empty() {
+        let mut list = card(k);
+        for (i, c) in steps.cards.iter().enumerate() {
+            if i > 0 {
+                list = list.child(el().w_full().h(1.0).fill(k.c.border_muted));
+            }
+            list = list.child(step(s, steps, c, k).key(format!("step-{}", c.id)));
+        }
+        list
+    } else if steps.asked {
+        quiet("Looking for something worth doing…").pt(8.0)
+    } else if let Some(actions::State::Failed(e)) = &steps.state {
+        let again = Button::new("Try again").variant(ButtonVariant::Neutral).control_size(ControlSize::Small);
+        let again = again.on_press(|s: &mut State, tx: &mut Tx| s.suggest_steps(tx)).build(k).key("steps-again");
+        row().w_full().pt(8.0).gap(10.0).center_y().child(quiet(e).shrink()).child(again)
+    } else {
+        return None;
+    };
+    let head = text("Next steps").font(k.ty.ui_medium).color(k.c.text_muted).role("heading");
+    Some(col().key("steps").w_full().pt(32.0).child(head).child(content))
+}
+
+fn step(s: &State, steps: &Steps, c: &Card, k: &Kit) -> El {
+    let id = c.id;
+    let shown = &c.shown;
+    let key = |value: &str| format!("step-{id}-{value}");
+    let value = |label: &str, missing: &str, value: Value, changed: bool, help: &'static str| {
+        let set = !label.is_empty();
+        let label = if set { label } else { missing };
+        let color = if set && !changed { k.c.text_base } else { k.c.text_accent };
+        let label = text(label.to_owned()).font(k.ty.ui).color(color).truncate().shrink();
+        let chip = pressed_chip(row().child(label), false, k).max_w(220.0);
+        let chip = if set { chip.fill(k.c.layer_02) } else { chip.fill(k.c.text_accent.alpha(0.1)) };
+        chip.key(key(value.name())).help(help).on_press(move |s: &mut State, tx: &mut Tx| s.edit_step(id, value, tx))
+    };
+    let mut values = row().w_full().flex_wrap().gap(6.0).center_y().pt(6.0);
+    let mut hints: Vec<&str> = Vec::new();
+    let glyph =
+        match &shown.draft {
+            Draft::Block { minutes, calendar, .. } => {
+                if steps.targets.is_empty() && s.manage.access != Some(Access::Granted) {
+                    let denied = s.manage.access == Some(Access::Denied);
+                    hints.push(if denied {
+                        "Meety needs access to your calendar to find a free time."
+                    } else {
+                        "Connect your calendar to find a free time."
+                    });
+                    let connect = Button::new("Calendar settings…").variant(ButtonVariant::Neutral);
+                    let connect = connect
+                        .control_size(ControlSize::Small)
+                        .on_press(|s: &mut State, tx: &mut Tx| s.open_settings(tx))
+                        .build(k)
+                        .key(key("connect"));
+                    values = values
+                        .child(value(&length(*minutes), "", Value::Minutes, false, "Change the duration"))
+                        .child(connect);
+                } else {
+                    let calendar = steps.calendar(calendar.as_deref()).unwrap_or_default();
+                    values = values
+                        .child(value(&shown.day, "Choose day", Value::Day, shown.moved, "Change the day"))
+                        .child(value(&shown.time, "Choose time", Value::Time, shown.moved, "Change the time"))
+                        .child(value(&length(*minutes), "", Value::Minutes, false, "Change the duration"))
+                        .child(value(calendar, "Choose calendar", Value::Calendar, false, "Change the calendar"));
+                    if steps.targets.is_empty() {
+                        hints.push("There is no calendar Meety can add something to.");
+                    } else if shown.date.is_none() {
+                        hints.push("There is no free time for this before it is due.");
+                    }
+                }
+                &glyphs::CALENDAR
+            }
+            Draft::Reminder { .. } => {
+                values = values
+                    .child(value(&shown.day, "Choose day", Value::Day, false, "Change the day"))
+                    .child(value(&shown.time, "Choose time", Value::Time, false, "Change the time"));
+                &BELL
+            }
+            Draft::Mail { to, .. } => {
+                let names: Vec<&str> = to.iter().map(|r| &*r.name).collect();
+                let names =
+                    if names.is_empty() { "Draft of a mail".into() } else { format!("To {}", names.join(", ")) };
+                values = values.child(text(names).font(k.ty.ui).color(k.c.text_muted).truncate().shrink());
+                &MAIL
+            }
+        };
+    hints.extend(shown.moved.then_some("Moved to the next free time that is long enough."));
+    hints.extend(shown.overlaps.then_some("Something else is in your calendar at that time."));
+    hints.extend(shown.late.then_some("Later than mentioned in the meeting."));
+    let said = c.sources.iter().take(2).enumerate().map(|(i, (link, ms))| {
+        let link = link.clone();
+        let label = row().child(text(clock(*ms)).font(k.ty.small).color(k.c.text_muted));
+        let chip = pressed_chip(label, false, k).px(5.0).key(key(&format!("said-{i}")));
+        chip.help("Show where this was said").on_press(move |s: &mut State, tx: &mut Tx| s.open_reference(&link, tx))
+    });
+    values = values.children(said.collect::<Vec<_>>());
+
+    let mail = matches!(shown.draft, Draft::Mail { .. });
+    let name = text(title(&shown.draft).to_owned()).font(k.ty.ui_medium).color(k.c.text_base).wrap().max_lines(2);
+    let name = col().radius(6.0).px(4.0).mx(-4.0).child(name);
+    let name = k.focus_ring(k.interactive(name.role("button").focusable(true)), 2.0, 0.0).key(key("title"));
+    let name = name.help(if mail { "Review the mail" } else { "Change the title" }).on_press(
+        move |s: &mut State, tx: &mut Tx| {
+            if mail { s.review_mail(id, tx) } else { s.edit_step(id, Value::Title, tx) }
+        },
+    );
+    let add = Button::new(if mail { "Review" } else { "Add" })
+        .variant(ButtonVariant::Neutral)
+        .control_size(ControlSize::Small)
+        .disabled(c.busy || !shown.is_complete())
+        .on_press(move |s: &mut State, tx: &mut Tx| if mail { s.review_mail(id, tx) } else { s.add_step(id, tx) })
+        .build(k)
+        .key(key("add"));
+    let no = small(&glyphs::CLOSE, "Dismiss", &key("dismiss"), k)
+        .on_press(move |s: &mut State, tx: &mut Tx| s.dismiss_step(id, tx));
+    let hint = |s: &str| text(s.to_owned()).font(k.ty.ui).color(k.c.text_muted).wrap().pt(6.0);
+    let main = col()
+        .grow(1.0)
+        .min_w(0.0)
+        .child(row().w_full().child(name.shrink().min_w(0.0)))
+        .child(values)
+        .children(hints.into_iter().map(hint))
+        .children(c.error.as_ref().map(|e| hint(e).color(k.c.danger.fg).key(key("error"))));
+    row()
+        .w_full()
+        .px(14.0)
+        .py(12.0)
+        .gap(12.0)
+        .items_start()
+        .child(icon(glyph, 16.0).color(k.c.icon_muted).mt(2.0))
+        .child(main)
+        .child(row().gap(4.0).center_y().child(add).child(no))
+}
+
+impl Value {
+    fn name(self) -> &'static str {
+        match self {
+            Value::Title => "title",
+            Value::Minutes => "minutes",
+            Value::Day => "day",
+            Value::Time => "time",
+            Value::Calendar => "calendar",
+        }
+    }
+}
+
+fn error(e: &str, k: &Kit) -> El {
+    text(e.to_owned()).font(k.ty.ui).color(k.c.danger.fg).wrap().px(8.0).pt(6.0)
+}
+
+pub fn value_view(open: &Open, e: &Editing, k: &Kit, glass: bool, layer: &mut Vec<El>) {
+    let (label, placeholder) = match e.value {
+        Value::Title => ("Title", "Title"),
+        Value::Minutes => ("Duration", "Other, such as 50 or 1:15"),
+        Value::Day => ("Day", "Other, such as Dec 24"),
+        Value::Time => ("Time", "Other, such as 14:30"),
+        Value::Calendar => ("Calendar", ""),
+    };
+    let options = open.steps.options(e.id, e.value);
+    let count = options.len();
+    let typing = !e.field.text.trim().is_empty();
+    let id = e.id;
+    let rows = options.into_iter().enumerate().map(|(i, (name, choice))| {
+        let line = row().w_full().min_h(30.0).px(10.0).radius(8.0).center_y().role("option").focusable(false);
+        let line = line.preserve_focus_on_press(true).key(format!("step-option-{i}"));
+        let line = line.child(text(name).font(k.ty.ui).color(k.c.text_base).truncate().shrink());
+        let line = k.interactive(line).on_press(move |s: &mut State, tx: &mut Tx| s.choose(id, choice.clone(), tx));
+        if i == e.cursor && !typing { line.fill(k.c.pressed) } else { line }
+    });
+    let list = col().w_full().role("listbox").children(rows.collect::<Vec<_>>());
+    let keys = move |s: &mut State, ev: &KeyEvent, tx: &mut Tx| {
+        let Some(Overlay::Step(e)) = s.open.as_mut().and_then(|o| o.overlay.as_mut()) else { return false };
+        match ev.key {
+            Key::Down => e.cursor = (e.cursor + 1).min(count.saturating_sub(1)),
+            Key::Up => e.cursor = e.cursor.saturating_sub(1),
+            Key::Enter => s.step_entered(tx),
+            _ => return false,
+        }
+        tx.instant();
+        true
+    };
+    let field = TextInput::new(&e.field)
+        .label(label)
+        .placeholder(placeholder)
+        .width(None)
+        .on_edit_opt(|s: &mut State| match s.open.as_mut()?.overlay.as_mut()? {
+            Overlay::Step(e) => Some(&mut e.field),
+            _ => None,
+        })
+        .on_change(|s: &mut State, _: &mut Tx| {
+            if let Some(Overlay::Step(e)) = s.open.as_mut().and_then(|o| o.overlay.as_mut()) {
+                e.error = None;
+            }
+        })
+        .on_key(keys)
+        .build(k)
+        .key(FIELD);
+    let anchor = format!("step-{id}-{}", e.value.name());
+    // Nothing to type for a calendar, but the list needs the keys.
+    let field = if e.value == Value::Calendar {
+        list.key(FIELD).focusable(true).on_key(keys)
+    } else {
+        col().w_full().gap(6.0).child(field).child(list)
+    };
+    detail::popover("step-value", label, k, glass)
+        .on_close_tx(detail::close_overlay)
+        .anchor_key(anchor.clone())
+        .focus_return_key(anchor)
+        .placement(Placement::BottomStart)
+        .width(if e.value == Value::Title { 380.0 } else { 240.0 })
+        .child(field)
+        .child(col().w_full().children(e.error.as_ref().map(|e| error(e, k).key("step-field-error"))))
+        .build_overlay(k, layer);
+}
+
+pub fn mail_view(s: &State, open: &Open, m: &Mail, k: &Kit, glass: bool, layer: &mut Vec<El>) {
+    fn field(s: &mut State, of: fn(&mut Mail) -> &mut TextEdit) -> Option<&mut TextEdit> {
+        match s.open.as_mut()?.overlay.as_mut()? {
+            Overlay::Mail(mail) => Some(of(mail)),
+            _ => None,
+        }
+    }
+    let line = |edit: &TextEdit, label: &'static str, hint: &'static str, of: fn(&mut Mail) -> &mut TextEdit| {
+        let input = TextInput::new(edit)
+            .label(label)
+            .placeholder(hint)
+            .width(None)
+            .on_edit_opt(move |s: &mut State| field(s, of))
+            .on_change(|s: &mut State, _: &mut Tx| s.mail_changed())
+            .build(k)
+            .key(format!("mail-{}", label.to_lowercase()));
+        let name = text(label).font(k.ty.ui).color(k.c.text_muted).w(56.0);
+        row().w_full().gap(8.0).pb(6.0).center_y().child(name).child(col().grow(1.0).min_w(0.0).child(input))
+    };
+    let body = TextArea::new(&m.body)
+        .width(None)
+        .auto_grow(6, if s.height.get() < 560.0 { 6 } else { 14 })
+        .return_inserts_newline(true)
+        .line_home_end(true)
+        .scroll_bar(true)
+        .label("Text")
+        .on_edit_opt(|s: &mut State| field(s, |m| &mut m.body))
+        .on_change(|s: &mut State, _: &mut Tx| s.mail_changed())
+        .build(k)
+        .key("mail-body");
+    let missing: Vec<&str> = match open.steps.card(m.id).map(|c| &c.shown.draft) {
+        Some(Draft::Mail { to, .. }) => to.iter().filter(|r| r.email.is_none()).map(|r| &*r.name).collect(),
+        _ => vec![],
+    };
+    let missing = (!missing.is_empty()).then(|| {
+        let hint = format!("No address known for {}.", missing.join(", "));
+        text(hint).font(k.ty.ui).color(k.c.text_muted).wrap().px(8.0).pb(6.0)
+    });
+    let copy = Button::new("Copy text")
+        .variant(ButtonVariant::Ghost)
+        .on_press(|s: &mut State, tx: &mut Tx| s.mail_done(false, tx))
+        .build(k)
+        .key("mail-copy");
+    let go = Button::new("Open in Mail")
+        .variant(ButtonVariant::Contrast)
+        .on_press(|s: &mut State, tx: &mut Tx| s.mail_done(true, tx))
+        .build(k)
+        .key("mail-open")
+        .help("Opens a draft in your mail program. Nothing is sent.");
+    let anchor = format!("step-{}-add", m.id);
+    detail::popover("mail", "Mail", k, glass)
+        .on_close_tx(detail::close_overlay)
+        .anchor_key(anchor.clone())
+        .focus_return_key(anchor)
+        .placement(Placement::TopEnd)
+        .width(480.0)
+        .child(line(&m.to, "To", "Addresses", |m| &mut m.to))
+        .child(col().w_full().children(missing))
+        .child(line(&m.subject, "Subject", "Subject", |m| &mut m.subject))
+        .child(body)
+        .child(col().w_full().children(m.error.as_ref().map(|e| error(e, k).key("mail-error"))))
+        .child(row().w_full().gap(6.0).justify_end().pt(8.0).child(copy).child(go))
+        .build_overlay(k, layer);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ui::tests::{opened, wait};
+    use rune::{Mods, Runtime};
+    use std::path::PathBuf;
+    use std::sync::mpsc::Sender;
+
+    type App = (Runtime<State>, PathBuf, Sender<&'static str>);
+
+    /// The open meeting with a block of 50 minutes, a reminder and a mail.
+    fn setup(name: &str) -> App {
+        let (mut rt, dir, say) = opened(name, "Text");
+        std::fs::write(dir.join("calendar.json"), "[]").unwrap();
+        let conn = db::open(&dir).unwrap();
+        conn.execute_batch(
+            r#"INSERT INTO action_runs (meeting_id, state, calls, finished) SELECT id, transcript_version || ':' ||
+                   (SELECT count(*) FROM segments WHERE meeting_id = id), 1, 1 FROM meetings WHERE id = 'm1';
+               INSERT INTO actions (meeting_id, state, kind, content, sources)
+               SELECT 'm1', state, json_extract(value, '$.kind'), value, '[[0, 0]]' FROM action_runs, json_each('[
+                 {"kind":"block","title":"Write offer","start_ms":null,"minutes":50,"calendar":null,"from":null,"until":null},
+                 {"kind":"reminder","title":"Call Ben","due_ms":null,"from":null,"until":null},
+                 {"kind":"mail","to":[{"name":"Anna","email":null}],"subject":"Slides","body":"Hi Anna"}]');"#,
+        )
+        .unwrap();
+        rt.update(|s, _| s.steps_changed("m1"));
+        wait(&mut rt, |s| cards(s).len() == 3 && s.meetings[0].steps == 3);
+        (rt, dir, say)
+    }
+
+    fn cards(s: &State) -> &[Card] {
+        s.open.as_ref().map_or(&[], |o| &o.steps.cards)
+    }
+
+    fn press(rt: &mut Runtime<State>, key: Key, cmd: bool) {
+        rt.key(KeyEvent { key, mods: Mods { cmd, ..Default::default() } });
+        rt.frame(1.0 / 60.0);
+    }
+
+    fn click(rt: &mut Runtime<State>, key: &str) {
+        rt.update({
+            let key = key.to_owned();
+            move |_, tx| tx.scroll_into_view(key)
+        });
+        (0..40).for_each(|_| _ = rt.frame(1.0 / 60.0));
+        rt.click(key);
+        rt.frame(1.0 / 60.0);
+    }
+
+    fn created(dir: &std::path::Path) -> String {
+        std::fs::read_to_string(dir.join("calendar.created.json")).unwrap_or_default()
+    }
+
+    #[test]
+    fn a_block_is_added_as_shown_after_changing_only_its_duration() {
+        let (mut rt, dir, _say) = setup("steps-block");
+        let before = cards(&rt.state)[0].shown.clone();
+        assert!(before.is_complete());
+        click(&mut rt, "step-1-minutes");
+        press(&mut rt, Key::Text("abc".into()), false);
+        press(&mut rt, Key::Enter, false);
+        assert!(rt.find("step-field-error").is_some());
+        // Escape only closes the field.
+        press(&mut rt, Key::Escape, false);
+        assert!(rt.state.open.as_ref().unwrap().overlay.is_none());
+        click(&mut rt, "step-1-minutes");
+        press(&mut rt, Key::Text("0:45".into()), false);
+        press(&mut rt, Key::Enter, false);
+        wait(&mut rt, |s| !cards(s)[0].busy);
+        let shown = cards(&rt.state)[0].shown.clone();
+        assert!(matches!(shown.draft, Draft::Block { minutes: 45, .. }) && shown.day == before.day && !shown.moved);
+
+        // Loading again does not take the change back.
+        rt.update(|s, _| {
+            s.open.as_mut().unwrap().steps.state = None;
+            s.load_steps();
+        });
+        wait(&mut rt, |s| s.open.as_ref().unwrap().steps.state.is_some());
+        let shown = cards(&rt.state)[0].shown.clone();
+        assert!(matches!(shown.draft, Draft::Block { minutes: 45, .. }));
+
+        click(&mut rt, "step-1-add");
+        let Draft::Block { start_ms: Some(start), .. } = shown.draft else { panic!() };
+        wait(&mut rt, |s| cards(s).len() == 2 && s.manage.note.is_some());
+        let text = created(&dir);
+        assert!(text.contains(&start.to_string()) && text.contains(&(start + 45 * 60_000).to_string()), "{text}");
+        assert!(rt.state.manage.note.as_ref().unwrap().text.contains(&shown.time));
+        press(&mut rt, Key::Command('z'), true);
+        wait(&mut rt, |s| cards(s).len() == 3);
+        assert!(!created(&dir).contains("Write offer"), "{}", created(&dir));
+
+        click(&mut rt, "step-1-dismiss");
+        wait(&mut rt, |s| cards(s).len() == 2 && s.manage.note.is_some());
+        press(&mut rt, Key::Command('z'), true);
+        wait(&mut rt, |s| cards(s).len() == 3);
+    }
+
+    #[test]
+    fn nothing_is_added_without_a_time() {
+        let (mut rt, dir, _say) = setup("steps-missing");
+        rt.update(|s, _| {
+            let Draft::Block { start_ms, .. } = &mut s.step_card(1).unwrap().shown.draft else { panic!() };
+            *start_ms = None;
+        });
+        click(&mut rt, "step-1-add");
+        assert!(!cards(&rt.state)[0].busy && created(&dir).is_empty());
+        click(&mut rt, "step-1-time");
+        press(&mut rt, Key::Text("23:30".into()), false);
+        press(&mut rt, Key::Enter, false);
+        wait(&mut rt, |s| cards(s)[0].shown.time.starts_with("23:30"));
+        assert!(cards(&rt.state)[0].shown.is_complete());
+    }
+
+    #[test]
+    fn a_mail_opens_as_edited_and_a_reminder_explains_what_is_not_allowed() {
+        let (mut rt, dir, _say) = setup("steps-mail");
+        click(&mut rt, "step-2-add");
+        wait(&mut rt, |s| cards(s)[1].error.is_some());
+        assert!(cards(&rt.state)[1].error.as_ref().unwrap().contains("System Settings") && created(&dir).is_empty());
+
+        click(&mut rt, "step-3-add");
+        press(&mut rt, Key::Text("Hello, ".into()), false);
+        // What was written is still there after closing.
+        press(&mut rt, Key::Escape, false);
+        assert!(matches!(&cards(&rt.state)[2].shown.draft, Draft::Mail { body, .. } if body.contains("Hello, ")));
+        click(&mut rt, "step-3-add");
+        rt.update(|s, _| {
+            let Some(Overlay::Mail(m)) = &mut s.open.as_mut().unwrap().overlay else { panic!() };
+            m.to = TextEdit::new("not an address");
+        });
+        rt.frame(1.0 / 60.0);
+        rt.click("mail-open");
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("mail-error").is_some());
+        rt.update(|s, _| {
+            let Some(Overlay::Mail(m)) = &mut s.open.as_mut().unwrap().overlay else { panic!() };
+            m.to = TextEdit::new("anna@firma.example");
+        });
+        rt.frame(1.0 / 60.0);
+        rt.click("mail-open");
+        wait(&mut rt, |s| cards(s).len() == 2 && s.manage.note.is_some());
+        press(&mut rt, Key::Command('z'), true);
+        wait(&mut rt, |s| cards(s).len() == 3);
+    }
+
+    /// What was removed from the transcript must not live on in a suggestion.
+    #[test]
+    fn suggestions_go_with_the_lines_they_are_from() {
+        let (mut rt, dir, _say) = setup("steps-removed");
+        let mut conn = db::open(&dir).unwrap();
+        crate::trash::remove_lines(&mut conn, "m1", 1, &[0], 7).unwrap();
+        rt.update(|s, _| s.steps_changed("m1"));
+        wait(&mut rt, |s| cards(s).is_empty() && s.meetings[0].steps == 0);
+        assert!(rt.find("steps").is_none());
+        crate::trash::restore_lines(&mut conn, 7).unwrap();
+        rt.update(|s, _| s.steps_changed("m1"));
+        wait(&mut rt, |s| cards(s).len() == 3 && s.meetings[0].steps == 3);
+    }
+
+    #[test]
+    fn typed_values_are_understood() {
+        let all = ["45", "1:15", "1 h 30", "1.5 h", "90 min", "2 hours", "1h30m", "0", "x", "-5", "1.5", "99:00"];
+        let minutes =
+            [Some(45), Some(75), Some(90), Some(90), Some(90), Some(120), Some(90), None, None, None, None, None];
+        assert_eq!(all.map(parse_minutes), minutes);
+        let all = ["7:30", "7.30", "730", "7", "16:00", "24:00", "24:01", "7:5", "", "-1", "12:60", "1630"];
+        let times = [
+            Some(450),
+            Some(450),
+            Some(450),
+            Some(420),
+            Some(960),
+            Some(1440),
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(990),
+        ];
+        assert_eq!(all.map(parse_time), times);
+        let all = ["24.12.", "Dec 24", "24 December", "2027-01-05", "3.1.27", "3.1.", "24", "abc"];
+        let days = ["2026-12-24", "2026-12-24", "2026-12-24", "2027-01-05", "2027-01-03", "2027-01-03"].map(Some);
+        let days: Vec<_> = days.into_iter().chain([None, None]).map(|d| d.map(str::to_owned)).collect();
+        assert_eq!(all.map(|d| parse_day(d, "2026-12-22")).to_vec(), days);
+    }
+}

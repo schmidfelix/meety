@@ -25,7 +25,7 @@ use crate::manage::{self, Tick};
 use crate::summary::{self, Source, TaskKey};
 use crate::ui::{Answer, BODY, QUICK, State, TIME, TITLE, clock, fold, pressable, rows, scroller};
 use crate::unsaved::{self, Place};
-use crate::{live, passage, record, trash};
+use crate::{live, passage, record, steps, trash};
 
 /// How long a transcript line stays highlighted after jumping to it.
 const MARK_SECONDS: f64 = 2.5;
@@ -93,6 +93,8 @@ pub struct Open {
     pub selected: Option<passage::Selected>,
     /// What still has a removed passage.
     pub leftovers: Option<trash::Leftovers>,
+    /// Suggestions for what to do now.
+    pub steps: steps::Steps,
     /// Key and name of the speakers in the order they first speak.
     pub people: Vec<(String, String)>,
 
@@ -152,6 +154,9 @@ pub enum Overlay {
         own: bool,
         at: Option<[f32; 4]>,
     },
+    /// One value of a suggestion.
+    Step(steps::Editing),
+    Mail(steps::Mail),
     /// Details behind the date.
     Info,
     People,
@@ -181,6 +186,7 @@ impl Open {
             rows: Vec::new(),
             selected: None,
             leftovers: None,
+            steps: steps::Steps::default(),
             people: Vec::new(),
             title: TextEdit::new(title),
             doc: summary::load(""),
@@ -256,6 +262,7 @@ impl State {
         self.load_transcript(tx);
         self.reload();
         self.load_choices();
+        self.load_steps();
     }
 
     /// Leaves the open meeting; unsaved changes are sent off first.
@@ -634,7 +641,9 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if (!meeting || s.full_talk().is_some()) && ['i', 'p', 'r', 'e'].into_iter().any(|c| ev.is_command(c)) {
         return true;
     }
-    if ev.is_command('i') && ev.mods.shift {
+    if ev.is_command('a') && ev.mods.shift {
+        s.go_to_steps(tx);
+    } else if ev.is_command('i') && ev.mods.shift {
         s.show(Overlay::Info, tx);
     } else if ev.is_command('p') && ev.mods.shift {
         s.show(Overlay::People, tx);
@@ -713,7 +722,7 @@ pub fn view(s: &State, open: &Open, k: &Rc<Kit>, (width, height): (f32, f32), gl
     let covered = s.floating_talk().map_or(0.0, |_| chat::panel_height(height));
     let below = 64.0 + covered;
     let main = scroller(page_key(&open.page), summary_page(s, open, m, page_width, k).pb(below));
-    let main = k.scroll_bar(main.scroll_margin(covered));
+    let main = k.scroll_bar(main.scroll_margin(covered + 28.0));
     if !s.transcript_open {
         return above(main).key("page");
     }
@@ -915,7 +924,10 @@ fn summary_page(s: &State, open: &Open, m: Option<&Meeting>, width: f32, k: &Rc<
             page.child(doc_input(text, open, true, k).key("draft")).child(el().h(12.0)).children(status)
         }
         _ if blank && !open.notes && (live.is_some() || summary.pending) => page.children(status),
-        _ => page.children(status).child(editor(open, width, k)),
+        _ => {
+            let steps = if blank || open.notes { None } else { steps::section(s, open, k) };
+            page.children(status).child(editor(open, width, k)).children(steps)
+        }
     }
 }
 
@@ -1266,6 +1278,8 @@ fn overlay_view(s: &State, open: &Open, m: &Meeting, overlay: &Overlay, k: &Rc<K
                 .child(manage::people(m, open, k))
                 .build_overlay(k, layer);
         }
+        Overlay::Step(e) => steps::value_view(open, e, k, glass, layer),
+        Overlay::Mail(m) => steps::mail_view(s, open, m, k, glass, layer),
         Overlay::Correct(c) => passage::correct_view(c, k, glass, layer),
         Overlay::Leftovers { own, at } => {
             if let Some(left) = &open.leftovers {

@@ -370,6 +370,8 @@ pub struct Meeting {
     pub attendees: Vec<String>,
     /// Name of the folder the AI suggests, as long as the meeting is in none and the user has not decided.
     pub suggested: Option<String>,
+    /// Open suggestions for what to do next.
+    pub steps: usize,
 }
 
 /// Speaker key of the user's own microphone.
@@ -752,6 +754,7 @@ fn meeting(r: &Row) -> rusqlite::Result<Meeting> {
         event_by_user: r.get(15)?,
         suggested: r.get(16)?,
         started_at_ms: r.get(17)?,
+        steps: r.get(18)?,
     })
 }
 
@@ -831,7 +834,8 @@ pub fn meetings(conn: &Connection) -> Result<Vec<Meeting>> {
              CASE WHEN {FOLDER} IS NULL AND NOT folder_by_user THEN
                  (SELECT coalesce(f.name, s.name) FROM suggestions s
                   LEFT JOIN folders f ON f.id = s.folder_id OR f.name = s.name
-                  WHERE s.meeting_id = meetings.id AND NOT s.dismissed LIMIT 1) END, started_at_ms
+                  WHERE s.meeting_id = meetings.id AND NOT s.dismissed LIMIT 1) END, started_at_ms,
+             (SELECT count(*) FROM actions WHERE meeting_id = meetings.id AND status = 'open' AND state IS {TRANSCRIPT_STATE})
          FROM meetings ORDER BY started_at_ms DESC, id"
     ))?;
     let rows = q.query_map([], meeting)?;

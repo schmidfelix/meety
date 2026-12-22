@@ -19,7 +19,7 @@ use crate::folder;
 use crate::questions::{self, Question};
 use crate::summary::TaskKey;
 use crate::ui::{QUICK, State, duration, fold};
-use crate::{live, spelling, suggest, trash, unsaved};
+use crate::{live, spelling, steps, suggest, trash, unsaved};
 
 const FOLDER_FIELD: &str = "folder-name";
 const PICKER_FIELD: &str = "picker-field";
@@ -87,9 +87,10 @@ pub struct Manage {
 }
 
 impl Manage {
-    pub fn set_access(&mut self, access: Access) {
-        self.access = Some(access);
+    /// `true`: it is another one than before.
+    pub fn set_access(&mut self, access: Access) -> bool {
         self.connecting &= access != Access::Granted;
+        self.access.replace(access).is_some_and(|before| before != access)
     }
 }
 
@@ -145,6 +146,11 @@ pub enum Revert {
         id: String,
         before: spelling::Corrections,
         forget: Option<(String, String)>,
+    },
+    /// A suggestion for what to do that was added or, else, dismissed.
+    Step {
+        id: i64,
+        added: bool,
     },
     /// Brings lines back into the transcript.
     Passage {
@@ -494,10 +500,12 @@ impl State {
                     s.reload_talks();
                 },
             ),
+            Some(Revert::Step { id, added }) => self.undo_step(id, added),
             Some(Revert::Passage { batch, id }) => self.take_back(
                 Revert::Passage { batch, id },
                 move |conn| trash::restore_lines(conn, batch),
                 |s, _, tx| {
+                    s.load_steps();
                     s.load_transcript(tx);
                     s.reload_talks();
                 },
@@ -996,7 +1004,9 @@ impl State {
         calendar::request_access(move |access| {
             app.update(move |s: &mut State, _: &mut Tx| {
                 s.manage.asking = false;
-                s.manage.set_access(access);
+                if s.manage.set_access(access) {
+                    s.load_steps();
+                }
             });
         });
     }
@@ -1605,6 +1615,7 @@ fn note_bar(note: &Note, k: &Kit) -> El {
                 | Revert::Deleted(..)
                 | Revert::Ticks(_)
                 | Revert::Spelling { .. }
+                | Revert::Step { .. }
                 | Revert::Passage { .. } => None,
             });
             s.place(ids.clone(), folder, scope, before);
@@ -1744,6 +1755,15 @@ fn menu(s: &State, target: &MenuFor, x: f32, y: f32, k: &Kit, glass: bool, layer
                 1 => "Delete meeting".into(),
                 n => format!("Delete {n} meetings"),
             };
+            if here && s.can_suggest_steps() {
+                menu = menu
+                    .item(
+                        MenuItem::new("Suggest next steps")
+                            .icon(&glyphs::SPARKLE)
+                            .on_select_tx(|s: &mut State, tx: &mut Tx| s.suggest_steps(tx)),
+                    )
+                    .separator();
+            }
             let ids = ids.clone();
             menu = menu.item(
                 MenuItem::new(label)
@@ -1869,8 +1889,9 @@ pub fn connect_text(denied: bool) -> &'static str {
         "Meety isn’t allowed to read your calendar. Turn it on in System Settings under Privacy & Security, Calendars: \
          Full Access."
     } else {
-        "With your calendar, meetings get the title, guests and series of their event. Meety only reads, changes \
-         nothing, and macOS asks for permission once you click here. Event titles and guests help the AI summarize and \
+        "With your calendar, meetings get the title, guests and series of their event, and Meety finds free \
+         time for what you want to do next. It only adds a block when you click to add one, and never changes your other \
+         events. macOS asks for permission once you click here. Event titles and guests help the AI summarize and \
          suggest folders; they are sent to Anthropic along with the transcript."
     }
 }
@@ -1890,7 +1911,7 @@ pub fn connect_button(denied: bool, asking: bool, k: &Kit) -> El {
             }
             // Rune's `open_url` only allows web addresses.
             let pane = "x-apple.systempreferences:com.apple.preference.security?Privacy_Calendars";
-            if let Err(e) = std::process::Command::new("/usr/bin/open").arg(pane).spawn() {
+            if let Err(e) = steps::open_outside(pane) {
                 s.problems.push(format!("System Settings can’t be opened: {e}"));
             }
         })
