@@ -288,6 +288,20 @@ pub mod tests {
     }
 
     #[test]
+    fn a_removed_line_comes_back_only_with_undo() {
+        let (hex, mut conn) = setup("line");
+        scan(&hex, &mut conn);
+        trash::remove_lines(&mut conn, "m1", 1, &[0], 1).unwrap();
+        // Hex writes the transcript anew while there is undo.
+        write(&hex, "m1", MANIFEST, &LINES.replace("\"start_ms\":1000", "\"start_ms\":1200").replace("20 %", "30 %"));
+        assert!(scan(&hex, &mut conn).changed);
+        assert_eq!((hits(&conn, "Möhren"), hits(&conn, "Kürbisse")), (0, 1));
+        assert_eq!(trash::restore_lines(&mut conn, 1).unwrap().as_deref(), Some("m1"));
+        assert!(scan(&hex, &mut conn).changed);
+        assert_eq!((hits(&conn, "Möhren"), hits(&conn, "Kürbisse")), (1, 1));
+    }
+
+    #[test]
     fn broken_files_keep_existing_data_and_do_not_block_others() {
         let (hex, mut conn) = setup("kaputt");
         scan(&hex, &mut conn);

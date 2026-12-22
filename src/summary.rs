@@ -266,6 +266,21 @@ pub fn sources_at(edit: &TextEdit, byte: usize) -> Vec<(Range<usize>, String)> {
     edit.pills().filter(|(r, id)| inside(r) && id.starts_with('q')).map(|(r, id)| (r, id.to_owned())).collect()
 }
 
+/// Lines, counted from 0, with a reference to a transcript line that is not `there`; and whether there are
+/// references to another transcript than `version`, where this can’t be told.
+pub fn without_source(edit: &TextEdit, version: i64, there: &HashSet<i64>) -> (Vec<usize>, bool) {
+    let (mut lines, mut outdated) = (Vec::new(), false);
+    for (i, p) in edit.paragraphs().into_iter().enumerate() {
+        let sources = sources_at(edit, p.range.start).into_iter().filter_map(|(_, id)| Source::parse(&id));
+        let (current, old): (Vec<_>, Vec<_>) = sources.partition(|s| s.version == version);
+        outdated |= !old.is_empty();
+        if current.iter().flat_map(|s| &s.seqs).any(|seq| !there.contains(seq)) {
+            lines.push(i);
+        }
+    }
+    (lines, outdated)
+}
+
 /// Ticks or unticks the task whose checkbox is at `byte`.
 pub fn toggle_todo(edit: &mut TextEdit, byte: usize) {
     let line = paragraph(edit, byte);

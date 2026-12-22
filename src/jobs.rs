@@ -115,6 +115,8 @@ fn generate(
     ask: &impl Fn(&ai::Request, &AtomicBool, &mut dyn FnMut(ai::Event)) -> std::result::Result<String, String>,
     notify: &impl Fn(&str, Progress),
 ) -> Result<bool> {
+    // Before the transcript, so that no passage removed from here on is missed.
+    let removed = db::removed(conn, id)?;
     let transcript = db::transcript(conn, id)?;
     let meeting = db::meetings(conn)?.into_iter().find(|m| m.id == id).ok_or("This meeting no longer exists.")?;
     db::begin_summary(conn, id, transcript.version)?;
@@ -160,6 +162,14 @@ fn generate(
         }
     });
     match answer {
+        // The AI has read passages that were removed meanwhile, so its text must not be kept.
+        Ok(_) if db::removed(conn, id)?.iter().any(|r| !removed.contains(r)) => {
+            if db::summary(conn, id)?.worthwhile {
+                generate(conn, id, ask, notify)
+            } else {
+                Ok(true)
+            }
+        }
         Ok(text) => {
             let ai::Summary { title, keywords, .. } = ai::split_summary(&text);
             let (edit, from_ai) = document(&text, true);
@@ -518,6 +528,27 @@ mod tests {
         db::swap_summary(&mut conn, "m1").unwrap();
         db::swap_summary(&mut conn, "m1").unwrap();
         assert!(html(&conn).contains("MINE"));
+    }
+
+    #[test]
+    fn a_passage_removed_during_a_run_is_not_summarized() {
+        let dir = crate::hex::tests::temp_dir("removed-during");
+        let mut conn = db::open(&dir).unwrap();
+        let mut meeting = db::tests::meeting("m1", 1);
+        let secret =
+            db::NewSegment { start_ms: 9000, end_ms: 9900, text: "Geheim".into(), ..meeting.segments[0].clone() };
+        meeting.segments.push(secret);
+        db::save(&mut conn, &meeting).unwrap();
+        let ask = |request: &ai::Request, _: &AtomicBool, _: &mut dyn FnMut(ai::Event)| {
+            if !request.input.contains("Geheim") {
+                return Ok("TITLE: X\n\n- Ohne ⟦1⟧".into());
+            }
+            crate::trash::remove_lines(&mut db::open(&dir).unwrap(), "m1", 1, &[1], 1).unwrap();
+            Ok("TITLE: Geheim\n\n- Geheim ⟦2⟧".into())
+        };
+        assert!(generate(&mut conn, "m1", &ask, &|_, _| {}).unwrap());
+        assert!(html(&conn).contains("Ohne") && !html(&conn).contains("Geheim"));
+        assert_eq!(db::meetings(&conn).unwrap()[0].title, "X");
     }
 
     /// Saved while the AI works, without the interface knowing of the run.

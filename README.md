@@ -24,6 +24,8 @@ If you turn it on, the chat also looks things up in Missive, Gmail, Google Calen
 - **Backups** from before an update (see below) can still contain deleted meetings until newer ones replace them.
 - **Answers** in chats about a folder or all meetings, without a link to the meeting.
 
+Single passages of a transcript can be removed the same way (`remove_lines` in `src/trash.rs`, no button for it yet). Their text leaves the transcript, search, the chat, the MCP server and every later summary; only when it was said stays, so that the import leaves it out even if Hex cuts the transcript differently. To be safe, it then also leaves out what the same side said within two seconds of the passage. Besides Hex and backups, these can still contain it, and Meety does not change them on its own: the summary, its earlier versions, title and search keywords, your notes, and chat answers.
+
 ### What is sent to Anthropic
 
 Everything goes through the `claude` CLI and its account. Guests are sent by name, never with their email address; if the calendar only knows the address, a name guessed from it and its web domain go instead. What you wrote under "About you" goes along with every request. What you wrote about a folder goes along, with its name, for summaries of its meetings and for questions about the folder or one of its meetings; never for other meetings, questions about all meetings or folder suggestions.
@@ -157,7 +159,7 @@ Real meeting content does not belong in the repository, not even as a screenshot
 - `src/todos.rs`: page with the tasks of all meetings
 - `src/suggest.rs`: folder suggestions by the AI. `live_suggestions` checks them with the real AI, only on request
 - `src/briefing.rs`: what to know before an event, from its earlier meetings. `live_briefing` checks it with the real AI, only on request
-- `src/trash.rs`: deleting meetings, undo, and erasing them for good
+- `src/trash.rs`: deleting meetings and passages of a transcript, undo, and erasing them for good
 - `src/unsaved.rs`: what the user wrote and the database does not have yet; retries, and quitting waits for it
 - `src/chat.rs`: questions and answers, references to meetings
 - `src/questions.rs`: saved questions, their defaults are in `prompts/questions.json`

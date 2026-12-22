@@ -1,11 +1,14 @@
-//! Deleting meetings and notes. What is deleted leaves its tables at once, so nothing in the app, in a chat or on the
+//! Deleting meetings, notes and passages of a transcript. What is deleted leaves its tables at once, so nothing in the app, in a chat or on the
 //! MCP server can still come across it, and waits as JSON in `trash` until undo is no longer possible. Then it is
 //! gone for good. If the app quits before that, the next start finishes it.
 
-use rusqlite::{Connection, TransactionBehavior, params};
+use std::collections::HashSet;
+
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde_json::json;
 
 use crate::db::{self, Result};
+use crate::summary;
 
 /// Every table with something about a meeting, and which rows; `?1` is a JSON list of meetings. In the order for
 /// bringing them back, because later ones refer to earlier ones. A new table belongs in here, a test reminds of it.
@@ -36,6 +39,30 @@ fn columns(conn: &Connection, table: &str) -> Result<Vec<String>> {
     Ok(q.query_map([table], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?)
 }
 
+/// Copies rows to the trash; `?1` in `rows` is `which`.
+fn keep(tx: &Transaction, table: &str, rows: &str, which: &str, batch: i64) -> Result<()> {
+    let pairs = columns(tx, table)?.iter().map(|c| format!("'{c}', {c}")).collect::<Vec<_>>().join(", ");
+    tx.execute(
+        &format!("INSERT INTO trash SELECT ?2, '{table}', json_object({pairs}) FROM {table} WHERE {rows}"),
+        params![which, batch],
+    )?;
+    Ok(())
+}
+
+/// Copies the rows of a table back from the trash.
+fn bring_back(tx: &Transaction, table: &str, batch: i64) -> Result<()> {
+    let columns = columns(tx, table)?;
+    let values = columns.iter().map(|c| format!("json_extract(row, '$.{c}')")).collect::<Vec<_>>().join(", ");
+    tx.execute(
+        &format!(
+            "INSERT INTO {table} ({}) SELECT {values} FROM trash WHERE batch = ?1 AND tbl = '{table}' ORDER BY rowid",
+            columns.join(", ")
+        ),
+        [batch],
+    )?;
+    Ok(())
+}
+
 /// The import must not bring this meeting back, as long as Hex still has it.
 pub fn is_deleted(conn: &Connection, id: &str) -> Result<bool> {
     Ok(conn.query_row("SELECT EXISTS (SELECT 1 FROM deleted WHERE id = ?1)", [id], |r| r.get(0))?)
@@ -51,11 +78,7 @@ pub fn delete(conn: &mut Connection, ids: &[String], batch: i64) -> Result<()> {
         [&list],
     )?;
     for (table, rows) in TABLES {
-        let pairs = columns(&tx, table)?.iter().map(|c| format!("'{c}', {c}")).collect::<Vec<_>>().join(", ");
-        tx.execute(
-            &format!("INSERT INTO trash SELECT ?2, '{table}', json_object({pairs}) FROM {table} WHERE {rows}"),
-            params![list, batch],
-        )?;
+        keep(&tx, table, rows, &list, batch)?;
     }
     for (table, rows) in TABLES.iter().rev() {
         tx.execute(&format!("DELETE FROM {table} WHERE {rows}"), [&list])?;
@@ -76,16 +99,7 @@ pub fn restore(conn: &mut Connection, batch: i64) -> Result<Vec<String>> {
         [batch],
     )?;
     for (table, _) in TABLES {
-        let columns = columns(&tx, table)?;
-        let values = columns.iter().map(|c| format!("json_extract(row, '$.{c}')")).collect::<Vec<_>>().join(", ");
-        tx.execute(
-            &format!(
-                "INSERT INTO {table} ({}) SELECT {values} FROM trash WHERE batch = ?1 AND tbl = '{table}'
-                 ORDER BY rowid",
-                columns.join(", ")
-            ),
-            [batch],
-        )?;
+        bring_back(&tx, table, batch)?;
     }
     for table in ["meetings", "suggestions", "notes"] {
         let sql = "folder_id = NULL WHERE folder_id NOT IN (SELECT id FROM folders)";
@@ -103,6 +117,93 @@ pub fn restore(conn: &mut Connection, batch: i64) -> Result<Vec<String>> {
     db::index_filing(&tx)?;
     tx.commit()?;
     Ok(ids)
+}
+
+/// Removes lines from the transcript the user sees as `version`. Only their times stay, so that the import leaves
+/// them out from now on, and the other lines keep their numbers. For good with `purge`, like everything else.
+#[allow(dead_code)] // The interface follows.
+pub fn remove_lines(conn: &mut Connection, id: &str, version: i64, seqs: &[i64], batch: i64) -> Result<()> {
+    const LINES: &str = "meeting_id = json_extract(?1, '$.id') AND seq IN (SELECT value FROM json_each(?1, '$.seqs'))";
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if db::transcript_in(&tx, id)?.version != version {
+        return Err("The transcript has been recreated meanwhile. Please select the passage again.".into());
+    }
+    let which = json!({ "id": id, "seqs": seqs }).to_string();
+    keep(&tx, "segments", LINES, &which, batch)?;
+    tx.execute(
+        "INSERT INTO trash VALUES (?1, 'passage', json_object('id', ?2, 'version', ?3))",
+        params![batch, id, version],
+    )?;
+    let sql = format!(
+        "INSERT OR IGNORE INTO removed SELECT meeting_id, source, start_ms, end_ms FROM segments WHERE {LINES}"
+    );
+    tx.execute(&sql, [&which])?;
+    tx.execute(&format!("DELETE FROM segments WHERE {LINES}"), [&which])?;
+    db::index_transcript(&tx, id)?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// Brings removed lines back. Returns the meeting, `None` if there is nothing left to bring back.
+#[allow(dead_code)] // The interface follows.
+pub fn restore_lines(conn: &mut Connection, batch: i64) -> Result<Option<String>> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let sql = "SELECT json_extract(row, '$.id'), json_extract(row, '$.version') FROM trash
+               WHERE batch = ?1 AND tbl = 'passage'";
+    let passage = tx.query_row(sql, [batch], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+    let Some((id, version)): Option<(String, i64)> = passage else { return Ok(None) };
+    tx.execute(
+        "DELETE FROM removed WHERE meeting_id = ?2 AND (source, start_ms, end_ms) IN
+             (SELECT json_extract(row, '$.source'), json_extract(row, '$.start_ms'), json_extract(row, '$.end_ms')
+              FROM trash WHERE batch = ?1 AND tbl = 'segments')",
+        params![batch, id],
+    )?;
+    if db::transcript_in(&tx, &id)?.version == version {
+        bring_back(&tx, "segments", batch)?;
+        db::index_transcript(&tx, &id)?;
+    } else {
+        // Hex has written the transcript anew within these seconds, so the old lines no longer fit in. The next
+        // import reads it again, now with the passage.
+        tx.execute("UPDATE meetings SET source_stamp = '' WHERE id = ?1", [&id])?;
+    }
+    tx.execute("DELETE FROM trash WHERE batch = ?1", [batch])?;
+    tx.commit()?;
+    Ok(Some(id))
+}
+
+/// Where the content of removed passages may still be. Nothing of it is changed without asking.
+#[allow(dead_code)] // The interface follows.
+#[derive(Debug, Default, PartialEq)]
+pub struct Leftovers {
+    /// Lines of the stored summary, counted from 0, with a reference to a removed passage.
+    pub lines: Vec<usize>,
+    /// The summary also refers to an earlier transcript, where this can’t be told.
+    pub outdated: bool,
+    /// How many other versions of the summary there are.
+    pub versions: usize,
+    pub notes: bool,
+    /// Chats about the meeting, and others with an answer that names it.
+    pub chats: usize,
+}
+
+/// `None`: nothing was removed from this meeting.
+#[allow(dead_code)] // The interface follows.
+pub fn leftovers(conn: &Connection, id: &str) -> Result<Option<Leftovers>> {
+    let tx = conn.unchecked_transaction()?;
+    if db::removed(&tx, id)?.is_empty() {
+        return Ok(None);
+    }
+    let transcript = db::transcript_in(&tx, id)?;
+    let there: HashSet<i64> = transcript.lines.iter().map(|l| l.seq).collect();
+    let html = db::summary(&tx, id)?.html.unwrap_or_default();
+    let (lines, outdated) = summary::without_source(&summary::load(&html), transcript.version, &there);
+    let sql = "SELECT (SELECT count(*) FROM versions WHERE meeting_id = ?1),
+                   EXISTS (SELECT 1 FROM notes WHERE id = ?1 AND html <> ''),
+                   (SELECT count(*) FROM chats c WHERE NOT deleted AND EXISTS (SELECT 1 FROM turns WHERE chat_id = c.id
+                        AND (c.meeting_id IS ?1 OR instr(answer, ?1))))";
+    let rest =
+        |r: &rusqlite::Row| Ok(Leftovers { lines, outdated, versions: r.get(0)?, notes: r.get(1)?, chats: r.get(2)? });
+    Ok(Some(tx.query_row(sql, [id], rest)?))
 }
 
 /// Removes what was deleted for good, `None`: all of it, so that it can’t be read from the file anymore either.
@@ -254,5 +355,136 @@ mod tests {
         assert_eq!(db::meetings(&conn).unwrap().len(), 1);
         // The other one is whole, also in search.
         assert!(dump(&conn).iter().any(|r| r.starts_with("search: ") && r.contains("Etwas anderes")));
+    }
+
+    /// Five lines of `m1` in `full`, the rare words in the two in the middle.
+    fn passage(conn: &mut Connection) -> db::NewMeeting {
+        let mut m = meeting("m1", 1_767_260_000_000);
+        let first = m.segments.pop().unwrap();
+        let line = |i: i64| db::NewSegment {
+            start_ms: i * 10_000,
+            end_ms: i * 10_000 + 9_900,
+            text: if i == 1 || i == 2 { format!("{i} {RARE}") } else { format!("Zeile{i}") },
+            ..first.clone()
+        };
+        m.segments = (0..5).map(line).collect();
+        db::save(conn, &m).unwrap();
+        m
+    }
+
+    fn lines(conn: &Connection) -> Vec<(i64, String)> {
+        db::transcript(conn, "m1").unwrap().lines.into_iter().map(|l| (l.seq, l.text)).collect()
+    }
+
+    #[test]
+    fn a_removed_passage_can_come_back_and_then_no_more() {
+        let dir = crate::hex::tests::temp_dir("trash-lines");
+        let mut conn = db::open(&dir).unwrap();
+        passage(&mut conn);
+        let before = dump(&conn);
+        assert!(remove_lines(&mut conn, "m1", 2, &[1, 2], 7).is_err(), "numbers of another transcript");
+        assert_eq!(dump(&conn), before);
+
+        remove_lines(&mut conn, "m1", 1, &[1, 2], 7).unwrap();
+        let rest = [(0, "Zeile0".into()), (3, "Zeile3".into()), (4, "Zeile4".into())];
+        assert_eq!(lines(&conn), rest, "the others keep their numbers");
+        assert_eq!(db::transcript(&conn, "m1").unwrap().version, 1);
+        assert!(!dump(&conn).iter().any(|r| r.contains("ǂ") && !r.starts_with("trash: ")));
+        let times: Vec<_> = db::removed(&conn, "m1").unwrap().iter().map(|r| (r.start_ms, r.end_ms)).collect();
+        assert_eq!(times, [(10_000, 19_900), (20_000, 29_900)]);
+
+        assert_eq!(restore_lines(&mut conn, 7).unwrap().as_deref(), Some("m1"));
+        assert_eq!(dump(&conn), before);
+        assert_eq!(restore_lines(&mut conn, 7).unwrap(), None);
+
+        // Quit while there was undo.
+        remove_lines(&mut conn, "m1", 1, &[1, 2], 8).unwrap();
+        drop(conn);
+        let mut conn = db::open(&dir).unwrap();
+        assert!(in_files(&dir));
+        purge(&mut conn, None).unwrap();
+        assert!(!in_files(&dir));
+        assert_eq!(restore_lines(&mut conn, 8).unwrap(), None);
+        assert_eq!(lines(&conn), rest);
+    }
+
+    #[test]
+    fn the_import_leaves_a_removed_passage_out() {
+        let mut conn = db::open(&crate::hex::tests::temp_dir("trash-import")).unwrap();
+        let mut m = passage(&mut conn);
+        remove_lines(&mut conn, "m1", 1, &[1, 2], 7).unwrap();
+        purge(&mut conn, None).unwrap();
+        let before = lines(&conn);
+
+        // The same transcript: neighbours stay, references stay valid.
+        m.title = "Neu".into();
+        db::save(&mut conn, &m).unwrap();
+        assert_eq!((lines(&conn), db::transcript(&conn, "m1").unwrap().version), (before.clone(), 1));
+
+        // One line more within the passage: the same text is left, but under other numbers.
+        let half = db::NewSegment { start_ms: 15_000, end_ms: 19_000, ..m.segments[1].clone() };
+        m.segments.insert(2, half);
+        db::save(&mut conn, &m).unwrap();
+        assert_eq!(lines(&conn).iter().map(|l| l.0).collect::<Vec<_>>(), [0, 4, 5]);
+        assert_eq!(db::transcript(&conn, "m1").unwrap().version, 2);
+
+        // Cut and timed differently: across the edge of the passage, just beside it, and by the other voice.
+        let any = m.segments[0].clone();
+        let line = |source, start_ms, end_ms, text: &str| db::NewSegment {
+            source,
+            start_ms,
+            end_ms,
+            text: text.into(),
+            ..any.clone()
+        };
+        m.segments = vec![
+            line("system", 0, 7_000, "davor"),
+            line("system", 7_000, 12_000, RARE),
+            line("microphone", 15_000, 16_000, "ich"),
+            line("system", 14_000, 25_000, RARE),
+            line("system", 30_500, 31_000, RARE),
+            line("system", 32_000, 39_000, "danach"),
+        ];
+        db::save(&mut conn, &m).unwrap();
+        let left = [(0, "davor".into()), (2, "ich".into()), (5, "danach".into())];
+        assert_eq!(lines(&conn), left);
+        assert!(!dump(&conn).iter().any(|r| r.contains("ǂ")));
+
+        // Even if everything was removed, new lines do not pass for the old transcript.
+        let version = db::transcript(&conn, "m1").unwrap().version;
+        remove_lines(&mut conn, "m1", version, &[0, 2, 5], 8).unwrap();
+        m.segments = vec![line("system", 90_000, 91_000, "später")];
+        db::save(&mut conn, &m).unwrap();
+        assert_eq!(db::transcript(&conn, "m1").unwrap().version, version + 1);
+    }
+
+    #[test]
+    fn tells_where_a_removed_passage_may_still_be() {
+        let mut conn = full(&crate::hex::tests::temp_dir("trash-leftovers"));
+        conn.execute("DELETE FROM removed", []).unwrap();
+        passage(&mut conn);
+        let version = db::transcript(&conn, "m1").unwrap().version;
+        let answer = "### Kopf\n- eins ⟦1⟧\n- zwei ⟦2,4⟧\n- drei ⟦4⟧";
+        let write = |version| {
+            let (edit, ai) = summary::document(&crate::ai::lines(answer, "", 5, true), version, &[0, 1, 2, 3, 4]);
+            summary::to_html(&edit, &ai)
+        };
+        db::save_summary(&mut conn, "m1", &write(version)).unwrap();
+        let sql = "INSERT INTO chats (id, scope) VALUES (3, 'all'), (4, 'all')";
+        conn.execute(sql, []).unwrap();
+        let sql = "INSERT INTO turns (chat_id, question, answer) VALUES (3, '?', 'So [m1@00:12].'), (4, '?', 'Nein.')";
+        conn.execute(sql, []).unwrap();
+        assert_eq!(leftovers(&conn, "m1").unwrap(), None);
+
+        remove_lines(&mut conn, "m1", version, &[1, 2], 7).unwrap();
+        let html = db::summary(&conn, "m1").unwrap().html.unwrap();
+        assert_eq!(html, write(version), "not changed without asking");
+        let versions: usize =
+            conn.query_row("SELECT count(*) FROM versions WHERE meeting_id = 'm1'", [], |r| r.get(0)).unwrap();
+        let expected = Leftovers { lines: vec![2], outdated: false, versions, notes: true, chats: 2 };
+        assert_eq!(leftovers(&conn, "m1").unwrap(), Some(expected));
+        db::save_summary(&mut conn, "m1", &write(version - 1)).unwrap();
+        let found = leftovers(&conn, "m1").unwrap().unwrap();
+        assert_eq!((found.lines, found.outdated), (vec![], true));
     }
 }

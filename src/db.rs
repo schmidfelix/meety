@@ -1,7 +1,7 @@
 //! Data layer: SQLite file with meetings, transcript lines and full-text index.
 //! Every function blocks and therefore does not belong on the UI thread.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::Path;
 use std::time::Duration;
@@ -297,6 +297,7 @@ pub struct NewMeeting {
     pub segments: Vec<NewSegment>,
 }
 
+#[derive(Clone)]
 pub struct NewSegment {
     /// `microphone` or `system`.
     pub source: &'static str,
@@ -548,7 +549,8 @@ pub fn save(conn: &mut Connection, m: &NewMeeting) -> Result<()> {
 }
 
 fn save_details(tx: &Transaction, m: &NewMeeting) -> Result<()> {
-    if transcript_differs(tx, m)? {
+    let segments = without_removed(tx, m)?;
+    if transcript_differs(tx, &m.id, &segments)? {
         tx.execute("UPDATE meetings SET transcript_version = transcript_version + 1 WHERE id = ?1", [&m.id])?;
     }
     tx.execute("DELETE FROM speakers WHERE meeting_id = ?1", [&m.id])?;
@@ -563,8 +565,7 @@ fn save_details(tx: &Transaction, m: &NewMeeting) -> Result<()> {
         "INSERT INTO segments (meeting_id, seq, source, speaker, start_ms, end_ms, text)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
     )?;
-    for (seq, s) in m.segments.iter().enumerate() {
-        let seq = seq as i64;
+    for (seq, s) in segments {
         segment.execute(params![m.id, seq, s.source, s.speaker, s.start_ms, s.end_ms, s.text])?;
     }
     index_transcript(tx, &m.id)
@@ -582,14 +583,54 @@ pub fn index_transcript(tx: &Transaction, id: &str) -> Result<()> {
     Ok(())
 }
 
-/// Whether the stored transcript differs from `m`; on the first import there is none yet.
-fn transcript_differs(tx: &Transaction, m: &NewMeeting) -> Result<bool> {
-    let mut q =
-        tx.prepare("SELECT source, speaker, start_ms, end_ms, text FROM segments WHERE meeting_id = ?1 ORDER BY seq")?;
-    let old = q.query_map([&m.id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?;
-    let old: Vec<(String, Option<String>, i64, i64, String)> = old.collect::<rusqlite::Result<_>>()?;
-    let new = m.segments.iter().map(|s| (s.source.into(), s.speaker.clone(), s.start_ms, s.end_ms, s.text.clone()));
-    Ok(!old.is_empty() && !new.eq(old))
+/// A passage the user removed. Its lines are missing in the transcript, the others keep their numbers.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Removed {
+    /// `microphone` or `system`.
+    pub source: String,
+    pub start_ms: i64,
+    pub end_ms: i64,
+}
+
+/// What the user removed from the transcript, by time.
+pub fn removed(conn: &Connection, id: &str) -> Result<Vec<Removed>> {
+    let mut q = conn.prepare(
+        "SELECT source, start_ms, end_ms FROM removed WHERE meeting_id = ?1 ORDER BY start_ms, end_ms, source",
+    )?;
+    let rows = q.query_map([id], |r| Ok(Removed { source: r.get(0)?, start_ms: r.get(1)?, end_ms: r.get(2)? }))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// If Hex cuts or times its lines anew, everything this close to a removed passage stays out as well.
+const REMOVED_MARGIN_MS: i64 = 2000;
+
+/// The lines with their numbers, except for removed ones. Lines at the very times of a stored one were there when
+/// the user chose, so they stay, however close they are.
+fn without_removed<'a>(tx: &Transaction, m: &'a NewMeeting) -> Result<Vec<(i64, &'a NewSegment)>> {
+    let removed = removed(tx, &m.id)?;
+    let mut q = tx.prepare("SELECT source, start_ms, end_ms FROM segments WHERE meeting_id = ?1")?;
+    let stored = q.query_map([&m.id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+    let stored: HashSet<(String, i64, i64)> = stored.collect::<rusqlite::Result<_>>()?;
+    let stays = |s: &NewSegment| {
+        let mut same_voice = removed.iter().filter(|r| r.source == s.source);
+        if stored.contains(&(s.source.into(), s.start_ms, s.end_ms)) {
+            return !same_voice.any(|r| (r.start_ms, r.end_ms) == (s.start_ms, s.end_ms));
+        }
+        !same_voice.any(|r| s.start_ms < r.end_ms + REMOVED_MARGIN_MS && s.end_ms > r.start_ms - REMOVED_MARGIN_MS)
+    };
+    Ok((0..).zip(&m.segments).filter(|(_, s)| stays(s)).collect())
+}
+
+/// Whether the stored transcript differs from `new`; on the first import there is none yet.
+fn transcript_differs(tx: &Transaction, id: &str, new: &[(i64, &NewSegment)]) -> Result<bool> {
+    let mut q = tx.prepare(
+        "SELECT seq, source, speaker, start_ms, end_ms, text FROM segments WHERE meeting_id = ?1 ORDER BY seq",
+    )?;
+    let old = q.query_map([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)))?;
+    let old: Vec<(i64, String, Option<String>, i64, i64, String)> = old.collect::<rusqlite::Result<_>>()?;
+    let new = new.iter().map(|(i, s)| (*i, s.source.into(), s.speaker.clone(), s.start_ms, s.end_ms, s.text.clone()));
+    let first = old.is_empty() && removed(tx, id)?.is_empty();
+    Ok(!first && !new.eq(old))
 }
 
 /// The displayed title: the user's own, else the AI's, else the event's, else the one from Hex.
