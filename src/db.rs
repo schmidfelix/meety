@@ -237,6 +237,14 @@ const MIGRATIONS: &[&str] = &[
     -- The index drops the words of deleted rows at once instead of just marking them.
     INSERT INTO search (search, rank) VALUES ('secure-delete', 1);
 ",
+    "
+    -- NULL everywhere: a folder as it was before. color is the name of one of the tones in folder.rs.
+    ALTER TABLE folders ADD COLUMN emoji TEXT;
+    ALTER TABLE folders ADD COLUMN color TEXT;
+    -- What the AI should know about the meetings in this folder, and the user's template for their summaries.
+    ALTER TABLE folders ADD COLUMN context TEXT;
+    ALTER TABLE folders ADD COLUMN template TEXT;
+",
 ];
 
 /// A meeting as it comes from the source.

@@ -12,10 +12,37 @@ use crate::suggest;
 
 const DAY: i64 = 24 * 60 * 60 * 1000;
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Folder {
     pub id: i64,
     pub name: String,
+    pub emoji: Option<String>,
+    /// Name of a tone, see `folder::color`.
+    pub color: Option<String>,
+    /// What the AI should know about its meetings.
+    pub context: Option<String>,
+    /// Takes the place of the general template for summaries.
+    pub template: Option<String>,
+}
+
+/// What one can choose for a folder besides its name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Field {
+    Emoji,
+    Color,
+    Context,
+    Template,
+}
+
+impl Folder {
+    pub fn field(&mut self, field: Field) -> &mut Option<String> {
+        match field {
+            Field::Emoji => &mut self.emoji,
+            Field::Color => &mut self.color,
+            Field::Context => &mut self.context,
+            Field::Template => &mut self.template,
+        }
+    }
 }
 
 /// What applies when a meeting of a series is filed.
@@ -109,8 +136,17 @@ fn finish(tx: Transaction) -> Result<()> {
 }
 
 pub fn folders(conn: &Connection) -> Result<Vec<Folder>> {
-    let mut q = conn.prepare("SELECT id, name FROM folders")?;
-    let rows = q.query_map([], |r| Ok(Folder { id: r.get(0)?, name: r.get(1)? }))?;
+    let mut q = conn.prepare("SELECT id, name, emoji, color, context, template FROM folders")?;
+    let rows = q.query_map([], |r| {
+        Ok(Folder {
+            id: r.get(0)?,
+            name: r.get(1)?,
+            emoji: r.get(2)?,
+            color: r.get(3)?,
+            context: r.get(4)?,
+            template: r.get(5)?,
+        })
+    })?;
     let mut folders: Vec<Folder> = rows.collect::<rusqlite::Result<_>>()?;
     folders.sort_by_cached_key(|f| crate::ui::fold(&f.name));
     Ok(folders)
@@ -145,10 +181,22 @@ pub fn rename_folder(conn: &mut Connection, id: i64, name: &str) -> Result<()> {
     finish(tx)
 }
 
+/// `None` returns to a folder without it.
+pub fn set_field(conn: &Connection, id: i64, field: Field, value: Option<&str>) -> Result<()> {
+    let column = match field {
+        Field::Emoji => "emoji",
+        Field::Color => "color",
+        Field::Context => "context",
+        Field::Template => "template",
+    };
+    conn.execute(&format!("UPDATE folders SET {column} = ?2 WHERE id = ?1"), params![id, value])?;
+    Ok(())
+}
+
 /// Deletes only the folder. Its meetings are in none afterwards.
 pub fn delete_folder(conn: &mut Connection, id: i64) -> Result<Undo> {
     let tx = begin(conn)?;
-    let name = tx.query_row("SELECT name FROM folders WHERE id = ?1", [id], |r| r.get(0))?;
+    let folder = folders(&tx)?.into_iter().find(|f| f.id == id).ok_or("This folder no longer exists.")?;
     let column = |sql: &str| -> Result<Vec<String>> {
         Ok(tx.prepare(sql)?.query_map([id], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?)
     };
@@ -169,7 +217,7 @@ pub fn delete_folder(conn: &mut Connection, id: i64) -> Result<Undo> {
         meetings: meetings.into_iter().map(|m| (m, Some(id), true)).collect(),
         series: series.into_iter().map(|s| (s, Some(id))).collect(),
         suggestions,
-        folder: Some(Folder { id, name }),
+        folder: Some(folder),
         created: Vec::new(),
     })
 }
@@ -254,7 +302,10 @@ fn set_rule(conn: &Connection, series: &str, folder: Option<i64>) -> Result<()> 
 pub fn undo(conn: &mut Connection, undo: &Undo) -> Result<()> {
     let tx = begin(conn)?;
     if let Some(folder) = &undo.folder {
-        tx.execute("INSERT INTO folders VALUES (?1, ?2)", params![folder.id, folder.name])?;
+        tx.execute(
+            "INSERT INTO folders (id, name, emoji, color, context, template) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![folder.id, folder.name, folder.emoji, folder.color, folder.context, folder.template],
+        )?;
     }
     // Backwards, in case a series occurs twice: the oldest state wins.
     for (series, folder) in undo.series.iter().rev() {
@@ -676,9 +727,17 @@ mod tests {
 
         rename_folder(&mut conn, a, "Kunde Nordwind").unwrap();
         assert_eq!(hits(&conn, "Nordwind"), 2, "found by its folder, too");
+        for (field, value) in
+            [(Field::Emoji, "🌱"), (Field::Color, "green"), (Field::Context, "c"), (Field::Template, "t")]
+        {
+            set_field(&conn, a, field, Some(value)).unwrap();
+        }
+        let before = folders(&conn).unwrap();
         let back = delete_folder(&mut conn, a).unwrap();
         assert_eq!((map(&conn).as_str(), hits(&conn, "Nordwind")), ("---", 0));
         undo(&mut conn, &back).unwrap();
+        assert_eq!(folders(&conn).unwrap(), before, "with everything about it");
+        assert!(before.iter().any(|f| f.template.is_some() && f.emoji.as_deref() == Some("🌱")));
         assert_eq!(hits(&conn, "Nordwind"), 2);
     }
 
