@@ -284,6 +284,10 @@ const MIGRATIONS: &[&str] = &[
     ALTER TABLE summaries ADD COLUMN stale INTEGER NOT NULL DEFAULT 0;
     ALTER TABLE versions ADD COLUMN stale INTEGER NOT NULL DEFAULT 0;
 ",
+    "
+    -- The event whose recording was started from the home page, until the meeting is assigned to it.
+    ALTER TABLE notes ADD COLUMN event_id TEXT;
+",
 ];
 
 /// A meeting as it comes from the source.
