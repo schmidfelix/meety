@@ -1,0 +1,3 @@
+{"type": "system", "subtype": "init", "mcp_servers": [], "tools": []}
+{"type": "assistant", "error": "authentication_failed", "message": {"content": [{"type": "text", "text": "Not logged in · Please run /login"}]}}
+{"type": "result", "subtype": "success", "is_error": true, "result": "Not logged in · Please run /login", "stop_reason": "stop_sequence"}

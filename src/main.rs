@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
 
+#[allow(dead_code)] // Werkzeuge und Notizen folgen in Etappe 4 und 5.
+mod ai;
 mod db;
 mod hex;
 mod ui;
