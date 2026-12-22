@@ -180,7 +180,10 @@ impl State {
 
     /// What commands apply to: the open meeting, otherwise the selection in the list.
     fn targets(&self) -> Vec<String> {
-        if let Some(open) = &self.open {
+        if self.full_talk().is_some() {
+            // Covers the meeting and the list.
+            vec![]
+        } else if let Some(open) = &self.open {
             // Nothing can be filed before there is a meeting.
             self.meeting(&open.id).map(|m| m.id.clone()).into_iter().collect()
         } else if !self.manage.marked.is_empty() {
@@ -334,7 +337,7 @@ impl State {
     fn at_all(&self) -> bool {
         self.open.is_none()
             && self.settings.is_none()
-            && self.chat.talk.is_none()
+            && self.full_talk().is_none()
             && self.manage.place == Place::All
             && !self.searching()
     }
@@ -1216,7 +1219,7 @@ pub fn row_actions(line: El, m: &Meeting) -> El {
 }
 
 /// Whatever floats above everything. `left`: width of the sidebar, `glass`: transparency is allowed.
-pub fn overlays(s: &State, k: &Rc<Kit>, left: f32, glass: bool, layer: &mut Vec<El>) {
+pub fn overlays(s: &State, k: &Rc<Kit>, (left, height): (f32, f32), glass: bool, layer: &mut Vec<El>) {
     let m = &s.manage;
     let mut bars = Vec::new();
     if let Some(note) = &m.note {
@@ -1243,7 +1246,10 @@ pub fn overlays(s: &State, k: &Rc<Kit>, left: f32, glass: bool, layer: &mut Vec<
                 bar.fill(k.c.layer_01)
             }
         });
-        let stack = col().key("bars").pin(Some(left), None, Some(0.0), Some(20.0));
+        // Above the question field and a chat.
+        let field = if s.settings.is_some() { 0.0 } else { 56.0 };
+        let chat = s.floating_talk().map_or(0.0, |_| chat::panel_height(height));
+        let stack = col().key("bars").pin(Some(left), None, Some(0.0), Some(20.0 + field + chat));
         layer.push(stack.px(16.0).gap(8.0).items_center().children(bars));
     }
     if let Some((target, x, y)) = &m.menu {

@@ -324,10 +324,9 @@ impl State {
     /// One step back, to the same place: from the chat column, then the meeting, then the chat to the list.
     pub fn back(&mut self, tx: &mut Tx) {
         tx.instant();
-        if self.back_to_talk(tx) {
-        } else if self.open.as_ref().is_none_or(|o| o.talk_shown) {
+        if self.full_talk().is_some() {
             self.close_talk(tx);
-        } else {
+        } else if self.open.is_some() {
             self.close();
             self.restore(tx);
         }
@@ -335,7 +334,10 @@ impl State {
 
     /// Scrolls the page that shows again to where it was.
     pub fn restore(&self, tx: &mut Tx) {
-        if self.open.is_none() && self.chat.talk.is_none() { self.show_list(tx) } else { self.restore_talk(tx) }
+        if self.open.is_none() && self.full_talk().is_none() {
+            self.show_list(tx);
+        }
+        self.restore_talk(tx);
     }
 
     /// Anything floats above the page: a popover, a picker, a menu or a name being edited.
@@ -380,6 +382,15 @@ fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         || s.open.is_some() && detail::on_key(s, ev, tx)
         || manage::on_free_key(s, ev, tx)
     {
+    } else if ev.key == Key::Escape && s.floating_talk().is_some() {
+        // Nothing has the focus, so the topmost thing goes first.
+        s.close_talk(tx);
+    } else if s.full_talk().is_some() {
+        match ev.key {
+            Key::Escape => s.back(tx),
+            _ if ev.is_command('[') => s.back(tx),
+            _ => return false,
+        }
     } else if let Some(open) = &s.open {
         let key = if s.transcript_open { transcript_key(&open.page) } else { page_key(&open.page) };
         match ev.key {
@@ -387,12 +398,6 @@ fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
             _ if ev.is_command('[') => s.back(tx),
             Key::Down => tx.scroll_by_f64(key, None, Some(LINE_STEP)),
             Key::Up => tx.scroll_by_f64(key, None, Some(-LINE_STEP)),
-            _ => return false,
-        }
-    } else if s.chat.talk.is_some() {
-        match ev.key {
-            Key::Escape => s.back(tx),
-            _ if ev.is_command('[') => s.back(tx),
             _ => return false,
         }
     } else {
@@ -435,12 +440,12 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         message(k, "Meety can’t open its database", error)
     } else if let Some(settings) = &s.settings {
         settings::page(s, settings, k)
+    } else if let Some(talk) = s.full_talk() {
+        chat::moves_in(chat::page(s, talk, k))
     } else if let Some(open) = &s.open {
-        detail::view(s, open, k, cx.window_width() - sidebar_width, glass, &mut layer)
-    } else if let Some(talk) = &s.chat.talk {
-        chat::page(s, talk, k)
+        detail::view(s, open, k, (cx.window_width() - sidebar_width, cx.window_height()), glass, &mut layer)
     } else {
-        home(s, k, cx.window_width() - sidebar_width)
+        home(s, k, (cx.window_width() - sidebar_width, cx.window_height()), glass)
     };
     let mut toolbar = Toolbar::new();
     let trailing = |rest: Option<El>| {
@@ -448,17 +453,17 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     };
     if s.settings.is_some() {
         toolbar = toolbar.trailing(trailing(None));
+    } else if let Some(talk) = s.full_talk() {
+        toolbar = toolbar.title(chat::place_name(s, talk)).trailing(trailing(Some(chat::actions(true, k))));
     } else if s.open.is_some() {
         if let Some(title) = detail::toolbar_title(s) {
             toolbar = toolbar.title(title);
         }
         toolbar = toolbar.trailing(trailing(Some(detail::toolbar(s, k))));
-    } else if let Some(talk) = &s.chat.talk {
-        toolbar = toolbar.title(chat::place_name(s, talk)).trailing(trailing(Some(chat::actions(k))));
     } else {
         toolbar = toolbar.trailing(trailing(None));
     }
-    if s.settings.is_some() || s.open.is_some() || s.chat.talk.is_some() {
+    if s.settings.is_some() || s.open.is_some() || s.full_talk().is_some() {
         toolbar = toolbar.leading(
             IconButton::new(&glyphs::CHEVRON_LEFT)
                 .variant(IconButtonVariant::GhostMuted)
@@ -478,7 +483,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         // Keeps the space of the back arrow so that the bar does not grow when opening.
         toolbar = toolbar.leading(el().size(28.0, 28.0).mount_whole().key("spacer"));
     }
-    manage::overlays(s, k, sidebar_width, glass, &mut layer);
+    manage::overlays(s, k, (sidebar_width, cx.window_height()), glass, &mut layer);
     let slides = s.settings.is_none() && s.open.as_ref().is_some_and(|o| o.slides);
     let main = if slides { slide_in(main) } else { main };
     let ms = Duration::from_millis;
@@ -560,7 +565,7 @@ pub fn scroller(key: String, content: El) -> El {
         .items_center()
         .scroll(ScrollSpec { stick_bottom: false })
         .scroll_edge_fade(20.0)
-        .child(content.w_full().max_w(760.0).px(40.0).pb(64.0))
+        .child(content.w_full().max_w(760.0).px(40.0))
 }
 
 pub fn rows(
@@ -596,8 +601,8 @@ fn problems(s: &State, k: &Kit) -> Option<El> {
     Some(Callout::warning().title(title).description(lines.join("\n")).build(k).key("problems"))
 }
 
-/// `width`: width of the content card.
-fn home(s: &State, k: &Rc<Kit>, width: f32) -> El {
+/// `width` and `height` are those of the content card.
+fn home(s: &State, k: &Rc<Kit>, (width, height): (f32, f32), glass: bool) -> El {
     if s.meetings.is_empty() && s.home.is_empty() && s.problems.is_empty() {
         return if s.scanned {
             message(k, "No meetings yet", "Record one with ⌘N. What you record in Hex shows up here on its own.")
@@ -640,13 +645,6 @@ fn home(s: &State, k: &Rc<Kit>, width: f32) -> El {
     };
     let content = col()
         .child(manage::home_head(s, text(title.clone()).font(TITLE).color(k.c.text_base).truncate().role("heading"), k))
-        .children((!s.searching()).then(|| {
-            let hint = match s.manage.place {
-                Place::Folder(_) => format!("Ask about the meetings in “{title}”…"),
-                Place::All => "Ask about all your meetings…".into(),
-            };
-            el().w_full().pt(12.0).child(chat::field(s, &hint, k))
-        }))
         .children([unsaved::notice(s, k), problems(s, k)].into_iter().flatten().map(|p| p.mt(16.0)))
         .child(list)
         .children(s.home.is_empty().then(|| {
@@ -656,8 +654,20 @@ fn home(s: &State, k: &Rc<Kit>, width: f32) -> El {
                 .wrap()
                 .pt(20.0)
         }));
+    let talk = s.floating_talk();
+    let content = content.pb(if talk.is_some() { 64.0 + chat::panel_height(height) } else { 64.0 });
     let offset = s.list_offset.clone();
-    k.scroll_bar(scroller(LIST.into(), content).on_scroll_offset(move |p| offset.set(p.offset[1])))
+    let list = k.scroll_bar(scroller(LIST.into(), content).on_scroll_offset(move |p| offset.set(p.offset[1])));
+    let list = col().key("list").w_full().grow(1.0).min_h(0.0).child(list);
+    if s.searching() {
+        return col().w_full().h_full().child(list);
+    }
+    let hint = match s.manage.place {
+        Place::Folder(_) => format!("Ask about the meetings in “{title}”…"),
+        Place::All => "Ask about all your meetings…".into(),
+    };
+    let panel = talk.map(|talk| chat::panel(s, talk, height, 40.0, glass, k));
+    col().w_full().h_full().child(list.children(panel)).child(chat::docked(chat::field(s, &hint, k), 40.0))
 }
 
 /// Clickable row. Its surface extends sideways beyond the reading column, its content aligns with it.

@@ -8,7 +8,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
-use rune::{El, Icon, Key, KeyEvent, PillStyle, ScrollSpec, TextEdit, Tx, col, el, row, text};
+use rune::{
+    Anim, Curve, Easing, El, Icon, Key, KeyEvent, PillStyle, ScrollSpec, TextEdit, Transition, Tx, col, el, row, text,
+};
 use rune_kit::{
     Button, ButtonVariant, Callout, ControlSize, IconButton, IconButtonVariant, Kit, Markdown, MarkdownStyle, Spinner,
     TextArea, glyphs,
@@ -47,6 +49,14 @@ static SEND: Icon = line_icon(
 );
 static STOP: Icon =
     line_icon("stop", r#"<rect x="4.5" y="4.5" width="7" height="7" rx="1.5" fill="currentColor" stroke="none"/>"#);
+static GROW: Icon = line_icon(
+    "grow",
+    r#"<path d="M9.5 3H13V6.5 M13 3L9 7 M6.5 13H3V9.5 M3 13L7 9" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/>"#,
+);
+static SHRINK: Icon = line_icon(
+    "shrink",
+    r#"<path d="M12.5 7H9V3.5 M9 7L13 3 M3.5 9H7V12.5 M7 9L3 13" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/>"#,
+);
 static TRASH: Icon = line_icon(
     "delete",
     r#"<path d="M3 4.5H13 M6.25 4.25V3.25C6.25 2.85 6.6 2.5 7 2.5H9C9.4 2.5 9.75 2.85 9.75 3.25V4.25 M4.25 4.75L4.75 12.25C4.8 13 5.35 13.5 6 13.5H10C10.65 13.5 11.2 13 11.25 12.25L11.75 4.75" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/>"#,
@@ -76,8 +86,12 @@ pub struct Talk {
     pub id: i64,
     pub scope: Scope,
     turns: Vec<Turn>,
-    /// Scroll position, for the way back from a reference.
-    offset: Rc<Cell<f32>>,
+    /// Visible; otherwise ⌘J or the next question brings it back.
+    pub shown: bool,
+    /// Has the page to itself. Otherwise it floats above the page.
+    pub full: bool,
+    /// Scroll position and whether it is at the end, for the way back.
+    offset: Rc<Cell<(f32, bool)>>,
 }
 
 struct Turn {
@@ -107,7 +121,7 @@ struct Run {
 #[derive(Default)]
 pub struct Chats {
     pub list: Vec<Chat>,
-    /// Open chat about all meetings or a folder.
+    /// Chat about all meetings or a folder.
     pub talk: Option<Talk>,
     runs: HashMap<i64, Run>,
     /// Question being written, outside of a meeting.
@@ -601,6 +615,10 @@ fn shortened(lines: &[String]) -> String {
 // State
 
 impl Talk {
+    fn new(id: i64, scope: Scope, turns: Vec<Turn>) -> Self {
+        Talk { id, scope, turns, shown: true, full: false, offset: Rc::new(Cell::new((0.0, true))) }
+    }
+
     fn key(&self) -> String {
         format!("chat-{}", self.id)
     }
@@ -611,9 +629,24 @@ impl Talk {
 }
 
 impl State {
-    /// The open chat: next to the open meeting, otherwise the one that fills the page.
-    fn talk(&self) -> Option<&Talk> {
-        self.open.as_ref().map_or(self.chat.talk.as_ref(), |o| o.talk.as_ref().filter(|_| o.talk_shown))
+    /// The chat that belongs to the page, also while it is hidden.
+    fn any_talk(&self) -> Option<&Talk> {
+        self.open.as_ref().map_or(self.chat.talk.as_ref(), |o| o.talk.as_ref())
+    }
+
+    /// The visible chat.
+    pub fn talk(&self) -> Option<&Talk> {
+        self.any_talk().filter(|t| t.shown)
+    }
+
+    /// The chat that has the page to itself.
+    pub fn full_talk(&self) -> Option<&Talk> {
+        self.talk().filter(|t| t.full)
+    }
+
+    /// The chat that floats above the page.
+    pub fn floating_talk(&self) -> Option<&Talk> {
+        self.talk().filter(|t| !t.full)
     }
 
     fn draft(&mut self) -> &mut TextEdit {
@@ -622,7 +655,7 @@ impl State {
 
     /// The question the open chat is waiting for.
     fn waiting(&self) -> Option<&Run> {
-        self.chat.runs.get(&self.talk()?.last()?.id)
+        self.chat.runs.get(&self.any_talk()?.last()?.id)
     }
 
     /// Asks what is in the field.
@@ -645,15 +678,16 @@ impl State {
         let known = self.chat.list.first().map_or(0, |c| c.id);
         let id = now.max(self.chat.last_id + 1).max(known + 1);
         self.chat.last_id = id;
-        if self.talk().is_none() {
+        if self.any_talk().is_none() {
             let place = match self.manage.place {
                 Place::All => Scope::All,
                 Place::Folder(id) => Scope::Folder(Some(id)),
             };
             let scope = self.open.as_ref().map_or(place, |o| Scope::Meeting(o.id.clone()));
-            self.show_talk(Talk { id, scope, turns: Vec::new(), offset: Rc::default() }, tx);
+            self.show_talk(Talk::new(id, scope, Vec::new()), tx);
         }
         let Some(talk) = self.talk_mut() else { return false };
+        talk.shown = true;
         talk.turns.push(Turn { id, question, reply: Reply::None, as_of: None });
         tx.scroll_to_bottom_instant(talk.key());
         tx.focus_when_shown(FIELD, false);
@@ -673,8 +707,6 @@ impl State {
         match &mut self.open {
             Some(open) => {
                 open.talk = Some(talk);
-                open.talk_shown = true;
-                open.to_talk = None;
             }
             None => self.chat.talk = Some(talk),
         }
@@ -783,7 +815,7 @@ impl State {
             let loaded = load(conn, &hex_dir, id);
             app.update(move |s: &mut State, tx: &mut Tx| match loaded {
                 Ok((scope, turns)) => {
-                    let talk = Talk { id, scope, turns, offset: Rc::default() };
+                    let talk = Talk::new(id, scope, turns);
                     let fits = match (&talk.scope, &s.open) {
                         (Scope::Meeting(id), open) => open.as_ref().is_some_and(|o| o.id == *id),
                         (_, open) => open.is_none(),
@@ -800,23 +832,47 @@ impl State {
         tx.instant();
     }
 
-    /// Closes the open chat; it stays among the earlier ones.
+    /// Hides the chat; an answer goes on, and ⌘J brings it back.
     pub fn close_talk(&mut self, tx: &mut Tx) {
         tx.instant();
         self.dismiss();
-        match &mut self.open {
-            Some(open) => (open.talk, open.talk_shown, open.to_talk) = (None, false, None),
-            None => {
-                self.chat.talk = None;
-                self.show_list(tx);
-            }
+        let list = self.open.is_none() && self.full_talk().is_some();
+        if let Some(talk) = self.talk_mut() {
+            (talk.shown, talk.full) = (false, false);
         }
+        if list {
+            self.show_list(tx);
+        }
+    }
+
+    /// The page starts over without a chat; the old one stays among the earlier ones.
+    fn drop_talk(&mut self, tx: &mut Tx) {
+        self.close_talk(tx);
+        match &mut self.open {
+            Some(open) => open.talk = None,
+            None => self.chat.talk = None,
+        }
+    }
+
+    /// Between floating and a place of its own; what is being written and read stays.
+    fn resize_talk(&mut self, tx: &mut Tx) {
+        let Some(talk) = self.talk_mut().filter(|t| t.shown) else { return };
+        talk.full = !talk.full;
+        tx.instant();
+        self.dismiss();
+        if self.draft().focused {
+            tx.focus_when_shown(FIELD, false);
+        }
+        if self.open.is_none() && self.full_talk().is_none() {
+            self.show_list(tx);
+        }
+        self.restore_talk(tx);
     }
 
     fn delete_talk(&mut self, tx: &mut Tx) {
         self.cancel_answer();
         let Some(id) = self.talk().map(|t| t.id) else { return };
-        self.close_talk(tx);
+        self.drop_talk(tx);
         self.delete_chat(id, true);
     }
 
@@ -826,43 +882,43 @@ impl State {
         let second = seq.strip_prefix(AT).and_then(|s| s.parse().ok());
         let line = second.and_then(|s| self.open.as_ref()?.line_at(s));
         let (id, seq) = (id.to_owned(), line.or(seq.parse().ok()));
-        if let Some(open) = self.open.as_mut().filter(|o| o.talk_shown) {
-            // The transcript takes the place of the chat for the time being.
-            open.to_talk = Some(self.transcript_open);
-            open.talk_shown = false;
+        if let Some(open) = &mut self.open {
+            // Both fit next to each other once the chat floats.
+            if let Some(talk) = &mut open.talk {
+                talk.full = false;
+            }
             // Even without a place, for looking oneself.
             self.transcript_open = true;
         }
+        // Another page, but the way back leads to this chat.
+        let talk = self.chat.talk.take();
         self.open(id, seq, tx);
+        self.chat.talk = talk;
         tx.blur();
-    }
-
-    /// From the transcript back to the chat next to it. `false`: did not come from there.
-    pub fn back_to_talk(&mut self, tx: &mut Tx) -> bool {
-        let Some(open) = &mut self.open else { return false };
-        let Some(transcript_open) = open.to_talk.take().filter(|_| open.talk.is_some()) else { return false };
-        open.talk_shown = true;
-        self.transcript_open = transcript_open;
-        self.restore_talk(tx);
-        true
     }
 
     /// Shows the open chat again where it was.
     pub fn restore_talk(&self, tx: &mut Tx) {
         tx.instant();
         if let Some(talk) = self.talk() {
-            tx.scroll_to_y(talk.key(), talk.offset.get());
+            match talk.offset.get() {
+                (_, true) => tx.scroll_to_bottom_instant(talk.key()),
+                (y, false) => tx.scroll_to_y(talk.key(), y),
+            }
         }
     }
 }
 
 /// Keys that work everywhere, also while writing in a text.
 pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if ev.is_command('j') && ev.mods.shift {
+        s.resize_talk(tx);
+        return true;
+    }
     if ev.is_command('j') {
-        // Back to the chat the transcript took the place of.
-        if let Some(open) = s.open.as_mut().filter(|o| o.talk.is_some() && !o.talk_shown) {
+        if let Some(talk) = s.talk_mut().filter(|t| !t.shown) {
             tx.instant();
-            (open.talk_shown, open.to_talk) = (true, None);
+            talk.shown = true;
             s.restore_talk(tx);
         }
         tx.focus_when_shown(FIELD, false);
@@ -872,13 +928,22 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
 }
 
 fn field_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
-    // Nothing written: straight back, without a stop to leave the field. A popover above closes first.
-    let back = ev.key == Key::Escape && s.draft().text.trim().is_empty() && s.talk().is_some() && !s.floating();
-    if back {
-        tx.blur();
-        s.back(tx);
+    // A popover above closes first.
+    if ev.key != Key::Escape || s.floating() {
+        return false;
     }
-    back
+    // Straight away, without a stop to leave the field; a question in it stays there.
+    let floats = s.floating_talk().is_some();
+    if floats || s.full_talk().is_some() && s.draft().text.trim().is_empty() {
+        s.close_talk(tx);
+        tx.blur();
+        // During a meeting, back to writing.
+        if floats && s.open.as_ref().is_some_and(|o| s.record.is_open(&o.id)) {
+            tx.focus(crate::detail::DOC, false);
+        }
+        return true;
+    }
+    false
 }
 
 // Views
@@ -969,13 +1034,15 @@ fn button(icon: &'static Icon, label: &str, key: &str, k: &Kit) -> El {
         .key(key.to_owned())
 }
 
-/// Buttons for the open chat, in the toolbar or above the column.
-pub fn actions(k: &Kit) -> El {
+/// Buttons for the open chat, in the toolbar or in the panel.
+pub fn actions(full: bool, k: &Kit) -> El {
+    let (icon, label) = if full { (&SHRINK, "Show as panel  ⇧⌘J") } else { (&GROW, "Show large  ⇧⌘J") };
     row()
         .gap(2.0)
         .center_y()
+        .child(button(icon, label, "resize-chat", k).on_press(|s: &mut State, tx: &mut Tx| s.resize_talk(tx)))
         .child(button(&glyphs::PLUS, "New chat", "new-chat", k).on_press(|s: &mut State, tx: &mut Tx| {
-            s.close_talk(tx);
+            s.drop_talk(tx);
             tx.focus_when_shown(FIELD, false);
         }))
         .child(button(&TRASH, "Delete chat", "delete-chat", k).on_press(|s: &mut State, tx: &mut Tx| s.delete_talk(tx)))
@@ -990,24 +1057,56 @@ pub fn page(s: &State, talk: &Talk, k: &Rc<Kit>) -> El {
 pub fn place_name(s: &State, talk: &Talk) -> String {
     match &talk.scope {
         Scope::Folder(id) => s.folder(*id).map_or("Deleted folder".into(), |f| f.name.clone()),
+        Scope::Meeting(_) => {
+            s.open.as_ref().map(|o| o.title()).filter(|t| !t.is_empty()).unwrap_or("New meeting".into())
+        }
         _ => "All meetings".into(),
     }
 }
 
-/// The chat next to the summary.
-pub fn column(s: &State, talk: &Talk, k: &Rc<Kit>) -> El {
+/// How high the chat above a page of this height may get. The page can scroll that much further.
+pub fn panel_height(page: f32) -> f32 {
+    (page * 0.48).clamp(150.0, 400.0)
+}
+
+/// The chat above the page, right on top of the question field. It leaves the page usable.
+pub fn panel(s: &State, talk: &Talk, height: f32, margin: f32, glass: bool, k: &Rc<Kit>) -> El {
     let close = button(&glyphs::CLOSE, "Close chat  esc", "close-chat", k)
         .on_press(|s: &mut State, tx: &mut Tx| s.close_talk(tx));
     let head = row()
         .w_full()
-        .pl(20.0)
-        .pr(12.0)
+        .pl(16.0)
+        .pr(6.0)
         .pt(4.0)
         .center_y()
         .child(text("Chat").font(k.ty.ui_medium).color(k.c.text_muted).role("heading").grow(1.0))
-        .child(actions(k).child(close));
-    let page = col().key("chat").w_full().h_full().child(head);
-    page.child(thread(s, talk, 20.0, k)).child(foot(s, talk, 20.0, k))
+        .child(actions(false, k).child(close));
+    let surface = col()
+        .key("chat-panel")
+        .label("Chat")
+        .w_full()
+        .max_w(760.0 - 2.0 * margin)
+        .max_h(panel_height(height))
+        .radius(18.0)
+        .border(1.0, k.c.border_base)
+        .shadow(8.0, 28.0, rune::Color::BLACK.alpha(if k.dark { 0.45 } else { 0.16 }))
+        .child(head)
+        .child(thread(s, talk, 16.0, k));
+    let surface = if glass {
+        // Denser than a menu: this is text to read.
+        surface.backdrop_blur(28.0).fill(k.c.layer_01.alpha(if k.dark { 0.86 } else { 0.88 }))
+    } else {
+        surface.fill(k.c.layer_01)
+    };
+    // Only the panel itself takes clicks.
+    row().key("chat-place").pin(Some(margin), None, Some(margin), Some(0.0)).justify_center().child(moves_in(surface))
+}
+
+/// Coming in, a chat moves a few points; what it takes the place of is gone at once.
+pub fn moves_in(chat: El) -> El {
+    chat.transition(Transition::offset(0.0, 10.0))
+        .transition_motion(Curve::tween(0.15, Easing::EASE_OUT), Anim::INSTANT)
+        .enter_in_instant()
 }
 
 fn foot(s: &State, talk: &Talk, margin: f32, k: &Kit) -> El {
@@ -1037,7 +1136,7 @@ fn thread(s: &State, talk: &Talk, margin: f32, k: &Rc<Kit>) -> El {
         .scroll(ScrollSpec { stick_bottom: true })
         .scroll_edge_fade(20.0)
         .child(turns)
-        .on_scroll_offset(move |p| offset.set(p.offset[1]));
+        .on_scroll_offset(move |p| offset.set((p.offset[1], p.offset[1] >= p.max[1] - 1.0)));
     col().w_full().grow(1.0).min_h(0.0).child(k.scroll_bar(list))
 }
 
@@ -1399,23 +1498,100 @@ mod tests {
         press(&mut rt, Key::Escape);
         assert!(rt.state.open.is_none() && rt.state.talk().is_some(), "back in the chat");
 
-        // The same within a meeting, where the transcript takes the place of the chat.
+        // The same within a meeting: next to the floating chat there is room for the transcript.
         rt.update(|s, tx| s.open("m1".into(), None, tx));
         rt.update(|s, _| s.transcript_open = false);
         type_question(&mut rt, "And here?");
         wait(&mut rt, |s| matches!(reply(s), Reply::Answer(_)));
         rt.update(|s, tx| s.open_reference(&url, tx));
         rt.frame(1.0 / 60.0);
-        assert!(rt.state.transcript_open && rt.state.talk().is_none());
+        assert!(rt.state.transcript_open && rt.state.floating_talk().is_some());
+        // From a large one it leads back to the meeting, with both.
+        rt.update(|s, _| s.transcript_open = false);
+        rt.update(|s, tx| s.resize_talk(tx));
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("summary").is_none() && rt.state.full_talk().is_some());
+        rt.update(|s, tx| s.open_reference(&url, tx));
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.transcript_open && rt.state.floating_talk().is_some_and(|t| t.turns.len() == 1));
+        rt.update(|s, tx| s.resize_talk(tx));
         press(&mut rt, Key::Escape);
-        assert!(!rt.state.transcript_open && rt.state.talk().is_some_and(|t| t.turns.len() == 1));
+        assert!(rt.state.open.is_some() && rt.state.talk().is_none(), "back in the meeting");
         press(&mut rt, Key::Escape);
-        assert!(rt.state.open.is_some() && rt.state.talk().is_none());
-        press(&mut rt, Key::Escape);
-        assert!(rt.state.open.is_none() && rt.state.talk().is_some());
-        press(&mut rt, Key::Escape);
-        assert!(rt.state.talk().is_none());
+        assert!(rt.state.open.is_none());
         assert_eq!(rt.state.chats().map(|c| c.question.as_str()).collect::<Vec<_>>(), ["How much?"]);
+    }
+
+    #[test]
+    fn a_floating_chat_leaves_the_page_usable() {
+        let (mut rt, _dir, _say) = with_ai("chat-panel");
+        type_question(&mut rt, "Please wait");
+        assert!(rt.state.floating_talk().is_some() && rt.find("chat-panel").is_some() && rt.find("m1").is_some());
+        // Large and back: what is being written stays, and the answer goes on.
+        press(&mut rt, Key::Command('j'));
+        press(&mut rt, Key::Text("And".into()));
+        let resize = KeyEvent { key: Key::Command('j'), mods: Mods { cmd: true, shift: true, ..Default::default() } };
+        rt.key(resize.clone());
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.full_talk().is_some() && rt.find("chat-panel").is_none() && rt.find("m1").is_none());
+        press(&mut rt, Key::Text(" then".into()));
+        rt.key(resize);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.floating_talk().is_some() && rt.state.waiting().is_some());
+        press(&mut rt, Key::Text("?".into()));
+        assert_eq!(rt.state.chat.draft.text, "And then?");
+
+        // Esc hides it, together with its question; ⌘J brings both back.
+        press(&mut rt, Key::Escape);
+        assert!(rt.state.talk().is_none() && rt.state.waiting().is_some());
+        press(&mut rt, Key::Command('j'));
+        assert!(rt.state.floating_talk().is_some_and(|t| t.turns.len() == 1));
+        assert_eq!(rt.state.chat.draft.text, "And then?");
+
+        // A click into the page does not close it, but leaving the page does.
+        rt.update(|_, tx| tx.blur());
+        rt.update(|s, tx| s.open("m1".into(), None, tx));
+        rt.update(|s, tx| s.back(tx));
+        assert!(rt.state.talk().is_none() && rt.state.chats().count() == 1);
+    }
+
+    /// Asked during the recording, read after it.
+    #[test]
+    fn answers_from_the_recording_are_checked_against_the_final_transcript() {
+        let (dir, mut conn, _) = setup("chat-aufnahme");
+        let hex_dir = dir.join("hex");
+        std::fs::create_dir_all(hex_dir.join("r1")).unwrap();
+        let line = |start: i64| {
+            format!("{{\"source\":\"system\",\"start_ms\":{start},\"end_ms\":{start},\"text\":\"Satz\"}}\n")
+        };
+        std::fs::write(hex_dir.join("r1/transcript.rolling.ndjson"), line(2_000) + &line(9_000)).unwrap();
+        live::save_notes(&conn, "r1", "<p>max 42k</p>").unwrap();
+        let scope = Scope::Meeting("r1".into());
+        let question = Turn { as_of: Some(12_000), ..new_turn(1, "Now?") };
+        save_question(&mut conn, 1, &scope, &question).unwrap();
+        let ask = |r: &ai::Request, _: &AtomicBool, _: &mut dyn FnMut(ai::Event)| {
+            assert!(r.input.contains("still going on, 0:12 so far") && r.input.contains("max 42k"), "{}", r.input);
+            Ok("One [00:02], two [00:09], none [00:30].".into())
+        };
+        let answer = answer(&conn, (&dir, &hex_dir), (1, 1), &ask, &AtomicBool::new(false), |_, _| {}).unwrap();
+        let Reply::Answer(text) = answer else { panic!("{answer:?}") };
+        assert!(text.contains("r1/at-2>") && text.contains("r1/at-9>") && !text.contains("0:30"), "{text}");
+
+        let mut meeting = db::tests::meeting("r1", 5);
+        meeting.segments[0].start_ms = 2_400;
+        db::save(&mut conn, &meeting).unwrap();
+        let shown = |conn: &Connection| {
+            let (_, turns) = load(conn, &hex_dir, 1).unwrap();
+            assert_eq!(turns[0].as_of, Some(12_000));
+            let Reply::Answer(text) = &turns[0].reply else { panic!() };
+            text.to_string()
+        };
+        let text = shown(&conn);
+        assert!(text.contains("r1/0>") && text.contains("r1/old-9>"), "{text}");
+        // Another transcript after that: nothing is certain anymore.
+        meeting.segments[0].text = "Something else.".into();
+        db::save(&mut conn, &meeting).unwrap();
+        assert!(shown(&conn).contains("r1/old-2>"));
     }
 
     #[test]

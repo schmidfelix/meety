@@ -115,12 +115,8 @@ pub struct Open {
     pub choices: Vec<Choice>,
     /// A new AI version arrived while the user was writing.
     fresh_version: bool,
-    /// Chat about this meeting; it may be hidden while a reference is shown.
+    /// Chat about this meeting.
     pub talk: Option<chat::Talk>,
-    /// The chat has the place of the transcript.
-    pub talk_shown: bool,
-    /// A reference in the chat was followed, so back leads there. Holds `transcript_open` from before.
-    pub to_talk: Option<bool>,
     /// Question being written.
     pub draft: TextEdit,
 }
@@ -182,8 +178,6 @@ impl Open {
             choices: Vec::new(),
             fresh_version: false,
             talk: None,
-            talk_shown: false,
-            to_talk: None,
             draft: TextEdit::new(""),
         }
     }
@@ -196,6 +190,10 @@ impl Open {
 
     fn lines(&self) -> &[Segment] {
         self.transcript.as_ref().and_then(|t| t.as_ref().ok()).map_or(&[], |t| &t.lines)
+    }
+
+    pub fn title(&self) -> String {
+        self.title.text.clone()
     }
 
     pub fn is_blank(&self) -> bool {
@@ -229,6 +227,8 @@ impl State {
             open.target = target;
             return self.reveal(tx);
         }
+        // A chat above the list goes with the list.
+        self.chat.talk.take_if(|t| self.open.is_none() && !t.full);
         self.close();
         let mut open = match self.meetings.iter().find(|m| m.id == id) {
             Some(m) => Open::new(id, target, &m.title),
@@ -258,6 +258,10 @@ impl State {
             open.marked = Some((seq, until));
             tx.wake_at(until);
             tx.scroll_center_in_instant(transcript_key(&open.page), line_key(seq));
+            if open.talk.as_ref().is_some_and(|t| t.shown) {
+                // Without a column of its own, the lower half may be below the chat.
+                tx.scroll_key_to(line_key(seq), 40.0);
+            }
         }
     }
 
@@ -551,8 +555,12 @@ impl State {
         tx.instant();
         let Some(open) = &mut self.open else { return };
         // The chat gives its place to the transcript.
-        self.transcript_open = open.talk_shown || !self.transcript_open;
-        (open.talk_shown, open.to_talk) = (false, None);
+        // Next to a large chat there is no transcript, next to a floating one there is.
+        let large = open.talk.as_mut().filter(|t| t.shown && t.full);
+        self.transcript_open = large.is_some() || !self.transcript_open;
+        if let Some(talk) = large {
+            talk.full = false;
+        }
     }
 }
 
@@ -566,8 +574,9 @@ fn close_overlay(s: &mut State, tx: &mut Tx) {
 /// Keys of the page, also while writing in the text.
 pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     // Before there is a meeting, there are no details, people or summary.
+    // A large chat covers them.
     let meeting = s.open.as_ref().is_some_and(|o| s.meetings.iter().any(|m| m.id == o.id));
-    if !meeting && ['i', 'p', 'r', 'e'].into_iter().any(|c| ev.is_command(c)) {
+    if (!meeting || s.full_talk().is_some()) && ['i', 'p', 'r', 'e'].into_iter().any(|c| ev.is_command(c)) {
         return true;
     }
     if ev.is_command('i') && ev.mods.shift {
@@ -621,35 +630,32 @@ pub fn line_key(seq: i64) -> String {
 /// Any narrower and the transcript column does not fit next to the summary; it then replaces it.
 const SPLIT_MIN: f32 = 700.0;
 
-/// `width`: width of the content card.
-pub fn view(s: &State, open: &Open, k: &Rc<Kit>, width: f32, glass: bool, layer: &mut Vec<El>) -> El {
+/// `width` and `height` are those of the content card.
+pub fn view(s: &State, open: &Open, k: &Rc<Kit>, (width, height): (f32, f32), glass: bool, layer: &mut Vec<El>) -> El {
     // Missing while it is recorded and for notes whose recording came to nothing.
     let m = s.meetings.iter().find(|m| m.id == open.id);
     if let (Some(overlay), Some(m)) = (&open.overlay, m) {
         overlay_view(s, open, m, overlay, k, glass, layer);
     }
-    let talk = open.talk.as_ref().filter(|_| open.talk_shown);
+    let panel = || s.floating_talk().map(|talk| chat::panel(s, talk, height, 40.0, glass, k));
     let ask = || {
         let field = chat::field(s, "Ask about this meeting…", k);
         chat::docked(col().w_full().children(chat::quick(s, k)).child(field), 40.0)
     };
-    // The field for questions has its own space below the text. An open chat brings its own.
+    // The field for questions has its own space below the text.
     let above = |main: El| {
-        let main = col().key("text").w_full().grow(1.0).min_h(0.0).child(main);
-        col().w_full().h_full().child(main).children(talk.is_none().then(ask))
+        let main = col().key("text").w_full().grow(1.0).min_h(0.0).child(main).children(panel());
+        col().w_full().h_full().child(main).child(ask())
     };
-    let split =
-        ((s.transcript_open || talk.is_some()) && width >= SPLIT_MIN).then(|| (width * 0.42).clamp(300.0, 440.0));
+    let split = (s.transcript_open && width >= SPLIT_MIN).then(|| (width * 0.42).clamp(300.0, 440.0));
     let page_width = width - split.unwrap_or(0.0);
-    let main = k.scroll_bar(scroller(page_key(&open.page), summary_page(s, open, m, page_width, k)));
-    if !s.transcript_open && talk.is_none() {
+    // So that a chat above the page never hides its end for good.
+    let below = 64.0 + s.floating_talk().map_or(0.0, |_| chat::panel_height(height));
+    let main = k.scroll_bar(scroller(page_key(&open.page), summary_page(s, open, m, page_width, k).pb(below)));
+    if !s.transcript_open {
         return above(main).key("page");
     }
     let column = |width: Option<f32>| {
-        let to_chat = open.to_talk.map(|_| {
-            manage::small(&glyphs::CHEVRON_LEFT, "Back to chat  esc", "back-to-chat", k)
-                .on_press(|s: &mut State, tx: &mut Tx| _ = s.back_to_talk(tx))
-        });
         let head = row()
             .w_full()
             .px(40.0)
@@ -657,14 +663,13 @@ pub fn view(s: &State, open: &Open, k: &Rc<Kit>, width: f32, glass: bool, layer:
             .pb(6.0)
             .gap(4.0)
             .center_y()
-            .children(to_chat)
             .child(text("Transcript").font(k.ty.ui_medium).color(k.c.text_muted).role("heading"));
         // During the recording it moves along, as long as nobody has scrolled up.
-        let list = scroller(transcript_key(&open.page), transcript(s, open, k));
+        let list =
+            scroller(transcript_key(&open.page), transcript(s, open, k).pb(if split.is_none() { below } else { 64.0 }));
         let list = k.scroll_bar(list.scroll(rune::ScrollSpec { stick_bottom: s.record.is_open(&open.id) }));
-        let transcript =
+        let column =
             col().key("transcript").h_full().child(head).child(col().w_full().grow(1.0).min_h(0.0).child(list));
-        let column = talk.map_or(transcript, |talk| chat::column(s, talk, k));
         match width {
             Some(w) => row()
                 .w(w)
@@ -756,7 +761,7 @@ pub fn toolbar(s: &State, k: &Kit) -> El {
             );
         }
     }
-    let on = s.transcript_open && !open.talk_shown;
+    let on = s.transcript_open;
     let label = if on { "Hide transcript  ⌘T" } else { "Show transcript  ⌘T" };
     bar.child(
         IconButton::new(&TRANSCRIPT)
