@@ -323,14 +323,21 @@ const SERVICES: &[(&str, &str)] = &[
     ("google meet", "meet.google.com"),
     ("teams", "teams.microsoft.com"),
     ("teams", "teams.live.com"),
+    ("teams", "teams.cloud.microsoft"),
     ("zoom", "zoom.us"),
     ("webex", "webex.com"),
     ("whereby", "whereby.com"),
     ("jitsi", "meet.jit.si"),
 ];
 
+/// What stands in an invitation comes from others, and this address may get opened: only https, and only a plain host
+/// name of a known service, without anything that could make it lead elsewhere.
 fn service_of_link(link: &str) -> Option<&'static str> {
-    let host = link.strip_prefix("https://")?.split(['/', '?', '#', ':']).next()?.to_lowercase();
+    let host = link.strip_prefix("https://")?.split(['/', '?', '#']).next()?.to_lowercase();
+    let plain = host.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-');
+    if !plain || !link.bytes().all(|b| b.is_ascii_graphic()) {
+        return None;
+    }
     if host.starts_with("tel.") || host.starts_with("support.") {
         return None; // Dial-in numbers and help pages
     }
@@ -535,6 +542,25 @@ pub fn is_placeholder(e: &Event) -> bool {
     (title.is_empty() || TITLES.contains(&words(title).as_str()))
         && e.link.is_none()
         && e.attendees.iter().all(|a| a.is_me)
+}
+
+/// The address to join, if it is safe to open.
+pub fn join_link(e: &Event) -> Option<&str> {
+    e.link.as_deref().filter(|link| service_of_link(link).is_some())
+}
+
+/// Something to be reminded of: I take part, and there is somebody to talk to. A block of time, also one Meety added
+/// itself, has neither guests nor a link.
+pub fn is_call(e: &Event) -> bool {
+    let reply = my_reply(e);
+    let with_others = e.attendees.iter().any(|a| !a.is_me);
+    !e.all_day
+        && !e.canceled
+        && e.end_ms > e.start_ms
+        && reply != Some(Reply::Declined)
+        // Out of the calendar of a colleague otherwise.
+        && (reply.is_some() || e.attendees.is_empty())
+        && (with_others || join_link(e).is_some())
 }
 
 pub fn my_reply(e: &Event) -> Option<Reply> {

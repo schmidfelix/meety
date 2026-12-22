@@ -12,6 +12,7 @@ use rune_kit::{
 use crate::actions::{self, WorkHours};
 use crate::ai::{self, Account, Prompt};
 use crate::calendar::{Access, Target};
+use crate::call;
 use crate::connectors::{self, Chosen, SERVICES, Status};
 use crate::db;
 use crate::detail::{QUOTE, line_icon};
@@ -157,6 +158,7 @@ impl State {
         self.check_account();
         self.check_services();
         self.load_places();
+        self.sync_reminder();
         let Some(back) = &self.back else { return };
         let app = back.app.clone();
         back.store.run(move |conn| {
@@ -512,6 +514,8 @@ pub fn page(s: &State, settings: &Settings, sidebar: bool, k: &Rc<Kit>, layer: &
             col().w_full().children(settings.about.as_ref().map(|(_, edit)| about(edit, k))),
             heading("Recording overlay"),
             hud::setting(s, k),
+            heading("Before a call"),
+            call::setting(s, k),
         ],
         Area::Calendar => {
             let connect = (access != Some(Access::Granted)).then(|| note(manage::connect_text(denied)));

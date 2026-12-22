@@ -9,16 +9,19 @@ use std::time::Duration;
 
 use rune::{
     Align, App, AppHandle, Color, Cx, Cycle, Display, DotCycle, DotCycleDot, El, Icon, KeyPolicy, LiveRegion,
-    OverlayHandle, OverlayInput, OverlayOptions, OverlayPlacement, OverlaySpec, Phase, Spring, Tx, WakeKey, col, el,
-    icon, row, text,
+    OverlayHandle, OverlayInput, OverlayOptions, OverlayPlacement, OverlaySpec, Phase, Spring, Transition, Tx, WakeKey,
+    col, el, icon, row, text,
 };
 use rune_kit::{Button, ButtonVariant, ControlSize, Kit, glyphs};
+use rusqlite::Connection;
 
+use crate::calendar::{self, Event};
+use crate::call;
 use crate::db;
 use crate::detail::line_icon;
-use crate::live::{Heard, Hex, Missing, Status};
+use crate::live::{self, Heard, Hex, Missing, Status};
 use crate::moment;
-use crate::record::now;
+use crate::record::{RECORD, now};
 use crate::ui::{self, BODY, Back, State, card, clock};
 use crate::unsaved::Place;
 
@@ -42,8 +45,10 @@ const ROW: f32 = 32.0;
 const GAP: f32 = 2.0;
 /// The line under the switch for the microphone.
 const LINE: f32 = 18.0;
+/// Two lines that say what a question is about.
+const TITLE: f32 = 44.0;
 /// Room for what opens and for a sentence, on every side.
-const REST: (f32, f32) = (PANEL - LEAD + 16.0, 240.0);
+const REST: (f32, f32) = (PANEL - LEAD + 16.0, 260.0);
 const SIZE: (f32, f32) = (LEAD + 2.0 * REST.0, HEIGHT + 2.0 * REST.1);
 /// Least distance to the edge of the screen.
 const MARGIN: f32 = 12.0;
@@ -54,11 +59,17 @@ const CLOSE: Spring = Spring::new(0.24, 0.0);
 const ENTER: Spring = Spring::new(0.2, 0.0);
 const EXIT: Spring = Spring::new(0.16, 0.0);
 static STOP: Icon = line_icon("stop", r#"<rect x="3" y="3" width="10" height="10" rx="1" fill="currentColor"/>"#);
+static OUT: Icon = line_icon(
+    "out",
+    r#"<path d="M8 3H4.5A1.5 1.5 0 0 0 3 4.5V11.5A1.5 1.5 0 0 0 4.5 13H11.5A1.5 1.5 0 0 0 13 11.5V8 M10 3H13V6 M13 3L8 8" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/>"#,
+);
 const TICK: WakeKey = WakeKey::new(1);
 /// Seconds between two looks at the microphone switch. Each one is a process of about 15 ms.
 const LOOK: i64 = 3;
 /// "Stop now?" takes no click right away, as it may be the second one of a double click, and gives up after a while.
 const ARMED: std::ops::Range<f64> = 0.5..4.0;
+/// A question takes no click right away, as it may have been meant for what was there before.
+const SETTLED: f64 = 0.5;
 const NOTE_SECONDS: f64 = 12.0;
 const MARKED_SECONDS: f64 = 2.5;
 
@@ -68,18 +79,48 @@ pub struct Overlay {
     handle: Option<OverlayHandle<Hud>>,
     off: bool,
     /// What it was last told.
-    told: Option<Shown>,
+    told: (Option<Shown>, Option<Prompt>),
     /// Why Hex's own indicator is not as it should be yet.
     pub problem: Option<String>,
 }
 
 #[derive(Clone, PartialEq)]
-struct Shown {
+pub struct Shown {
     id: String,
     started_at_ms: i64,
     /// Hex has really started.
     recording: bool,
     stopping: bool,
+}
+
+/// Something to decide. It takes the place of the rows, and the capsule opens for it by itself.
+#[derive(Clone, PartialEq)]
+pub enum Prompt {
+    /// An event is about to begin. While something else is recorded, its name stays out of sight.
+    Call { event: Event, recording: bool },
+    /// The user wants an event recorded, and Hex has to finish something first or is `starting` it.
+    Waiting { starting: bool },
+}
+
+impl Prompt {
+    /// What it is about, in two lines.
+    pub fn wording(&self) -> (String, String) {
+        match self {
+            Prompt::Waiting { .. } => {
+                ("Your next recording is waiting".into(), "Hex is still finishing the last one".into())
+            }
+            Prompt::Call { event, recording: true } => {
+                let next = format!("Next call {}", call::when(event.start_ms, now()));
+                (next, "This recording goes on until you stop it".into())
+            }
+            Prompt::Call { event, .. } => {
+                let title = if event.title.is_empty() { "Meeting".into() } else { event.title.clone() };
+                let link = calendar::join_link(event).and_then(|l| l.strip_prefix("https://"));
+                let host = link.and_then(|l| l.split(['/', '?', '#']).next());
+                (title, host.unwrap_or("The event has no link to a call").into())
+            }
+        }
+    }
 }
 
 impl Overlay {
@@ -141,26 +182,23 @@ impl State {
             recording: r.status == Status::Recording,
             stopping: self.record.stopping,
         });
+        let new = (shown, self.call_prompt());
         let hud = &mut self.record.hud;
-        let before = std::mem::replace(&mut hud.told, shown.clone());
-        let Some(handle) = hud.handle.clone().filter(|_| before != shown) else { return };
-        let begins = before.is_none();
-        match shown {
-            Some(shown) => {
-                handle.update(move |h, tx| h.show(shown, tx));
-                if begins {
-                    handle.fade_in(FADE);
+        let before = std::mem::replace(&mut hud.told, new.clone());
+        let Some(handle) = hud.handle.clone().filter(|_| before != new) else { return };
+        if new == (None, None) {
+            handle.update(|h, _| h.expected = false);
+            handle.fade_out(FADE);
+            handle.after_hidden(|h, _| {
+                if !h.expected {
+                    (h.shown, h.prompt) = (None, None);
                 }
-            }
-            None => {
-                handle.update(|h, _| h.expected = false);
-                handle.fade_out(FADE);
-                handle.after_hidden(|h, _| {
-                    if !h.expected {
-                        h.shown = None;
-                    }
-                });
-            }
+            });
+            return;
+        }
+        handle.update(move |h, tx| h.show(new.0, new.1, tx));
+        if before == (None, None) {
+            handle.fade_in(FADE);
         }
     }
 
@@ -170,7 +208,7 @@ impl State {
             self.stop(tx);
         }
         // The overlay already says that it stops; whatever is true, it has to hear it.
-        if let Some(told) = &mut self.record.hud.told {
+        if let Some(told) = &mut self.record.hud.told.0 {
             told.stopping = !self.record.stopping;
         }
         self.refresh_hud();
@@ -198,11 +236,6 @@ impl State {
 
     /// Two indicators would be one too many. What Hex can't do now, it does with the next recording or start.
     pub fn sync_indicator(&self) {
-        // A copy for trying things out must not touch the settings of the real Hex.
-        let set = |name| std::env::var_os(name).is_some();
-        if set("MEETY_DATA_DIR") && !set("MEETY_HEX_DIR") {
-            return;
-        }
         let Some(back) = &self.back else { return };
         let (dir, hex, app) = (back.dir.clone(), back.hex.clone(), back.app.clone());
         std::thread::spawn(move || {
@@ -212,30 +245,39 @@ impl State {
     }
 }
 
-/// Turns Hex's own indicator off once and remembers how it was, or puts it back. If the user turns it on again in
-/// Hex, it stays on.
 fn indicator(dir: &Path, hex: &Hex) -> Result<(), String> {
     static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
     let _one = ONE_AT_A_TIME.lock();
+    let conn = db::open(dir).map_err(|e| e.to_string())?;
+    let on = db::setting(&conn, KEY).map_err(|e| e.to_string())?.as_deref() != Some("off");
+    take_over(&conn, hex, live::INDICATOR, BEFORE, on)
+}
+
+/// Turns a setting of Hex off once and remembers in `was` how it was, or puts it back. If the user turns it on again
+/// in Hex, it stays on.
+pub fn take_over(conn: &Connection, hex: &Hex, key: &str, was: &str, on: bool) -> Result<(), String> {
+    // A copy for trying things out must not touch the settings of the real Hex.
+    let set = |name| std::env::var_os(name).is_some();
+    if set("MEETY_DATA_DIR") && !set("MEETY_HEX_DIR") {
+        return Ok(());
+    }
     let text = |e: Box<dyn std::error::Error + Send + Sync>| e.to_string();
-    let conn = db::open(dir).map_err(text)?;
-    let on = db::setting(&conn, KEY).map_err(text)?.as_deref() != Some("off");
-    match (on, db::setting(&conn, BEFORE).map_err(text)?) {
+    match (on, db::setting(conn, was).map_err(text)?) {
         (true, before) if before.as_deref().is_none_or(|b| b == "trying") => {
-            let shows = hex.indicator()?;
+            let shows = hex.setting(key)?;
             if shows {
                 // First the note, then the change: the way back must not get lost in between.
-                db::set_setting(&conn, BEFORE, Some("trying")).map_err(text)?;
-                hex.set_indicator(false)?;
+                db::set_setting(conn, was, Some("trying")).map_err(text)?;
+                hex.set(key, false)?;
             }
-            let was = if shows || before.is_some() { "on" } else { "off" };
-            db::set_setting(&conn, BEFORE, Some(was)).map_err(text)?;
+            let before = if shows || before.is_some() { "on" } else { "off" };
+            db::set_setting(conn, was, Some(before)).map_err(text)?;
         }
-        (false, Some(was)) => {
-            if was != "off" {
-                hex.set_indicator(true)?;
+        (false, Some(before)) => {
+            if before != "off" {
+                hex.set(key, true)?;
             }
-            db::set_setting(&conn, BEFORE, None).map_err(text)?;
+            db::set_setting(conn, was, None).map_err(text)?;
         }
         _ => {}
     }
@@ -243,13 +285,16 @@ fn indicator(dir: &Path, hex: &Hex) -> Result<(), String> {
 }
 
 /// The overlay itself. It has a state of its own and lives on while the main window is closed.
-struct Hud {
+pub struct Hud {
     app: AppHandle<State>,
     hex: Hex,
     me: Option<OverlayHandle<Hud>>,
     kit: Rc<Kit>,
     /// Stays until it has faded out.
-    shown: Option<Shown>,
+    pub shown: Option<Shown>,
+    prompt: Option<Prompt>,
+    /// Since when it asks that.
+    asks: f64,
     expected: bool,
     second: i64,
     hovered: bool,
@@ -270,7 +315,7 @@ struct Hud {
     place: Option<[f32; 2]>,
     /// Where Meety put it, and where it was last seen.
     put: Option<[f32; 2]>,
-    seen: [f32; 2],
+    pub seen: [f32; 2],
     /// The pointer was here, so the user may have moved it.
     touched: bool,
     dragging: bool,
@@ -303,6 +348,8 @@ impl Hud {
             // Dark on any screen, as in Hex.
             kit: ui::kits()[1].clone(),
             shown: None,
+            prompt: None,
+            asks: 0.0,
             expected: false,
             second: 0,
             hovered: false,
@@ -324,18 +371,43 @@ impl Hud {
         }
     }
 
-    fn show(&mut self, new: Shown, tx: &mut Tx) {
-        tx.instant();
-        let before = self.shown.replace(new.clone()).filter(|b| b.id == new.id);
+    /// One of them at least.
+    pub fn show(&mut self, new: Option<Shown>, prompt: Option<Prompt>, tx: &mut Tx) {
+        let visible = self.expected;
         self.expected = true;
+        if !visible {
+            tx.instant();
+            (self.hovered, self.touched, self.note) = (false, false, None);
+            self.settle(&rune::displays());
+        } else if prompt != self.prompt {
+            // A reminder becomes the recording in the same place.
+            tx.animated();
+            tx.motion(if prompt.is_some() { OPEN } else { CLOSE });
+        }
+        // Anything else must not cut a motion short: Hex tells the exact time of a start right after.
+        if prompt != self.prompt {
+            self.asks = tx.clock();
+            // The pointer is still where the answer was; the other rows wait until it comes back.
+            self.hovered = false;
+            if let Some(ask @ Prompt::Call { event, recording }) = &prompt {
+                let when = if *recording { String::new() } else { format!(", {}", call::when(event.start_ms, now())) };
+                tx.announce(format!("{}{when}", ask.wording().0), LiveRegion::Polite);
+            }
+            self.prompt = prompt;
+        }
+        let before = std::mem::replace(&mut self.shown, new);
+        let Some(new) = &self.shown else {
+            _ = self.tick(tx);
+            return;
+        };
+        let before = before.filter(|b| b.id == new.id);
+        let starts = new.recording && before.as_ref().is_none_or(|b| !b.recording);
         if before.is_none() {
             self.mic = Mic { asked: self.mic.asked + 1, ..Mic::default() };
-            (self.armed, self.note, self.hovered, self.touched) = (None, None, false, false);
+            (self.armed, self.note, self.marked) = (None, None, None);
             (self.heard, self.left_out, self.hint, self.hinted) = (Heard::default(), 0, None, Vec::new());
-            self.marked = None;
-            self.settle(&rune::displays());
         }
-        if new.recording && before.is_none_or(|b| !b.recording) {
+        if starts {
             self.ask(None);
         }
         self.tick(tx);
@@ -343,8 +415,10 @@ impl Hud {
 
     /// Once per second while something is shown. `true`: it looks different now.
     fn tick(&mut self, tx: &mut Tx) -> bool {
-        let Some(shown) = &self.shown else { return false };
-        let ms = (now() - shown.started_at_ms).max(0);
+        if self.shown.is_none() && self.prompt.is_none() {
+            return false;
+        }
+        let ms = (now() - self.shown.as_ref().map_or(0, |s| s.started_at_ms)).max(0);
         tx.wake_after_key(TICK, Duration::from_millis(1000 - (ms % 1000) as u64));
         if self.mic.out == Some(true) {
             self.left_out = ms;
@@ -368,6 +442,17 @@ impl Hud {
         }
         self.touched = self.hovered;
         true
+    }
+
+    /// Hands a click on a row of the question on.
+    fn answer(&mut self, tx: &mut Tx, then: impl FnOnce(&mut State, &mut Tx) + Send + 'static) {
+        if self.settled(tx) {
+            self.app.update(then);
+        }
+    }
+
+    pub fn settled(&self, tx: &Tx) -> bool {
+        tx.clock() - self.asks >= SETTLED
     }
 
     /// Puts it where the user wants it, but always on a screen that is there.
@@ -501,6 +586,8 @@ impl Hud {
         }
         if let Some(id) = self.shown.as_ref().map(|s| s.id.clone()) {
             self.app.update(move |s: &mut State, tx| s.show_recording(id, tx));
+        } else if let Some(Prompt::Call { event, recording: false }) = self.prompt.clone() {
+            self.app.update(move |s: &mut State, tx| s.show_event(&event, tx));
         }
     }
 }
@@ -529,26 +616,47 @@ fn spot(wanted: Option<[f32; 2]>, screens: &[[f32; 4]]) -> Option<([f32; 2], [f3
 fn view(h: &Hud, _: &mut Cx<Hud>) -> El {
     let k = &h.kit;
     let window = el().w_full().h_full();
-    let Some(shown) = &h.shown else { return window };
+    if h.shown.is_none() && h.prompt.is_none() {
+        return window;
+    }
     // No glass: Hex's capsule is one opaque colour, so the text reads the same above any window.
     let surface = |e: El| {
         let base = e.radius(RADIUS).fill(Color::srgb_u8(22, 22, 22)).border(0.5, Color::srgb_u8(58, 58, 58));
         base.shadow(8.0, 16.0, Color::BLACK.alpha(0.25)).shadow(1.0, 3.0, Color::BLACK.alpha(0.2))
     };
-    let ms = (now() - shown.started_at_ms).max(0);
-    // From one hour on, the time takes its room from the threads.
-    let digits = if ms < 3_600_000 { 38.0 } else { 50.0 };
-    let elapsed = text(clock(ms)).font(k.ty.ui_medium.features("'tnum' 1")).color(k.c.text_muted);
-    let lead = row()
+    let label = if h.shown.is_some() { "Show the recording in Meety" } else { "Show the event in Meety" };
+    // The time and what stood there before the recording fade into each other.
+    let inside = |key: &'static str| {
+        let inside = row().key(key).absolute(0.0, 0.0).size(LEAD, HEIGHT).pl(12.0).pr(16.0).gap(6.0).center_y();
+        inside.transition(Transition::opacity()).transition_motion(ENTER, EXIT)
+    };
+    let inside = match &h.shown {
+        Some(shown) => {
+            let ms = (now() - shown.started_at_ms).max(0);
+            // From one hour on, the time takes its room from the threads.
+            let digits = if ms < 3_600_000 { 38.0 } else { 50.0 };
+            let elapsed = text(clock(ms)).font(k.ty.ui_medium.features("'tnum' 1")).color(k.c.text_muted);
+            let threads = threads(h, shown, FIELD + 38.0 - digits);
+            inside("elapsed").child(threads).child(elapsed.w(digits).align(Align::End))
+        }
+        None => {
+            let label = match &h.prompt {
+                Some(Prompt::Call { event, .. }) => call::when(event.start_ms, now()),
+                Some(Prompt::Waiting { starting: true }) => "Starting…".into(),
+                _ => "Waiting for Hex".into(),
+            };
+            let label = text(label).font(k.ty.ui_medium.features("'tnum' 1")).color(k.c.text_muted);
+            let line = inside("soon").pl(16.0).gap(8.0);
+            // At the edge that stays, like the time.
+            let line = if h.left { line.child(el().grow(1.0)) } else { line };
+            line.child(icon(&glyphs::CALENDAR, 16.0).color(k.c.text_muted)).child(label)
+        }
+    };
+    let lead = el()
         .key("time")
-        .w(LEAD)
-        .h(HEIGHT)
-        .pl(12.0)
-        .pr(16.0)
-        .gap(6.0)
-        .center_y()
+        .size(LEAD, HEIGHT)
         .role("button")
-        .label("Show the recording in Meety")
+        .label(label)
         .on_screen_layout(|h: &mut Hud, [x, y, w, height]| h.seen = [x + w / 2.0, y + height / 2.0])
         .on_drag(|h: &mut Hud, d, tx| match d.phase {
             Phase::Down => h.dragging = false,
@@ -559,10 +667,11 @@ fn view(h: &Hud, _: &mut Cx<Hud>) -> El {
             _ => {}
         })
         .on_press(|h: &mut Hud| h.open())
-        .child(threads(h, shown, FIELD + 38.0 - digits))
-        .child(elapsed.w(digits).align(Align::End));
+        .child(inside);
+    let asks = questions(h);
     let out = h.mic.out == Some(true);
-    let open = h.hovered || h.armed.is_some() || shown.stopping;
+    let stopping = h.shown.as_ref().is_some_and(|s| s.stopping);
+    let open = asks.is_some() || h.shown.is_some() && (h.hovered || h.armed.is_some() || stopping);
     let fade = |e: El, on: bool| {
         let e = e.opacity(if on { 1.0 } else { 0.0 }).opacity_motion(if on { ENTER } else { EXIT });
         if on { e } else { e.inert().a11y_hidden() }
@@ -574,21 +683,38 @@ fn view(h: &Hud, _: &mut Cx<Hud>) -> El {
     };
     // Without the pointer it must not go unnoticed that something is missing from the recording. With it, there is a
     // row for that, and here is what a click on the time does.
-    let beside =
-        el().key("beside").size(PANEL - LEAD, HEIGHT).child(beside("Not recording you", out && !open)).child(
-            beside("Open in Meety", open).role("button").label("Open in Meety").on_press(|h: &mut Hud| h.open()),
-        );
+    // Without a link there is a row for that.
+    let leads = match &h.prompt {
+        Some(Prompt::Call { event, recording: false }) => calendar::join_link(event).is_some(),
+        Some(Prompt::Waiting { .. }) => false,
+        _ => true,
+    };
+    let beside = el().key("beside").size(PANEL - LEAD, HEIGHT).child(beside("Not recording you", out && !open)).child(
+        beside("Open in Meety", open && leads).role("button").label("Open in Meety").on_press(|h: &mut Hud| h.open()),
+    );
     let known = h.mic.known;
-    let (stop, mic) = (stop(h, shown), known.then(|| mic(h, shown)));
-    let mark = mark(h, shown);
-    // Stop is next to the time, whichever way it opens.
-    let rows = if h.above { [mic, Some(mark), Some(stop)] } else { [Some(stop), Some(mark), mic] };
     let (above, below) = if h.above { (PAD, 0.0) } else { (0.0, PAD) };
-    let rows = col().key("rows").w(PANEL).px(PAD).pt(above).pb(below).gap(GAP).children(rows.into_iter().flatten());
-    // They are there before it opens: a row that only arrives with the edge would travel with it, over the time.
-    let rows = fade(rows, open);
-    let full = HEIGHT + PAD + 2.0 * ROW + GAP + if known { ROW + LINE + GAP } else { 0.0 };
-    let (width, height) = (if open || out { PANEL } else { LEAD }, if open { full } else { HEIGHT });
+    let rows = |key: &'static str| {
+        let rows = col().key(key).w(PANEL).px(PAD).pt(above).pb(below).gap(GAP);
+        rows.transition(Transition::opacity()).transition_motion(ENTER, EXIT)
+    };
+    let (rows, full) = match (asks, &h.shown) {
+        (Some((key, asks)), _) => {
+            let full = HEIGHT + PAD + TITLE + (asks.len() - 1) as f32 * (GAP + ROW);
+            (rows(key).children(asks), full)
+        }
+        (None, Some(shown)) => {
+            let (stop, mic, mark) = (stop(h, shown), known.then(|| mic(h, shown)), mark(h, shown));
+            // Stop is next to the time, whichever way it opens.
+            let all = if h.above { [mic, Some(mark), Some(stop)] } else { [Some(stop), Some(mark), mic] };
+            let full = HEIGHT + PAD + 2.0 * ROW + GAP + if known { ROW + LINE + GAP } else { 0.0 };
+            // They are there before it opens: a row that only arrives with the edge would travel with it, over the time.
+            (fade(rows("rows").children(all.into_iter().flatten()), open), full)
+        }
+        (None, None) => (rows("nothing"), HEIGHT),
+    };
+    let (width, height) =
+        (if open || out && h.shown.is_some() { PANEL } else { LEAD }, if open { full } else { HEIGHT });
 
     // What is inside keeps its place on the screen, only the edge moves over it.
     let pin = |e: El, x: f32, y: f32| {
@@ -615,7 +741,7 @@ fn view(h: &Hud, _: &mut Cx<Hud>) -> El {
     let marked =
         marked.map(|(ms, _)| bubble("marked").child(text(moment::label(ms)).font(k.ty.ui).color(k.c.text_base)));
     // No fault for sure, so it is no red either, and an error goes first.
-    let hint = h.hint.filter(|_| note.is_none() && marked.is_none() && !shown.stopping).map(|who| {
+    let hint = h.hint.filter(|_| note.is_none() && marked.is_none() && !stopping).map(|who| {
         let (what, next) = h.missing(who);
         let line = |s: &str, font, ink| text(s.to_owned()).font(font).color(ink).wrap().a11y_hidden();
         let words = col().gap(2.0).max_w(PANEL - 40.0);
@@ -632,6 +758,58 @@ fn entry(k: &Kit, glyph: &'static Icon, label: &str, ink: Color) -> El {
     let words = text(label.to_owned()).font(k.ty.ui).color(ink).a11y_hidden();
     let entry = row().h(ROW).px(10.0).gap(8.0).center_y().radius(RADIUS - PAD).role("button").label(label);
     entry.hover(k.c.hover).child(icon(glyph, 16.0).color(ink)).child(words)
+}
+
+/// What there is to decide and the rows to do so, with a key of its own.
+fn questions(h: &Hud) -> Option<(&'static str, Vec<El>)> {
+    let k = &h.kit;
+    let prompt = h.prompt.as_ref()?;
+    let (what, more) = prompt.wording();
+    let what = text(what).font(k.ty.ui_medium).color(k.c.text_strong).truncate();
+    let more = text(more).font(k.ty.small).color(k.c.text_muted).truncate();
+    let title = col().key("question").w_full().h(TITLE).px(10.0).pt(5.0).gap(2.0).child(what).child(more);
+    let row = |key: &'static str, glyph, label: &str, main: bool| {
+        entry(k, glyph, label, if main { k.c.text_strong } else { k.c.text_muted }).key(key)
+    };
+    match prompt {
+        Prompt::Waiting { starting: true } => None,
+        Prompt::Waiting { .. } => {
+            let drop = row("drop", &glyphs::CLOSE, "Don’t record", false)
+                .on_press(|h: &mut Hud, tx: &mut Tx| h.answer(tx, |s, _| s.drop_waiting()));
+            Some(("waiting", vec![title, drop]))
+        }
+        Prompt::Call { event, recording } => {
+            let link = calendar::join_link(event);
+            let act = |row: El, act: fn(&mut State, &Event, &mut Tx)| {
+                let event = event.clone();
+                row.on_press(move |h: &mut Hud, tx: &mut Tx| {
+                    let event = event.clone();
+                    h.answer(tx, move |s, tx| act(s, &event, tx));
+                })
+            };
+            let joins = |row: El| row.help(link.unwrap_or_default().to_owned());
+            let (join, open) = ("Join", &OUT);
+            let mut rows = vec![title];
+            match (recording, link.is_some()) {
+                (false, true) => {
+                    rows.push(joins(act(row("record", &RECORD, "Join & record", true), State::join_and_record)));
+                    rows.push(joins(act(row("join", open, join, false), State::join)));
+                }
+                (false, false) => {
+                    rows.push(act(row("record", &RECORD, "Record", true), State::join_and_record));
+                    rows.push(act(row("event", open, "Open event", false), State::show_event));
+                }
+                (true, joinable) => {
+                    if joinable {
+                        rows.push(joins(act(row("join", open, join, true), State::join)));
+                    }
+                    rows.push(act(row("switch", &STOP, "Stop, then record the next", false), State::switch_to));
+                }
+            }
+            rows.push(act(row("dismiss", &glyphs::CLOSE, "Not now", false), |s, e, _| s.dismiss_call(e)));
+            Some(("call", rows))
+        }
+    }
 }
 
 /// It says what happens to the recording, and below that what does not: "Mute" and a crossed-out microphone would look
@@ -745,7 +923,7 @@ pub fn setting(s: &State, k: &Rc<Kit>) -> El {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use crate::live::tests::{answer, asked, fake};
     use crate::live::{Event, Recording};
@@ -763,12 +941,12 @@ mod tests {
         assert_eq!(spot(None, &[]), None);
     }
 
-    fn hud() -> Runtime<Hud> {
+    pub fn hud() -> Runtime<Hud> {
         let hex = Hex { dir: "/nowhere".into(), cli: None };
         let hud = Hud::new(App::new(ui::spec()).handle(), hex, None);
         let mut rt = Runtime::new(hud, view, SIZE, Env { system_dark: false, scale: 1.0 });
         let shown = Shown { id: "7-1".into(), started_at_ms: now() - 61_000, recording: true, stopping: false };
-        rt.update(|h, tx| h.show(shown, tx));
+        rt.update(|h, tx| h.show(Some(shown), None, tx));
         rt.frame(0.1);
         rt
     }
@@ -1015,7 +1193,7 @@ mod tests {
         let mut news = |status: Status| {
             let r = Recording { id: "7-1".into(), title: None, started_at_ms: now(), status };
             rt.update(|s, tx| s.recorded(Event::Changed(r), tx));
-            rt.state.record.hud.told.as_ref().map(|t| t.recording)
+            rt.state.record.hud.told.0.as_ref().map(|t| t.recording)
         };
         assert_eq!(news(Status::Starting), Some(false));
         assert_eq!(news(Status::Recording), Some(true));
@@ -1026,7 +1204,7 @@ mod tests {
         rt.update(|s, tx| s.show_recording("7-1".into(), tx));
         assert_eq!(rt.state.open.as_ref().unwrap().id, "7-1");
         rt.update(|s, _| s.set_overlay(false));
-        assert!(rt.state.record.hud.told.is_none());
+        assert!(rt.state.record.hud.told.0.is_none());
         rt.update(|s, tx| s.stop_shown("another", tx));
         assert!(!rt.state.record.stopping);
     }

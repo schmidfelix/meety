@@ -21,6 +21,7 @@ use rune_kit::{Callout, ControlSize, IconButton, IconButtonVariant, Kit, Palette
 use rusqlite::Connection;
 
 use crate::calendar::{Access, Planner};
+use crate::call::Calls;
 use crate::chat;
 use crate::copy;
 use crate::db::{self, Meeting, Transcript};
@@ -108,6 +109,7 @@ pub struct State {
     pub cursor: Option<usize>,
     pub manage: Manage,
     pub today: Today,
+    pub calls: Calls,
     pub chat: chat::Chats,
     /// Covers everything else while open.
     pub settings: Option<Settings>,
@@ -177,6 +179,7 @@ impl State {
             cursor: None,
             manage: Manage::default(),
             today: Today::default(),
+            calls: Calls::default(),
             chat: chat::Chats::default(),
             settings: None,
             list_offset: Rc::default(),

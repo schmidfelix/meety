@@ -16,6 +16,8 @@ use serde_json::Value;
 use crate::db::{self, Result, Segment, Transcript};
 use crate::{ai, calendar, hex, summary, trash};
 
+pub const NOT_RUNNING: &str = "Hex is not running. Open Hex and try again.";
+
 const POLL: Duration = Duration::from_secs(1);
 /// If a recording writes nothing for this long, ask Hex whether it still exists.
 const QUIET: Duration = Duration::from_secs(30);
@@ -23,8 +25,9 @@ const QUIET: Duration = Duration::from_secs(30);
 /// The CLI gives up by itself after 15 seconds. This is for when it does not.
 const PATIENCE: Duration = Duration::from_secs(if cfg!(test) { 3 } else { 20 });
 
-/// Setting of Hex.
-const INDICATOR: &str = "meetings.show_recording_indicator";
+/// Settings of Hex.
+pub const INDICATOR: &str = "meetings.show_recording_indicator";
+pub const REMINDER: &str = "meetings.calendar.remind";
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Status {
@@ -185,15 +188,15 @@ impl Hex {
         Ok(meeting["microphone_muted"].as_bool().filter(|_| meeting["id"] == id))
     }
 
-    /// Whether Hex shows its own indicator while recording.
-    pub fn indicator(&self) -> std::result::Result<bool, String> {
-        let reply = self.call(&["settings", "get", INDICATOR, "--json"]).map_err(|e| e.message)?;
+    /// A setting of Hex that is on or off.
+    pub fn setting(&self, key: &str) -> std::result::Result<bool, String> {
+        let reply = self.call(&["settings", "get", key, "--json"]).map_err(|e| e.message)?;
         reply["settings"][0]["value"].as_bool().ok_or("Hex gave no clear answer. An update of Hex may help.".into())
     }
 
-    pub fn set_indicator(&self, on: bool) -> std::result::Result<(), String> {
+    pub fn set(&self, key: &str, on: bool) -> std::result::Result<(), String> {
         let value = if on { "true" } else { "false" };
-        self.call(&["settings", "set", INDICATOR, value, "--json"]).map(|_| ()).map_err(|e| e.message)
+        self.call(&["settings", "set", key, value, "--json"]).map(|_| ()).map_err(|e| e.message)
     }
 
     pub fn call(&self, args: &[&str]) -> std::result::Result<Value, Refusal> {
@@ -215,7 +218,7 @@ impl Hex {
             None => "",
         };
         let message = match code {
-            "not-running" => "Hex is not running. Open Hex and try again.".into(),
+            "not-running" => NOT_RUNNING.into(),
             "feature-off" => "Meetings are turned off in Hex. Turn them on there under Meetings.".into(),
             "not-ready" => "Hex is not set up yet. Open Hex and finish the setup.".into(),
             "not-recording" => "Hex is not recording a meeting right now.".into(),

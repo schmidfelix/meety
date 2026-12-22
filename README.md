@@ -17,6 +17,7 @@ Meety is a Mac app that turns the meetings [Hex](https://anoma.ly/hex) records i
 - **Search** across titles, summaries, notes and transcripts
 - **Folders**, tags and series, with suggestions where a meeting belongs
 - **Recording overlay** with the time, a microphone switch and Stop above all windows
+- **Before a call**, a reminder that joins and records it with one click
 - **MCP server** so that Claude Code can read your meetings
 
 Transcripts are stored on your Mac, but the AI is Claude: summaries and answers mean that transcripts go to Anthropic. [Privacy](#privacy) lists what is sent, and when. All pictures show made-up meetings.
@@ -45,7 +46,7 @@ brew update && brew upgrade --cask meety              # update
 brew uninstall --cask meety                           # remove the app
 ```
 
-Before you remove the app, turn off "Recording overlay" in its settings, or Hex keeps its own recording indicator turned off. Your meetings stay on the Mac, see [Backups and removing everything](#backups-and-removing-everything).
+Before you remove the app, turn off "Recording overlay" and, if you let it take the place of Hex's reminder, "Before a call" in its settings, or Hex keeps its own indicator and reminder turned off. Your meetings stay on the Mac, see [Backups and removing everything](#backups-and-removing-everything).
 
 With nix-darwin and `homebrew.onActivation.cleanup = "zap"`, declare the tap and the cask, or the next `darwin-rebuild` removes the app again.
 
@@ -80,6 +81,16 @@ While Hex records, a small capsule with the time stays above all windows, also w
 - **If someone is missing**, the capsule says so once and calmly, instead of the summary after the call: the others for five minutes although you keep waiting for an answer, you for fifteen minutes (ten if you never said a word) or at once if Hex reports a silent microphone, or nobody for ten. It goes by what Hex has transcribed so far, so a late transcript or a microphone you left out raises nothing, and it goes away by itself as soon as they are heard, or with a click. Around one table, where only your microphone hears everyone, it can be wrong.
 - **Hex's own indicator** is replaced by the capsule: Meety turns it off once and puts it back when you turn off "Recording overlay" in the settings. While Meety is not running, neither shows.
 - **Screen sharing**: the capsule asks macOS to stay out of it, which not every app respects, so it never shows a title.
+
+### Before a call
+
+One minute before an event with guests or a link to a call, the capsule offers "Join & record", "Join" and "Not now". Joining opens the link in your browser, recording uses the notes and the folder of that event. Under "Before a call" in the settings you can choose five minutes or turn it off.
+
+- Nothing starts, stops or opens without a click. The reminder makes no sound, never takes the focus, comes once per event, also after a restart or if the event is in several calendars, and goes five minutes after the start.
+- **While something is being recorded**, it says "Next call" without the name, as your screen may be shared. "Join" leaves the recording alone; "Stop, then record the next" ends it, and the next one begins once Hex has transcribed the last.
+- **Not for** events that are canceled, declined, all day or without guests and link, nor for those of colleagues.
+- **Links** only open if they lead to Google Meet, Zoom, Teams, Webex, Whereby or Jitsi with https. The address shows when the pointer rests on the button. Any other event has "Record" and "Open event".
+- **Hex can remind you as well.** As long as it does, Meety stays quiet, unless you choose "Use Meety's reminder instead of Hex's". Meety then turns off the one in Hex once, and puts it back when you turn off its own.
 
 ### Summaries
 
@@ -203,7 +214,7 @@ Claude Code sends whatever it reads through the [MCP server](#meetings-in-claude
 
 - **Calendar and Reminders**: only what you click to add, after you have seen all of it: a block of time in a calendar you choose, without guests, or a reminder. Undo removes it again unless it has been changed since. Other events and reminders are never changed. Connecting the calendar allows Meety to read all calendars in the Calendar app.
 - **Mail**: opens as a draft in your mail program. Meety never sends any.
-- **Hex**: Meety only reads the Hex folder and never writes to it. Everything else goes through the `hex` CLI: starting and stopping a recording and leaving out your microphone when you click it, adding a name to the vocabulary if "Teach Hex" is on, and turning off Hex's own recording indicator. Only the last one happens without a click, see [Recording overlay](#recording-overlay).
+- **Hex**: Meety only reads the Hex folder and never writes to it. Everything else goes through the `hex` CLI: starting and stopping a recording and leaving out your microphone when you click it, adding a name to the vocabulary if "Teach Hex" is on, turning off Hex's reminder of calls if you [agree to that](#before-a-call), and turning off Hex's own recording indicator. Only the last one happens without a click, see [Recording overlay](#recording-overlay).
 - **Other services** and **Claude Code**: nothing, both can only read.
 
 ### Deleting meetings
@@ -323,6 +334,7 @@ Real meeting content does not belong in the repository, not even as a screenshot
 - `src/record.rs`: the recording in the interface: start, stop, notes without a meeting
 - `src/listen.rs`: plays a line of the transcript from the recording in the Hex folder, never into a removed passage or during a recording
 - `src/hud.rs`: the capsule above all windows during a recording, the microphone switch and Hex's own indicator
+- `src/call.rs`: the reminder before a call, joining and recording it, and Hex's own reminder
 - `src/moment.rs`: moments marked during the recording, as lines in the notes. `live_marked` in `src/jobs.rs` checks them with the real AI, only on request
 - `src/spelling.rs`: teaches misheard names to Hex and corrects them in existing meetings; the database keeps what Hex wrote
 - `src/names.rs`: finds misheard names of guests and terms on this Mac, one suggestion per meeting, and the name for the only other voice; not in the interface yet

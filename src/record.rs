@@ -128,6 +128,10 @@ impl State {
         let waiting = self.notes_for(event).map(|l| l.id.clone()).filter(|id| !self.record.is_busy(id));
         let notes = waiting.unwrap_or_else(|| live::event_notes(&event.id));
         self.open_recording(notes.clone(), tx);
+        // The list of what is coming up leaves out some events one can still be reminded of.
+        if let Some(open) = self.open.as_mut().filter(|o| o.title.text.is_empty()) {
+            open.title = TextEdit::new(event.title.clone());
+        }
         self.save();
         self.start(notes, None, Some(event.id.clone()));
     }
@@ -174,8 +178,13 @@ impl State {
                         s.recorded(Event::Changed(r), tx);
                     }
                     // If Hex reports a recording shortly, it takes the draft along.
-                    Ok(None) => _ = s.record.failed.insert(draft, "Hex has not confirmed the recording yet.".into()),
+                    Ok(None) => {
+                        s.record.failed.insert(draft, "Hex has not confirmed the recording yet.".into());
+                        s.call_failed();
+                    }
                     Err(e) => {
+                        s.call_failed();
+                        s.record.hud.failed(&e);
                         tx.announce(e.clone(), rune::LiveRegion::Assertive);
                         s.record.failed.insert(draft, e);
                     }
@@ -204,6 +213,7 @@ impl State {
             app.update(move |s: &mut State, tx: &mut Tx| {
                 if let (Err(e), true) = (result, s.record.is_current(&id)) {
                     s.record.stopping = false;
+                    s.call_failed();
                     s.refresh_hud();
                     s.record.hud.failed(&e);
                     s.failed(e, tx);
@@ -322,6 +332,7 @@ impl State {
         {
             eprintln!("Cannot update the menu: {e:?}");
         }
+        self.record_waiting(tx);
         self.refresh_hud();
         self.record_tick(tx);
     }

@@ -4,6 +4,7 @@ mod actions;
 mod ai;
 mod briefing;
 mod calendar;
+mod call;
 mod chat;
 mod connectors;
 mod copy;
@@ -151,7 +152,10 @@ fn main() {
                 return;
             }
             let Some((requests, changed)) = channels.take() else { return };
-            handle.update(|s: &mut ui::State, _| s.sync_indicator());
+            handle.update(|s: &mut ui::State, _| {
+                s.sync_indicator();
+                s.sync_reminder();
+            });
             let (app, dir) = (handle.clone(), data_dir.clone());
             std::thread::spawn(move || match db::open(&dir) {
                 Ok(mut conn) => jobs::summarize(&mut conn, &requests, jobs::ask_claude, |id, progress| {
@@ -182,6 +186,11 @@ fn main() {
                     app.update(move |s: &mut ui::State, _| s.steps_changed(&id));
                 }),
                 Err(e) => eprintln!("Cannot suggest actions: {e}"),
+            });
+            let (app, dir, hex) = (handle.clone(), data_dir.clone(), live::Hex::new(&hex_dir));
+            std::thread::spawn(move || match db::open(&dir) {
+                Ok(conn) => call::watch(&conn, &hex, |due| app.update(move |s: &mut ui::State, _| s.remind(due))),
+                Err(e) => eprintln!("Cannot remind of calls: {e}"),
             });
             let (app, recorder) = (handle.clone(), live::Hex::new(&hex_dir));
             std::thread::spawn(move || {
