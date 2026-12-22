@@ -22,6 +22,7 @@ use rusqlite::Connection;
 
 use crate::calendar::Access;
 use crate::chat;
+use crate::copy;
 use crate::db::{self, Meeting, Transcript};
 use crate::detail::{self, Live, Open, page_key, transcript_key};
 use crate::filing::{self, Library};
@@ -74,6 +75,8 @@ pub struct State {
     scanned: bool,
     pub problems: Vec<String>,
     pub unsaved: Unsaved,
+    /// Key of the button that says "Copied", and until when.
+    pub copied: Option<(String, f64)>,
     query: TextEdit,
     pub open: Option<Open>,
     pub live: Option<Live>,
@@ -125,6 +128,7 @@ impl State {
             scanned: false,
             problems: Vec::new(),
             unsaved: Unsaved::default(),
+            copied: None,
             query: TextEdit::new(""),
             open: None,
             live: None,
@@ -394,7 +398,7 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     }
     s.settings_tick(now);
     s.retry(now);
-    s.tick(now) | s.note_faded(now) | s.record_tick(tx) | changed
+    s.tick(now) | s.copied_faded(now) | s.note_faded(now) | s.record_tick(tx) | changed
 }
 
 fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
@@ -412,6 +416,7 @@ fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         return settings::on_key(s, ev, tx);
     } else if manage::on_key(s, ev, tx)
         || record::on_key(s, ev, tx)
+        || copy::on_key(s, ev, tx)
         || chat::on_key(s, ev, tx)
         || s.open.is_some() && detail::on_key(s, ev, tx)
         || manage::on_free_key(s, ev, tx)

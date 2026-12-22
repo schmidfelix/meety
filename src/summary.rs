@@ -8,7 +8,7 @@
 use std::collections::HashSet;
 use std::ops::Range;
 
-use rune::{Block, Key, KeyEvent, Mark, MarkRange, TextEdit};
+use rune::{Block, ClipboardContent, Key, KeyEvent, Mark, MarkRange, TextEdit};
 
 use crate::ai;
 
@@ -173,8 +173,17 @@ pub fn plain(html: &str) -> String {
 /// Readable text with headings, indentation and checkboxes, but without references.
 pub fn markdown(html: &str) -> String {
     let edit = load(html);
-    let lines = edit.paragraphs().into_iter().map(|p| {
-        let text = edit.text[p.range.clone()].replace(LABEL, "");
+    lines(&edit, 0..edit.text.len())
+}
+
+/// The lines in `range`. Of a line that begins before it, only the text.
+fn lines(edit: &TextEdit, range: Range<usize>) -> String {
+    let inside = |p: &rune::ParagraphInfo| p.range.start <= range.end && p.range.end >= range.start;
+    let lines = edit.paragraphs().into_iter().filter(inside).map(|p| {
+        let text = edit.text[p.range.start.max(range.start)..p.range.end.min(range.end)].replace(LABEL, "");
+        if p.range.start < range.start {
+            return text;
+        }
         let todo = edit.pills().find(|(r, id)| p.range.contains(&r.start) && [TODO, DONE].contains(id));
         match (todo, p.block) {
             (Some((_, id)), _) => format!("- [{}] {text}", if id == DONE { "x" } else { " " }),
@@ -184,6 +193,45 @@ pub fn markdown(html: &str) -> String {
         }
     });
     lines.collect::<Vec<_>>().join("\n")
+}
+
+const SPAN: &str = "<span data-pill=\"";
+
+/// Part of the text for the clipboard, without references: as Markdown, or as plain text if it is within one line,
+/// and formatted.
+pub fn copied(edit: &TextEdit, range: Range<usize>) -> ClipboardContent {
+    let html = edit.selected_html_range(range.clone());
+    let mut parts = html.split(SPAN);
+    let mut out = parts.next().unwrap_or_default().to_owned();
+    for part in parts {
+        let (id, rest) = part.split_once("\">").unwrap_or_default();
+        let after = rest.split_once("</span>").map_or("", |(_, after)| after);
+        // A checkbox stays one when it is pasted back, see `pasted`.
+        out += &match id {
+            TODO | DONE => format!("{SPAN}{id}\">{}</span>{after}", sign(id)),
+            _ => after.to_owned(),
+        };
+    }
+    // Otherwise mail programs put an empty line between any two tasks.
+    let html = out.replace("<p>", "<p style=\"margin:0\">");
+    let part = &edit.text[range.clone()];
+    let plain = match edit.pills().find(|(r, _)| r.start == range.start).filter(|_| !part.contains('\n')) {
+        _ if part.contains('\n') => lines(edit, range),
+        Some((_, id)) if !id.starts_with('q') => sign(id).to_owned() + &part.replace(LABEL, ""),
+        _ => part.replace(LABEL, ""),
+    };
+    ClipboardContent::new(plain).with_html(html)
+}
+
+fn sign(id: &str) -> &'static str {
+    if id == DONE { "☑ " } else { "☐ " }
+}
+
+/// Undoes what `copied` did for other programs.
+pub fn pasted(html: &str) -> String {
+    [TODO, DONE]
+        .iter()
+        .fold(html.to_owned(), |html, id| html.replace(&format!(">{}</span>", sign(id)), &format!(">{LABEL}</span>")))
 }
 
 /// Neither text nor symbols.
@@ -383,6 +431,28 @@ mod tests {
             e.undo();
         }
         assert_eq!(e.to_html(), sample().to_html());
+    }
+
+    #[test]
+    fn copies_have_checkboxes_but_no_references() {
+        let mut e = sample();
+        let at = e.text.find("Ich").unwrap();
+        toggle_todo(&mut e, at);
+        let all = copied(&e, 0..e.text.len());
+        assert_eq!(all.text(), markdown(&e.to_html()));
+        assert_eq!(
+            all.html().unwrap(),
+            "<h3>Beete</h3><ul><li>Möhren säen</li><ul><li>bis März</li></ul><li><strong>Wichtig</strong>: gießen</li>\
+             </ul><h3>To-dos</h3><p style=\"margin:0\"><span data-pill=\"done\">☑ </span>Ich: Saatgut</p>"
+        );
+        let part = |from: &str, to: &str| copied(&e, e.text.find(from).unwrap()..e.text.find(to).unwrap() + to.len());
+        assert_eq!(part("säen", "März").text(), "säen\n  - bis März");
+        assert_eq!(part("Möhren", "säen").text(), "Möhren säen");
+        // Pasted back, a task is one again.
+        let mut other = load("");
+        other.paste_html_with_pills(&pasted(all.html().unwrap()), all.text());
+        assert_eq!(markdown(&other.to_html()), all.text());
+        assert_eq!(other.pills().map(|(r, id)| (&other.text[r], id)).collect::<Vec<_>>(), [(LABEL, DONE)]);
     }
 
     #[test]

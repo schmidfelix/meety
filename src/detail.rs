@@ -17,6 +17,7 @@ use rune_kit::{
 
 use crate::ai;
 use crate::chat;
+use crate::copy;
 use crate::db::{self, Meeting, Segment, Transcript};
 use crate::filing::{self, Choice};
 use crate::jobs::{Progress, Run};
@@ -613,7 +614,12 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
 }
 
 fn doc_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
-    if manage::on_key(s, ev, tx) || record::on_key(s, ev, tx) || chat::on_key(s, ev, tx) || on_key(s, ev, tx) {
+    if manage::on_key(s, ev, tx)
+        || record::on_key(s, ev, tx)
+        || copy::on_key(s, ev, tx)
+        || chat::on_key(s, ev, tx)
+        || on_key(s, ev, tx)
+    {
         return true;
     }
     let Some(open) = &mut s.open else { return false };
@@ -745,6 +751,9 @@ pub fn toolbar(s: &State, k: &Kit) -> El {
                 d.toggle_mark(Mark::Bold)
             })))
             .child(el().size(1.0, 16.0).mx(6.0).fill(k.c.border_base));
+    }
+    if !open.is_blank() {
+        bar = bar.child(copy::button(s, copy::PAGE, None, k));
     }
     if let Some(Ok(summary)) = &open.summary {
         let notes = open.written.as_ref();
@@ -948,6 +957,18 @@ fn editor(open: &Open, width: f32, k: &Kit) -> El {
         .on_edit_opt(|s: &mut State| s.open.as_mut().map(|o| &mut o.doc))
         .on_input_change(|s: &mut State, tx: &mut Tx| s.doc_edited(tx))
         .on_key_preview(doc_key)
+        // Cutting takes the references along, as it usually is for moving a line.
+        .on_input_copy(|s: &mut State, cut, _: &mut Tx| {
+            let doc = &s.open.as_ref().filter(|o| !cut && !o.doc.has_extra_carets())?.doc;
+            let (start, end) = doc.range();
+            Some(summary::copied(doc, start..end))
+        })
+        .on_input_paste(|s: &mut State, content, tx: &mut Tx| {
+            let Some(open) = s.open.as_mut().filter(|_| content.has_own_pills()) else { return false };
+            open.doc.paste_html_with_pills(&summary::pasted(content.html().unwrap_or_default()), content.text());
+            s.doc_edited(tx);
+            true
+        })
         .on_pill_press(|_: &mut State, id, at, tx| {
             let is_todo = !id.starts_with('q');
             tx.text_offset_at(DOC, at.x, at.y, move |s: &mut State, byte, tx| {

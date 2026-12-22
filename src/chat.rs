@@ -24,7 +24,7 @@ use crate::detail::line_icon;
 use crate::jobs::spoken;
 use crate::manage::{Pick, Place, small};
 use crate::ui::{BODY, State, clock};
-use crate::{connectors, filing, live, mcp, summary, trash};
+use crate::{connectors, copy, filing, live, mcp, summary, trash};
 
 /// Key of the field for questions; every view has one at most.
 const FIELD: &str = "ask";
@@ -38,7 +38,7 @@ const LINK: &str = "meety:";
 const OLD: &str = "old-";
 const AT: &str = "at-";
 /// In the place of a reference to a meeting that was deleted. Leads nowhere.
-const DELETED: &str = "*(deleted meeting)*";
+pub const DELETED: &str = "*(deleted meeting)*";
 /// Offered with one click during a meeting.
 const QUICK: [&str; 3] = ["What did I miss?", "What is still open?", "What should I ask next?"];
 /// How much of the chat so far goes along with a follow-up question.
@@ -384,7 +384,7 @@ impl<'a> Links<'a> {
             };
             let url = format!("{LINK}{id}/{seq}");
             if !seen.contains(&url) {
-                marks.push(format!("[{label}](<{url}>)"));
+                marks.push(copy::mark(&label, &url));
                 seen.push(url);
             }
             self.last = Some(id.to_owned());
@@ -655,6 +655,11 @@ impl Talk {
     fn last(&self) -> Option<&Turn> {
         self.turns.last()
     }
+
+    #[cfg(test)]
+    pub fn answered(&self) -> bool {
+        self.last().is_some_and(|t| matches!(t.reply, Reply::Answer(_)))
+    }
 }
 
 impl State {
@@ -690,6 +695,16 @@ impl State {
     /// The question the open chat is waiting for.
     fn waiting(&self) -> Option<&Run> {
         self.chat.runs.get(&self.any_talk()?.last()?.id)
+    }
+
+    /// The latest answer, if it is what someone is looking at rather than the summary.
+    pub fn answer_to_copy(&mut self) -> Option<(String, Arc<str>)> {
+        let writing = self.draft().focused;
+        let talk = self.talk().filter(|t| t.full || writing || self.open.is_none())?;
+        talk.turns.iter().rev().find_map(|turn| match &turn.reply {
+            Reply::Answer(text) => Some((copy_key(turn), text.clone())),
+            _ => None,
+        })
     }
 
     /// Asks what is in the field.
@@ -1197,6 +1212,11 @@ fn thread(s: &State, talk: &Talk, margin: f32, up_to: Option<f32>, k: &Rc<Kit>) 
     }
 }
 
+/// Key of the button that copies this answer.
+fn copy_key(turn: &Turn) -> String {
+    format!("copy-{}", turn.id)
+}
+
 fn reply(s: &State, turn: &Turn, last: bool, k: &Rc<Kit>) -> El {
     let again = |label: &str| {
         Button::new(label)
@@ -1231,7 +1251,9 @@ fn reply(s: &State, turn: &Turn, last: bool, k: &Rc<Kit>) -> El {
                     .key("as-of")
                     .help("How far the meeting was when you asked")
             });
-            col().w_full().gap(4.0).child(markdown(text, false, k)).children(as_of)
+            let copy = copy::button(s, &copy_key(turn), Some(text.clone()), k);
+            let below = row().gap(6.0).center_y().ml(-6.0).child(copy).children(as_of);
+            col().w_full().gap(4.0).child(markdown(text, false, k)).child(below)
         }
         Reply::Failed(e) if e == ai::CANCELLED => offer(quiet("Stopped.")),
         Reply::None => offer(quiet("Meety quit before the answer was finished.")),
@@ -1249,7 +1271,7 @@ fn markdown(source: &Arc<str>, streaming: bool, k: &Kit) -> El {
     let style = MarkdownStyle::from_kit(k).body_font(BODY);
     let chip = PillStyle::new().bg(k.c.text_accent.alpha(if k.dark { 0.16 } else { 0.1 })).fg(k.c.text_accent);
     let chip = chip.radius(7.0).pad_x(6.0);
-    Markdown::from_shared(source.clone())
+    let text = Markdown::from_shared(source.clone())
         .streaming(streaming)
         .streaming_motion(false)
         .selectable(true)
@@ -1260,7 +1282,8 @@ fn markdown(source: &Arc<str>, streaming: bool, k: &Kit) -> El {
         .link_pill_key(k.dark)
         .link_menu(false)
         .on_link_tx(|s: &mut State, url, tx| s.open_reference(url, tx))
-        .render(&style)
+        .render(&style);
+    copy::selectable(text)
 }
 
 #[cfg(test)]
@@ -1284,6 +1307,11 @@ mod tests {
 
     /// No Hex.
     const NOWHERE: &str = "/nonexistent";
+
+    /// Without the invisible characters around the label of a reference, see `copy::mark`.
+    fn bare(answer: &str) -> String {
+        answer.replace('\u{2060}', "")
+    }
 
     fn new_turn(id: i64, question: &str) -> Turn {
         Turn { id, question: question.into(), reply: Reply::None, as_of: None }
@@ -1348,14 +1376,16 @@ mod tests {
         let title = r"Beds \[new\] and \*plans\* for t…";
 
         let mut all = Links::new(&conn, NOWHERE.as_ref(), &Scope::All);
-        let mut check = |text: String, want: String| assert_eq!(all.resolve(&text, true), want, "{text}");
+        let mut check = |text: String, want: String| assert_eq!(bare(&all.resolve(&text, true)), want, "{text}");
         let link = format!("[{title} · {seen}](<meety:m1/0>)");
         check(format!("Yes [m1@{at}]."), format!("Yes. {link}"));
         check(format!("Yes [m1@{at}, m1@{at}; m1]."), format!("Yes. {link} [{title}](<meety:m1/>)"));
         let again = format!("[{seen}](<meety:m1/0>)");
         check(format!(" [m1@{at}] [m1@{at}], but [m1@{at}]"), format!(", {link} {again} but {again}"));
         // The name comes back with every section, but not with every item of a list.
-        let list = |mark: &str, again: &str| format!("See {mark}\n\n- a {again}\n\n- b {again}\n1. c {again}\n\n**Costs** {mark}\n# D\nd {mark}");
+        let list = |mark: &str, again: &str| {
+            format!("See {mark}\n\n- a {again}\n\n- b {again}\n1. c {again}\n\n**Costs** {mark}\n# D\nd {mark}")
+        };
         let mark = format!("[m1@{at}]");
         check(list(&mark, &mark), list(&link, &again));
         let other = format!("[Meeting — 10\\:01 · {seen}](<meety:m2/0>)");
@@ -1373,7 +1403,7 @@ mod tests {
 
         let mut one = Links::new(&conn, NOWHERE.as_ref(), &Scope::Meeting("m1".into()));
         assert_eq!(
-            one.resolve(&format!("Yes [{at}] [58:00] [m2]."), true),
+            bare(&one.resolve(&format!("Yes [{at}] [58:00] [m2]."), true)),
             format!("Yes [{seen}](<meety:m1/0>) [m2].")
         );
         // While writing, there are never halves.
@@ -1434,7 +1464,7 @@ mod tests {
         meeting.segments = vec![seg(5_000, "The offer is 40,000 euros.")];
         db::save(&mut conn, &meeting).unwrap();
         let shown = |conn: &Connection, turn: usize| match &load(conn, NOWHERE.as_ref(), 1).unwrap().1[turn].reply {
-            Reply::Answer(a) => a.to_string(),
+            Reply::Answer(a) => bare(a),
             r => format!("{r:?}"),
         };
         let ask = |r: &ai::Request, _: &AtomicBool, _: &mut dyn FnMut(ai::Event)| {
@@ -1463,7 +1493,10 @@ mod tests {
         save_question(&mut conn, 1, &Scope::Meeting("v".into()), &new_turn(3, "Also this?")).unwrap();
         let (_, input) = input(&conn, NOWHERE.as_ref(), 1, 3, &Scope::Meeting("v".into())).unwrap();
         assert!(input.contains("Answer: Is.\n") && !input.contains("Is [00:05]"), "{input}");
-        assert_eq!(run(&mut conn, 3, "Also this?"), Reply::Answer("Is. [0:05](<meety:v/0>)".into()));
+        assert_eq!(
+            run(&mut conn, 3, "Also this?"),
+            Reply::Answer(format!("Is. {}", copy::mark("0:05", "meety:v/0")).into())
+        );
 
         // Replaced while the AI is answering: what it read is no longer there.
         let replaced = std::sync::Mutex::new((db::open(&dir).unwrap(), meeting));
@@ -1475,7 +1508,7 @@ mod tests {
         };
         save_question(&mut conn, 1, &Scope::Meeting("v".into()), &new_turn(4, "Now?")).unwrap();
         let reply = answer(&conn, (&dir, NOWHERE.as_ref()), (1, 4), &ask, &AtomicBool::new(false), |_, _| {}).unwrap();
-        assert_eq!(reply, Reply::Answer("Is. [0:09 · outdated](<meety:v/old-9>)".into()));
+        assert_eq!(reply, Reply::Answer(format!("Is. {}", copy::mark("0:09 · outdated", "meety:v/old-9")).into()));
     }
 
     #[test]
