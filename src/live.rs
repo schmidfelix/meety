@@ -241,7 +241,6 @@ impl Hex {
 
     /// Where Hex sends every transcript for notes of its own, if that leaves this Mac: a sentence for where the user keeps
     /// something from Claude, as Meety can't prevent it for a single meeting. Runs the CLI, so not for the UI thread.
-    #[cfg_attr(not(test), expect(dead_code, reason = "for the page of a meeting without AI"))]
     pub fn sends_elsewhere(&self) -> Option<&'static str> {
         let reply = self.call(&["settings", "get", "meetings.summaries", "--json"]).ok()?;
         // "off" and "mac" stay here. About a value of a later version nobody knows.

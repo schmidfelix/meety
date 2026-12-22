@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{RecvTimeoutError, channel};
 use std::time::Duration;
 
-use rune::{El, Icon, Tx, icon, row, text};
+use rune::{El, Icon, Tx, col, icon, row, text};
 use rune_kit::{Button, ButtonVariant, Kit, MenuItem, Placement};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params};
 
@@ -348,8 +348,31 @@ pub fn menu_item(s: &State, what: What, at: (f32, f32)) -> MenuItem {
 /// In the place of the field for questions.
 pub fn instead_of_chat(s: &State, k: &Kit) -> El {
     let what = if s.open.is_some() { "Not sent to Claude" } else { "Nothing in this folder is sent to Claude" };
-    let line = text(format!("{what}, so there are no questions here.")).font(BODY).color(k.c.text_muted).wrap();
-    row().key("no-chat").w_full().min_h(36.0).gap(8.0).center_y().child(sign(k)).child(line.shrink().min_w(0.0))
+    let line = |line: String| text(line).font(BODY).color(k.c.text_muted).wrap();
+    let lines = col()
+        .shrink()
+        .min_w(0.0)
+        .child(line(format!("{what}, so there are no questions here.")))
+        .children(s.elsewhere.map(|also| line(also.into()).key("elsewhere")));
+    // Looked up for every page, as it may have changed in Hex meanwhile.
+    let page = s.open.as_ref().map_or("", |o| &o.id);
+    row()
+        .key(format!("no-chat-{page}"))
+        .w_full()
+        .min_h(36.0)
+        .gap(8.0)
+        .py(7.0)
+        .items_start()
+        .child(sign(k).mt(4.0))
+        .child(lines)
+        .on_visible(|s: &mut State, visible, _: &mut Tx| {
+            let Some(back) = s.back.as_ref().filter(|_| visible) else { return };
+            let (app, hex) = (back.app.clone(), back.hex.clone());
+            std::thread::spawn(move || {
+                let also = hex.sends_elsewhere();
+                app.update(move |s: &mut State, _: &mut Tx| s.elsewhere = also);
+            });
+        })
 }
 
 /// The question before something may be sent again.
@@ -894,6 +917,18 @@ mod tests {
     }
 
     #[test]
+    fn a_page_without_ai_says_what_hex_sends_itself() {
+        let (mut rt, dir, _say) = opened("gate-elsewhere", "Text");
+        crate::record::tests::cli(&dir, r#"{"status":"settings","settings":[{"value":"opencode"}]}"#);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.elsewhere.is_none(), "nobody asks as long as Claude gets it anyway");
+        rt.update(|s, _| s.set_no_ai("m1".into(), true));
+        wait(&mut rt, |s| s.elsewhere.is_some());
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("elsewhere").is_some());
+    }
+
+    #[test]
     fn a_click_on_summarize_asks_first() {
         let (mut rt, _dir, say) = opened("gate-ui", "Text");
         rt.update(|s, _| s.set_no_ai("m1".into(), true));
@@ -925,10 +960,10 @@ mod tests {
         wait(&mut rt, |s| s.locked_by("m1").is_some_and(|f| f.name == "Client"));
         rt.update(|s, _| s.close());
         rt.frame(1.0 / 60.0);
-        assert!(rt.find("no-chat").is_none(), "there is more than this folder");
+        assert!(rt.find("no-chat-").is_none(), "there is more than this folder");
         rt.update(|s, tx| s.go(Place::Folder(s.manage.folders[0].id), tx));
         rt.frame(1.0 / 60.0);
-        assert!(rt.find("no-chat").is_some() && rt.find(chat::FIELD).is_none());
+        assert!(rt.find("no-chat-").is_some() && rt.find(chat::FIELD).is_none());
         // A question gets no answer.
         rt.update(|s, tx| _ = s.ask_for("What?".into(), tx));
         wait(&mut rt, |s| s.chats().count() == 1 && !s.talk().unwrap().answered());

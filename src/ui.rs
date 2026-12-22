@@ -99,6 +99,8 @@ pub struct State {
     pub front: Cell<bool>,
     /// The first import pass is done.
     scanned: bool,
+    /// What Hex itself sends to a service, for pages that Claude never gets.
+    pub elsewhere: Option<&'static str>,
     /// There is no Hex on this Mac.
     pub no_hex: bool,
     pub problems: Vec<String>,
@@ -191,6 +193,7 @@ impl State {
             front: Cell::default(),
             scanned: false,
             no_hex: false,
+            elsewhere: None,
             problems: Vec::new(),
             unsaved: Unsaved::default(),
             copied: None,
