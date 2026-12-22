@@ -6,6 +6,7 @@ mod db;
 mod detail;
 mod hex;
 mod jobs;
+mod mcp;
 mod summary;
 mod ui;
 
@@ -27,6 +28,11 @@ fn main() {
         let report = hex::scan(&hex_dir, &mut db::open(&data_dir).expect("Datenbank"));
         println!("{report:#?}");
         return;
+    }
+
+    // Lesender Zugriff für Claude über stdin und stdout, ohne Fenster und ohne Import.
+    if env::args().nth(1).as_deref() == Some("mcp") {
+        return mcp::run(&data_dir);
     }
 
     let reader = db::open(&data_dir).map(|conn| Arc::new(Mutex::new(conn)));
