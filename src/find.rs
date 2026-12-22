@@ -455,4 +455,47 @@ mod tests {
             println!("step {:?}, {:?}", start.elapsed(), hit(&rt));
         }
     }
+
+    #[test]
+    fn hits_are_whole_letters() {
+        let parts = [
+            "ß",
+            "ẞ",
+            "İ",
+            "i",
+            "s",
+            "S",
+            "e\u{301}",
+            "\u{301}",
+            "👩‍👩‍👧",
+            "🙂",
+            "\u{fe0f}",
+            "한",
+            "ﬁ",
+            "Σ",
+            "ς",
+            " ",
+            "\u{a0}",
+            "\u{200d}",
+            "ǅ",
+            "ŉ",
+            "a",
+        ];
+        let mut n = 88172645463325252u64;
+        let mut below = |m: usize| {
+            n ^= n << 13;
+            n ^= n >> 7;
+            n ^= n << 17;
+            (n % m as u64) as usize
+        };
+        for _ in 0..200_000 {
+            let text: String = (0..below(9)).map(|_| parts[below(parts.len())]).collect();
+            let query: String = (0..1 + below(3)).map(|_| parts[below(parts.len())]).collect();
+            let mut end = 0;
+            for r in hits(&text, &folded(query.trim())) {
+                assert!(text.get(r.clone()).is_some() && r.start >= end && r.end > r.start, "{text:?} {query:?} {r:?}");
+                end = r.end;
+            }
+        }
+    }
 }
