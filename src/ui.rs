@@ -17,7 +17,10 @@ use rune::{
 use rune_kit::shell::{
     self, PaneMotion, PaneState, Sidebar, SidebarPeek, SidebarRow, SidebarToggle, SplitView, Toolbar,
 };
-use rune_kit::{Callout, ControlSize, IconButton, IconButtonVariant, Kit, PaletteSeed, Radius, TextInput, glyphs};
+use rune_kit::{
+    Button, ButtonVariant, Callout, ControlSize, IconButton, IconButtonVariant, Kit, PaletteSeed, Radius, TextInput,
+    glyphs,
+};
 use rusqlite::Connection;
 
 use crate::calendar::{Access, Planner};
@@ -37,6 +40,7 @@ use crate::questions::{self, Question};
 use crate::record::{self, Recorder};
 use crate::search::{self, Inside};
 use crate::settings::{self, Settings};
+use crate::steps;
 use crate::today::{self, Today};
 use crate::unsaved::{self, Unsaved};
 
@@ -89,6 +93,8 @@ pub struct State {
     home: Vec<HomeRow>,
     /// The first import pass is done.
     scanned: bool,
+    /// There is no Hex on this Mac.
+    pub no_hex: bool,
     pub problems: Vec<String>,
     pub unsaved: Unsaved,
     /// Key of the button that says "Copied", and until when.
@@ -118,7 +124,7 @@ pub struct State {
     /// Height of the window as last drawn.
     pub height: Cell<f32>,
     /// It has room for the sidebar.
-    wide: Cell<bool>,
+    pub wide: Cell<bool>,
     /// The search field is on the page, as the sidebar has no room.
     search_here: bool,
     pub inside: Inside,
@@ -173,6 +179,7 @@ impl State {
             meetings: Vec::new(),
             home: Vec::new(),
             scanned: false,
+            no_hex: false,
             problems: Vec::new(),
             unsaved: Unsaved::default(),
             copied: None,
@@ -361,6 +368,7 @@ impl State {
             self.load_steps();
         }
         self.scanned = true;
+        self.check_hex();
         self.problems = problems;
         // Also at midnight, when the notes without a meeting are no longer from today.
         self.reload();
@@ -370,6 +378,10 @@ impl State {
             self.reload_talks();
             self.refresh_today();
         }
+    }
+
+    pub fn check_hex(&mut self) {
+        self.no_hex = self.back.as_ref().is_some_and(|b| b.hex.cli().is_none());
     }
 
     pub fn load_transcript(&mut self, tx: &mut Tx) {
@@ -817,14 +829,16 @@ fn problems(s: &State, k: &Kit) -> Option<El> {
 
 /// `width` and `height` are those of the content card.
 fn home(s: &State, k: &Rc<Kit>, (width, height): (f32, f32), glass: bool) -> El {
-    if s.meetings.is_empty() && s.home.is_empty() && s.problems.is_empty() {
-        return if s.scanned {
-            message(k, "No meetings yet", "Record one with ⌘N. What you record in Hex shows up here on its own.")
-        } else {
-            message(k, "Importing meetings", "This only takes a moment.")
-        };
-    }
     let mut nothing = None;
+    let block = today::block(s, width, height, k);
+    let empty = s.meetings.is_empty() && s.home.is_empty() && s.at_all();
+    if empty {
+        let first = first_steps(s, k);
+        if s.problems.is_empty() && block.is_none() {
+            return first;
+        }
+        nothing = Some(first.key("nothing"));
+    }
     if s.home.is_empty() && s.searching() && !s.inside.looking {
         let query = s.query.text.trim();
         let inside = search::terms(query).iter().any(|t| search::is_long(t));
@@ -892,10 +906,14 @@ fn home(s: &State, k: &Rc<Kit>, (width, height): (f32, f32), glass: bool) -> El 
     let content = col()
         .child(head)
         .children([unsaved::notice(s, k), problems(s, k)].into_iter().flatten().map(|p| p.mt(16.0)))
+        .children((s.no_hex && !empty && s.at_all()).then(|| {
+            let line = text("Meety needs Hex to record").font(k.ty.ui).color(k.c.text_muted).grow(1.0);
+            row().w_full().gap(8.0).pt(10.0).center_y().child(line).children(hex_buttons(k)).key("no-hex")
+        }))
+        .children(block)
         .children(nothing)
-        .children(today::block(s, width, height, k))
         .child(list)
-        .children((s.home.is_empty() && !s.searching()).then(|| {
+        .children((s.home.is_empty() && !s.searching() && !empty).then(|| {
             text("Nothing here yet. Drag meetings onto the folder, or select them and press ⌘O.")
                 .font(BODY)
                 .color(k.c.text_muted)
@@ -907,7 +925,8 @@ fn home(s: &State, k: &Rc<Kit>, (width, height): (f32, f32), glass: bool) -> El 
     let offset = s.list_offset.clone();
     let list = k.scroll_bar(scroller(LIST.into(), content).on_scroll_offset(move |p| offset.set(p.offset[1])));
     let list = col().key("list").w_full().grow(1.0).min_h(0.0).child(list);
-    if s.searching() {
+    // Without a meeting there is nothing to ask about.
+    if s.searching() || empty {
         return col().w_full().h_full().child(list);
     }
     let hint = match s.manage.place {
@@ -916,6 +935,41 @@ fn home(s: &State, k: &Rc<Kit>, (width, height): (f32, f32), glass: bool) -> El 
     };
     let panel = talk.map(|talk| chat::panel(s, talk, height, 40.0, glass, k));
     col().w_full().h_full().child(list.children(panel)).child(chat::docked(chat::field(s, &hint, k), 40.0))
+}
+
+/// What the page says as long as there is no meeting.
+fn first_steps(s: &State, k: &Kit) -> El {
+    if !s.scanned {
+        return message(k, "Importing meetings", "This only takes a moment.");
+    }
+    let page = if s.no_hex {
+        let body = "Hex records and transcribes your meetings, and Meety turns them into notes you can use.";
+        let buttons = row().gap(8.0).pt(8.0).children(hex_buttons(k)).key("no-hex");
+        message(k, "Meety needs Hex to record", body).child(buttons)
+    } else {
+        message(k, "No meetings yet", "Record one with ⌘N. What you record in Hex shows up here on its own.")
+    };
+    page.children(manage::connect_offer(s, k))
+}
+
+fn hex_buttons(k: &Kit) -> [El; 2] {
+    let button = |label: &str, key: &str| {
+        Button::new(label).variant(ButtonVariant::Outline).control_size(ControlSize::Small).build(k).key(key.to_owned())
+    };
+    [
+        button("Get Hex", "get-hex").on_press(|s: &mut State, tx: &mut Tx| {
+            if let Err(e) = steps::open_outside("https://anoma.ly/hex") {
+                s.failed(format!("https://anoma.ly/hex can’t be opened: {e}"), tx);
+            }
+        }),
+        button("Check again", "check-hex").on_press(|s: &mut State, tx: &mut Tx| {
+            tx.instant();
+            s.check_hex();
+            if s.no_hex {
+                tx.announce("Hex was not found.", rune::LiveRegion::Polite);
+            }
+        }),
+    ]
 }
 
 /// Clickable row. Its surface extends sideways beyond the reading column, its content aligns with it.
@@ -1085,7 +1139,7 @@ pub mod tests {
             }
             if r.input.contains("wait") { Err(ai::CANCELLED.into()) } else { Ok("Yes [m1@00:00] [00:00].".into()) }
         };
-        let hex = live::Hex { dir: dir.join("hex"), cli: Some(dir.join("hex-cli")) };
+        let hex = live::Hex { dir: dir.join("hex"), cli: live::Cli::Instead(Some(dir.join("hex-cli"))) };
         let back = Some(Back {
             app: handle,
             store,
@@ -1155,6 +1209,33 @@ pub mod tests {
         rt.frame(1.0 / 60.0);
         rt.key(KeyEvent { key: Key::Text(text.into()), mods: Default::default() });
         rt.frame(1.0 / 60.0);
+    }
+
+    #[test]
+    fn a_first_start_says_what_is_missing() {
+        let dir = crate::hex::tests::temp_dir("first");
+        let conn = db::open(&dir).unwrap();
+        let app = App::new(spec());
+        let back = Some(Back {
+            app: app.handle(),
+            store: Store::start(db::open(&dir).unwrap()),
+            wanted: channel().0,
+            dir: dir.clone(),
+            hex: live::Hex { dir: dir.join("hex"), cli: live::Cli::Instead(None) },
+            today: channel().0,
+            ask: Arc::new(|_: &_, _: &_, _: &mut dyn FnMut(ai::Event)| Err("".into())),
+            planner: Arc::new(Planner::Invented(dir.join("calendar.json"))),
+        });
+        let app = app.init(move || State::new(Ok(Arc::new(Mutex::new(conn))), back, None));
+        let mut rt = app.headless_runtime((1080.0, 720.0), Env { system_dark: false, scale: 1.0 });
+        rt.update(|s, tx| s.imported(None, Access::NotAsked, false, vec![], tx));
+        rt.frame(0.0);
+        assert!(["get-hex", "check-hex", "connect-calendar"].iter().all(|key| rt.find(key).is_some()));
+        // Installed in the meantime.
+        rt.state.back.as_mut().unwrap().hex.cli = live::Cli::Instead(Some("/hex".into()));
+        crate::prep::tests::tap(&mut rt, "check-hex");
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("get-hex").is_none() && rt.find("connect-calendar").is_some());
     }
 
     #[test]

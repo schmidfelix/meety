@@ -305,7 +305,7 @@ pub fn offer(s: &State, open: &Open, m: Option<&Meeting>, k: &Kit) -> Option<El>
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use crate::db;
     use crate::live::Recording;
@@ -338,7 +338,7 @@ mod tests {
         (rt, dir)
     }
 
-    fn tap(rt: &mut Runtime<State>, key: &str) {
+    pub fn tap(rt: &mut Runtime<State>, key: &str) {
         rt.frame(1.0 / 60.0);
         assert!(rt.find(key).is_some(), "{key} is not there");
         rt.click(key);

@@ -1100,7 +1100,7 @@ pub mod tests {
     }
 
     pub fn hud() -> Runtime<Hud> {
-        let hex = Hex { dir: "/nowhere".into(), cli: None };
+        let hex = Hex { dir: "/nowhere".into(), cli: crate::live::Cli::Instead(None) };
         let hud = Hud::new(App::new(ui::spec()).handle(), hex, None);
         let mut rt = Runtime::new(hud, view, SIZE, Env { system_dark: false, scale: 1.0 });
         let shown = Shown {
@@ -1321,7 +1321,7 @@ pub mod tests {
         let hex = fake("anzeige-spaet");
         let dir = hex.dir.clone();
         let before = || db::setting(&db::open(&dir).unwrap(), BEFORE).unwrap();
-        let cli = hex.cli.clone().unwrap();
+        let cli = hex.cli().unwrap();
         // Hex turns it off, but Meety gets no confirmation.
         let late =
             "#!/bin/sh\n[ \"$2\" = set ] && exit 1\necho '{\"status\":\"settings\",\"settings\":[{\"value\":true}]}'\n";

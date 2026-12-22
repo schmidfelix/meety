@@ -130,7 +130,15 @@ impl Heard {
 pub struct Hex {
     /// The meetings folder.
     pub dir: PathBuf,
-    pub cli: Option<PathBuf>,
+    pub cli: Cli,
+}
+
+#[derive(Clone)]
+pub enum Cli {
+    /// The one of the Hex on this Mac, looked up for every call as it may be installed while Meety runs.
+    Installed,
+    /// Only for trying things out. `None`: as if there was no Hex.
+    Instead(Option<PathBuf>),
 }
 
 impl Hex {
@@ -139,12 +147,21 @@ impl Hex {
     pub fn new(dir: &Path) -> Self {
         let set = |name| std::env::var_os(name).map(PathBuf::from);
         let cli = if set("MEETY_HEX_DIR").is_some() {
-            set("MEETY_HEX_CLI").filter(|_| cfg!(debug_assertions))
+            Cli::Instead(set("MEETY_HEX_CLI").filter(|_| cfg!(debug_assertions)))
         } else {
-            let app = PathBuf::from("/Applications/Hex.app/Contents/MacOS/hex");
-            ai::find_cli("hex").or(Some(app).filter(|p| p.is_file()))
+            Cli::Installed
         };
         Hex { dir: dir.to_owned(), cli }
+    }
+
+    pub fn cli(&self) -> Option<PathBuf> {
+        match &self.cli {
+            Cli::Installed => {
+                let app = PathBuf::from("/Applications/Hex.app/Contents/MacOS/hex");
+                ai::find_cli("hex").or(Some(app).filter(|p| p.is_file()))
+            }
+            Cli::Instead(cli) => cli.clone(),
+        }
     }
 
     /// Starts a recording and returns its id. `None`: Hex is still at it, the id then comes from `watch`.
@@ -171,7 +188,7 @@ impl Hex {
 
     /// The installed version can leave the microphone out of a recording. Only asks for the help text.
     pub fn can_mute(&self) -> bool {
-        let Some(cli) = &self.cli else { return false };
+        let Some(cli) = self.cli() else { return false };
         run(Command::new(cli).args(["meetings", "mute", "--help"])).is_ok_and(|(status, _)| status.success())
     }
 
@@ -223,7 +240,7 @@ impl Hex {
 
     pub fn call(&self, args: &[&str]) -> std::result::Result<Value, Refusal> {
         let refusal = |code: &str, message: String| Refusal { code: code.into(), message };
-        let Some(cli) = &self.cli else {
+        let Some(cli) = self.cli() else {
             let hint = "Hex was not found. Install it (https://anoma.ly/hex) and open it once.";
             return Err(refusal("missing", hint.into()));
         };
@@ -835,7 +852,7 @@ pub mod tests {
         fs::write(&cli, script).unwrap();
         fs::set_permissions(&cli, fs::Permissions::from_mode(0o755)).unwrap();
         fs::create_dir(root.join("meetings")).unwrap();
-        Hex { dir: root.join("meetings"), cli: Some(cli) }
+        Hex { dir: root.join("meetings"), cli: Cli::Instead(Some(cli)) }
     }
 
     pub fn answer(hex: &Hex, code: i32, reply: &str) {
@@ -891,7 +908,7 @@ pub mod tests {
         assert!(refused(1, r#"{"status":"error","code":"busy","message":"still going"}"#).contains("still going"));
         assert!(refused(1, r#"{"status":"error","code":"new","message":"why"}"#).contains("why"));
         assert!(refused(0, "nonsense").contains("no clear answer"));
-        let missing = Hex { cli: None, ..hex.clone() };
+        let missing = Hex { cli: Cli::Instead(None), ..hex.clone() };
         assert!(missing.start(None).unwrap_err().contains("not found"));
     }
 
@@ -938,7 +955,7 @@ pub mod tests {
     #[test]
     fn a_hex_that_hangs_is_given_up_on() {
         let hex = fake("haengt");
-        let cli = hex.cli.clone().unwrap();
+        let cli = hex.cli().unwrap();
         // What it started keeps the output open.
         fs::write(cli.with_extension("new"), "#!/bin/sh\nsleep 9 &\nsleep 9\n").unwrap();
         fs::set_permissions(cli.with_extension("new"), fs::Permissions::from_mode(0o755)).unwrap();

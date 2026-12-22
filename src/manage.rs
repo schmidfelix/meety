@@ -1942,6 +1942,16 @@ pub fn connect_button(denied: bool, asking: bool, k: &Kit) -> El {
         .key("connect-calendar")
 }
 
+/// For the page without meetings, where there is room to say what it is good for.
+pub fn connect_offer(s: &State, k: &Kit) -> Option<El> {
+    let m = &s.manage;
+    let denied = m.access == Some(Access::Denied);
+    (denied || m.access == Some(Access::NotAsked) && !m.connecting).then(|| {
+        let what = text(connect_text(denied)).font(k.ty.ui).color(k.c.text_muted).wrap().max_w(420.0);
+        col().gap(10.0).pt(28.0).items_center().child(what).child(connect_button(denied, m.asking, k)).key("connect")
+    })
+}
+
 fn connect_view(denied: bool, asking: bool, k: &Rc<Kit>, glass: bool, layer: &mut Vec<El>) {
     detail::popover("calendar-popover", "Connect calendar", k, glass)
         .on_close_tx(|s: &mut State, tx: &mut Tx| {

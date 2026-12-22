@@ -141,6 +141,7 @@ fn main() {
         .on_close(|s, _| s.window_closed())
         .on_visibility(|s, visible, tx| {
             if visible {
+                s.check_hex();
                 s.record_tick(tx);
                 s.listen_tick(tx);
             }

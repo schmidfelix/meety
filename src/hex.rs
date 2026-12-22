@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::fs;
+use std::io::ErrorKind;
 use std::path::Path;
 use std::sync::Mutex;
 use std::time::{Duration, UNIX_EPOCH};
@@ -94,6 +95,8 @@ pub fn scan(hex_dir: &Path, conn: &mut Connection) -> Report {
     let mut report = Report::default();
     let entries = match fs::read_dir(hex_dir) {
         Ok(entries) => entries,
+        // Before the first recording there is none.
+        Err(e) if e.kind() == ErrorKind::NotFound => return report,
         Err(e) => {
             report.problems.push(format!("The Hex folder {} cannot be read: {e}", hex_dir.display()));
             return report;
@@ -318,7 +321,8 @@ pub mod tests {
 
         write(&hex, "m1", MANIFEST, LINES);
         assert!(scan(&hex, &mut conn).problems.is_empty(), "recovers by itself");
-        assert_eq!(scan(&hex.join("fehlt"), &mut conn).problems.len(), 1);
+        assert!(scan(&hex.join("fehlt"), &mut conn).problems.is_empty(), "nothing recorded yet");
+        assert_eq!(scan(&hex.join("m1/manifest.json"), &mut conn).problems.len(), 1);
     }
 
     #[test]
