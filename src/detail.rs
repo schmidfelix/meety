@@ -93,6 +93,8 @@ pub struct Open {
     lit: Option<(Vec<Range<usize>>, f64)>,
     /// Opened by click, so the page moves into place.
     pub slides: bool,
+    /// All of what is known before an event, also in a low window.
+    pub briefed: bool,
     /// Highlighted line and when its highlight fades again.
     pub marked: Option<(i64, f64)>,
     /// The heading is scrolled out of view; the title then shows in the toolbar.
@@ -204,6 +206,7 @@ impl Open {
             seek: None,
             lit: None,
             slides: false,
+            briefed: false,
             marked: None,
             title_hidden: false,
             transcript: None,

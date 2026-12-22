@@ -10,6 +10,8 @@ use crate::detail::NOTES;
 use crate::ui::{BODY, State, clock};
 use crate::{manage, record, summary};
 
+/// A window this low has no room for lists above what matters.
+pub const LOW: f32 = 520.0;
 /// Events shown before "more".
 const SHOWN: usize = 3;
 /// In a lower window, the points only show on request, so that the list stays in view.
@@ -68,7 +70,7 @@ pub fn block(s: &State, width: f32, height: f32, k: &Kit) -> Option<El> {
         return None;
     }
     // The list has to stay in view, also in the smallest window.
-    let few = if height < 520.0 { 1 } else { SHOWN };
+    let few = if height < LOW { 1 } else { SHOWN };
     // Only the next one that has something to say.
     let (now, ahead): (Vec<&Upcoming>, Vec<&Upcoming>) = today.list.iter().partition(|u| u.day.is_none());
     // Today comes first. The next day only takes room once today has little left to say, or on request.

@@ -258,7 +258,7 @@ pub fn briefing(s: &State, open: &Open, width: f32, k: &Rc<Kit>) -> Option<El> {
         let line = today::point(s, u, i, p, width, k).grow(1.0).min_w(0.0);
         row().w_full().gap(6.0).items_start().child(line).child(add).key(format!("known-{i}"))
     });
-    let points: Vec<El> = points.collect();
+    let mut points: Vec<El> = points.collect();
     let earlier = u.meetings.iter().filter_map(|id| s.meetings.iter().find(|m| m.id == *id));
     let earlier = earlier.take(if width < 420.0 { 1 } else { 3 }).map(|m| {
         let id = m.id.clone();
@@ -272,14 +272,28 @@ pub fn briefing(s: &State, open: &Open, width: f32, k: &Rc<Kit>) -> Option<El> {
             .help("Open this earlier meeting")
             .on_press(move |s: &mut State, tx: &mut Tx| s.open(id.clone(), None, tx))
     });
-    let earlier: Vec<El> = earlier.collect();
+    let mut earlier: Vec<El> = earlier.collect();
     if points.is_empty() && earlier.is_empty() {
         return None;
     }
+    // In a low window the notes would be out of sight.
+    let folded = s.height.get() < today::LOW && !open.briefed && points.len() > 1;
+    let more = folded.then(|| {
+        let label = text(format!("{} more", points.len() - 1)).font(k.ty.ui).color(k.c.text_muted);
+        points.truncate(1);
+        earlier.clear();
+        let chip = manage::pressed_chip(row().child(label), false, k).key("briefing-more");
+        row().w_full().ml(-8.0).child(chip.on_press(|s: &mut State, tx: &mut Tx| {
+            tx.instant();
+            if let Some(open) = &mut s.open {
+                open.briefed = true;
+            }
+        }))
+    });
     let head = text("From earlier meetings").font(k.ty.ui_medium).color(k.c.text_muted).role("heading");
     let links = (!earlier.is_empty()).then(|| row().w_full().ml(-8.0).gap(2.0).children(earlier));
     let block = col().key("briefing").w_full().gap(2.0).px(14.0).py(10.0).mb(16.0).radius(14.0).fill(k.c.layer_01);
-    Some(block.child(head).children(points).children(links))
+    Some(block.child(head).children(points).children(more).children(links))
 }
 
 /// Asks quietly where the notes for an event belong.
@@ -378,6 +392,20 @@ pub mod tests {
         assert_eq!(page(&rt.state), ("event-a", ""));
         assert_eq!(rt.state.open.as_ref().unwrap().title(), "Nordwind weekly");
         assert!(rt.find("point-a-0").is_some() && rt.find("offer").is_none());
+        // Low: only the first point, so that there is room for the notes.
+        rt.set_viewport((480.0, 400.0), 1.0);
+        rt.update(|s, _| {
+            let mut list = events();
+            let second = list[0].points[0].clone();
+            list[0].points.push(second);
+            s.set_today(list);
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("known-0").is_some() && rt.find("known-1").is_none());
+        tap(&mut rt, "briefing-more");
+        assert!(rt.find("known-1").is_some() && rt.find("briefing-more").is_none());
+        rt.set_viewport((1080.0, 720.0), 1.0);
+        rt.update(|s, _| s.set_today(events()));
         rt.update(|s, tx| s.back(tx));
         rt.state.back.as_ref().unwrap().store.flush();
         assert!(rows(&dir).is_empty(), "only opened");
