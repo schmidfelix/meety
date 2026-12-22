@@ -997,11 +997,15 @@ fn first_steps(s: &State, k: &Kit) -> El {
         return message(k, "Importing meetings", "This only takes a moment.");
     }
     let page = if s.no_hex {
-        let body = "Hex records and transcribes your meetings, and Meety turns them into notes you can use.";
+        let body = "Hex records and transcribes your meetings. Meety has Claude summarize them, so their transcripts are sent \
+                    to Anthropic.";
         let buttons = row().gap(8.0).pt(8.0).children(hex_buttons(k)).key("no-hex");
-        message(k, "Meety needs Hex to record", body).child(buttons)
+        // One step at a time.
+        return message(k, "Meety needs Hex to record", body).child(buttons);
     } else {
-        message(k, "No meetings yet", "Record one with ⌘N. Meetings from Hex appear here too.")
+        let body = "Record one with ⌘N. Meetings from Hex appear here too. Claude summarizes them, so their \
+                    transcripts are sent to Anthropic.";
+        message(k, "No meetings yet", body)
     };
     page.children(manage::connect_offer(s, k))
 }
@@ -1310,7 +1314,8 @@ pub mod tests {
         let mut rt = app.headless_runtime((1080.0, 720.0), Env { system_dark: false, scale: 1.0 });
         rt.update(|s, tx| s.imported(None, Access::NotAsked, false, vec![], tx));
         rt.frame(0.0);
-        assert!(["get-hex", "check-hex", "connect-calendar"].iter().all(|key| rt.find(key).is_some()));
+        assert!(["get-hex", "check-hex"].iter().all(|key| rt.find(key).is_some()));
+        assert!(rt.find("connect-calendar").is_none(), "one step at a time");
         // Installed in the meantime.
         rt.state.back.as_mut().unwrap().hex.cli = live::Cli::Instead(Some("/hex".into()));
         crate::prep::tests::tap(&mut rt, "check-hex");
