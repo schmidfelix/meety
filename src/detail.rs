@@ -413,6 +413,7 @@ impl State {
         let Some(back) = &self.back else { return };
         let open = self.open.as_ref().map(|o| (o.id.clone(), o.edits, o.event.as_ref().map(|u| u.event.clone())));
         let app = back.app.clone();
+        let changes = self.unsaved.count();
         back.store.run(move |conn| {
             let library = filing::library(conn).ok();
             let loose = live::loose_notes(conn).ok();
@@ -430,6 +431,7 @@ impl State {
             app.update(move |s, tx| {
                 s.unasked = unasked;
                 if let Some(loose) = loose {
+                    s.unsaved.read(changes);
                     s.set_loose(loose, tx);
                 }
                 if let Some(library) = library {
@@ -532,6 +534,7 @@ impl State {
         if let Some(old) = self.unsaved.value(&place).cloned().flatten() {
             self.keep(place, Some(below(&old)));
         } else if let Some(back) = &self.back {
+            self.unsaved.outdates(&id);
             let app = back.app.clone();
             back.store.run(move |conn| {
                 let old = live::notes(conn, &id).map(|n| n.map(|n| n.html).unwrap_or_default());
@@ -545,34 +548,45 @@ impl State {
         self.reload();
     }
 
-    /// Puts the notes for the event above those of the recording on the open page already, as `live::adopt_draft` does
-    /// on disk: whatever is written next replaces the text there. Returns it if one of the two is not on disk yet.
-    /// A page still being loaded does not know what else there is, so it gets all of it from the disk.
-    pub fn join_notes(&mut self, notes: &str, recording: &str) -> Option<String> {
+    /// Puts the notes for the event above those of the recording on the open page already, as `live::assign` does
+    /// on disk: whatever is written next replaces the text there. Call `save` first. A page that is not loaded, or for
+    /// which one of the two is not known for sure, gets all of it from the disk.
+    pub fn join_notes(&mut self, notes: &str, recording: &str) {
         let of = |o: &Open| o.notes && (o.id == notes || o.id == recording);
-        if let Some(open) = self.open.as_mut().filter(|o| of(o)) {
-            // What is being loaded is from before.
-            open.edits += 1;
-        }
-        let unsaved = |id: &str| self.unsaved.value(&Place::Notes(id.to_owned())).cloned().flatten();
         let text = |id: &str| {
             let open = self.open.as_ref().filter(|o| o.id == id && o.notes && o.loaded);
-            let loose = || Some(self.record.loose.iter().find(|l| l.id == id)?.html.clone());
-            open.filter(|o| !o.is_blank())
-                .map(|o| summary::to_html(&o.doc, &o.ai))
-                .or_else(|| unsaved(id))
-                .or_else(loose)
-                .or_else(|| Some(open?.written.as_ref()?.html.clone()))
-                .filter(|html| !summary::plain(html).trim().is_empty())
+            if let Some(open) = open.filter(|o| !o.is_blank()) {
+                return Some(summary::to_html(&open.doc, &open.ai));
+            }
+            if let Some(html) = self.unsaved.value(&Place::Notes(id.to_owned())) {
+                return Some(html.clone().unwrap_or_default());
+            }
+            let loose = self.record.loose.iter().find(|l| l.id == id).map(|l| l.html.clone());
+            let written = || Some(open?.written.as_ref()?.html.clone());
+            // Those of a meeting are not in the list.
+            let known = !self.unsaved.is_behind(id) && (open.is_some() || !self.meetings.iter().any(|m| m.id == id));
+            known.then(|| loose.or_else(written).unwrap_or_default())
         };
-        let pending = unsaved(notes).or(unsaved(recording)).is_some();
-        let (above, below) = (text(notes)?, text(recording));
-        let html = below.map_or(above.clone(), |below| summary::text_of(&above).to_owned() + &below);
-        if let Some(open) = self.open.as_mut().filter(|o| o.loaded && of(o)) {
-            open.ai.extend(summary::ai_lines(&above));
-            open.rewrite(&html, open.id == recording);
+        let both = text(notes).zip(text(recording));
+        let Some(open) = self.open.as_mut().filter(|o| of(o)) else { return };
+        // What is being loaded is from before.
+        open.edits += 1;
+        if !open.loaded {
+            return;
         }
-        pending.then_some(html)
+        let Some((above, below)) = both else {
+            let focused = open.doc.focused;
+            (open.doc, open.doc_changed, open.loaded) = (TextEdit::new(""), false, false);
+            open.doc.focused = focused;
+            return;
+        };
+        let blank = |html: &str| summary::plain(html).trim().is_empty();
+        if blank(&above) {
+            return;
+        }
+        let html = if blank(&below) { above.clone() } else { summary::text_of(&above).to_owned() + &below };
+        open.ai.extend(summary::ai_lines(&above));
+        open.rewrite(&html, open.id == recording);
     }
 
     pub fn doc_edited(&mut self, tx: &mut Tx) {

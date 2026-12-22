@@ -690,6 +690,97 @@ pub mod tests {
         }
     }
 
+    /// What the recording has is still on its way to the disk, so that only the writer knows all of it.
+    #[test]
+    fn notes_join_what_the_writer_is_still_adding() {
+        // Left before it was loaded, or a moment marked while the page for the event is open.
+        for (marked, quit) in [(false, false), (false, true), (true, false), (true, true)] {
+            let case = format!("prep-adding-{marked}-{quit}");
+            let (mut rt, dir) = start(&case);
+            prepared(&mut rt);
+            hex(&mut rt, "x2", Some("Kiesel offer"), Status::Recording);
+            tap(&mut rt, "event-a");
+            wait(&mut rt, |s| page(s).1 == "Ask for the price");
+            let (go, held) = std::sync::mpsc::channel::<()>();
+            rt.state.back.as_ref().unwrap().store.run(move |_| _ = held.recv());
+            write(&mut rt, "First. ");
+            if marked {
+                rt.update(|s, tx| s.mark_moment(tx));
+            } else {
+                rt.update(|s, tx| s.open("x2".into(), None, tx));
+                write(&mut rt, "Own");
+                rt.update(|s, tx| s.back(tx));
+            }
+            rt.update(|s, tx| s.use_notes("event-a", "x2".into(), tx));
+            if !marked {
+                rt.update(|s, tx| s.open("x2".into(), None, tx));
+            }
+            rt.frame(1.0 / 60.0);
+            write(&mut rt, "Late");
+            go.send(()).unwrap();
+            if quit {
+                rt.update(|s, _| assert!(s.settle()));
+            }
+            for _ in 0..4 {
+                rt.frame(1.0 / 60.0);
+                rt.state.back.as_ref().unwrap().store.flush();
+            }
+            rt.frame(1.0 / 60.0);
+            rt.update(|s, _| assert!(s.settle()));
+            let rows = rows(&dir);
+            assert_eq!((rows.len(), &*rows[0].0), (1, "x2"), "{case}: {rows:?}");
+            for part in ["First. ", "Ask for the price", "Late", if marked { "Marked at" } else { "Own" }] {
+                let text = crate::summary::plain(&rows[0].1);
+                assert_eq!(text.matches(part).count(), 1, "{case}: {part} in {text}");
+            }
+        }
+    }
+
+    /// The page of a meeting shows its summary first, and nothing in memory says that it has notes.
+    #[test]
+    fn notes_join_those_of_a_meeting_before_its_page_is_loaded() {
+        let (mut rt, dir) = start("prep-meeting");
+        prepared(&mut rt);
+        live::save_notes(&db::open(&dir).unwrap(), "m1", "<p>Own</p>").unwrap();
+        tap(&mut rt, "event-a");
+        wait(&mut rt, |s| page(s).1 == "Ask for the price");
+        let (go, held) = std::sync::mpsc::channel::<()>();
+        rt.state.back.as_ref().unwrap().store.run(move |_| _ = held.recv());
+        write(&mut rt, "First. ");
+        rt.update(|s, tx| {
+            s.open("m1".into(), None, tx);
+            s.use_notes("event-a", "m1".into(), tx);
+        });
+        go.send(()).unwrap();
+        wait(&mut rt, |s| page(s).1.contains("First. "));
+        rt.update(|s, _| assert!(s.settle()));
+        let rows = rows(&dir);
+        assert!(rows.len() == 1 && rows[0].1.contains("First. ") && rows[0].1.contains("Own"), "{rows:?}");
+    }
+
+    #[test]
+    fn notes_that_cannot_be_written_stay_apart_from_the_recording() {
+        let (mut rt, dir) = start("prep-full");
+        prepared(&mut rt);
+        hex(&mut rt, "x2", Some("Kiesel offer"), Status::Recording);
+        let conn = db::open(&dir).unwrap();
+        live::save_notes(&conn, "x2", "<p>Own</p>").unwrap();
+        tap(&mut rt, "event-a");
+        wait(&mut rt, |s| page(s).1 == "Ask for the price");
+        let fail = "CREATE TRIGGER full BEFORE UPDATE ON notes BEGIN SELECT RAISE(ABORT, 'disk full'); END;";
+        conn.execute_batch(fail).unwrap();
+        write(&mut rt, "First. ");
+        rt.update(|s, tx| {
+            s.back(tx);
+            s.use_notes("event-a", "x2".into(), tx);
+            assert!(!s.settle());
+        });
+        conn.execute_batch("DROP TRIGGER full").unwrap();
+        rt.update(|s, _| assert!(s.settle()));
+        let rows = rows(&dir);
+        assert!(rows.len() == 2 && rows[0].1.contains("First. ") && rows[1].1.contains("Own"), "{rows:?}");
+    }
+
     #[test]
     fn notes_join_a_recording_with_the_name_and_time_of_the_event() {
         let (mut rt, dir) = start("prep-sure");
