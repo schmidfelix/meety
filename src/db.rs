@@ -512,9 +512,16 @@ fn back_up(conn: &Connection, data_dir: &Path, version: usize) -> Result<()> {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
         _ => {}
     }
-    conn.execute("VACUUM INTO ?1", [partial.to_str().ok_or("The path of the data folder is not valid text.")?])?;
-    std::fs::File::open(&partial)?.sync_all()?;
-    std::fs::rename(&partial, dir.join(format!("meety-{now}-v{version}.db")))?;
+    let copy = || -> Result<()> {
+        conn.execute("VACUUM INTO ?1", [partial.to_str().ok_or("The path of the data folder is not valid text.")?])?;
+        std::fs::File::open(&partial)?.sync_all()?;
+        Ok(std::fs::rename(&partial, dir.join(format!("meety-{now}-v{version}.db")))?)
+    };
+    if let Err(e) = copy() {
+        // Most likely the disk is full, and half a copy only takes up space.
+        let _ = std::fs::remove_file(&partial);
+        return Err(e);
+    }
 
     // Only our own files, recognized by the exact form of the name; the time comes first, so they sort by age.
     let digits = |s: &str, n: usize| s.len() == n && s.bytes().all(|b| b.is_ascii_digit());
@@ -1393,6 +1400,16 @@ pub mod tests {
         };
         assert_eq!(version(&dir.join("meety.db")), 1);
         std::fs::remove_file(&backups).unwrap();
+        // Half a copy does not stay.
+        let good = std::fs::read(dir.join("meety.db")).unwrap();
+        let mut broken = good.clone();
+        let half = broken.len() / 2;
+        broken[half..].fill(0xff);
+        std::fs::write(dir.join("meety.db"), broken).unwrap();
+        assert!(open(&dir).is_err());
+        assert_eq!(files(), [] as [&str; 0]);
+        std::fs::write(dir.join("meety.db"), good).unwrap();
+        std::fs::remove_dir(&backups).unwrap();
 
         std::fs::create_dir(&backups).unwrap();
         let foreign = ["meety-20200101-000000-v1 copy.db", "meety-mine.db", "notes.txt"];

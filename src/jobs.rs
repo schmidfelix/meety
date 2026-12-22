@@ -21,6 +21,8 @@ pub const PATIENCE: Duration = Duration::from_secs(12);
 /// How often the `Store` catches up on erasing text that is gone, if nobody asks. Rarely, as that writes the whole
 /// file anew.
 const TIDY: Duration = Duration::from_secs(60);
+/// The same after several errors in a row.
+const TIDY_AT_LEAST: Duration = Duration::from_secs(60 * 60);
 
 type Job = Box<dyn FnOnce(&mut Connection) + Send>;
 
@@ -71,11 +73,17 @@ impl Store {
 }
 
 fn erase(conn: &Connection, asked: &Receiver<()>) {
-    while asked.recv_timeout(TIDY) != Err(RecvTimeoutError::Disconnected) {
+    let mut pause = TIDY;
+    while asked.recv_timeout(pause) != Err(RecvTimeoutError::Disconnected) {
         asked.try_iter().for_each(drop);
-        if let Err(e) = trash::tidy(conn) {
-            eprintln!("Cannot erase what was deleted yet: {e}");
-        }
+        pause = match trash::tidy(conn) {
+            Ok(()) => TIDY,
+            Err(e) => {
+                eprintln!("Cannot erase what was deleted yet: {e}");
+                // Each attempt can write as much as the whole file.
+                (2 * pause).min(TIDY_AT_LEAST)
+            }
+        };
     }
 }
 

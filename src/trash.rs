@@ -2,6 +2,9 @@
 //! app, in a chat or on the MCP server can still come across it, and waits as JSON in `trash` until undo is no longer
 //! possible. Then it is gone for good. If the app quits before that, the next start finishes it.
 
+use std::path::Path;
+use std::process::Command;
+
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde_json::json;
 
@@ -271,6 +274,20 @@ pub fn replaced(conn: &Connection, id: &str) -> Result<()> {
     if conn.query_row(removed, [id], |r| r.get(0))? { untidy(conn) } else { Ok(()) }
 }
 
+/// For what else is written meanwhile, in bytes.
+const RESERVE: u64 = 20_000_000;
+
+/// On the volume with this file, in bytes. Asks `df`, as the standard library does not know and it takes `unsafe` to
+/// ask the system.
+fn free_space(path: &Path) -> Option<u64> {
+    let df = Command::new("/bin/df").args(["-P", "-k"]).arg(path).output().ok()?;
+    let text = String::from_utf8_lossy(&df.stdout);
+    // The number before the percentage; names of volumes around it can have spaces.
+    let words: Vec<_> = text.lines().nth(1)?.split_whitespace().collect();
+    let capacity = words.iter().position(|w| w.strip_suffix('%').is_some_and(|n| n.parse::<u32>().is_ok()))?;
+    Some(words.get(capacity.checked_sub(1)?)?.parse::<u64>().ok()? * 1024)
+}
+
 /// Erases what is gone from the file and its log. After an error, it is still to do; the `Store` calls this once a
 /// minute, on a connection of its own.
 // ponytail: writes the whole file anew, which other changes wait for. That is more than their time limit from about
@@ -279,6 +296,14 @@ pub fn tidy(conn: &Connection) -> Result<()> {
     let mark = db::setting(conn, FILE)?;
     if mark.as_deref() == Some(TIDY) {
         return Ok(());
+    }
+    // The file is copied twice: next to it, then into its log. If that runs out of space, the log stays as large as it
+    // is, and then not even notes can be saved.
+    if let Some(path) = conn.path() {
+        let size = std::fs::metadata(path)?.len();
+        if free_space(Path::new(path)).is_some_and(|free| free < 2 * size + RESERVE) {
+            return Err("There is not enough free disk space.".into());
+        }
     }
     // `secure_delete` (see `db::open`) overwrites the rows, `VACUUM` drops what was freed before it was on.
     conn.execute("INSERT INTO search (search) VALUES ('optimize')", [])?;
@@ -320,7 +345,6 @@ mod tests {
     use super::*;
     use crate::db::tests::meeting;
     use crate::{chat, filing, live};
-    use std::path::Path;
 
     /// Followed by `tidy`, as in the `Store`.
     fn purge(conn: &mut Connection, batch: Option<i64>) -> Result<()> {
@@ -638,6 +662,13 @@ mod tests {
         assert!(in_files(&dir));
         tidy(&conn).unwrap();
         assert!(!in_files(&dir));
+    }
+
+    #[test]
+    fn knows_the_free_space() {
+        let free = free_space(&crate::hex::tests::temp_dir("trash-space")).unwrap();
+        assert!((1 << 20..1 << 50).contains(&free), "{free}");
+        assert_eq!(free_space(Path::new("/nonexistent")), None);
     }
 
     #[test]
