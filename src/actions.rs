@@ -13,7 +13,7 @@ use crate::calendar::{Created, Event, New, Planner, Removal};
 use crate::chat::Ask;
 use crate::db::{self, Meeting, Result};
 use crate::ui::fold;
-use crate::{ai, filing, folder, jobs, suggest, summary};
+use crate::{ai, filing, folder, jobs, suggest, summary, trash};
 
 const MAX_ACTIONS: usize = 3;
 const MINUTE: i64 = 60_000;
@@ -305,6 +305,7 @@ fn suggest(conn: &mut Connection, ask: &Ask, id: &str, now: i64) -> Result<()> {
     );
     if tx.execute(&sql, [id, &state])? > 0 {
         tx.execute("DELETE FROM actions WHERE meeting_id = ?1 AND status = 'open'", [id])?;
+        trash::replaced(&tx, id)?;
         for (draft, sources) in found.iter().take(MAX_ACTIONS) {
             tx.execute(
                 "INSERT INTO actions (meeting_id, state, kind, content, sources) VALUES (?1, ?2, ?3, ?4, ?5)",

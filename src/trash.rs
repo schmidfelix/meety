@@ -291,11 +291,15 @@ pub fn tidy(conn: &Connection) -> Result<()> {
 /// Answers in other chats stay, and so do older backups.
 pub fn purge(conn: &mut Connection, batch: Option<i64>) -> Result<()> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    // Suggestions rest on the whole transcript, so they go with every part of it.
-    let differs = format!("state IS NOT {}", db::TRANSCRIPT_STATE);
+    let gone = tx.execute("DELETE FROM trash WHERE batch = coalesce(?1, batch)", [batch])?;
+    // Suggestions rest on the whole transcript, so they go with every part of it, unless another part may come back.
+    let differs = format!(
+        "state IS NOT {} AND meeting_id NOT IN (SELECT json_extract(row, '$.id') FROM trash WHERE tbl = 'passage')",
+        db::TRANSCRIPT_STATE
+    );
     let stale = tx.execute(&format!("DELETE FROM actions WHERE status = 'open' AND {differs}"), [])?
         + tx.execute(&format!("UPDATE actions SET content = NULL WHERE content IS NOT NULL AND {differs}"), [])?;
-    if tx.execute("DELETE FROM trash WHERE batch = coalesce(?1, batch)", [batch])? + stale > 0 {
+    if gone + stale > 0 {
         untidy(&tx)?;
     }
     tx.commit()?;
@@ -698,6 +702,9 @@ mod tests {
         purge(&mut conn, None).unwrap();
         assert_eq!(count(&conn), (2, 2));
         conn.execute("DELETE FROM segments WHERE meeting_id = 'm1'", []).unwrap();
+        conn.execute("INSERT INTO trash VALUES (8, 'passage', json_object('id', 'm1'))", []).unwrap();
+        purge(&mut conn, Some(7)).unwrap();
+        assert_eq!(count(&conn), (2, 2), "the passage may still come back");
         purge(&mut conn, None).unwrap();
         assert_eq!(count(&conn), (1, 0), "a handled one without its text");
     }
