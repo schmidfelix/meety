@@ -190,7 +190,7 @@ pub enum Overlay {
 /// The summary the AI is writing right now.
 pub struct Live {
     pub id: String,
-    run: Run,
+    pub run: Run,
     text: Option<TextEdit>,
 }
 
@@ -432,7 +432,6 @@ impl State {
                 if let Some(library) = library {
                     s.set_library(library);
                 }
-                s.join_recordings();
                 s.stay_on_top(tx);
                 if let Some((summary, notes, id, edits, leftovers, off)) = loaded {
                     if let Some(open) = s.open.as_mut().filter(|o| o.id == id) {

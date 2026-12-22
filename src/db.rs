@@ -371,8 +371,6 @@ const MIGRATIONS: &[&str] = &[
     "
     -- Nobody recorded it, the user made it from their notes; see from_notes.rs.
     ALTER TABLE meetings ADD COLUMN from_notes INTEGER NOT NULL DEFAULT 0;
-    -- For one from notes: ids of the meetings around it when it was made.
-    ALTER TABLE meetings ADD COLUMN known TEXT;
     -- Errors from before are final until the user tries again, now that attempts count across errors.
     UPDATE summaries SET attempts = 3 WHERE error IS NOT NULL;
 ",
@@ -435,7 +433,7 @@ pub struct Meeting {
     pub no_ai: bool,
     /// Made from the user's notes, without a recording; see from_notes.rs.
     pub from_notes: bool,
-    /// The recording of the same event that came later, which such a meeting is to become part of.
+    /// A recording of the same event, which such a meeting may belong to. Only the user can tell.
     pub recording: Option<String>,
 }
 
@@ -1004,11 +1002,9 @@ fn day_label(day: &str, weekday: usize, today: &str, yesterday: &str) -> String 
     if today.starts_with(&format!("{year:04}")) { label } else { format!("{label}, {year}") }
 }
 
-/// For a meeting from notes: the recording of its event that was imported after the user made it. One that was there
-/// before is another meeting to them, and so is one they said these notes are not for.
+/// For a meeting from notes: a recording of its event, unless the user said that these notes are not for it.
 const RECORDING: &str = "(SELECT r.id FROM meetings r
-    WHERE r.event_id = meetings.event_id AND NOT r.from_notes
-        AND r.id NOT IN (SELECT value FROM json_each(meetings.known)) AND NOT EXISTS
+    WHERE r.event_id = meetings.event_id AND NOT r.from_notes AND NOT EXISTS
         (SELECT 1 FROM notes n WHERE n.id = meetings.id
              AND instr(char(10) || n.not_for || char(10), char(10) || r.id || char(10)))
     ORDER BY r.started_at_ms LIMIT 1)";

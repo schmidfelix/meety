@@ -2,13 +2,15 @@
 //! it is a meeting like any other, except that `meetings.from_notes` is set and there is no transcript. The notes are
 //! the row in `notes` with the id of the meeting, as for every meeting, and the AI only puts them in order.
 
+use std::sync::atomic::Ordering;
+
 use rune::Tx;
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 
 use crate::calendar::{self, Assignment, Event};
 use crate::db::{self, Result, Segment};
 use crate::jobs::Wanted;
-use crate::manage::{Note, Revert};
+use crate::manage::{Next, Note, Revert};
 use crate::ui::State;
 use crate::unsaved::Place;
 use crate::{ai, chat, filing, gate, live, moment, summary, trash};
@@ -69,9 +71,9 @@ pub fn make(
 
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     tx.execute(
-        "INSERT INTO meetings (id, title, default_title, started_at_ms, source_stamp, from_notes, known)
-         SELECT ?1, '', 1, ?2, '', 1, json_group_array(id) FROM meetings WHERE abs(started_at_ms - ?2) < ?3",
-        params![id, noted.start_ms, DAY],
+        "INSERT INTO meetings (id, title, default_title, started_at_ms, source_stamp, from_notes)
+         VALUES (?1, '', 1, ?2, '', 1)",
+        params![id, noted.start_ms],
     )?;
     rename(&tx, notes, id)?;
     db::take_over_notes(&tx, id)?;
@@ -138,31 +140,74 @@ pub fn unmake(conn: &mut Connection, id: &str, notes: &str) -> Result<()> {
     Ok(tx.commit()?)
 }
 
-/// There is a recording of the event after all, so both become one meeting, which has everything. Its summary is
-/// written anew unless the user changed it. `false`: one of them is gone by now.
-pub fn join(conn: &mut Connection, id: &str, recording: &str) -> Result<bool> {
+/// What it takes to tell a meeting from notes and its recording apart again.
+#[derive(Clone)]
+pub struct Joined {
+    pub batch: i64,
+    notes: String,
+    recording: String,
+    /// The recording right after, see `state`.
+    state: String,
+    /// The folder the user had put the notes in, if the recording stays in another one.
+    folder: Option<String>,
+}
+
+/// Everything the user can have changed since, and the summary.
+fn state(conn: &Connection, id: &str) -> Result<Option<String>> {
+    let sql = "SELECT json_array(transcript_version, user_title, folder_id, folder_by_user, tags, event_id,
+                   (SELECT html FROM notes WHERE id = m.id), (SELECT html FROM summaries WHERE meeting_id = m.id),
+                   (SELECT group_concat(key || name) FROM speaker_names WHERE meeting_id = m.id),
+                   (SELECT group_concat(heard || correct) FROM corrections WHERE meeting_id = m.id),
+                   (SELECT count(*) FROM turns WHERE chat_id IN (SELECT id FROM chats WHERE meeting_id = m.id)),
+                   (SELECT group_concat(id || status) FROM actions WHERE meeting_id = m.id AND status <> 'open'))
+               FROM meetings m WHERE id = ?1";
+    Ok(conn.query_row(sql, [id], |r| r.get(0)).optional()?)
+}
+
+/// The user said that these notes belong to this recording: both become one meeting, with everything they wrote and
+/// set. The AI is not asked for that. As they were before, both are in the trash under `batch`.
+pub fn join(conn: &mut Connection, id: &str, recording: &str, batch: i64) -> Result<Joined> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let sql = "SELECT count(*) FROM meetings WHERE id = ?1 AND from_notes OR id = ?2 AND NOT from_notes";
     if tx.query_row(sql, [id, recording], |r| r.get::<_, i64>(0))? < 2 {
-        return Ok(false);
+        return Err("One of the two meetings is no longer there.".into());
     }
+    trash::keep_state(&tx, &[id, recording], batch)?;
     let worthwhile = db::summary(&tx, recording)?.worthwhile;
+    let set = |column: &str| -> Result<Option<String>> {
+        let sql = format!(
+            "SELECT {column} FROM meetings old JOIN meetings m ON m.id = ?2 LEFT JOIN folders f ON f.id = old.folder_id
+             WHERE old.id = ?1"
+        );
+        Ok(tx.query_row(&sql, [id, recording], |r| r.get(0))?)
+    };
+    let title = set("CASE WHEN old.user_title <> m.user_title THEN old.user_title END")?;
+    let folder =
+        set("CASE WHEN old.folder_by_user AND m.folder_by_user AND old.folder_id IS NOT m.folder_id THEN f.name END")?;
 
     let text = |id: &str| -> Result<Option<String>> {
         Ok(tx.query_row("SELECT html FROM notes WHERE id = ?1", [id], |r| r.get(0)).optional()?)
     };
-    if let (Some(notes), Some(own)) = (text(id)?, text(recording)?) {
-        let both = summary::text_of(&notes).to_owned() + &own;
+    let (notes, own) = (text(id)?.unwrap_or_default(), text(recording)?);
+    // There is room for one title only, so the other one stands above its notes.
+    let escaped = |t: String| t.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
+    let head = title.map_or(String::new(), |t| format!("<h3>{}</h3>", escaped(t)));
+    let html = match own.as_deref().filter(|own| !own.is_empty()) {
+        Some(own) => head + summary::text_of(&notes) + own,
+        None => head + &notes,
+    };
+    if own.is_some() {
         tx.execute(
-            "UPDATE notes SET html = ?3, original = coalesce(notes.original, old.original),
+            "UPDATE notes SET original = coalesce(notes.original, old.original),
                  prep = nullif(coalesce(old.prep, '') || coalesce(notes.prep, ''), '')
              FROM notes AS old WHERE notes.id = ?2 AND old.id = ?1",
-            params![id, recording, if own.is_empty() { &notes } else { &both }],
+            [id, recording],
         )?;
         tx.execute("DELETE FROM notes WHERE id = ?1", [id])?;
     }
     rename(&tx, id, recording)?;
-    tx.execute("DELETE FROM no_ai WHERE id = ?1", [id])?;
+    // The summary does not know them.
+    tx.execute("UPDATE notes SET html = ?2, used = NULL WHERE id = ?1", [recording, &html])?;
     redirect(&tx, id, recording)?;
 
     let tags = |id: &str| -> Result<Vec<String>> {
@@ -176,7 +221,7 @@ pub fn join(conn: &mut Connection, id: &str, recording: &str) -> Result<bool> {
              ai_title = coalesce(meetings.ai_title, old.ai_title), tags = nullif(?3, ''),
              folder_id = CASE WHEN NOT meetings.folder_by_user AND old.folder_by_user THEN old.folder_id
                  ELSE meetings.folder_id END,
-             folder_by_user = meetings.folder_by_user OR old.folder_by_user, from_notes = ?4, known = old.known
+             folder_by_user = meetings.folder_by_user OR old.folder_by_user, from_notes = ?4
          FROM meetings AS old WHERE meetings.id = ?2 AND old.id = ?1",
         params![id, recording, all.join("\n"), !worthwhile],
     )?;
@@ -199,20 +244,37 @@ pub fn join(conn: &mut Connection, id: &str, recording: &str) -> Result<bool> {
                 params![recording, html, edited, stale, keywords],
             )?;
             db::index_text(&tx, recording, "keywords", keywords)?;
+            if !worthwhile && !html.is_empty() {
+                // It is all there is, and nothing new came along.
+                let sql = "UPDATE summaries SET tried_version = m.transcript_version, attempts = 0, error = NULL
+                           FROM meetings m WHERE m.id = meeting_id AND meeting_id = ?1";
+                tx.execute(sql, [recording])?;
+            }
         } else if edited {
             db::add_version(&tx, recording, &html, (true, stale), db::Next::First)?;
         }
     }
     tx.execute("UPDATE versions SET meeting_id = ?2 WHERE meeting_id = ?1 AND by_user", [id, recording])?;
-    tx.execute("UPDATE summaries SET tried_version = NULL, error = NULL WHERE meeting_id = ?1", [recording])?;
     db::set_setting(&tx, &db::turned_key(recording), None)?;
 
     drop_meeting(&tx, id)?;
     db::index_title(&tx, recording)?;
     db::index_summary(&tx, recording)?;
     trash::replaced(&tx, recording)?;
+    db::index_filing(&tx)?;
+    let state = state(&tx, recording)?.unwrap_or_default();
     filing::finish(tx)?;
-    Ok(true)
+    Ok(Joined { batch, notes: id.into(), recording: recording.into(), state, folder })
+}
+
+/// Undo: both are again what they were. Refused if that would undo more than the joining.
+pub fn separate(conn: &mut Connection, joined: &Joined) -> Result<()> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if state(&tx, &joined.recording)?.as_ref() != Some(&joined.state) {
+        return Err("the meeting has been changed since.".into());
+    }
+    trash::put_back(&tx, &[&joined.notes, &joined.recording], joined.batch)?;
+    Ok(tx.commit()?)
 }
 
 /// The notes from before the meeting: what the user wanted to raise. Whether it came up, nobody knows.
@@ -309,30 +371,63 @@ impl State {
         self.record.loose.retain(|l| l.id != from);
     }
 
-    /// Meetings from notes whose event has a recording by now become part of it.
-    // ponytail: waits until neither page is open, so that nothing changes under the cursor, and tries once until Meety
-    // is started again.
-    pub fn join_recordings(&mut self) {
-        let free = |id: &String| {
-            self.open.as_ref().is_none_or(|o| o.id != *id) && self.unsaved.about(std::slice::from_ref(id)).is_empty()
-        };
-        let pairs = self.meetings.iter().filter_map(|m| Some((m.id.clone(), m.recording.clone()?)));
-        let due: Vec<_> = pairs.filter(|(a, b)| free(a) && free(b) && !self.record.joined.contains(a)).collect();
-        for (id, recording) in due {
-            self.record.joined.insert(id.clone());
-            let (from, to) = (id.clone(), recording.clone());
-            self.change(
-                move |conn| Ok((join(conn, &from, &to)?, chat::list(conn)?)),
-                move |s, (joined, chats), tx| {
-                    s.chat.list = chats;
-                    if joined {
-                        s.reload_talks();
-                        let name = s.meetings.iter().find(|m| m.id == recording).map(|m| m.title.clone());
-                        let text = format!("“{}” now includes the meeting from your notes.", name.unwrap_or_default());
-                        s.note(Note { text, undo: None, instead: None, next: None, until: 0.0 }, tx);
-                    }
-                },
-            );
+    /// The user said that the notes of this meeting belong to the recording. Its page is the one that stays.
+    pub fn join_recording(&mut self, id: String, recording: String, tx: &mut Tx) {
+        let both = [id, recording.clone()];
+        self.cancel_answers(&both);
+        // Closed first, so that nothing written on the pages comes in between or after.
+        self.close();
+        let batch = live::micros();
+        self.change(
+            move |conn| Ok((join(conn, &both[0], &both[1], batch)?, chat::list(conn)?)),
+            |s, (joined, chats), tx| {
+                s.chat.list = chats;
+                s.reload_talks();
+                s.load_steps();
+                let mut text = "Added your notes to the recording.".to_owned();
+                if let Some(folder) = &joined.folder {
+                    text += &format!(" It stays in its folder, the notes were in “{folder}”.");
+                }
+                let next = Some((Next::Again, joined.recording.clone()));
+                let next = next.filter(|(_, id)| !s.no_ai(id));
+                s.note(Note { text, undo: Some(Revert::Joined(joined)), instead: None, next, until: 0.0 }, tx);
+            },
+        );
+        // Loads what is there after that.
+        self.open(recording, None, tx);
+        if let Some(open) = &mut self.open {
+            open.wanted = Some(true);
+        }
+    }
+
+    pub fn take_apart(&mut self, joined: Joined, tx: &mut Tx) {
+        let recording = joined.recording.clone();
+        self.cancel_answers(std::slice::from_ref(&recording));
+        // A summary being written has read the notes.
+        if let Some(live) = self.live.as_ref().filter(|l| l.id == recording) {
+            live.run.cancel.store(true, Ordering::Relaxed);
+        }
+        let open = self.open.as_ref().is_some_and(|o| o.id == recording);
+        if open {
+            self.close();
+        } else {
+            self.save();
+        }
+        let undo = joined.clone();
+        self.take_back(
+            Revert::Joined(undo),
+            move |conn| {
+                separate(conn, &joined)?;
+                chat::list(conn)
+            },
+            |s, chats, _| {
+                s.chat.list = chats;
+                s.reload_talks();
+                s.load_steps();
+            },
+        );
+        if open {
+            self.open(recording, None, tx);
         }
     }
 }
@@ -345,6 +440,7 @@ mod tests {
     use crate::filing::Scope;
     use crate::hex::tests::temp_dir;
     use crate::jobs;
+    use crate::prep::tests::tap;
     use crate::ui::tests::{opened, wait, write};
     use std::cell::RefCell;
     use std::sync::atomic::AtomicBool;
@@ -496,8 +592,9 @@ mod tests {
         live::save_notes(&conn, "7-1", "<p>During it</p>").unwrap();
         filing::link(&mut conn, "7-1", Some(&event("e")), false).unwrap();
         assert_eq!(get(&conn, "notes-1").recording.as_deref(), Some("7-1"));
-        assert!(join(&mut conn, "notes-1", "7-1").unwrap());
-        assert!(!join(&mut conn, "notes-1", "7-1").unwrap(), "only once");
+        let before = dump(&conn);
+        let joined = join(&mut conn, "notes-1", "7-1", 1).unwrap();
+        assert!(join(&mut conn, "notes-1", "7-1", 2).is_err(), "only once");
 
         let all = db::meetings(&conn).unwrap();
         assert_eq!((all.len(), all[0].id.as_str(), all[0].from_notes), (1, "7-1", false));
@@ -512,23 +609,59 @@ mod tests {
         assert_eq!(of("SELECT meeting_id FROM chats WHERE id = 1"), "7-1");
         assert_eq!(of("SELECT read FROM turns"), "[\"7-1\"]", "for the gate");
         assert_eq!(of("SELECT group_concat(DISTINCT meeting_id) FROM search"), "7-1");
+        separate(&mut conn, &joined).unwrap();
+        assert_eq!(dump(&conn), before, "both as they were");
+        assert!(gate::is_off(&conn, "notes-1").unwrap() && gate::is_off(&conn, "7-1").unwrap());
+    }
+
+    /// All that belongs to meetings.
+    fn dump(conn: &Connection) -> Vec<String> {
+        let mut all = Vec::new();
+        for table in ["meetings", "notes", "summaries", "versions", "chats", "turns", "actions", "search", "segments"] {
+            let mut q = conn.prepare(&format!("SELECT * FROM {table}")).unwrap();
+            let count = q.column_count();
+            let row = |r: &rusqlite::Row| {
+                (0..count)
+                    .map(|i| Ok(format!("{:?}", r.get::<_, rusqlite::types::Value>(i)?)))
+                    .collect::<rusqlite::Result<Vec<_>>>()
+            };
+            all.extend(q.query_map([], row).unwrap().map(|r| format!("{table}: {:?}", r.unwrap())));
+        }
+        all.sort();
+        all
     }
 
     #[test]
-    fn an_empty_or_earlier_recording_takes_nothing_over() {
-        let mut conn = db::open(&temp_dir("notes-short")).unwrap();
-        db::save(&mut conn, &meeting("6-1", START)).unwrap();
-        filing::link(&mut conn, "6-1", Some(&event("e")), true).unwrap();
-        live::save_notes(&conn, "event-e", NOTES).unwrap();
-        live::plan(&conn, "event-e", &event("e")).unwrap();
-        make(&mut conn, "event-e", "notes-1", NOW, |_, _| Ok(vec![event("e")])).unwrap();
-        assert_eq!(get(&conn, "notes-1").recording, None, "the user knew that one");
+    fn joining_keeps_the_other_title_and_names_the_other_folder() {
+        let mut conn = noted("notes-both", true);
+        let folder = |conn: &Connection, name: &str| filing::create_folder(conn, name).unwrap();
+        let (a, b) = (folder(&conn, "Notes"), folder(&conn, "Calls"));
+        db::rename_meeting(&mut conn, "notes-1", "Price & <pictures>").unwrap();
+        filing::place(&mut conn, &["notes-1".into()], Some(a), Scope::Single).unwrap();
+        db::save(&mut conn, &meeting("7-1", START)).unwrap();
+        db::rename_meeting(&mut conn, "7-1", "Call with Anna").unwrap();
+        filing::place(&mut conn, &["7-1".into()], Some(b), Scope::Single).unwrap();
+        filing::link(&mut conn, "7-1", Some(&event("e")), false).unwrap();
+        let joined = join(&mut conn, "notes-1", "7-1", 1).unwrap();
+        assert_eq!((get(&conn, "7-1").title.as_str(), get(&conn, "7-1").folder), ("Call with Anna", Some(b)));
+        assert_eq!(joined.folder.as_deref(), Some("Notes"));
+        let notes = live::notes(&conn, "7-1").unwrap().unwrap();
+        assert!(notes.changed && summary::plain(&notes.html).contains("Price & <pictures>"), "{}", notes.html);
 
+        db::rename_meeting(&mut conn, "7-1", "Changed since").unwrap();
+        assert!(separate(&mut conn, &joined).is_err(), "nothing done since gets lost");
+        assert_eq!(get(&conn, "7-1").title, "Changed since");
+    }
+
+    #[test]
+    fn with_an_empty_recording_it_stays_a_meeting_from_notes() {
+        let mut conn = noted("notes-short", true);
         db::save(&mut conn, &db::NewMeeting { segments: vec![], ..meeting("7-1", START) }).unwrap();
         filing::link(&mut conn, "7-1", Some(&event("e")), true).unwrap();
         summarize(&mut conn, ANSWER);
-        assert!(join(&mut conn, "notes-1", "7-1").unwrap());
+        join(&mut conn, "notes-1", "7-1", 1).unwrap();
         assert!(get(&conn, "7-1").from_notes, "there still is nothing else");
+        assert_eq!(db::next_pending(&conn).unwrap(), None);
         assert!(summary::plain(&db::summary(&conn, "7-1").unwrap().html.unwrap()).contains("Rebate"));
     }
 
@@ -545,19 +678,6 @@ mod tests {
         assert!(m.from_notes && db::summary(&conn, "notes-1").unwrap().html.is_some());
         assert_eq!(live::notes(&conn, "notes-1").unwrap().unwrap().html, NOTES);
         assert_eq!(m.recording.as_deref(), Some("7-1"));
-    }
-
-    #[test]
-    fn a_meeting_that_was_there_before_never_takes_it_in() {
-        let mut conn = db::open(&temp_dir("notes-before")).unwrap();
-        db::save(&mut conn, &meeting("6-1", START)).unwrap();
-        live::save_notes(&conn, "event-e", NOTES).unwrap();
-        live::plan(&conn, "event-e", &event("e")).unwrap();
-        make(&mut conn, "event-e", "notes-1", NOW, |_, _| Ok(vec![event("e")])).unwrap();
-        trash::delete(&mut conn, &["6-1".into()], 1).unwrap();
-        trash::restore(&mut conn, 1).unwrap();
-        filing::link(&mut conn, "6-1", Some(&event("e")), true).unwrap();
-        assert_eq!(get(&conn, "notes-1").recording, None);
     }
 
     #[test]
@@ -653,22 +773,34 @@ mod tests {
     }
 
     #[test]
-    fn joins_by_itself_once_both_pages_are_closed() {
-        let (mut rt, dir, _say) = opened("notes-auto", "Text");
+    fn asks_before_a_recording_takes_the_notes_in() {
+        let (mut rt, dir, _say) = opened("notes-ask", "Text");
         let mut conn = db::open(&dir).unwrap();
         live::save_notes(&conn, "event-e", NOTES).unwrap();
         live::plan(&conn, "event-e", &event("e")).unwrap();
         make(&mut conn, "event-e", "notes-1", NOW, |_, _| Ok(vec![event("e")])).unwrap();
-        db::save(&mut conn, &meeting("7-1", START)).unwrap();
-        filing::link(&mut conn, "7-1", Some(&event("e")), false).unwrap();
+        for id in ["6-1", "7-1"] {
+            db::save(&mut conn, &meeting(id, START)).unwrap();
+            // Maybe a slip in the list of events.
+            filing::link(&mut conn, id, Some(&event("e")), true).unwrap();
+        }
+        rt.update(|s, tx| s.open("6-1".into(), None, tx));
+        wait(&mut rt, |s| s.meetings.iter().any(|m| m.recording.as_deref() == Some("6-1")));
+        assert_eq!(rt.state.meetings.iter().filter(|m| m.from_notes).count(), 1, "never by itself");
+        tap(&mut rt, "keep-apart");
+        // On its own page, the next one is offered. Never the first again.
+        wait(&mut rt, |s| s.meetings.iter().any(|m| m.recording.as_deref() == Some("7-1")));
         rt.update(|s, tx| s.open("notes-1".into(), None, tx));
-        wait(&mut rt, |s| s.meetings.iter().any(|m| m.recording.is_some()));
-        assert!(rt.state.record.joined.is_empty(), "not under the cursor");
-        rt.update(|s, tx| {
-            s.back(tx);
-            s.reload();
+        tap(&mut rt, "join-notes");
+        wait(&mut rt, |s| {
+            let open = s.open.as_ref().unwrap();
+            open.id == "7-1" && open.notes && open.doc.text.contains("Rebate") && s.manage.note.is_some()
         });
-        wait(&mut rt, |s| !s.meetings.iter().any(|m| m.id == "notes-1"));
-        assert!(live::notes(&conn, "7-1").unwrap().unwrap().html.contains("Rebate"));
+        assert!(!rt.state.meetings.iter().any(|m| m.id == "notes-1"));
+
+        rt.update(|s, tx| s.undo(tx));
+        wait(&mut rt, |s| s.meetings.iter().any(|m| m.id == "notes-1"));
+        assert_eq!(live::notes(&conn, "7-1").unwrap(), None);
+        assert_eq!(live::notes(&conn, "notes-1").unwrap().unwrap().html, NOTES);
     }
 }

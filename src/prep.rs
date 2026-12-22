@@ -298,7 +298,7 @@ pub fn briefing(s: &State, open: &Open, width: f32, k: &Rc<Kit>) -> Option<El> {
 
 /// Asks quietly where the notes for an event belong.
 pub fn offer(s: &State, open: &Open, m: Option<&Meeting>, k: &Kit) -> Option<El> {
-    let (notes, recording) = maybe(s, open, m)?;
+    let Some((notes, recording)) = maybe(s, open, m) else { return offer_to_join(s, m?, k) };
     let button = |label: &str, key: &str, variant| {
         Button::new(label).variant(variant).control_size(ControlSize::Regular).build(k).key(key.to_owned())
     };
@@ -312,10 +312,37 @@ pub fn offer(s: &State, open: &Open, m: Option<&Meeting>, k: &Kit) -> Option<El>
     let id = notes.id.clone();
     let decline = button("No", "leave-notes", ButtonVariant::GhostMuted)
         .on_press(move |s: &mut State, tx: &mut Tx| s.leave_notes(id.clone(), recording.clone(), tx));
+    Some(question(words, k).child(accept).child(decline))
+}
+
+fn question(words: String, k: &Kit) -> El {
     let words = text(words).font(BODY).color(k.c.text_muted).wrap().shrink();
     let mark = icon(&crate::detail::NOTES, 14.0).color(k.c.icon_muted);
-    let line = row().key("offer").w_full().gap(10.0).center_y().pb(16.0).child(mark).child(words);
-    Some(line.child(accept).child(decline))
+    row().key("offer").w_full().gap(10.0).center_y().pb(16.0).child(mark).child(words)
+}
+
+/// The same for notes that are a meeting by now, on its page and on that of the recording.
+fn offer_to_join(s: &State, m: &Meeting, k: &Kit) -> Option<El> {
+    let of = |n: &&Meeting| n.recording.as_ref().is_some_and(|r| n.id == m.id || *r == m.id);
+    let notes = s.meetings.iter().find(of)?;
+    let words = match notes.id == m.id {
+        true => "There is a recording of this event. Add these notes to it?",
+        false => "Add your notes from this meeting?",
+    };
+    let button = |label: &str, variant| Button::new(label).variant(variant).control_size(ControlSize::Regular).build(k);
+    let (id, recording) = (notes.id.clone(), notes.recording.clone()?);
+    let of = (id.clone(), recording.clone());
+    let accept = button("Add notes", ButtonVariant::Neutral)
+        .key("join-notes")
+        .on_press(move |s: &mut State, tx: &mut Tx| s.join_recording(of.0.clone(), of.1.clone(), tx));
+    let decline =
+        button("No", ButtonVariant::GhostMuted).key("keep-apart").on_press(move |s: &mut State, tx: &mut Tx| {
+            tx.instant();
+            let (id, recording) = (id.clone(), recording.clone());
+            s.meetings.iter_mut().filter(|n| n.id == id).for_each(|n| n.recording = None);
+            s.change(move |conn| live::set_not_for(conn, &id, &recording), |_, (), _| {});
+        });
+    Some(question(words.into(), k).child(accept).child(decline))
 }
 
 #[cfg(test)]

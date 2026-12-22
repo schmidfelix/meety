@@ -83,16 +83,50 @@ pub fn delete(conn: &mut Connection, ids: &[String], batch: i64) -> Result<()> {
     for (table, rows) in TABLES {
         keep(&tx, table, rows, &list, batch)?;
     }
-    for (table, rows) in TABLES.iter().rev() {
-        tx.execute(&format!("DELETE FROM {table} WHERE {rows}"), [&list])?;
-    }
+    remove(&tx, &list)?;
     tx.commit()?;
+    Ok(())
+}
+
+fn remove(tx: &Transaction, list: &str) -> Result<()> {
+    for (table, rows) in TABLES.iter().rev() {
+        tx.execute(&format!("DELETE FROM {table} WHERE {rows}"), [list])?;
+    }
+    Ok(())
+}
+
+/// Keeps all of these meetings as they are now, for `put_back`, and the answers in other chats that name the first.
+pub fn keep_state(tx: &Transaction, ids: &[&str], batch: i64) -> Result<()> {
+    let list = json!(ids).to_string();
+    for (table, rows) in TABLES {
+        keep(tx, table, rows, &list, batch)?;
+    }
+    let elsewhere = "chat_id NOT IN (SELECT id FROM chats WHERE meeting_id IN (SELECT value FROM json_each(?1)))
+        AND instr(coalesce(answer, '') || coalesce(versions, '') || coalesce(read, ''), json_extract(?1, '$[0]'))";
+    keep(tx, "turns", elsewhere, &list, batch)
+}
+
+/// Makes them again what they were then. Whatever has happened to them since is gone.
+pub fn put_back(tx: &Transaction, ids: &[&str], batch: i64) -> Result<()> {
+    // Rows go and come back, which only has to add up in the end.
+    tx.execute_batch("PRAGMA defer_foreign_keys = ON;")?;
+    remove(tx, &json!(ids).to_string())?;
+    let sql = "DELETE FROM turns WHERE id IN
+                   (SELECT json_extract(row, '$.id') FROM trash WHERE batch = ?1 AND tbl = 'turns')";
+    tx.execute(sql, [batch])?;
+    restore_in(tx, batch)?;
     Ok(())
 }
 
 /// Brings everything back as it was. Returns the meetings and notes.
 pub fn restore(conn: &mut Connection, batch: i64) -> Result<Vec<String>> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let ids = restore_in(&tx, batch)?;
+    tx.commit()?;
+    Ok(ids)
+}
+
+fn restore_in(tx: &Transaction, batch: i64) -> Result<Vec<String>> {
     // A folder may have been deleted meanwhile.
     tx.execute_batch("PRAGMA defer_foreign_keys = ON;")?;
     // The event may have a new briefing by now, from the meetings that were left.
@@ -114,7 +148,7 @@ pub fn restore(conn: &mut Connection, batch: i64) -> Result<Vec<String>> {
         [batch],
     )?;
     for (table, _) in TABLES {
-        bring_back(&tx, table, batch)?;
+        bring_back(tx, table, batch)?;
     }
     for table in ["meetings", "suggestions", "notes"] {
         let sql = "folder_id = NULL WHERE folder_id NOT IN (SELECT id FROM folders)";
@@ -129,8 +163,7 @@ pub fn restore(conn: &mut Connection, batch: i64) -> Result<Vec<String>> {
     tx.execute("DELETE FROM deleted WHERE id IN (SELECT value FROM json_each(?1))", [json!(ids).to_string()])?;
     tx.execute("DELETE FROM trash WHERE batch = ?1", [batch])?;
     // Folders may have been renamed meanwhile.
-    db::index_filing(&tx)?;
-    tx.commit()?;
+    db::index_filing(tx)?;
     Ok(ids)
 }
 

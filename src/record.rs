@@ -1,7 +1,7 @@
 //! Recording from the interface: starting, stopping, notes during the meeting and what becomes of them afterwards.
 //! An open recording is an ordinary open meeting (`Open`) whose text is the notes and that has no `Meeting` yet.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rune::{El, Icon, KeyEvent, MenuItem, TextEdit, Tx, WakeKey, col, el, row, text};
@@ -47,8 +47,6 @@ pub struct Recorder {
     failed: HashMap<String, String>,
     /// Notes without a meeting, newest first.
     pub loose: Vec<Loose>,
-    /// Meetings from notes that were to become part of a recording, see `join_recordings`.
-    pub joined: HashSet<String>,
     /// The capsule that shows the recording above all windows.
     pub hud: hud::Overlay,
     /// The menu offers to stop.

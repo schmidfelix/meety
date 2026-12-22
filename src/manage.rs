@@ -21,7 +21,7 @@ use crate::questions::Question;
 use crate::settings::Area;
 use crate::summary::TaskKey;
 use crate::ui::{BODY, QUICK, State, duration, fold, pressable};
-use crate::{live, names, search, spelling, steps, suggest, trash, unsaved};
+use crate::{from_notes, live, names, search, spelling, steps, suggest, trash, unsaved};
 
 const FOLDER_FIELD: &str = "folder-name";
 const PICKER_FIELD: &str = "picker-field";
@@ -187,6 +187,8 @@ pub enum Revert {
         id: String,
         notes: String,
     },
+    /// Takes a meeting from notes out of a recording again.
+    Joined(from_notes::Joined),
 }
 
 /// `task` of the meeting `id` was ticked, or its tick taken off.
@@ -218,6 +220,7 @@ impl Note {
     fn batch(&self) -> Option<i64> {
         match self.undo {
             Some(Revert::Deleted(batch) | Revert::Passage { batch, .. }) => Some(batch),
+            Some(Revert::Joined(ref joined)) => Some(joined.batch),
             _ => None,
         }
     }
@@ -572,6 +575,7 @@ impl State {
             ),
             Some(Revert::Step { id, added }) => self.undo_step(id, added),
             Some(Revert::Made { id, notes }) => self.unmake_meeting(id, notes),
+            Some(Revert::Joined(joined)) => self.take_apart(joined, tx),
             Some(Revert::Passage { batch, id }) => self.take_back(
                 Revert::Passage { batch, id },
                 move |conn| trash::restore_lines(conn, batch),
@@ -1801,6 +1805,7 @@ fn note_bar(note: &Note, k: &Kit) -> El {
                 | Revert::Spelling { .. }
                 | Revert::Step { .. }
                 | Revert::Made { .. }
+                | Revert::Joined(_)
                 | Revert::Passage { .. } => None,
             });
             s.place(ids.clone(), folder, scope, before);
