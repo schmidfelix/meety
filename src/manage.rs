@@ -704,7 +704,7 @@ pub fn home_head(s: &State, title: El, k: &Kit) -> El {
         all.push(tag.clone());
     }
     if !s.searching() && !all.is_empty() {
-        let mut line = row().w_full().flex_wrap().gap(6.0).pt(10.0).ml(-8.0);
+        let mut line = row().key("filters").w_full().flex_wrap().gap(6.0).pt(10.0).ml(-8.0);
         for tag in all {
             let on = s.manage.tag.as_ref() == Some(&tag);
             let color = if on { k.c.text_accent } else { k.c.text_muted };
