@@ -72,7 +72,7 @@ pub fn terms(query: &str) -> Vec<String> {
         // A quote that is still open counts as well.
         let found =
             if i % 2 == 1 { vec![words.collect::<Vec<_>>().join(" ")] } else { words.map(str::to_owned).collect() };
-        for term in found.into_iter().filter(|t| !t.is_empty()) {
+        for term in found.into_iter().filter(|t| !find::folded(t).is_empty()) {
             if !terms.contains(&term) && terms.len() < 16 {
                 terms.push(term);
             }
@@ -453,6 +453,11 @@ mod tests {
 
     fn ids(conn: &Connection, query: &str) -> Vec<String> {
         search(conn, query).into_iter().map(|f| f.0).collect()
+    }
+
+    #[test]
+    fn a_word_of_nothing_but_an_accent_is_none() {
+        assert_eq!(terms("pumpe \u{301} \"\u{301}\""), ["pumpe"]);
     }
 
     #[test]
