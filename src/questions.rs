@@ -15,6 +15,9 @@ const NAME: &str = "question-name";
 pub struct Question {
     pub name: String,
     pub text: String,
+    /// The answer is an email, which can become a draft; see reply_mail.rs.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub mail: bool,
 }
 
 impl Question {
@@ -70,7 +73,7 @@ impl State {
     fn question_changed(&mut self, tx: &mut Tx) {
         let Some((i, name, text)) = self.settings.as_ref().and_then(|s| s.question.as_ref()) else { return };
         let Some(q) = self.questions.get_mut(*i) else { return };
-        *q = Question { name: name.text.trim().to_owned(), text: text.text.trim().to_owned() };
+        *q = Question { name: name.text.trim().to_owned(), text: text.text.trim().to_owned(), mail: q.mail };
         self.settings_changed(KEY, tx);
     }
 
@@ -212,7 +215,7 @@ mod tests {
         press(&mut rt, Key::Text("Welche Risiken gibt es?".into()));
         rt.update(|s, tx| s.close_settings(tx));
         rt.frame(1.0 / 60.0);
-        let own = Question { name: "Risiken".into(), text: "Welche Risiken gibt es?".into() };
+        let own = Question { name: "Risiken".into(), text: "Welche Risiken gibt es?".into(), mail: false };
         assert_eq!(stored(&rt).last(), Some(&own));
 
         press(&mut rt, Key::Command('j'));

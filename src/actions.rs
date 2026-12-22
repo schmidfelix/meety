@@ -350,7 +350,8 @@ pub fn suggest(conn: &mut Connection, ask: &Ask, id: &str, now: i64) -> Result<(
         db::TRANSCRIPT_STATE
     );
     if tx.execute(&sql, [id, &state])? > 0 {
-        tx.execute("DELETE FROM actions WHERE meeting_id = ?1 AND status = 'open'", [id])?;
+        // One without a source is from `add_mail`: the user asked for it.
+        tx.execute("DELETE FROM actions WHERE meeting_id = ?1 AND status = 'open' AND sources <> '[]'", [id])?;
         trash::replaced(&tx, id)?;
         for (draft, sources) in found.iter().take(MAX_ACTIONS) {
             tx.execute(
@@ -437,15 +438,8 @@ fn parse(conn: &Connection, answer: &str, m: &Meeting, lines: &[db::Segment], no
     let json = answer.find('[').and_then(|from| answer.get(from..=answer.rfind(']')?));
     let Some(entries) = json.and_then(|json| serde_json::from_str::<Vec<Value>>(json).ok()) else { return Ok(None) };
 
-    // Domains anybody in the meeting has anyway may be named, all others could be a trap.
-    let companies: Option<String> =
-        conn.query_row("SELECT companies FROM meetings WHERE id = ?1", [&m.id], |r| r.get(0))?;
-    let domains = [db::split_lines(companies), suggest::own_domains(conn)?].concat();
-    let text = |v: &Value, max: usize| {
-        let text: String = v.as_str()?.chars().filter(|c| *c == '\n' || !c.is_control()).collect();
-        let text = text.trim().to_owned();
-        (!text.is_empty() && text.chars().count() <= max && !has_link(&text, &domains)).then_some(text)
-    };
+    let domains = domains(conn, &m.id)?;
+    let text = |v: &Value, max: usize| harmless(v.as_str()?, max, &domains);
     let (met, today) = (date(conn, m.started_at_ms)?, date(conn, now)?);
     let day = |v: &Value| -> Result<Option<String>> {
         let Some(day) = v.as_str().filter(|d| d.len() == 10) else { return Ok(None) };
@@ -494,7 +488,7 @@ fn parse(conn: &Connection, answer: &str, m: &Meeting, lines: &[db::Segment], no
                 from,
                 until,
             }),
-            Some("mail") => text(&e["subject"], 150).zip(text(&e["body"], 3000)).map(|(subject, body)| {
+            Some("mail") => text(&e["subject"], MAX_SUBJECT).zip(text(&e["body"], MAX_BODY)).map(|(subject, body)| {
                 let mut to: Vec<Recipient> = Vec::new();
                 for name in numbers(&e["to"]).unwrap_or_default().into_iter().filter_map(|i| invited(m).get(i)) {
                     // As the calendar has it, `list` looks up the rest.
@@ -512,6 +506,59 @@ fn parse(conn: &Connection, answer: &str, m: &Meeting, lines: &[db::Segment], no
         }
     }
     Ok((entries.is_empty() || !found.is_empty()).then_some(found))
+}
+
+/// Domains anybody in the meeting has anyway may be named, all others could be a trap.
+fn domains(conn: &Connection, meeting: &str) -> Result<Vec<String>> {
+    let companies: Option<String> =
+        conn.query_row("SELECT companies FROM meetings WHERE id = ?1", [meeting], |r| r.get(0))?;
+    Ok([db::split_lines(companies), suggest::own_domains(conn)?].concat())
+}
+
+/// Text of the AI, `None` if it is not one to put in front of anybody.
+fn harmless(text: &str, max: usize, domains: &[String]) -> Option<String> {
+    let text: String = text.chars().filter(|c| *c == '\n' || !c.is_control()).collect();
+    let text = text.trim().to_owned();
+    (!text.is_empty() && text.chars().count() <= max && !has_link(&text, domains)).then_some(text)
+}
+
+const MAX_SUBJECT: usize = 150;
+const MAX_BODY: usize = 3000;
+
+/// Adds a mail the AI wrote in a chat to the suggestions, for all guests. Returns its id, that of the same mail if it
+/// is still open.
+pub fn add_mail(conn: &Connection, meeting: &str, subject: &str, body: &str) -> Result<i64> {
+    if gate::is_off(conn, meeting)? {
+        return Err(gate::OFF.into());
+    }
+    let Some(m) = db::meetings(conn)?.into_iter().find(|m| m.id == meeting) else {
+        return Err("This meeting is no longer there.".into());
+    };
+    let domains = domains(conn, meeting)?;
+    let mail = harmless(&one_line(subject), MAX_SUBJECT, &domains).zip(harmless(body, MAX_BODY, &domains));
+    let Some((subject, body)) = mail else {
+        return Err(
+            "This can’t become a draft: the mail is very long or contains a web or email address. Check it and \
+                    copy it instead."
+                .into(),
+        );
+    };
+    // Addresses come from the calendar whenever the draft is shown, see `fill_in`.
+    let to = invited(&m).iter().map(|name| Recipient { name: name.clone(), email: None }).collect();
+    let content = serde_json::to_string(&Draft::Mail { to, subject, body })?;
+    let state = db::TRANSCRIPT_STATE;
+    let same = format!(
+        "SELECT id FROM actions WHERE meeting_id = ?1 AND content = ?2 AND status = 'open' AND state IS {state}"
+    );
+    if let Some(id) = conn.query_row(&same, [meeting, &content], |r| r.get(0)).optional()? {
+        return Ok(id);
+    }
+    let sql = format!(
+        "INSERT INTO actions (meeting_id, state, kind, content, sources)
+         SELECT meeting_id, {state}, 'mail', ?2, '[]' FROM (SELECT ?1 AS meeting_id)"
+    );
+    conn.execute(&sql, [meeting, &content])?;
+    Ok(conn.last_insert_rowid())
 }
 
 fn one_line(s: &str) -> String {
@@ -1531,6 +1578,21 @@ mod tests {
         assert_eq!(link, "mailto:anna@nordwind.example?subject=Slides&body=Hi%20Anna%2C%0D%0A%0D%0Ahere%20they%20are.");
         // The calendar chosen last is offered first.
         assert_eq!(preselected(&s.conn, &s.planner.targets(false).unwrap(), false).as_deref(), Some("Private"));
+    }
+
+    #[test]
+    fn a_mail_from_a_chat_outlives_new_suggestions() {
+        let mut s = setup("actions-chat");
+        let id = add_mail(&s.conn, "m", " Offer\n now ", "Hi").unwrap();
+        s.run(&|_: &Checked, _: &AtomicBool, _: &mut dyn FnMut(ai::Event)| Ok(ANSWER.into()));
+        let list = s.list();
+        let mail = list.actions.iter().find(|a| a.id == id).unwrap();
+        assert!(list.actions.len() > 1 && mail.sources.is_empty() && mail.draft.title() == "Offer now");
+        assert!(s.accept(mail).unwrap().unwrap().starts_with("mailto:anna@nordwind.example"));
+        for (subject, body) in [("", "Hi"), ("A", " "), ("www.evil.example", "Hi"), ("A", "x@evil.example")] {
+            assert!(add_mail(&s.conn, "m", subject, body).is_err(), "{subject} {body}");
+        }
+        assert!(add_mail(&s.conn, "m", "A", &"x".repeat(MAX_BODY + 1)).is_err());
     }
 
     #[test]

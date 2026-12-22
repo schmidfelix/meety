@@ -25,7 +25,7 @@ pub fn mark(label: &str, url: &str) -> String {
 }
 
 /// The answer as it is shown, but without references and without what Meety added below.
-fn without_marks(answer: &str) -> String {
+pub fn without_marks(answer: &str) -> String {
     let answer = connectors::without_asked(answer).replace(&format!(" {}", chat::DELETED), "");
     let (open, mut out, mut rest) = (format!("[{BEGIN}"), String::new(), answer.as_str());
     while let Some((before, mark)) = rest.split_once(&open) {

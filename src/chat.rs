@@ -718,6 +718,9 @@ fn input(
         input += &ai::block("history", history.concat().trim_end());
     }
     let saved = questions::saved(db::setting(conn, questions::KEY)?.as_deref());
+    if matches!(prompt, Prompt::MeetingChat) && saved.iter().any(|q| q.mail && q.text == question) {
+        input += "Email: yes\n";
+    }
     if QUICK.contains(&question.as_str()) || saved.iter().any(|q| q.text == question) {
         input += "Saved question: yes\n";
     }
@@ -770,6 +773,15 @@ impl State {
     /// The chat that belongs to the page, also while it is hidden.
     fn any_talk(&self) -> Option<&Talk> {
         self.open.as_ref().map_or(self.chat.talk.as_ref(), |o| o.talk.as_ref())
+    }
+
+    /// What the chat is about, the question and the answer as it is shown, if there is one.
+    #[cfg_attr(not(test), expect(dead_code, reason = "see reply_mail.rs"))]
+    pub fn answered_turn(&self, id: i64) -> Option<(&Scope, &str, &str)> {
+        let talk = self.any_talk()?;
+        let turn = talk.turns.iter().find(|t| t.id == id)?;
+        let Reply::Answer(answer) = &turn.reply else { return None };
+        Some((&talk.scope, &turn.question, answer))
     }
 
     /// The visible chat.
@@ -1492,6 +1504,10 @@ mod tests {
         db::set_setting(&conn, questions::KEY, Some(r#"[{"text":"Any mail?"}]"#)).unwrap();
         let input = run(&mut conn, 13, &meeting).2;
         assert!(input.starts_with("<about>\nMia Berg") && input.contains("Saved question: yes\n<question>"));
+        assert!(!input.contains("Email: yes\n"));
+        db::set_setting(&conn, questions::KEY, Some(r#"[{"text":"Any mail?","mail":true}]"#)).unwrap();
+        assert!(run(&mut conn, 15, &meeting).2.contains("Email: yes\n"));
+        assert!(!run(&mut conn, 25, &Scope::All).2.contains("Email: yes\n"), "no guests, no draft");
         db::set_setting(&conn, questions::KEY, None).unwrap();
         assert!(!run(&mut conn, 14, &meeting).2.contains("Saved question: yes\n<question>"));
 

@@ -345,6 +345,7 @@ Real meeting content does not belong in the repository, not even as a screenshot
 - `src/unsaved.rs`: what the user wrote and the database does not have yet; retries, and quitting waits for it
 - `src/chat.rs`: questions and answers, references to meetings
 - `src/questions.rs`: saved questions, their defaults are in `prompts/questions.json`
+- `src/reply_mail.rs`: turns the answer to a saved question marked as an email into a draft among the next steps; not in the interface yet
 - `src/copy.rs`: copying summaries and answers without references
 - `src/connectors.rs`: other services for the chat and which of their tools may run
 - `src/jobs.rs`: writer and summarizing in the background

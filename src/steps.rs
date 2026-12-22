@@ -41,6 +41,8 @@ pub struct Steps {
     event: Option<String>,
     /// The user asked for suggestions and there is no answer yet.
     asked: bool,
+    /// The mail to open once it is loaded.
+    review: Option<i64>,
 }
 
 struct Card {
@@ -406,6 +408,7 @@ impl State {
                 {
                     mail.to = TextEdit::new(addresses(&card.shown.draft));
                 }
+                let review = open.steps.review.take_if(|id| open.steps.cards.iter().any(|c| c.id == *id));
                 // One that is gone can’t be edited any more.
                 let edited = match &open.overlay {
                     Some(Overlay::Step(e)) => Some(e.id),
@@ -418,6 +421,9 @@ impl State {
                 if asked && open.steps.cards.is_empty() && open.steps.state == Some(actions::State::Ready) {
                     let text = "Nothing in this meeting calls for a next step.".into();
                     s.note(Note { text, undo: None, instead: None, next: None, until: 0.0 }, tx);
+                }
+                if let Some(id) = review {
+                    s.review_mail(id, tx);
                 }
             }),
             Err(e) => eprintln!("Next steps: {e}"),
@@ -679,6 +685,15 @@ impl State {
             move |conn| if added { actions::undo(conn, &planner, id) } else { actions::dismiss(conn, id, false) },
             |s, (), _| s.load_steps(),
         );
+    }
+
+    /// Shows a mail that was just added to the suggestions, unless the user has moved on.
+    #[cfg_attr(not(test), expect(dead_code, reason = "see reply_mail.rs"))]
+    pub fn review_when_loaded(&mut self, meeting: &str, id: i64) {
+        if let Some(open) = self.open.as_mut().filter(|o| o.id == meeting) {
+            open.steps.review = Some(id);
+        }
+        self.steps_changed(meeting);
     }
 
     fn review_mail(&mut self, id: i64, tx: &mut Tx) {

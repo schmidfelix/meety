@@ -1,7 +1,8 @@
 [
   {
     "name": "Follow-up email",
-    "text": "Write a short follow-up email to the others: one sentence of thanks, what we agreed on, who does what by when, and what happens next. Friendly, ready to send, with a subject line. If this chat is about several meetings, take the most recent one and say which it is."
+    "text": "Write a short follow-up email to the others: one sentence of thanks, what we agreed on, who does what by when, and what happens next. Friendly, ready to send, with a subject line. If this chat is about several meetings, take the most recent one and say which it is.",
+    "mail": true
   },
   {
     "name": "What is still open?",
