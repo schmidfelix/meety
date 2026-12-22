@@ -48,6 +48,11 @@ impl State {
         self.record.loose.iter().find(|l| !live::is_draft(&l.id) && l.event.as_ref().is_some_and(|e| event.is(&e.id)))
     }
 
+    /// These notes for an event still need a recording, maybe because the first one failed.
+    fn waits(&self, l: &Loose) -> bool {
+        live::is_event(&l.id) || self.record.has_failed(&l.id)
+    }
+
     /// What a click on the event opens: its meeting, else its recording, else its notes, which may not exist yet.
     fn page_of(&self, event: &Event) -> String {
         let meeting = self.meetings.iter().find(|m| m.event.as_ref().is_some_and(|e| event.is(e)));
@@ -108,13 +113,15 @@ impl State {
 
     /// The notes of an event now are those of a recording. The page and its chat stay.
     pub fn adopted(&mut self, notes: &str, recording: &str) {
-        let Some(event) = live::event_of(notes) else { return };
-        self.today.recorded.insert(event.to_owned(), recording.to_owned());
-        self.record.loose.retain(|l| l.id != notes);
+        let planned = self.record.loose.iter().find(|l| l.id == notes).and_then(|l| Some(l.event.as_ref()?.id.clone()));
+        if let Some(event) = live::event_of(notes).map(str::to_owned).or(planned) {
+            self.today.recorded.insert(event, recording.to_owned());
+        }
         let event = self.event_of(notes).cloned().map(Box::new);
         if let Some(open) = self.open.as_mut().filter(|o| o.id == notes || o.id == recording) {
             open.event = open.event.take().or(event);
         }
+        self.record.loose.retain(|l| l.id != notes);
         self.move_chats(&Scope::Meeting(notes.to_owned()), Scope::Meeting(recording.to_owned()));
     }
 
@@ -129,7 +136,12 @@ impl State {
         if !calendar::names(title, &event.title) {
             return;
         }
-        let waiting = |l: &&Loose| live::is_event(&l.id) && l.event.as_ref().is_some_and(|e| allowed(e, &r.id));
+        // They may have joined already, and the list is from right before.
+        let joined = |l: &Loose, e: &live::Planned| {
+            self.today.recorded.get(live::event_of(&l.id).unwrap_or(&e.id)) == Some(&r.id)
+        };
+        let fits = |l: &Loose, e: &live::Planned| allowed(e, &r.id) && !joined(l, e);
+        let waiting = |l: &&Loose| self.waits(l) && l.event.as_ref().is_some_and(|e| fits(l, e));
         if let Some(notes) = self.notes_for(event).filter(waiting).map(|l| l.id.clone()) {
             let id = r.id.clone();
             self.adopt(&notes, id, tx);
@@ -149,7 +161,7 @@ impl State {
         tx.instant();
         let of = self.record.loose.iter_mut().find(|l| l.id == notes);
         if let Some(event) = of.and_then(|l| l.event.as_mut()) {
-            event.not_for = Some(recording.clone());
+            event.not_for.push(recording.clone());
         }
         self.change(move |conn| live::set_not_for(conn, &notes, &recording), |_, (), _| {});
     }
@@ -172,7 +184,7 @@ impl State {
 }
 
 fn allowed(event: &live::Planned, recording: &str) -> bool {
-    event.not_for.as_deref() != Some(recording)
+    !event.not_for.iter().any(|id| id == recording)
 }
 
 /// Notes and the recording on this page or going on that may belong together, but nobody can be sure.
@@ -183,7 +195,7 @@ fn maybe<'a>(s: &'a State, open: &Open, m: Option<&Meeting>) -> Option<(&'a Loos
         None => current.filter(|r| r.id == open.id || live::is_event(&open.id)).map(|r| (&r.id, r.started_at_ms))?,
     };
     let fits = |l: &&Loose| {
-        let Some(e) = l.event.as_ref().filter(|e| live::is_event(&l.id) && allowed(e, id)) else { return false };
+        let Some(e) = l.event.as_ref().filter(|e| s.waits(l) && allowed(e, id)) else { return false };
         match m.and_then(|m| m.event.as_ref()) {
             Some(event) => *event == e.id,
             None => !m.is_some_and(|m| m.event_by_user) && start >= e.start_ms - EARLY && start < e.end_ms,
@@ -471,5 +483,91 @@ mod tests {
         tap(&mut rt, "notes/event-a");
         wait(&mut rt, |s| page(s).1 == "Ask for the price");
         assert!(rt.find("status").is_none(), "nothing has failed");
+    }
+
+    #[test]
+    fn notes_wait_for_the_next_recording_if_the_first_one_failed() {
+        let (mut rt, dir) = start("prep-again");
+        prepared(&mut rt);
+        let failed = |rt: &mut Runtime<State>, id: &str| {
+            hex(rt, id, None, Status::Failed("discarded".into()));
+            rt.update(|s, tx| s.back(tx));
+            wait(rt, |s| s.record.loose.iter().any(|l| l.id == id && l.event.is_some()));
+        };
+        tap(&mut rt, "record-a");
+        wait(&mut rt, |s| page(s) == ("r1", "Ask for the price"));
+        failed(&mut rt, "r1");
+        cli(&dir, r#"{"status":"done","changed":true,"id":"r2"}"#);
+        tap(&mut rt, "record-a");
+        wait(&mut rt, |s| page(s) == ("r2", "Ask for the price"));
+        failed(&mut rt, "r2");
+        // Hex begins the next one by itself: first nobody knows, then it has the name.
+        hex(&mut rt, "r3", None, Status::Recording);
+        rt.update(|s, tx| s.open("r3".into(), None, tx));
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("offer").is_some());
+        hex(&mut rt, "r3", Some("Nordwind weekly"), Status::Recording);
+        wait(&mut rt, |s| page(s) == ("r3", "Ask for the price"));
+        let rows = rows(&dir);
+        assert_eq!((rows.len(), &*rows[0].0), (1, "r3"));
+    }
+
+    #[test]
+    fn typing_while_notes_join_loses_nothing() {
+        let (mut rt, dir) = start("prep-typing");
+        prepared(&mut rt);
+        hex(&mut rt, "x1", None, Status::Recording);
+        rt.update(|s, tx| s.open("x1".into(), None, tx));
+        write(&mut rt, "Late");
+        rt.update(|s, _| s.save());
+        rt.state.back.as_ref().unwrap().store.flush();
+        rt.frame(1.0 / 60.0);
+        let title = Some("Nordwind weekly".into());
+        let r = Recording { id: "x1".into(), title, started_at_ms: now(), status: Status::Recording };
+        rt.update(|s, tx| s.recorded(live::Event::Changed(r), tx));
+        // The next key comes before the database has answered.
+        rt.key(rune::KeyEvent { key: rune::Key::Text("r".into()), mods: Default::default() });
+        for _ in 0..20 {
+            rt.frame(1.0 / 60.0);
+            rt.state.back.as_ref().unwrap().store.flush();
+        }
+        assert_eq!(page(&rt.state).1, "Ask for the price\nLater", "with the cursor where it was");
+        rt.update(|s, _| s.save());
+        rt.state.back.as_ref().unwrap().store.flush();
+        let rows = rows(&dir);
+        assert!(rows.len() == 1 && rows[0].1.contains("Ask for the price") && rows[0].1.contains("Later"), "{rows:?}");
+    }
+
+    #[test]
+    fn typing_after_using_notes_keeps_those_of_the_recording() {
+        let (mut rt, dir) = start("prep-typing-there");
+        prepared(&mut rt);
+        hex(&mut rt, "x1", None, Status::Recording);
+        rt.update(|s, tx| s.open("x1".into(), None, tx));
+        write(&mut rt, "Late");
+        rt.update(|s, tx| s.back(tx));
+        wait(&mut rt, |s| s.record.loose.len() == 2);
+        rt.update(|s, tx| s.open("event-a".into(), None, tx));
+        wait(&mut rt, |s| page(s).1 == "Ask for the price");
+        tap(&mut rt, "use-notes");
+        write(&mut rt, "?");
+        rt.update(|s, _| s.save());
+        rt.state.back.as_ref().unwrap().store.flush();
+        let rows = rows(&dir);
+        assert_eq!((rows.len(), &*rows[0].0), (1, "x1"));
+        assert!(rows[0].1.contains("Late") && rows[0].1.contains('?'), "{rows:?}");
+    }
+
+    #[test]
+    fn every_no_counts() {
+        let (mut rt, dir) = start("prep-no");
+        prepared(&mut rt);
+        hex(&mut rt, "x2", Some("Call"), Status::Recording);
+        let notes = "event-a".to_owned();
+        rt.update(|s, tx| s.leave_notes(notes.clone(), "x2".into(), tx));
+        rt.update(|s, tx| s.leave_notes(notes.clone(), "x1".into(), tx));
+        rt.state.back.as_ref().unwrap().store.flush();
+        hex(&mut rt, "x2", Some("Nordwind weekly"), Status::Recording);
+        assert_eq!(rows(&dir)[0].0, "event-a", "the user said no");
     }
 }

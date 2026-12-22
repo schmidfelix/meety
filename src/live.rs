@@ -462,8 +462,8 @@ pub struct Planned {
     pub title: String,
     pub start_ms: i64,
     pub end_ms: i64,
-    /// The recording they do not belong to, as the user said.
-    pub not_for: Option<String>,
+    /// Recordings they do not belong to, as the user said.
+    pub not_for: Vec<String>,
 }
 
 const EVENT: &str = "event-";
@@ -523,13 +523,14 @@ pub fn save_notes(conn: &Connection, id: &str, html: &str) -> Result<()> {
 /// Assigns a draft, along with its title, to the recording it was written for. `false`: there is no such draft, or
 /// the recording already has notes; the draft then stays among the loose ones.
 pub fn adopt_draft(conn: &Connection, draft: &str, id: &str) -> Result<bool> {
-    if is_event(draft) {
+    if !is_draft(draft) {
         return adopt_event(conn, draft, id);
     }
     Ok(conn.execute("UPDATE OR IGNORE notes SET id = ?2 WHERE id = ?1", [draft, id])? > 0)
 }
 
-/// The same for the notes of an event, whose chats come along. They go above what the recording has already.
+/// The same for the notes of an event, also from a recording of it that failed. Their chats come along, and they go
+/// above what the recording has already.
 fn adopt_event(conn: &Connection, notes: &str, id: &str) -> Result<bool> {
     let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
     let text = |id: &str| -> Result<Option<String>> {
@@ -576,7 +577,9 @@ pub fn waiting_for(conn: &Connection, event: &calendar::Event) -> Result<Option<
 
 /// The user said that these notes do not belong to this recording.
 pub fn set_not_for(conn: &Connection, notes: &str, recording: &str) -> Result<()> {
-    conn.execute("UPDATE notes SET not_for = ?2 WHERE id = ?1", [notes, recording])?;
+    // One id per line.
+    let sql = "UPDATE notes SET not_for = coalesce(not_for || char(10), '') || ?2 WHERE id = ?1";
+    conn.execute(sql, [notes, recording])?;
     Ok(())
 }
 
@@ -639,7 +642,7 @@ pub fn loose_notes(conn: &Connection) -> Result<Vec<Loose>> {
                 html,
                 event: match (r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?) {
                     (Some(id), Some(title), Some(start_ms), Some(end_ms)) => {
-                        Some(Planned { id, title, start_ms, end_ms, not_for: r.get(9)? })
+                        Some(Planned { id, title, start_ms, end_ms, not_for: db::split_lines(r.get(9)?) })
                     }
                     _ => None,
                 },
@@ -888,8 +891,8 @@ pub mod tests {
         save_notes(&conn, "m1", "<p>eins zwei</p>").unwrap();
         save_notes(&conn, "lost", "<p>verworfen</p>").unwrap();
         save_notes(&conn, "blank", "<p></p>").unwrap();
-        save_notes(&conn, "other", "<p>anderer Entwurf</p>").unwrap();
-        assert!(!adopt_draft(&conn, "other", "m1").unwrap(), "never replaces notes");
+        save_notes(&conn, "draft-2", "<p>anderer Entwurf</p>").unwrap();
+        assert!(!adopt_draft(&conn, "draft-2", "m1").unwrap(), "never replaces notes");
 
         db::save(&mut conn, &db::tests::meeting("m1", 1)).unwrap();
         assert_eq!(db::meetings(&conn).unwrap()[0].title, "Mein Titel");
@@ -912,6 +915,6 @@ pub mod tests {
         assert_ne!(db::meetings(&conn).unwrap()[0].title, "Mein Titel");
         let mut loose: Vec<_> = loose_notes(&conn).unwrap().into_iter().map(|l| l.id).collect();
         loose.sort();
-        assert_eq!(loose, ["lost", "other"]);
+        assert_eq!(loose, ["draft-2", "lost"]);
     }
 }

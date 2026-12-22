@@ -432,6 +432,41 @@ impl State {
         }
     }
 
+    /// Puts the notes for the event above those of the recording on the open page already, as `live::adopt_draft` does
+    /// on disk: whatever is written next replaces the text there. Returns it if one of the two is not on disk yet.
+    pub fn join_notes(&mut self, notes: &str, recording: &str) -> Option<String> {
+        let unsaved = |id: &str| self.unsaved.value(&Place::Notes(id.to_owned())).cloned().flatten();
+        let text = |id: &str| {
+            let open = self.open.as_ref().filter(|o| o.id == id && o.notes);
+            let loose = || Some(self.record.loose.iter().find(|l| l.id == id)?.html.clone());
+            open.filter(|o| !o.is_blank())
+                .map(|o| summary::to_html(&o.doc, &o.ai))
+                .or_else(|| unsaved(id))
+                .or_else(loose)
+                .or_else(|| Some(open?.written.as_ref()?.html.clone()))
+                .filter(|html| !summary::plain(html).trim().is_empty())
+        };
+        let pending = unsaved(notes).or(unsaved(recording)).is_some();
+        let (above, below) = (text(notes)?, text(recording));
+        let html = below.map_or(above.clone(), |below| summary::text_of(&above).to_owned() + &below);
+        if let Some(open) = self.open.as_mut().filter(|o| o.notes && (o.id == notes || o.id == recording)) {
+            // What is being loaded is from before.
+            open.edits += 1;
+            let mut doc = summary::load(&html);
+            if doc.to_html() != open.doc.to_html() {
+                let old = &open.doc;
+                let shift = if open.id == recording { doc.text.len().saturating_sub(old.text.len()) } else { 0 };
+                doc.set_selection(old.anchor + shift, old.focus + shift);
+                doc.focused = old.focused;
+                open.ai.extend(summary::ai_lines(&above));
+                open.ai.extend(summary::ai_lines(&html));
+                (open.doc, open.doc_changed) = (doc, true);
+                (open.overlay, open.hover) = (None, None);
+            }
+        }
+        pending.then_some(html)
+    }
+
     pub fn doc_edited(&mut self, tx: &mut Tx) {
         let Some(open) = &mut self.open else { return };
         open.doc_changed = true;

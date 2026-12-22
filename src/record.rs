@@ -92,6 +92,11 @@ impl Recorder {
         tried.is_some_and(|at| (started_at_ms - at).abs().min((now() - at).abs()) < live::RECENT_MS)
     }
 
+    /// There will be no transcript, unless Hex finishes it later after all.
+    pub fn has_failed(&self, id: &str) -> bool {
+        self.failed.contains_key(id)
+    }
+
     /// Words said now still reach the recording with this id.
     pub fn is_open(&self, id: &str) -> bool {
         self.is_current(id) || self.starting.as_deref() == Some(id)
@@ -118,7 +123,8 @@ impl State {
         if !self.record.idle() {
             return self.record(tx);
         }
-        let waiting = self.notes_for(event).map(|l| l.id.clone()).filter(|id| live::is_event(id));
+        // Maybe still with a recording that came to nothing.
+        let waiting = self.notes_for(event).map(|l| l.id.clone()).filter(|id| !self.record.is_busy(id));
         let notes = waiting.unwrap_or_else(|| live::event_notes(&event.id));
         self.open_recording(notes.clone(), tx);
         self.save();
@@ -151,7 +157,7 @@ impl State {
                 match result {
                     // Right away instead of with the next look at Hex, which then brings the exact time.
                     // The only recording that is certain to be the one for the notes of an event.
-                    Ok(Some(id)) if live::is_event(&draft) => {
+                    Ok(Some(id)) if !live::is_draft(&draft) => {
                         s.adopt(&draft, id.clone(), tx);
                         if !s.record.is_current(&id) {
                             let started_at_ms = now();
@@ -211,9 +217,11 @@ impl State {
 
     /// The draft was written for the recording that now has an id. The page stays as it is, with cursor and undo.
     pub fn adopt(&mut self, draft: &str, id: String, tx: &mut Tx) {
-        if live::is_event(draft) {
+        let mut joined = None;
+        if !live::is_draft(draft) {
             // Under the old id, as it was written before the recording.
             self.save();
+            joined = self.join_notes(draft, &id);
             self.adopted(draft, &id);
         }
         if let Some(open) = self.open.as_mut().filter(|o| o.id == draft) {
@@ -228,6 +236,9 @@ impl State {
             });
         }
         self.move_unsaved(draft, &id);
+        if joined.is_some() {
+            self.keep(Place::Notes(id.clone()), joined);
+        }
         self.record.failed.remove(draft);
         self.save();
         self.reload();
@@ -262,7 +273,7 @@ impl State {
                     let open = open.filter(|id| self.record.just_tried(id, r.started_at_ms));
                     let (id, started) = (r.id.clone(), r.started_at_ms);
                     // Notes for an event wait for the answer to `start`: this may be another recording.
-                    let waiting = self.record.starting.take_if(|d| !live::is_event(d));
+                    let waiting = self.record.starting.take_if(|d| live::is_draft(d));
                     if let Some(draft) = waiting.or(open) {
                         self.adopt(&draft, id, tx);
                     } else if let Some(back) = &self.back {
@@ -462,7 +473,8 @@ pub fn status(s: &State, open: &Open, k: &Kit) -> Option<El> {
             .build(k)
             .key(key.to_owned())
     };
-    let draft = live::is_draft(&open.id) || live::is_event(&open.id);
+    let tried = r.tried.as_ref().is_some_and(|(id, _)| *id == open.id);
+    let draft = tried || live::is_draft(&open.id) || live::is_event(&open.id);
     let again = (draft && r.current.is_none() && r.starting.is_none()).then(|| {
         let id = open.id.clone();
         button("Try again", "record-again").on_press(move |s: &mut State, _: &mut Tx| {
