@@ -740,8 +740,7 @@ pub mod tests {
         let (mut rt, dir, say) = with_ai("schutz");
         rt.update(|s, tx| s.open("m1".into(), None, tx));
         say.send("TITLE: Beratung\n\n- Nachlass steht ⟦1⟧").unwrap();
-        wait(&mut rt, |s| doc(s).starts_with("Nachlass steht"));
-        assert_eq!(rt.state.meetings[0].title, "Beratung");
+        wait(&mut rt, |s| doc(s).starts_with("Nachlass steht") && s.meetings[0].title == "Beratung");
         // The second meeting is next, then the first again on request.
         say.send("TITLE: Zwei\n\n- Zwei ⟦1⟧").unwrap();
         rt.update(|s, tx| s.regenerate(false, tx));
@@ -858,7 +857,7 @@ pub mod tests {
         let (mut rt, dir, say) = with_ai("speichern");
         rt.update(|s, tx| s.open("m1".into(), None, tx));
         say.send("TITLE: Beratung\n\n- Nachlass steht ⟦1⟧\n- [ ] Ich: anrufen").unwrap();
-        wait(&mut rt, |s| doc(s).starts_with("Nachlass steht"));
+        wait(&mut rt, |s| doc(s).starts_with("Nachlass steht") && s.meetings[0].title == "Beratung");
         let write = |rt: &mut Runtime<State>, field: &'static str, text: &str| {
             rt.update(move |_, tx| tx.focus(field, true));
             rt.frame(1.0 / 60.0);
