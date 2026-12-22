@@ -46,9 +46,22 @@ impl Unsaved {
     pub fn value(&self, place: &Place) -> Option<&Option<String>> {
         self.changes.get(place).map(|c| &c.value)
     }
+
+    /// Everything about these meetings.
+    pub fn about(&self, ids: &[String]) -> Vec<(Place, Option<String>)> {
+        let mine = |place: &Place| match place {
+            Place::Title(id) | Place::Summary(id) | Place::Notes(id) => ids.contains(id),
+            Place::Setting(_) => false,
+        };
+        self.changes.iter().filter(|(place, _)| mine(place)).map(|(p, c)| (p.clone(), c.value.clone())).collect()
+    }
+
+    pub fn forget(&mut self, places: &[(Place, Option<String>)]) {
+        self.changes.retain(|place, _| !places.iter().any(|(p, _)| p == place));
+    }
 }
 
-fn write(conn: &mut Connection, place: &Place, value: Option<&str>) -> Result<()> {
+pub fn write(conn: &mut Connection, place: &Place, value: Option<&str>) -> Result<()> {
     match place {
         Place::Title(id) => db::rename_meeting(conn, id, value.unwrap_or_default()),
         Place::Summary(id) => db::save_summary(conn, id, value.unwrap_or_default()),

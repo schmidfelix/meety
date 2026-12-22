@@ -16,6 +16,7 @@ mod record;
 mod settings;
 mod suggest;
 mod summary;
+mod trash;
 mod ui;
 mod unsaved;
 
@@ -73,9 +74,18 @@ fn main() {
     }
     let (wanted, requests) = channel();
     let mut requests = Some(requests);
-    let back = db::open(&data_dir).ok().map(|conn| ui::Back {
+    let store = db::open(&data_dir).ok().map(Store::start);
+    if let Some(store) = &store {
+        // Deleted right before the last quit; there is no undo anymore.
+        store.run(|conn| {
+            if let Err(e) = trash::purge(conn, None) {
+                eprintln!("Cannot remove deleted meetings: {e}");
+            }
+        });
+    }
+    let back = store.map(|store| ui::Back {
         app: handle.clone(),
-        store: Store::start(conn),
+        store,
         wanted,
         dir: data_dir.clone(),
         hex: live::Hex::new(&hex_dir),

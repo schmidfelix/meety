@@ -11,6 +11,7 @@ use serde::Deserialize;
 
 use crate::db::{self, NewMeeting, NewSegment, Result};
 use crate::filing::Linker;
+use crate::trash;
 
 const POLL: Duration = Duration::from_secs(3);
 /// Held while a pass is running.
@@ -119,7 +120,7 @@ pub fn scan(hex_dir: &Path, conn: &mut Connection) -> Report {
 
 fn import(dir: &Path, id: &str, known: &HashMap<String, String>, conn: &mut Connection) -> Result<bool> {
     let before = stamp(dir);
-    if known.get(id) == Some(&before) {
+    if known.get(id) == Some(&before) || !known.contains_key(id) && trash::is_deleted(conn, id)? {
         return Ok(false);
     }
     let manifest: Manifest = serde_json::from_slice(&fs::read(dir.join("manifest.json"))?)
@@ -271,6 +272,19 @@ pub mod tests {
         fs::remove_dir_all(hex.join("m1")).unwrap();
         assert_eq!(scan(&hex, &mut conn), Report::default());
         assert_eq!(db::meetings(&conn).unwrap().len(), 1, "deleted in Hex, still in Meety");
+    }
+
+    #[test]
+    fn a_deleted_meeting_does_not_come_back() {
+        let (hex, mut conn) = setup("geloescht");
+        scan(&hex, &mut conn);
+        trash::delete(&mut conn, &["m1".into()], 1).unwrap();
+        assert_eq!(scan(&hex, &mut conn), Report::default());
+        trash::purge(&mut conn, Some(1)).unwrap();
+        // Also when Hex changes it.
+        write(&hex, "m1", MANIFEST, &LINES.replace("Möhren", "Radieschen"));
+        assert_eq!(scan(&hex, &mut conn), Report::default());
+        assert!(db::meetings(&conn).unwrap().is_empty() && hex.join("m1").is_dir(), "Hex keeps it");
     }
 
     #[test]

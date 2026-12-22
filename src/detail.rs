@@ -452,6 +452,14 @@ impl State {
         }
     }
 
+    /// Stops the AI if it is writing about one of these.
+    pub fn cancel_summary(&mut self, ids: &[String]) {
+        self.asked.retain(|id| !ids.contains(id));
+        if let Some(live) = self.live.as_ref().filter(|l| ids.contains(&l.id)) {
+            live.run.cancel.store(true, Ordering::Relaxed);
+        }
+    }
+
     /// Summarizes again; an edited version only after asking.
     pub fn regenerate(&mut self, confirmed: bool, tx: &mut Tx) {
         // One run is enough, however often the key is pressed.
@@ -777,6 +785,7 @@ pub fn toolbar(s: &State, k: &Kit) -> El {
             .key("transcript-button")
             .on_press(|s: &mut State, tx: &mut Tx| s.toggle_transcript(tx)),
     )
+    .children(manage::page_menu(s, &open.id, k))
 }
 
 /// The title for the toolbar while the heading is out of view.

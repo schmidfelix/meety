@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, Transaction, TransactionBehavior, params};
 
-use crate::summary;
+use crate::{summary, trash};
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
@@ -227,6 +227,16 @@ const MIGRATIONS: &[&str] = &[
     DROP TABLE chats;
     ALTER TABLE chats_new RENAME TO chats;
 ",
+    "
+    -- Deleted meetings and notes while there is undo, as JSON per row; see trash.rs.
+    CREATE TABLE trash (batch INTEGER NOT NULL, tbl TEXT NOT NULL, row TEXT NOT NULL);
+    -- Meetings the import leaves out. Nothing but the id.
+    CREATE TABLE deleted (id TEXT PRIMARY KEY) WITHOUT ROWID;
+    -- Notes without a meeting were only hidden when they were deleted.
+    DELETE FROM notes WHERE html = '' AND original IS NOT NULL AND id NOT IN (SELECT id FROM meetings);
+    -- The index drops the words of deleted rows at once instead of just marking them.
+    INSERT INTO search (search, rank) VALUES ('secure-delete', 1);
+",
 ];
 
 /// A meeting as it comes from the source.
@@ -343,7 +353,8 @@ pub fn open(data_dir: &Path) -> Result<Connection> {
         }
     }
     tx.commit()?;
-    conn.pragma_update(None, "foreign_keys", true)?;
+    // What is deleted is overwritten in the file.
+    conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA secure_delete = ON;")?;
     Ok(conn)
 }
 
@@ -454,9 +465,12 @@ pub fn segment_count(conn: &Connection, id: &str) -> Result<usize> {
     Ok(conn.query_row("SELECT count(*) FROM segments WHERE meeting_id = ?1", [id], |r| r.get(0))?)
 }
 
-/// Creates a meeting or replaces its source data, all or nothing.
+/// Creates a meeting or replaces its source data, all or nothing. A deleted one stays deleted.
 pub fn save(conn: &mut Connection, m: &NewMeeting) -> Result<()> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if trash::is_deleted(&tx, &m.id)? {
+        return Ok(());
+    }
     // Upsert instead of REPLACE, which would cascade and delete everything attached to the meeting.
     tx.execute(
         "INSERT INTO meetings (id, title, default_title, app, started_at_ms, ended_at_ms, duration_ms, source_stamp)

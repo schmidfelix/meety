@@ -15,8 +15,8 @@ use crate::chat;
 use crate::db::{self, Meeting};
 use crate::detail::{self, Open, Overlay, line_icon};
 use crate::filing::{self, Folder, Placed, Scope, Undo};
-use crate::suggest;
 use crate::ui::{QUICK, State, duration, fold};
+use crate::{live, suggest, trash, unsaved};
 
 const FOLDER_FIELD: &str = "folder-name";
 const PICKER_FIELD: &str = "picker-field";
@@ -75,6 +75,8 @@ pub struct Manage {
     pub asking: bool,
     /// The overview of all suggested folders is open.
     pub reviewing: bool,
+    /// Meetings deleted since the start. A list that was read right before may still have them.
+    pub deleted: HashSet<String>,
 }
 
 impl Manage {
@@ -123,8 +125,8 @@ enum Revert {
     Chat(i64),
     /// Brings declined folder suggestions back.
     Declined(Vec<String>),
-    /// Brings deleted notes without a meeting back.
-    Notes(String),
+    /// Brings deleted meetings and notes back. Which ones, all under the same number.
+    Deleted(i64, Vec<String>),
 }
 
 struct Note {
@@ -268,7 +270,26 @@ impl State {
         tx.wake_at(note.until);
         tx.instant();
         tx.announce(note.text.clone(), LiveRegion::Polite);
+        match self.manage.note.take() {
+            // Something else to say must not make deleting final.
+            Some(Note { text, undo: undo @ Some(Revert::Deleted(..)), .. }) if note.undo.is_none() => {
+                (note.text, note.undo) = (format!("{text} {}", note.text), undo);
+            }
+            old => self.expire(old),
+        }
         self.manage.note = Some(note);
+    }
+
+    /// The notice is gone and with it the way back: what it deleted now goes for good.
+    fn expire(&self, note: Option<Note>) {
+        if let (Some(Revert::Deleted(batch, _)), Some(back)) = (note.and_then(|n| n.undo), &self.back) {
+            back.store.run(move |conn| {
+                if let Err(e) = trash::purge(conn, Some(batch)) {
+                    // The next start tries again.
+                    eprintln!("Cannot remove deleted meetings: {e}");
+                }
+            });
+        }
     }
 
     fn place(&mut self, ids: Vec<String>, folder: Option<i64>, scope: Scope, before: Option<Undo>) {
@@ -382,12 +403,12 @@ impl State {
         self.note(Note { text, undo: Some(Revert::Filing(undo)), instead, until: 0.0 }, tx);
     }
 
-    fn undo(&mut self) {
+    pub fn undo(&mut self) {
         match self.manage.note.take().and_then(|n| n.undo) {
             Some(Revert::Filing(undo)) => self.change(move |conn| filing::undo(conn, &undo), |_, (), _| {}),
             Some(Revert::Chat(id)) => self.delete_chat(id, false),
             Some(Revert::Declined(ids)) => self.decline(ids, false),
-            Some(Revert::Notes(id)) => self.hide_notes(id, false),
+            Some(Revert::Deleted(batch, _)) => self.undelete(batch),
             None => {}
         }
     }
@@ -409,23 +430,98 @@ impl State {
         );
     }
 
-    /// Hides notes without a meeting or brings them back.
-    pub fn hide_notes(&mut self, id: String, hide: bool) {
-        let of = id.clone();
+    /// What ⌘⌫ applies to: like `targets`, and notes without a meeting while they are open.
+    fn deletable(&self) -> Vec<String> {
+        match &self.open {
+            Some(open) if self.full_talk().is_none() => vec![open.id.clone()],
+            _ => self.targets(),
+        }
+    }
+
+    /// Deletes meetings, or notes without one, with everything about them. Hex keeps its recording. Until the notice
+    /// is gone, undo brings all of it back.
+    pub fn delete(&mut self, mut ids: Vec<String>, tx: &mut Tx) {
+        // First the recording has to stop.
+        ids.retain(|id| !self.record.is_busy(id));
+        let Some(back) = &self.back else { return };
+        if ids.is_empty() {
+            return;
+        }
+        // One right after the other: undo brings back all of them, instead of the notice of the second making the
+        // first one final.
+        let (batch, all) = match self.manage.note.take_if(|n| matches!(n.undo, Some(Revert::Deleted(..)))) {
+            Some(Note { undo: Some(Revert::Deleted(batch, before)), .. }) => (batch, [before, ids.clone()].concat()),
+            _ => (live::micros(), ids.clone()),
+        };
+        let text = match (self.meeting(&ids[0]), all.len()) {
+            (Some(m), 1) => format!("Deleted “{}”.", m.title),
+            (None, 1) => "Deleted the notes.".into(),
+            (_, n) => format!("Deleted {n} meetings."),
+        };
+        let text = match all.iter().filter(|id| back.hex.dir.join(id).is_dir()).count() {
+            0 => text,
+            1 if all.len() == 1 => text + " Still in Hex until it expires there.",
+            _ => text + " Still in Hex until they expire there.",
+        };
+        tx.instant();
+        if self.open.as_ref().is_some_and(|o| ids.contains(&o.id)) {
+            self.close();
+            self.restore(tx);
+        }
+        // What could not be written yet has to come back with undo as well.
+        let unsaved = self.unsaved.about(&ids);
+        self.manage.marked.clear();
+        let meetings: Vec<String> = ids.iter().filter(|id| self.meeting(id).is_some()).cloned().collect();
+        self.manage.deleted.extend(meetings);
+        self.take_off(&ids);
         self.change(
-            move |conn| crate::live::discard_notes(conn, &of, hide),
-            move |s, (), tx| {
-                if hide {
-                    let undo = Some(Revert::Notes(id));
-                    s.note(Note { text: "Deleted the notes.".into(), undo, instead: None, until: 0.0 }, tx);
-                }
+            move |conn| {
+                let result = unsaved
+                    .iter()
+                    .try_for_each(|(place, value)| unsaved::write(conn, place, value.as_deref()))
+                    .and_then(|()| trash::delete(conn, &ids, batch))
+                    .and_then(|()| chat::list(conn))
+                    .map_err(|e| e.to_string());
+                Ok((ids, unsaved, result))
+            },
+            move |s, (ids, unsaved, result), tx| {
+                s.chat.list = match result {
+                    Ok(chats) => chats,
+                    Err(e) => {
+                        s.manage.deleted.retain(|id| !ids.contains(id));
+                        if let Some(Note { undo: Some(Revert::Deleted(_, all)), .. }) = &mut s.manage.note {
+                            all.retain(|id| !ids.contains(id));
+                        }
+                        s.manage.note.take_if(|n| matches!(&n.undo, Some(Revert::Deleted(_, all)) if all.is_empty()));
+                        return s.failed(format!("Cannot delete: {e}"), tx);
+                    }
+                };
+                s.unsaved.forget(&unsaved);
+                s.cancel_summary(&ids);
+                s.cancel_answers(&ids);
+                s.reload_talks();
+            },
+        );
+        self.note(Note { text, undo: Some(Revert::Deleted(batch, all)), instead: None, until: 0.0 }, tx);
+    }
+
+    fn undelete(&mut self, batch: i64) {
+        self.change(
+            move |conn| Ok((trash::restore(conn, batch)?, chat::list(conn)?)),
+            |s, (ids, chats), _| {
+                s.manage.deleted.retain(|id| !ids.contains(id));
+                s.chat.list = chats;
+                s.reload_talks();
             },
         );
     }
 
     /// Runs every frame. `true`: the notice has expired.
     pub fn note_faded(&mut self, now: f64) -> bool {
-        self.manage.note.take_if(|n| now >= n.until).is_some()
+        let old = self.manage.note.take_if(|n| now >= n.until);
+        let faded = old.is_some();
+        self.expire(old);
+        faded
     }
 
     fn start_rename(&mut self, folder: Option<i64>, tx: &mut Tx) {
@@ -758,6 +854,8 @@ pub fn on_free_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if ev.is_command('z') && s.manage.note.as_ref().is_some_and(|n| n.undo.is_some()) {
         tx.instant();
         s.undo();
+    } else if ev.key == Key::Backspace && ev.mods.cmd && !tx.key_repeat() && !tx.text_focused() && !s.floating() {
+        s.delete(s.deletable(), tx);
     } else if ev.is_command('a') && s.open.is_none() {
         s.manage.marked = s.listed().map(|m| m.id.clone()).collect();
     } else if ev.key == Key::Escape && s.open.is_none() && !s.manage.marked.is_empty() {
@@ -1218,6 +1316,23 @@ pub fn row_actions(line: El, m: &Meeting) -> El {
         })
 }
 
+/// The menu of the open meeting or notes; nothing to do there while Hex is still at it.
+pub fn page_menu(s: &State, id: &str, k: &Kit) -> Option<El> {
+    const KEY: &str = "page-menu";
+    let id = id.to_owned();
+    let button = IconButton::new(&MORE).variant(IconButtonVariant::GhostMuted).control_size(ControlSize::Large);
+    let open = move |_: &mut State, tx: &mut Tx| {
+        let id = id.clone();
+        // Below the button, also when it was pressed with the keyboard.
+        tx.read_layout(KEY, move |s: &mut State, at, tx| {
+            let Some([x, y, w, h]) = at else { return };
+            tx.instant();
+            s.manage.menu = Some((MenuFor::Meetings(vec![id]), x + w - 200.0, y + h + 4.0));
+        });
+    };
+    (!s.record.is_busy(&s.open.as_ref()?.id)).then(|| button.help("More").build(k).key(KEY).on_press(open))
+}
+
 /// Whatever floats above everything. `left`: width of the sidebar, `glass`: transparency is allowed.
 pub fn overlays(s: &State, k: &Rc<Kit>, (left, height): (f32, f32), glass: bool, layer: &mut Vec<El>) {
     let m = &s.manage;
@@ -1278,7 +1393,7 @@ fn note_bar(note: &Note, k: &Kit) -> El {
             tx.instant();
             let before = s.manage.note.take().and_then(|n| match n.undo? {
                 Revert::Filing(undo) => Some(undo),
-                Revert::Chat(_) | Revert::Declined(_) | Revert::Notes(_) => None,
+                Revert::Chat(_) | Revert::Declined(_) | Revert::Deleted(..) => None,
             });
             s.place(ids.clone(), folder, scope, before);
         }));
@@ -1291,7 +1406,8 @@ fn note_bar(note: &Note, k: &Kit) -> El {
     }
     bar.child(small(&glyphs::CLOSE, "Close", "notice-close", k).on_press(|s: &mut State, tx: &mut Tx| {
         tx.instant();
-        s.manage.note = None;
+        let old = s.manage.note.take();
+        s.expire(old);
     }))
 }
 
@@ -1310,6 +1426,16 @@ fn selection_bar(count: usize, k: &Kit) -> El {
         .child(text(format!("{count} selected")).font(k.ty.ui_medium).color(k.c.text_base).mr(4.0))
         .child(button(&glyphs::FOLDER, "Folder", "selection-folder", Pick::Folder).help("Move to folder  ⌘O"))
         .child(button(&TAG, "Tags", "selection-tags", Pick::Tags).help("Tags  ⇧⌘T"))
+        .child(
+            Button::new("Delete")
+                .icon(&chat::TRASH)
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .on_press(|s: &mut State, tx: &mut Tx| s.delete(s.targets(), tx))
+                .build(k)
+                .key("selection-delete")
+                .help("Delete  ⌘⌫"),
+        )
         .child(small(&glyphs::CLOSE, "Clear selection  esc", "selection-clear", k).on_press(
             |s: &mut State, tx: &mut Tx| {
                 tx.instant();
@@ -1343,7 +1469,9 @@ fn menu(s: &State, target: &MenuFor, x: f32, y: f32, k: &Kit, glass: bool, layer
                 );
         }
         MenuFor::Meetings(ids) => {
-            if let [id] = &ids[..] {
+            // Opened from the page itself.
+            let here = s.open.is_some();
+            if let ([id], false) = (&ids[..], here) {
                 let id = id.clone();
                 menu = menu
                     .item(MenuItem::new("Open").icon(&glyphs::FILE_TEXT).on_select_tx(
@@ -1360,12 +1488,16 @@ fn menu(s: &State, target: &MenuFor, x: f32, y: f32, k: &Kit, glass: bool, layer
                     s.pick(pick, ids.clone(), Some(Anchor::Point(x, y)), tx)
                 })
             };
-            menu = menu.item(pick("Move to folder…", "⌘O", &glyphs::FOLDER, Pick::Folder)).item(pick(
-                "Tags…",
-                "⇧⌘T",
-                &TAG,
-                Pick::Tags,
-            ));
+            // Notes without a meeting can’t be filed.
+            let meetings = ids.iter().any(|id| s.meeting(id).is_some());
+            if meetings {
+                menu = menu.item(pick("Move to folder…", "⌘O", &glyphs::FOLDER, Pick::Folder)).item(pick(
+                    "Tags…",
+                    "⇧⌘T",
+                    &TAG,
+                    Pick::Tags,
+                ));
+            }
             if ids.iter().filter_map(|id| s.meeting(id)).any(|m| m.folder.is_some()) {
                 let ids = ids.clone();
                 menu = menu.separator().item(
@@ -1374,6 +1506,22 @@ fn menu(s: &State, target: &MenuFor, x: f32, y: f32, k: &Kit, glass: bool, layer
                         .on_select_tx(move |s: &mut State, _: &mut Tx| s.place(ids.clone(), None, Scope::Auto, None)),
                 );
             }
+            if meetings {
+                menu = menu.separator();
+            }
+            let label = match ids.len() {
+                _ if !meetings => "Delete notes".into(),
+                1 => "Delete meeting".into(),
+                n => format!("Delete {n} meetings"),
+            };
+            let ids = ids.clone();
+            menu = menu.item(
+                MenuItem::new(label)
+                    .icon(&chat::TRASH)
+                    .shortcut("⌘⌫")
+                    .danger(true)
+                    .on_select_tx(move |s: &mut State, tx: &mut Tx| s.delete(ids.clone(), tx)),
+            );
         }
     }
     menu.build_overlay(k, layer);
@@ -1535,5 +1683,86 @@ fn permission_closes_the_explanation_and_denial_keeps_it() {
     for (access, open) in [(Access::NotAsked, true), (Access::Denied, true), (Access::Granted, false)] {
         m.set_access(access);
         assert_eq!(m.connecting, open, "{access:?}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ui::tests::{opened, wait, write};
+    use rune::{Mods, Runtime};
+    use std::path::Path;
+
+    #[test]
+    fn deleting_meetings_and_undo() {
+        let (mut rt, dir, _say) = opened("loeschen", "Text");
+        std::fs::create_dir_all(dir.join("hex/m1")).unwrap();
+        let press = |rt: &mut Runtime<State>, key: Key, cmd: bool| {
+            rt.key(KeyEvent { key, mods: Mods { cmd, ..Default::default() } });
+            rt.frame(1.0 / 60.0);
+        };
+        let shown = |s: &State| s.meetings.iter().map(|m| m.id.clone()).collect::<Vec<_>>();
+        let note = |s: &State| s.manage.note.as_ref().map(|n| n.text.clone()).unwrap_or_default();
+        let count = |dir: &Path, table: &str| -> i64 {
+            let sql = format!("SELECT count(*) FROM {table}");
+            db::open(dir).unwrap().query_row(&sql, [], |r| r.get(0)).unwrap()
+        };
+
+        // While writing, the keys belong to the text, even if there is none.
+        for field in ["summary", "title", "ask"] {
+            rt.update(move |_, tx| tx.focus(field, false));
+            rt.frame(1.0 / 60.0);
+            press(&mut rt, Key::Backspace, true);
+        }
+        assert_eq!(shown(&rt.state), ["m1", "m2"]);
+        assert!(rt.state.open.is_some());
+
+        // The last edit comes back as well.
+        write(&mut rt, "Mine ");
+        rt.update(|s, tx| {
+            assert!(s.manage.note.is_none());
+            s.ask_for("wait".into(), tx);
+        });
+        rt.update(|_, tx| tx.blur());
+        rt.frame(1.0 / 60.0);
+        press(&mut rt, Key::Backspace, true);
+        assert!(rt.state.open.is_none(), "back to the list");
+        assert_eq!(shown(&rt.state), ["m2"], "right away");
+        wait(&mut rt, |_| count(&dir, "meetings") == 1);
+        assert!(note(&rt.state).ends_with(" Still in Hex until it expires there."), "{}", note(&rt.state));
+        assert_eq!((count(&dir, "meetings"), count(&dir, "turns")), (1, 0));
+        press(&mut rt, Key::Command('z'), true);
+        wait(&mut rt, |s| shown(s) == ["m1", "m2"]);
+        assert_eq!(count(&dir, "trash"), 0);
+        rt.update(|s, tx| s.open("m1".into(), None, tx));
+        wait(&mut rt, |s| s.open.as_ref().is_some_and(|o| o.doc.text.contains("Mine")));
+
+        // Several from the list; another notice in between does not end undo, its time does.
+        rt.update(|s, tx| s.back(tx));
+        rt.frame(1.0 / 60.0);
+        rt.update(|s, tx| s.delete(vec!["m1".into()], tx));
+        rt.update(|s, tx| s.delete(vec!["m2".into()], tx));
+        assert_eq!(note(&rt.state), "Deleted 2 meetings. Still in Hex until they expire there.");
+        press(&mut rt, Key::Command('z'), true);
+        wait(&mut rt, |s| shown(s) == ["m1", "m2"]);
+        press(&mut rt, Key::Command('a'), true);
+        press(&mut rt, Key::Backspace, true);
+        wait(&mut rt, |_| count(&dir, "trash") > 0);
+        assert_eq!(note(&rt.state), "Deleted 2 meetings. Still in Hex until they expire there.");
+        assert!(shown(&rt.state).is_empty() && rt.state.manage.marked.is_empty());
+        rt.update(|s, tx| s.failed("Something else.".into(), tx));
+        assert!(note(&rt.state).starts_with("Deleted 2 meetings."));
+        assert!(count(&dir, "trash") > 0);
+        for _ in 0..(20.0 * 60.0) as usize {
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(rt.state.manage.note.is_none());
+        for _ in 0..200 {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            if count(&dir, "trash") == 0 {
+                break;
+            }
+        }
+        assert_eq!((count(&dir, "trash"), count(&dir, "deleted"), count(&dir, "search")), (0, 2, 0));
     }
 }

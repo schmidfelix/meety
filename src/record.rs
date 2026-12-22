@@ -10,7 +10,7 @@ use rune_kit::{Button, ButtonVariant, Callout, ControlSize, Kit, Spinner};
 use crate::db::{Segment, Transcript};
 use crate::detail::{DOC, NOTES, Open};
 use crate::live::{self, Event, Loose, Recording, Status};
-use crate::manage;
+use crate::manage::{self, MenuFor};
 use crate::ui::{BODY, State, TIME, clock, list_row};
 use crate::unsaved::Place;
 
@@ -59,6 +59,11 @@ impl Recorder {
     /// The transcript of the current recording.
     pub fn transcript(&self, id: &str) -> Option<Transcript> {
         self.is_current(id).then(|| Transcript { version: 0, lines: self.lines.clone() })
+    }
+
+    /// It is being recorded, or still on its way from Hex.
+    pub fn is_busy(&self, id: &str) -> bool {
+        self.is_open(id) || self.ended.as_deref() == Some(id)
     }
 
     /// Words said now still reach the recording with this id.
@@ -237,9 +242,8 @@ impl State {
     }
 
     fn discard_notes(&mut self, tx: &mut Tx) {
-        let Some(id) = self.open.as_ref().map(|o| o.id.clone()) else { return };
-        self.back(tx);
-        self.hide_notes(id, true);
+        let id = self.open.as_ref().map(|o| o.id.clone());
+        self.delete(id.into_iter().collect(), tx);
     }
 }
 
@@ -367,9 +371,13 @@ pub fn status(s: &State, open: &Open, k: &Kit) -> Option<El> {
 
 /// Notes without a meeting, in the list of meetings.
 pub fn loose_row(l: &Loose, k: &Kit) -> El {
-    let id = l.id.clone();
+    let (id, of) = (l.id.clone(), l.id.clone());
     list_row(&NOTES, loose_title(l), "Only notes, no recording".into(), None, &l.time, false, k)
         .on_press(move |s: &mut State, tx: &mut Tx| s.open(id.clone(), None, tx))
+        .on_secondary_press(move |s: &mut State, at, tx: &mut Tx| {
+            tx.instant();
+            s.manage.menu = Some((MenuFor::Meetings(vec![of.clone()]), at.x, at.y));
+        })
 }
 
 /// The user's title, otherwise the first line.
@@ -466,6 +474,8 @@ mod tests {
         write(&mut rt, "Preis 42");
         wait(&mut rt, |s| page(s).0 == "r1");
         news(&mut rt, "r1", Status::Recording);
+        rt.update(|s, tx| s.delete(vec!["r1".into()], tx));
+        assert_eq!(page(&rt.state).0, "r1", "a recording has to stop first");
         for i in 0..5 {
             write(&mut rt, "!");
             said(&mut rt, i * 2, 2);
@@ -485,7 +495,14 @@ mod tests {
             let sql = "SELECT count(*) FROM turns WHERE answer IS NOT NULL AND as_of_ms BETWEEN 760000 AND 800000";
             conn.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap() == 1
         });
-        rt.frame(1.0 / 60.0);
+        // The database has it a moment before the interface does.
+        for _ in 0..200 {
+            rt.frame(1.0 / 60.0);
+            if rt.find("as-of").is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
         assert!(rt.find("as-of").is_some());
 
         cmd(&mut rt, 's', true);
@@ -500,7 +517,8 @@ mod tests {
         import(&mut rt, &dir, &"Das Angebot liegt bei 42 Euro. ".repeat(12));
         wait(&mut rt, |s| s.open.as_ref().is_some_and(|o| o.summary.is_some()));
         assert_eq!(page(&rt.state), ("r1", "Preis 42!!!!!?", true), "until there is a summary");
-        assert_eq!(rt.state.meetings[0].folder, Some(folder));
+        // A list read right before the import may still be on its way.
+        wait(&mut rt, |s| s.meetings[0].folder == Some(folder));
         rt.update(|s, _| s.back.as_ref().unwrap().wanted.send("r1".into()).unwrap());
         say.send("TITLE: Angebot\n\n- {{N1}}\n  - Von der KI ⟦1⟧").unwrap();
         wait(&mut rt, |s| page(s).1.contains("Von der KI"));
@@ -542,7 +560,7 @@ mod tests {
         rt.update(|s, tx| s.back(tx));
         assert!(rt.find("recording").is_some(), "in view everywhere");
         news(&mut rt, "r1", Status::Failed("Hex discarded this recording.".into()));
-        wait(&mut rt, |s| s.record.loose.len() == 1);
+        wait(&mut rt, |s| s.record.loose.iter().map(|l| &l.id[..]).eq(["r1"]));
         rt.frame(1.0 / 60.0);
         assert!(rt.find("notes/r1").is_some(), "in the list");
 
@@ -550,7 +568,7 @@ mod tests {
         wait(&mut rt, |s| page(s) == ("r1", "Wichtig", true));
         rt.update(|s, tx| s.discard_notes(tx));
         wait(&mut rt, |s| s.record.loose.is_empty());
-        rt.update(|s, _| s.hide_notes("r1".into(), false));
+        rt.update(|s, _| s.undo());
         wait(&mut rt, |s| s.record.loose.len() == 1);
 
         // Too short for a summary: the notes are what there is.

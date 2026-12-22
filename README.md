@@ -14,6 +14,14 @@ If you turn it on, the chat also looks things up in Missive, Gmail, Google Calen
 
 ⌘, opens the settings: prompt templates, calendar, other services, the Claude account and the command that connects Claude Code. Templates are saved on this Mac.
 
+### Deleting meetings
+
+⌘⌫ deletes the meetings selected in the list, or the open one; it is also in the context menu and behind "…" in a meeting. Undo (⌘Z) brings everything back as long as the notice is there. After that, summary, notes, transcript and the chats about the meeting are erased from the database; if Meety quits earlier, the next start does it. Three things stay:
+
+- **Hex** keeps its own recording until it expires there; Meety never deletes anything in Hex. Meety only remembers the id, so that the meeting is not imported again.
+- **Backups** from before an update (see below) can still contain deleted meetings until newer ones replace them.
+- **Answers** in chats about a folder or all meetings, without a link to the meeting.
+
 ### What is sent to Anthropic
 
 Everything goes through the `claude` CLI and its account. Guests are sent by name, never with their email address; if the calendar only knows the address, a name guessed from it and its web domain go instead.
@@ -42,7 +50,7 @@ brew uninstall --cask meety                           # remove the app
 
 Before an update changes the database, Meety saves a copy in `~/Library/Application Support/Meety/backups` and keeps the last three. To go back, quit Meety, install the older version, delete `meety.db-wal` and `meety.db-shm`, and put the copy in the place of `meety.db`.
 
-Homebrew never touches your meetings, not even with `--zap`. To delete them, move `~/Library/Application Support/Meety` to the Trash yourself.
+Homebrew never touches your meetings, not even with `--zap`. To delete all of them, move `~/Library/Application Support/Meety` to the Trash yourself.
 
 With nix-darwin and `homebrew.onActivation.cleanup = "zap"`, declare the tap and the cask, or the next `darwin-rebuild` removes the app again.
 
@@ -142,6 +150,7 @@ Real meeting content does not belong in the repository, not even as a screenshot
 - `src/mcp.rs`: MCP server `meety mcp`, search for the AI
 - `src/filing.rs`: folders, tags, assignment to events and series
 - `src/suggest.rs`: folder suggestions by the AI. `live_suggestions` checks them with the real AI, only on request
+- `src/trash.rs`: deleting meetings, undo, and erasing them for good
 - `src/unsaved.rs`: what the user wrote and the database does not have yet; retries, and quitting waits for it
 - `src/chat.rs`: questions and answers, references to meetings
 - `src/connectors.rs`: other services for the chat and which of their tools may run

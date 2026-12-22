@@ -90,7 +90,10 @@ pub fn summarize(
         wait = if id.is_some() { Duration::ZERO } else { POLL };
         let Some(id) = id else { continue };
         match generate(conn, &id, &ask, &notify) {
-            Ok(ok) => failures = if ok { 0 } else { failures + 1 },
+            Ok(true) => failures = 0,
+            // Deleted in the meantime: nobody needs the result anymore, and nothing is wrong.
+            _ if db::title(conn, &id).is_ok_and(|t| t.is_none()) => {}
+            Ok(false) => failures += 1,
             // Without the database there is no record that an attempt was made. So pause.
             Err(e) => {
                 eprintln!("Summary {id}: {e}");
@@ -360,6 +363,43 @@ mod tests {
         let summary = db::summary(&conn, &id).unwrap();
         println!("{}\n{}", db::meetings(&conn).unwrap()[0].title, summary::markdown(&summary.html.unwrap_or_default()));
         assert!(done, "{:?}", summary.error);
+    }
+
+    /// Deleted while the AI is writing: nothing comes back, and the next ones do not have to wait.
+    #[test]
+    fn a_late_summary_does_not_bring_a_meeting_back() {
+        for late in [Ok("TITLE: Late\n\n- Late".to_owned()), Err("Late".to_owned())] {
+            let dir = crate::hex::tests::temp_dir("late-summary");
+            let mut conn = db::open(&dir).unwrap();
+            for i in 1..=4 {
+                db::save(&mut conn, &db::tests::meeting(&format!("m{i}"), i)).unwrap();
+            }
+            let (tx, wanted) = channel();
+            // Ends the loop after the last one, or when it pauses instead of going on.
+            let end = std::sync::Arc::new(std::sync::Mutex::new(Some(tx)));
+            let late_end = end.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_secs(10));
+                late_end.lock().unwrap().take();
+            });
+            let asked = RefCell::new(0);
+            let ask = |_: &ai::Request, _: &AtomicBool, _: &mut dyn FnMut(ai::Event)| {
+                *asked.borrow_mut() += 1;
+                let mut other = db::open(&dir).unwrap();
+                let id = db::meetings(&other).unwrap()[0].id.clone();
+                crate::trash::delete(&mut other, &[id], 1).unwrap();
+                if *asked.borrow() == 4 {
+                    end.lock().unwrap().take();
+                }
+                late.clone()
+            };
+            summarize(&mut conn, &wanted, ask, |_, _| {});
+            assert_eq!((asked.take(), db::meetings(&conn).unwrap().len()), (4, 0), "{late:?}");
+            for table in ["summaries", "versions", "notes", "search", "suggestions"] {
+                let sql = format!("SELECT count(*) FROM {table}");
+                assert_eq!(conn.query_row(&sql, [], |r| r.get::<_, i64>(0)).unwrap(), 0, "{table}");
+            }
+        }
     }
 
     #[test]

@@ -163,6 +163,7 @@ impl State {
         // The choice belongs to the row, not to its number.
         let chosen = self.chosen().map(|m| m.id.clone());
         self.meetings = meetings;
+        self.meetings.retain(|m| !self.manage.deleted.contains(&m.id));
         self.manage.folders = folders;
         if let Place::Folder(id) = self.manage.place
             && self.folder(Some(id)).is_none()
@@ -173,6 +174,15 @@ impl State {
         self.cursor = chosen.and_then(|id| self.listed().position(|m| m.id == id));
         let listed: HashSet<String> = self.listed().map(|m| m.id.clone()).collect();
         self.manage.marked.retain(|id| listed.contains(id));
+    }
+
+    /// Takes meetings and notes off the list right away. The row chosen moves on to the next one.
+    pub fn take_off(&mut self, ids: &[String]) {
+        let cursor = self.cursor;
+        self.meetings.retain(|m| !ids.contains(&m.id));
+        self.record.loose.retain(|l| !ids.contains(&l.id));
+        self.filter();
+        self.cursor = cursor.and_then(|at| Some(at.min(self.listed().count().checked_sub(1)?)));
     }
 
     pub fn searching(&self) -> bool {

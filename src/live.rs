@@ -408,7 +408,12 @@ pub struct Loose {
 
 /// A new id for notes that begin before Hex has given the recording one.
 pub fn draft_id() -> String {
-    format!("draft-{}", age(UNIX_EPOCH).as_micros())
+    format!("draft-{}", micros())
+}
+
+/// Now, as an id.
+pub fn micros() -> i64 {
+    age(UNIX_EPOCH).as_micros() as i64
 }
 
 pub fn is_draft(id: &str) -> bool {
@@ -463,17 +468,6 @@ pub fn adopt_recent(conn: &Connection, id: &str, started_at_ms: i64) -> Result<b
 /// Changes between the notes and their other version: the original, or what replaced it.
 pub fn swap_notes(conn: &Connection, id: &str) -> Result<()> {
     conn.execute("UPDATE notes SET html = original, original = html WHERE id = ?1 AND original IS NOT NULL", [id])?;
-    Ok(())
-}
-
-/// Hides notes without a meeting, or brings them back. If Hex does finish the recording later, they are its original.
-pub fn discard_notes(conn: &Connection, id: &str, discard: bool) -> Result<()> {
-    let sql = if discard {
-        "UPDATE notes SET original = html, html = '' WHERE id = ?1 AND html <> ''"
-    } else {
-        "UPDATE notes SET html = original, original = NULL WHERE id = ?1 AND html = '' AND original IS NOT NULL"
-    };
-    conn.execute(sql, [id])?;
     Ok(())
 }
 

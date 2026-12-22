@@ -24,7 +24,7 @@ use crate::detail::line_icon;
 use crate::jobs::spoken;
 use crate::manage::{Pick, Place, small};
 use crate::ui::{BODY, State, clock};
-use crate::{connectors, filing, live, mcp, summary};
+use crate::{connectors, filing, live, mcp, summary, trash};
 
 /// Key of the field for questions; every view has one at most.
 const FIELD: &str = "ask";
@@ -35,6 +35,8 @@ pub const HISTORY: &str = "chats";
 const LINK: &str = "meety:";
 const OLD: &str = "old-";
 const AT: &str = "at-";
+/// In the place of a reference to a meeting that was deleted. Leads nowhere.
+const DELETED: &str = "*(deleted meeting)*";
 /// Offered with one click during a meeting.
 const QUICK: [&str; 3] = ["What did I miss?", "What is still open?", "What should I ask next?"];
 /// How much of the chat so far goes along with a follow-up question.
@@ -57,7 +59,7 @@ static SHRINK: Icon = line_icon(
     "shrink",
     r#"<path d="M12.5 7H9V3.5 M9 7L13 3 M3.5 9H7V12.5 M7 9L3 13" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/>"#,
 );
-static TRASH: Icon = line_icon(
+pub static TRASH: Icon = line_icon(
     "delete",
     r#"<path d="M3 4.5H13 M6.25 4.25V3.25C6.25 2.85 6.6 2.5 7 2.5H9C9.4 2.5 9.75 2.85 9.75 3.25V4.25 M4.25 4.75L4.75 12.25C4.8 13 5.35 13.5 6 13.5H10C10.65 13.5 11.2 13 11.25 12.25L11.75 4.75" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/>"#,
 );
@@ -116,6 +118,8 @@ struct Run {
     cancel: Arc<AtomicBool>,
     text: Option<Arc<str>>,
     status: &'static str,
+    /// The meeting this is about.
+    meeting: Option<String>,
 }
 
 #[derive(Default)]
@@ -267,8 +271,13 @@ impl<'a> Links<'a> {
                     let follows = end_of_mark > 0 && out[end_of_mark..].trim().is_empty();
                     self.last = self.last.take().filter(|_| follows);
                     match self.marks(inside) {
-                        // Invented: gone without a trace, including the space in front.
-                        Some(marks) if marks.is_empty() => out.truncate(out.trim_end_matches(' ').len()),
+                        // Invented, or says "deleted" once more: gone without a trace, including the space in front.
+                        Some(marks)
+                            if marks.is_empty()
+                                || follows && marks == [DELETED] && out.trim_end().ends_with(DELETED) =>
+                        {
+                            out.truncate(out.trim_end_matches(' ').len())
+                        }
                         Some(marks) => {
                             if !follows {
                                 end_of_text = out.trim_end_matches(' ').len();
@@ -302,7 +311,7 @@ impl<'a> Links<'a> {
             let inside = body.find(['[', ']', '\n']).filter(|e| body[*e..].starts_with(']')).map(|e| &body[..e]);
             let marks = inside.and_then(|inside| self.marks(inside)).unwrap_or_default();
             let old = format!("/{OLD}");
-            rest = match inside.filter(|_| marks.iter().any(|m| m.contains(&old))) {
+            rest = match inside.filter(|_| marks.iter().any(|m| m.contains(&old) || m == DELETED)) {
                 Some(inside) => {
                     out.truncate(out.trim_end_matches(' ').len());
                     &body[inside.len() + 1..]
@@ -342,7 +351,12 @@ impl<'a> Links<'a> {
             let whole = self.only.is_none();
             let named = self.last.as_deref() == Some(id);
             let read = self.read.as_ref().map(|read| read.get(id).copied());
-            let Some(known) = self.place(id) else { continue };
+            let Some(known) = self.place(id) else {
+                if trash::is_deleted(self.conn, id).unwrap_or_default() && !marks.iter().any(|m| m == DELETED) {
+                    marks.push(DELETED.into());
+                }
+                continue;
+            };
             let current = match read {
                 // Unknown: only a transcript that was never replaced is certain to be the one.
                 None => known.version == 1,
@@ -667,7 +681,7 @@ impl State {
     }
 
     /// Asks in the open chat or in a new one. `false`: not possible right now.
-    fn ask_for(&mut self, question: String, tx: &mut Tx) -> bool {
+    pub fn ask_for(&mut self, question: String, tx: &mut Tx) -> bool {
         // Before Hex has given the recording an id, there is nothing to ask about.
         let draft = self.open.as_ref().is_some_and(|o| live::is_draft(&o.id));
         if question.is_empty() || self.waiting().is_some() || self.back.is_none() || draft {
@@ -733,7 +747,8 @@ impl State {
         let turn = asked.id;
         let Some(back) = &self.back else { return };
         let hex_dir = back.hex.dir.clone();
-        let run = Run { cancel: Arc::default(), text: None, status: "Thinking…" };
+        let meeting = if let Scope::Meeting(id) = &scope { Some(id.clone()) } else { None };
+        let run = Run { cancel: Arc::default(), text: None, status: "Thinking…", meeting };
         let (app, ask, dir, cancel) = (back.app.clone(), back.ask.clone(), back.dir.clone(), run.cancel.clone());
         self.chat.runs.insert(turn, run);
         back.store.run(move |conn| {
@@ -787,6 +802,13 @@ impl State {
                     }
                 });
             });
+        }
+    }
+
+    /// Stops answers about these meetings.
+    pub fn cancel_answers(&self, ids: &[String]) {
+        for run in self.chat.runs.values().filter(|r| r.meeting.as_ref().is_some_and(|m| ids.contains(m))) {
+            run.cancel.store(true, Ordering::Relaxed);
         }
     }
 
@@ -1328,6 +1350,44 @@ mod tests {
         for end in ["[", "[0", "[00:0"] {
             assert_eq!(one.resolve(&format!("Yes {end}"), false), "Yes ");
         }
+    }
+
+    #[test]
+    fn references_to_deleted_meetings_lead_nowhere() {
+        let (dir, mut conn, _) = setup("chat-geloescht");
+        let ask = |r: &ai::Request, _: &AtomicBool, _: &mut dyn FnMut(ai::Event)| {
+            assert!(!r.input.contains("m1@"), "the AI does not see it again: {}", r.input);
+            Ok("Yes [m1@00:00, m1@00:00] [m1@00:00]. No [m2@00:00].".into())
+        };
+        save_question(&mut conn, 1, &Scope::All, &new_turn(1, "Agreed?")).unwrap();
+        save_question(&mut conn, 2, &Scope::Meeting("m1".into()), &new_turn(2, "Agreed?")).unwrap();
+        let run = |conn: &Connection, chat, turn| {
+            answer(conn, (&dir, NOWHERE.as_ref()), (chat, turn), &ask, &AtomicBool::new(false), |_, _| {})
+        };
+        run(&conn, 1, 1).unwrap();
+        let shown = |conn: &Connection| match &load(conn, NOWHERE.as_ref(), 1).unwrap().1[0].reply {
+            Reply::Answer(a) => a.to_string(),
+            r => format!("{r:?}"),
+        };
+        let before = shown(&conn);
+        assert!(before.contains("<meety:m1/0>"));
+
+        trash::delete(&mut conn, &["m1".into()], 1).unwrap();
+        let after = shown(&conn);
+        assert!(after.starts_with("Yes *(deleted meeting)*. No. [") && !after.contains("meety:m1"), "{after}");
+        assert!(after.contains("<meety:m2/0>"));
+        trash::restore(&mut conn, 1).unwrap();
+        assert_eq!(shown(&conn), before);
+        trash::delete(&mut conn, &["m1".into()], 2).unwrap();
+        trash::purge(&mut conn, None).unwrap();
+        assert_eq!(shown(&conn), after);
+        save_question(&mut conn, 1, &Scope::All, &new_turn(3, "And now?")).unwrap();
+        run(&conn, 1, 3).unwrap();
+
+        // An answer about the meeting itself that comes too late finds nothing to write to.
+        let _ = run(&conn, 2, 2);
+        let left: i64 = conn.query_row("SELECT count(*) FROM turns WHERE chat_id = 2", [], |r| r.get(0)).unwrap();
+        assert_eq!(left, 0);
     }
 
     #[test]
