@@ -1303,7 +1303,7 @@ pub fn sidebar(s: &State, mut bar: Sidebar, k: &Rc<Kit>) -> Sidebar {
         if m.drop_on == Some(id) {
             line = line.fill(k.c.text_accent.alpha(0.18)).border(1.5, k.c.text_accent);
         }
-        bar = bar.child(line);
+        bar = bar.child(k.focus_ring(line, 2.0, 0.0));
     }
     if m.renaming == Some(None) {
         bar = bar.child(
@@ -1319,7 +1319,9 @@ pub fn sidebar(s: &State, mut bar: Sidebar, k: &Rc<Kit>) -> Sidebar {
                 .py(4.0),
         );
     }
-    if matches!(m.access, Some(Access::NotAsked | Access::Denied)) {
+    // The page without meetings offers it with an explanation.
+    let offered = s.open.is_none() && s.at_all() && s.meetings.is_empty() && s.record.loose.is_empty();
+    if !offered && matches!(m.access, Some(Access::NotAsked | Access::Denied)) {
         bar = bar.footer(
             SidebarRow::new("Connect calendar")
                 .icon(&glyphs::CALENDAR)
@@ -1391,7 +1393,7 @@ pub fn home_head(s: &State, title: El, k: &Kit) -> El {
                 s.query_changed(tx);
             }));
         }
-        head = head.child(row().grow(1.0).min_w(140.0).justify_end().mr(-8.0).child(line));
+        head = head.child(row().grow(1.0).min_w(96.0).justify_end().mr(-8.0).child(line));
     }
     head
 }

@@ -525,7 +525,7 @@ pub fn page(s: &State, settings: &Settings, sidebar: bool, k: &Rc<Kit>, layer: &
         .into_iter()
         .chain(login::setting(s, k).into_iter().flat_map(|(words, button)| {
             let about = "In the background, without a window. Only while Meety is running does it remind you of calls, \
-                         show the capsule and stop a recording after its call.";
+                         show the overlay and stop a recording after its call.";
             [heading("Open at login"), note(about), line(words, Some(button))]
         }))
         .chain(takeover::setting(s, k).into_iter().flat_map(|changed| [heading("Changed in Hex"), changed]))
@@ -623,7 +623,7 @@ pub fn sidebar(settings: &Settings, mut bar: Sidebar, k: &Kit) -> Sidebar {
             .height(32.0)
             .selected(area == settings.area)
             .on_select(move |s: &mut State, tx: &mut Tx| s.show_area(area, tx));
-        bar = bar.child(line.build(k).radius(16.0).key(area.key()));
+        bar = bar.child(k.focus_ring(line.build(k), 2.0, 0.0).radius(16.0).key(area.key()));
     }
     bar
 }

@@ -801,6 +801,7 @@ fn sidebar(s: &State, k: &Rc<Kit>) -> El {
         .radius(16.0)
         .motion(QUICK)
         .key("all");
+    let start = k.focus_ring(start, 2.0, 0.0);
     manage::sidebar(s, bar.header(start), k).build(k)
 }
 
@@ -822,6 +823,8 @@ pub fn scroller(key: String, content: El) -> El {
         .items_center()
         .scroll(ScrollSpec { stick_bottom: false })
         .scroll_edge_fade(20.0)
+        // What is reached with Tab stops clear of that.
+        .scroll_margin(28.0)
         .child(content.w_full().max_w(760.0).px(40.0))
 }
 
@@ -1060,6 +1063,8 @@ pub fn list_row(
         .radius(10.0)
         .center()
         .fill(if chosen { k.c.bg_base } else { k.c.layer_02 })
+        // On the fill of the hovered row it would vanish.
+        .group_fill(k.c.bg_base)
         .child(icon(glyph, 16.0).color(k.c.icon_muted));
     let names = col()
         .grow(1.0)
