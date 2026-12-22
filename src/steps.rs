@@ -509,6 +509,18 @@ impl State {
         }
     }
 
+    /// A click next to the field: takes what was typed, like Return. What makes no sense is said once, then it goes.
+    fn step_left(&mut self, tx: &mut Tx) {
+        let Some(open) = &self.open else { return };
+        let Some(Overlay::Step(e)) = &open.overlay else { return };
+        let typed = e.field.text.trim();
+        let same = match e.value {
+            Value::Title => open.steps.card(e.id).is_none_or(|c| title(&c.shown.draft) == typed),
+            _ => typed.is_empty(),
+        };
+        if same || e.error.is_some() { detail::close_overlay(self, tx) } else { self.step_entered(tx) }
+    }
+
     fn choose(&mut self, id: i64, choice: Choice, tx: &mut Tx) {
         detail::close_overlay(self, tx);
         let Some(others) = self.open.as_ref().map(|o| o.steps.others(id)) else { return };
@@ -989,8 +1001,10 @@ pub fn value_view(open: &Open, e: &Editing, k: &Kit, glass: bool, layer: &mut Ve
     } else {
         col().w_full().gap(6.0).child(field).child(list)
     };
+    // Escape forgets what was typed, only a click outside gets to `step_left`.
+    let field = field.on_escape(detail::close_overlay);
     detail::popover("step-value", label, k, glass)
-        .on_close_tx(detail::close_overlay)
+        .on_close_tx(State::step_left)
         .anchor_key(anchor.clone())
         .focus_return_key(anchor)
         .placement(Placement::BottomStart)
@@ -1261,6 +1275,58 @@ pub mod tests {
         click(&mut rt, "step-1-add");
         wait(&mut rt, |s| cards(s).len() == 2);
         assert!(created(&dir).contains(&actions::at(&conn, &saturday, 9 * 60).unwrap().to_string()));
+    }
+
+    #[test]
+    fn a_click_next_to_the_field_takes_what_was_typed() {
+        let (mut rt, dir, _say) = setup("steps-outside");
+        let minutes = |rt: &Runtime<State>| match cards(&rt.state)[0].shown.draft {
+            Draft::Block { minutes, .. } => minutes,
+            _ => panic!(),
+        };
+        let open = |rt: &Runtime<State>| rt.state.open.as_ref().unwrap().overlay.is_some();
+        // Right on a button, which must not react.
+        let beside = |rt: &mut Runtime<State>| {
+            let (x, y) = rt.find("step-1-add").unwrap();
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            rt.frame(1.0 / 60.0);
+            wait(rt, |s| !cards(s)[0].busy);
+        };
+        let write = |rt: &mut Runtime<State>, key: &str, typed: &str| {
+            click(rt, key);
+            press(rt, Key::Text(typed.into()), false);
+        };
+        write(&mut rt, "step-1-minutes", "45");
+        beside(&mut rt);
+        assert_eq!((minutes(&rt), open(&rt)), (45, false));
+        write(&mut rt, "step-1-minutes", "20");
+        press(&mut rt, Key::Escape, false);
+        assert_eq!((minutes(&rt), open(&rt)), (45, false));
+        // Nonsense stays with a word about it, another click closes it.
+        write(&mut rt, "step-1-minutes", "abc");
+        beside(&mut rt);
+        assert!(open(&rt) && rt.find("step-field-error").is_some());
+        beside(&mut rt);
+        assert_eq!((minutes(&rt), open(&rt)), (45, false));
+
+        write(&mut rt, "step-1-day", "tomorrow");
+        beside(&mut rt);
+        let tomorrow = rt.state.open.as_ref().unwrap().steps.days[1].0.clone();
+        assert_eq!(cards(&rt.state)[0].shown.date.as_ref(), Some(&tomorrow));
+        write(&mut rt, "step-1-time", "23:10");
+        beside(&mut rt);
+        assert!(cards(&rt.state)[0].shown.time.starts_with("23:10"));
+        write(&mut rt, "step-1-title", " again");
+        beside(&mut rt);
+        assert_eq!(title(&cards(&rt.state)[0].shown.draft), "Write offer again");
+        // Only looked at: nothing changes.
+        click(&mut rt, "step-2-day");
+        beside(&mut rt);
+        assert!(!open(&rt) && !cards(&rt.state)[1].changed);
+        assert!(created(&dir).is_empty() && cards(&rt.state).len() == 3);
+        click(&mut rt, "step-1-add");
+        wait(&mut rt, |s| cards(s).len() == 2);
     }
 
     #[test]
