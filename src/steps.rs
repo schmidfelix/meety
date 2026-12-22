@@ -1523,10 +1523,13 @@ pub mod tests {
     #[test]
     fn nothing_is_added_without_a_time() {
         let (mut rt, dir, _say) = setup("steps-missing");
-        rt.update(|s, _| {
-            let Draft::Block { start_ms, .. } = &mut s.step_card(1).unwrap().shown.draft else { panic!() };
-            *start_ms = None;
+        // Only the user takes the time off a card, and what they change no older answer takes back.
+        overtake(&mut rt, |s, _| {
+            let card = s.step_card(1).unwrap();
+            let Draft::Block { start_ms, .. } = &mut card.shown.draft else { panic!() };
+            (*start_ms, card.changed) = (None, true);
         });
+        settle(&mut rt);
         click(&mut rt, "step-1-add");
         assert!(!cards(&rt.state)[0].busy && created(&dir).is_empty());
         click(&mut rt, "step-1-time");
