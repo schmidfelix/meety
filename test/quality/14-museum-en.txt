@@ -63,4 +63,4 @@ ask: Which languages will the site have? = english german danish
 askguess: What did Peter approve? = danish
 askall: What do I still owe the Harbour Museum? = accessib|statement
 nottitle: und|mit|für|stundensatz|tarif|webseite|dänisch|mitglieder|erste|umfang
-briefmax: 2
+briefmax: 3
