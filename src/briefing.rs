@@ -17,7 +17,7 @@ use crate::chat::Ask;
 use crate::db::{self, Meeting, Result, split_lines};
 use crate::gate::{self, About};
 use crate::ui::fold;
-use crate::{ai, filing, from_notes, jobs, live, spelling, suggest, summary};
+use crate::{ai, filing, first, from_notes, jobs, live, spelling, suggest, summary};
 
 /// Points, and to-dos as long as there are none.
 const MAX_POINTS: usize = 3;
@@ -204,6 +204,7 @@ pub fn gather(conn: &Connection, events: &[Event], now: i64) -> Result<Vec<(Upco
     let tonight = midnight(conn, now)?;
     let mut next_day: Option<String> = None;
     let off = gate::marked(conn)?;
+    let waiting = first::is_waiting(conn)?;
     let mut all = Vec::new();
     for event in events {
         let day = (event.start_ms >= tonight).then(|| db::date_of(conn, event.start_ms)).transpose()?;
@@ -236,7 +237,7 @@ pub fn gather(conn: &Connection, events: &[Event], now: i64) -> Result<Vec<(Upco
                 point.text = spelling::corrected(&point.text, &spelling::corrections(conn, &source.meeting)?);
             }
         }
-        history.open = !off && !history.meetings.is_empty() && points.is_none() && calls < MAX_CALLS;
+        history.open = !off && !waiting && !history.meetings.is_empty() && points.is_none() && calls < MAX_CALLS;
         // Never the evening before, unless the user asks for it.
         let soon = day.is_none() && event.start_ms > now && event.start_ms - now <= AHEAD;
         let tomorrow = event.start_ms < midnight(conn, tonight)?;

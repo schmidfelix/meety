@@ -52,7 +52,7 @@ With nix-darwin and `homebrew.onActivation.cleanup = "zap"`, declare the tap and
 
 ## First steps
 
-1. Open Hex once, sign in to Claude Code, and only then start Meety. It imports the meetings Hex still has and summarizes all of them, newest first. This starts by itself and sends their transcripts to Anthropic.
+1. Open Hex once, sign in to Claude Code, and only then start Meety. It imports the meetings Hex still has and asks once whether to summarize them, which sends their transcripts to Anthropic: "Summarize" does all of them, newest first, "Only new ones" those from then on. A meeting or folder you set to "Never send to Claude" before you answer stays out.
 2. Click "Connect calendar" if you want titles, guests and the next events from your calendar.
 3. Open the settings (⌘,) and write a few lines about yourself: name, role, company, names that are often misspelled.
 4. Press ⌘N to record a meeting, or record in Hex as before. Both show up in Meety.
@@ -223,7 +223,7 @@ Meety keeps its data in `~/Library/Application Support/Meety` on this Mac and ha
 
 Everything goes through the `claude` CLI and its account. Without a signed-in CLI, nothing is sent. Meety runs it without your Claude Code settings, tools, hooks and project files, and tells it not to save the session.
 
-**By itself, without a click**, Meety sends summaries, folder suggestions, briefings and suggested actions as listed below. This includes all meetings Hex still has when Meety starts for the first time.
+**By itself, without a click**, Meety sends summaries, folder suggestions, briefings and suggested actions as listed below. On a new installation it asks before the first time, and until you answer, only what you click is sent. After "Only new ones", older meetings get a summary only if you ask for it, and nothing of their content is sent before that, though their titles can go along with folder suggestions as below. Whoever used Meety before it had this question is not asked.
 
 **Never send to Claude** in the "…" menu of a meeting or a folder keeps it out of all of this: no summary, suggestions or briefing by itself, no questions about it, and nothing of it in questions about other meetings or in the MCP server. It also works during a recording and on the page of an event. A folder decides for everything in it, and a meeting that leaves such a folder stays out. It holds from then on; what was sent before can't be taken back. Turning it off again asks first, because Meety then sends right away what is missing. The only exception is a summary you ask for on such a meeting: Meety says what it would send, and after your click sends it that one time.
 

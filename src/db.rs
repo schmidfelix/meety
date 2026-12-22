@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, Transaction, TransactionBehavior, params};
 
-use crate::{ai, gate, spelling, summary, trash};
+use crate::{ai, first, gate, spelling, summary, trash};
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
@@ -524,7 +524,16 @@ pub struct Segment {
 
 /// Opens (and creates) `meety.db` in the data folder and brings the schema up to date.
 pub fn open(data_dir: &Path) -> Result<Connection> {
-    open_and_migrate(data_dir).map_err(|e| {
+    open_or_create(data_dir, |_| Ok(()))
+}
+
+/// The same for the first one when Meety starts: a database that is new gets the question before the first summary.
+pub fn open_new(data_dir: &Path) -> Result<Connection> {
+    open_or_create(data_dir, first::ask_later)
+}
+
+fn open_or_create(data_dir: &Path, created: fn(&Connection) -> Result<()>) -> Result<Connection> {
+    open_and_migrate(data_dir, created).map_err(|e| {
         let backups = data_dir.join("backups");
         if !is_damaged(&*e) || std::fs::read_dir(&backups).map_or(0, Iterator::count) == 0 {
             return e;
@@ -545,7 +554,7 @@ fn is_damaged(e: &(dyn std::error::Error + 'static)) -> bool {
     matches!(code, Some(DatabaseCorrupt | NotADatabase))
 }
 
-fn open_and_migrate(data_dir: &Path) -> Result<Connection> {
+fn open_and_migrate(data_dir: &Path, created: fn(&Connection) -> Result<()>) -> Result<Connection> {
     // Readable only by the user, like Hex's folder.
     std::fs::DirBuilder::new().recursive(true).mode(0o700).create(data_dir)?;
     // One process at a time backs up and migrates; whoever comes later finds the work done. Released on return.
@@ -585,6 +594,9 @@ fn open_and_migrate(data_dir: &Path) -> Result<Connection> {
             return Err(
                 "Updating the database would have lost connections between its entries. Nothing was changed.".into()
             );
+        }
+        if version == 0 {
+            created(&tx)?;
         }
     }
     tx.commit()?;
@@ -1217,6 +1229,11 @@ fn worthwhile() -> String {
 /// One answer per transcript version, see `fail_summary` for attempts without one. The length of the transcript
 /// comes last, as it takes the longest and this is asked for all meetings every few seconds.
 fn pending() -> String {
+    format!("iif({}, 0, {})", first::held(), unanswered())
+}
+
+/// The same without regard to what the user said about the first ones.
+pub fn unanswered() -> String {
     format!(
         "iif(m.id NOT IN (SELECT id FROM no_ai) AND coalesce(s.edited, 0) = 0 AND (s.tried_version IS NULL OR s.tried_version < m.transcript_version
              OR (s.attempts > 0 OR s.error IS NOT NULL) AND s.attempts < {MAX_ATTEMPTS}), {}, 0)",
@@ -1586,7 +1603,7 @@ pub mod tests {
     }
 
     /// A database as an older version left it.
-    fn at_version(name: &str, version: usize, content: &str) -> std::path::PathBuf {
+    pub fn at_version(name: &str, version: usize, content: &str) -> std::path::PathBuf {
         let dir = crate::hex::tests::temp_dir(name);
         let old = Connection::open(dir.join("meety.db")).unwrap();
         MIGRATIONS[..version].iter().for_each(|m| old.execute_batch(m).unwrap());

@@ -11,7 +11,7 @@ use crate::db::{self, Result, split_lines};
 use crate::filing::{self, Folder};
 use crate::gate::{self, About};
 use crate::ui::fold;
-use crate::{ai, summary};
+use crate::{ai, first, summary};
 
 /// Meetings per call. A series counts once.
 const BATCH: usize = 40;
@@ -53,6 +53,9 @@ pub fn watch(conn: &mut Connection, ask: &Ask, done: impl Fn()) {
 
 /// Asks about one batch of meetings, each only once if the answer makes sense. `false`: nothing new.
 pub fn suggest(conn: &mut Connection, ask: &Ask) -> Result<bool> {
+    if first::is_waiting(conn)? {
+        return Ok(false);
+    }
     // One meeting speaks for its series, and what was once said about a series holds for later meetings.
     let inherited = conn.execute(
         "INSERT INTO suggestions (meeting_id, folder_id, name, dismissed)

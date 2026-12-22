@@ -30,6 +30,7 @@ use crate::copy;
 use crate::db::{self, Meeting, Transcript};
 use crate::detail::{self, Live, Open, page_key, transcript_key};
 use crate::filing::{self, Field, Library};
+use crate::first;
 use crate::from_notes::FROM_NOTES;
 use crate::gate;
 use crate::jobs::{Store, Wanted};
@@ -103,6 +104,8 @@ pub struct State {
     pub elsewhere: Option<&'static str>,
     /// There is no Hex on this Mac.
     pub no_hex: bool,
+    /// So many meetings wait for the answer to `first::question`.
+    pub unasked: usize,
     pub problems: Vec<String>,
     pub unsaved: Unsaved,
     /// Key of the button that says "Copied", and until when.
@@ -193,6 +196,7 @@ impl State {
             front: Cell::default(),
             scanned: false,
             no_hex: false,
+            unasked: 0,
             elsewhere: None,
             problems: Vec::new(),
             unsaved: Unsaved::default(),
@@ -968,7 +972,9 @@ fn home(s: &State, k: &Rc<Kit>, (width, height): (f32, f32), glass: bool) -> El 
             let line = text("Meety needs Hex to record").font(k.ty.ui).color(k.c.text_muted).grow(1.0);
             row().w_full().gap(8.0).pt(10.0).center_y().child(line).children(hex_buttons(false, k)).key("no-hex")
         }))
-        .children(login::offer(s, k).filter(|_| !empty && s.at_all()))
+        .children(first::question(s, k).filter(|_| s.at_all()).map(|q| q.mt(14.0)))
+        // One question at a time.
+        .children(login::offer(s, k).filter(|_| !empty && s.at_all() && s.unasked == 0))
         .children(block)
         .children(nothing)
         .child(list)
@@ -998,13 +1004,13 @@ fn first_steps(s: &State, k: &Kit) -> El {
     }
     let page = if s.no_hex {
         let body = "Hex records and transcribes your meetings. Meety has Claude summarize them, so their transcripts are sent \
-                    to Anthropic.";
+                    to Anthropic. It asks before the first time.";
         let buttons = row().gap(8.0).pt(8.0).children(hex_buttons(true, k)).key("no-hex");
         // One step at a time.
         return message(k, "Meety needs Hex to record", body).child(buttons);
     } else {
         let body = "Record one with ⌘N. Meetings from Hex appear here too. Claude summarizes them, so their \
-                    transcripts are sent to Anthropic.";
+                    transcripts are sent to Anthropic. Meety asks before the first time.";
         message(k, "No meetings yet", body)
     };
     page.children(manage::connect_offer(s, k))
@@ -1175,7 +1181,7 @@ pub mod tests {
     }
 
     /// `prepare` changes the database before the AI starts.
-    fn with_ai_after(
+    pub fn with_ai_after(
         name: &str,
         prepare: impl Fn(&mut Connection),
     ) -> (Runtime<State>, std::path::PathBuf, Sender<&'static str>) {

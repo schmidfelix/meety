@@ -14,6 +14,7 @@ mod detail;
 mod ending;
 mod filing;
 mod find;
+mod first;
 mod folder;
 mod from_notes;
 mod gate;
@@ -70,7 +71,7 @@ fn main() {
     match command {
         // One import pass without a window, for tests and diagnosis.
         Some("import") => {
-            match db::open(&data_dir) {
+            match db::open_new(&data_dir) {
                 Ok(mut conn) => println!("{:#?}", hex::scan(&hex_dir, &mut conn)),
                 Err(e) => {
                     eprintln!("Meety can’t open its database: {e}");
@@ -105,7 +106,7 @@ fn main() {
         }
     }
 
-    let reader = db::open(&data_dir).map(|conn| Arc::new(Mutex::new(conn)));
+    let reader = db::open_new(&data_dir).map(|conn| Arc::new(Mutex::new(conn)));
     let can_import = reader.is_ok();
     let mut app = App::new(ui::spec());
     let handle = app.handle();

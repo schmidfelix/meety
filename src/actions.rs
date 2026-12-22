@@ -14,7 +14,7 @@ use crate::chat::Ask;
 use crate::db::{self, Meeting, Result};
 use crate::gate::{self, About};
 use crate::ui::fold;
-use crate::{ai, filing, from_notes, jobs, suggest, summary, trash};
+use crate::{ai, filing, first, from_notes, jobs, suggest, summary, trash};
 
 const MAX_ACTIONS: usize = 3;
 const MINUTE: i64 = 60_000;
@@ -277,6 +277,7 @@ impl Run {
 
 /// The meeting to ask about next, requests first. `auto`: also those nobody asked for.
 pub fn next(conn: &Connection, now: i64, auto: bool) -> Result<Option<String>> {
+    let auto = auto && !first::is_waiting(conn)?;
     let mut q = conn.prepare(
         "SELECT id, started_at_ms > ?1 FROM meetings LEFT JOIN action_runs ON meeting_id = id
          WHERE id NOT IN (SELECT id FROM no_ai) AND (wanted OR started_at_ms > ?1 AND ?2

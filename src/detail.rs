@@ -28,7 +28,7 @@ use crate::manage::{self, Tick};
 use crate::summary::{self, Source, TaskKey};
 use crate::ui::{Answer, BODY, QUICK, State, TIME, TITLE, clock, fold, pressable, rows, scroller};
 use crate::unsaved::{self, Place};
-use crate::{find, from_notes, gate, listen, live, moment, names, passage, prep, record, search, steps, trash};
+use crate::{find, first, from_notes, gate, listen, live, moment, names, passage, prep, record, search, steps, trash};
 
 /// How long a transcript line stays highlighted after jumping to it.
 const MARK_SECONDS: f64 = 2.5;
@@ -416,6 +416,7 @@ impl State {
         back.store.run(move |conn| {
             let library = filing::library(conn).ok();
             let loose = live::loose_notes(conn).ok();
+            let unasked = first::count(conn).unwrap_or_default();
             let loaded = open.map(|(id, edits, event)| {
                 // Without a meeting there is no summary to speak of.
                 let summary = match db::title(conn, &id) {
@@ -427,6 +428,7 @@ impl State {
                 (summary, live::notes(conn, &id).map_err(|e| e.to_string()), id, edits, leftovers, off)
             });
             app.update(move |s, tx| {
+                s.unasked = unasked;
                 if let Some(loose) = loose {
                     s.set_loose(loose, tx);
                 }
@@ -1132,7 +1134,10 @@ fn summary_page(s: &State, open: &Open, m: Option<&Meeting>, width: f32, k: &Rc<
         Some(Ok(summary)) => summary,
     };
     let blank = open.unsummarized();
-    let status = status(open, summary, live.is_some(), blank, k).map(|el| el.key("status"));
+    // Otherwise it would say that there is no summary, as if something were wrong.
+    let ask = blank && !open.notes && live.is_none() && summary.worthwhile && !summary.pending && !open.no_ai;
+    let ask = first::question(s, k).filter(|_| ask && summary.error.is_none()).map(|q| q.mb(16.0));
+    let status = ask.or_else(|| status(open, summary, live.is_some(), blank, k)).map(|el| el.key("status"));
     match live.and_then(|l| l.text.as_ref()).filter(|_| !open.notes) {
         // As long as the user has written nothing, the AI's writing is visible. Progress is shown below it
         // so that nothing jumps at the end.
