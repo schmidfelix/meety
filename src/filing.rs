@@ -8,7 +8,7 @@ use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, 
 
 use crate::calendar::{self, Access, Assignment, Event, Recording, Reply};
 use crate::db::{self, Meeting, Result};
-use crate::{gate, suggest};
+use crate::{actions, gate, suggest};
 
 const DAY: i64 = 24 * 60 * 60 * 1000;
 
@@ -161,7 +161,9 @@ pub fn folders(conn: &Connection) -> Result<Vec<Folder>> {
 pub type Library = (Vec<Meeting>, Vec<Folder>);
 
 pub fn library(conn: &Connection) -> Result<Library> {
-    Ok((db::meetings(conn)?, folders(conn)?))
+    let mut meetings = db::meetings(conn)?;
+    actions::count_open(conn, &mut meetings)?;
+    Ok((meetings, folders(conn)?))
 }
 
 /// Creates a folder; if the name exists already, returns that one.

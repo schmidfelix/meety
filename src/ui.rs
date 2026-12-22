@@ -985,7 +985,7 @@ pub fn pressable(line: El, chosen: bool, k: &Kit) -> El {
 fn meeting_row(m: &Meeting, chosen: bool, folder: Option<El>, k: &Kit) -> El {
     let id = m.id.clone();
     // Only while it is fresh, or the list fills up with things to do.
-    let fresh = m.steps > 0 && ["Today", "Yesterday"].contains(&&*m.day);
+    let fresh = m.has_fresh_steps();
     let steps = fresh.then(|| if m.steps == 1 { "1 next step".into() } else { format!("{} next steps", m.steps) });
     let facts =
         [m.duration_ms.map(duration), m.app.clone(), steps].into_iter().flatten().collect::<Vec<_>>().join(" · ");

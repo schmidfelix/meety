@@ -426,6 +426,44 @@ fn likeness((from, a): (&TextEdit, &Task), (to, b): (&TextEdit, &Task)) -> f32 {
     if shared >= if same_place { 0.6 } else { 0.8 } { shared } else { 0.0 }
 }
 
+/// What a next step is about, as the AI suggested it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Step {
+    pub title: String,
+    /// Transcript version `seqs` refers to.
+    pub version: i64,
+    pub seqs: Vec<i64>,
+}
+
+/// The task a next step is about, with the id of its reference. Without a reference there is no place to show it, and
+/// when in doubt there is none either: then both just stand there.
+pub fn task_for(edit: &TextEdit, step: &Step) -> Option<(Task, String)> {
+    // Short words say little about what to do.
+    let words = |s: &str| -> HashSet<String> {
+        let words = s.split(|c: char| !c.is_alphanumeric()).filter(|w| w.chars().count() > 3);
+        words.map(str::to_lowercase).collect()
+    };
+    let wanted = words(&step.title);
+    let likeness = |t: &Task, id: &str| {
+        // Without the owner and the deadline.
+        let text = t.text.split_once(": ").map_or(&*t.text, |(_, task)| task);
+        let task = words(text.trim_end().strip_suffix(')').and_then(|s| s.rsplit_once('(')).map_or(text, |(s, _)| s));
+        let shared = task.intersection(&wanted).count();
+        let of = |n: usize| shared as f32 / n.max(1) as f32;
+        let same_place = Source::parse(id)
+            .is_some_and(|s| s.version == step.version && s.seqs.iter().any(|seq| step.seqs.contains(seq)));
+        // At the same place, the longer one may have more to say.
+        let sure = if same_place { of(task.len().min(wanted.len())) } else { of(task.len().max(wanted.len())) };
+        if shared > 1 && sure >= 0.75 { sure + same_place as u8 as f32 } else { 0.0 }
+    };
+    let all = tasks(edit).into_iter().filter_map(|t| {
+        let (_, id) = sources_at(edit, t.range.start).into_iter().next()?;
+        Some((likeness(&t, &id), t, id))
+    });
+    let best = all.filter(|(likeness, ..)| *likeness > 0.0).reduce(|a, b| if b.0 > a.0 { b } else { a });
+    best.map(|(_, task, id)| (task, id))
+}
+
 /// Runs before every key in the editor and keeps references at the end of their line. `true`: handled.
 pub fn before_key(edit: &mut TextEdit, ai: &mut HashSet<u32>, ev: &KeyEvent) -> bool {
     let (a, b) = edit.range();
@@ -531,6 +569,32 @@ mod tests {
     fn html(md: &str) -> String {
         let (edit, ai) = document(&ai::lines(md, "", 9, true), 1, &[0, 1, 2, 3, 4, 5, 6, 7, 8]);
         to_html(&edit, &ai)
+    }
+
+    #[test]
+    fn a_next_step_finds_its_task_only_if_that_is_certain() {
+        let pill = |seqs: &str| format!("<span data-pill=\"q2:1:{seqs}\">\u{2060}</span>");
+        let task = |text: &str, seqs| format!("<p><span data-pill=\"todo\">\u{2060}</span>{text}{}</p>", pill(seqs));
+        let html = task("Me: Set up the test environment (by Tuesday)", "8")
+            + &task("Omar: Send the certificates", "5")
+            + &task("Mia: Angebot für den Shop schreiben (bis 14.)", "7,9");
+        let edit = load(&html);
+        let find = |title: &str, version, seqs: &[i64]| {
+            let step = Step { title: title.into(), version, seqs: seqs.into() };
+            task_for(&edit, &step).map(|(t, _)| t.text.split_once(':').unwrap().0.to_owned())
+        };
+        assert_eq!(find("Set up the test environment for Northwind", 2, &[8]).as_deref(), Some("Me"));
+        assert_eq!(find("Angebot schreiben", 2, &[9]).as_deref(), Some("Mia"));
+        assert_eq!(find("Send certificates", 2, &[]).as_deref(), Some("Omar"), "the very same words");
+        for (title, version, seqs) in [
+            ("Set up the test environment for Northwind", 1, &[8][..]),
+            ("Set up the test environment for Northwind", 2, &[3]),
+            ("Send the offer", 2, &[5]),
+            ("Certificates", 2, &[5]),
+            ("Call Omar", 2, &[5]),
+        ] {
+            assert_eq!(find(title, version, seqs), None, "{title}");
+        }
     }
 
     #[test]

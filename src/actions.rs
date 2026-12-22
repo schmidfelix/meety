@@ -926,6 +926,33 @@ pub fn list(conn: &Connection, planner: &Planner, meeting: &str, now: i64) -> Re
     Ok(List { state, actions })
 }
 
+/// What this suggestion is about, to find it among the tasks.
+pub fn about(draft: &Draft, version: i64, seqs: impl Iterator<Item = i64>) -> summary::Step {
+    let (Draft::Block { title, .. } | Draft::Reminder { title, .. } | Draft::Mail { subject: title, .. }) = draft;
+    summary::Step { title: title.clone(), version, seqs: seqs.collect() }
+}
+
+/// Leaves out what the page hides: suggestions whose task is done. Only for the newest meetings, the list shows
+/// nothing for the others.
+pub fn count_open(conn: &Connection, meetings: &mut [Meeting]) -> Result<()> {
+    for m in meetings.iter_mut().filter(|m| m.has_fresh_steps()) {
+        let Some(html) = db::summary(conn, &m.id)?.html else { continue };
+        let edit = summary::load(&html);
+        let mut q = conn.prepare_cached(&format!(
+            "SELECT content, sources, (SELECT transcript_version FROM meetings WHERE id = ?1) FROM actions
+             WHERE meeting_id = ?1 AND status = 'open' AND content IS NOT NULL AND {}",
+            db::holds()
+        ))?;
+        let rows = q.query_map([&m.id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        for (content, sources, version) in rows.collect::<rusqlite::Result<Vec<(String, String, i64)>>>()? {
+            let sources: Vec<Line> = serde_json::from_str(&sources)?;
+            let step = about(&serde_json::from_str(&content)?, version, sources.into_iter().map(|(seq, _)| seq));
+            m.steps -= summary::task_for(&edit, &step).is_some_and(|(task, _)| task.done) as usize;
+        }
+    }
+    Ok(())
+}
+
 /// Times, calendar and addresses for what is still open. Without access to the calendar they stay empty.
 fn fill_in(conn: &Connection, planner: &Planner, m: &Meeting, actions: &mut [Action], now: i64) -> Result<()> {
     let (mut blocks, mut last) = (false, now);

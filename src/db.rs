@@ -437,6 +437,13 @@ pub struct Meeting {
     pub recording: Option<String>,
 }
 
+impl Meeting {
+    /// Whether the list says how many next steps there are.
+    pub fn has_fresh_steps(&self) -> bool {
+        self.steps > 0 && ["Today", "Yesterday"].contains(&&*self.day)
+    }
+}
+
 /// Speaker key of the user's own microphone.
 pub const ME: &str = "microphone";
 /// Speaker key for voices Hex could not tell apart.

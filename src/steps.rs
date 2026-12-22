@@ -1,6 +1,8 @@
 //! "Next steps" below the summary: what `actions.rs` suggests, as cards. A card shows every value; a click on one
 //! changes only that one, and "Add" does exactly what the card says.
 
+use std::collections::HashMap;
+
 use rune::{El, Icon, Key, KeyEvent, TextEdit, Tx, col, el, icon, row, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, Kit, Placement, TextArea, TextInput, glyphs};
 use rusqlite::{Connection, OptionalExtension};
@@ -11,6 +13,7 @@ use crate::db::{self, Result};
 use crate::detail::{self, Open, Overlay, line_icon};
 use crate::manage::{Note, Revert, pressed_chip, short_day, small};
 use crate::settings::Area;
+use crate::summary;
 use crate::ui::{State, card, clock, duration};
 
 const FIELD: &str = "step-field";
@@ -32,6 +35,8 @@ pub struct Steps {
     cards: Vec<Card>,
     /// Added since the page was opened.
     done: Vec<Done>,
+    /// All that was added, now or earlier.
+    added: Vec<(summary::Step, &'static Icon)>,
     /// Calendars for a block. Empty: no access.
     targets: Vec<Target>,
     /// The same for a reminder.
@@ -49,6 +54,8 @@ pub struct Steps {
 
 struct Card {
     id: i64,
+    /// Stays when the user changes the title.
+    about: summary::Step,
     sources: Vec<(String, i64)>,
     shown: Shown,
     /// The user changed something, so loading again must not take it back.
@@ -286,19 +293,49 @@ pub fn open_outside(address: &str) -> std::io::Result<()> {
     std::process::Command::new("/usr/bin/open").arg(address).spawn().map(drop)
 }
 
-impl Steps {
-    fn card(&self, id: i64) -> Option<&Card> {
-        self.cards.iter().find(|c| c.id == id)
+impl Open {
+    /// The suggestions to see. Ticking off its task hides one, with everything the user changed on it, and it is back
+    /// when the tick is gone; not while the user is at it.
+    fn cards(&self) -> impl Iterator<Item = &Card> {
+        let edited = match &self.overlay {
+            Some(Overlay::Step(e)) => Some(e.id),
+            Some(Overlay::Mail(m)) => Some(m.id),
+            _ => None,
+        };
+        let task_done = |c: &Card| summary::task_for(&self.doc, &c.about).is_some_and(|(task, _)| task.done);
+        self.steps.cards.iter().filter(move |c| self.notes || c.busy || edited == Some(c.id) || !task_done(c))
     }
 
     /// Everything to see, what was added at the place of its card.
-    fn lines(&self) -> Vec<Line<'_>> {
-        let mut lines: Vec<_> = self.cards.iter().map(Line::Card).collect();
+    fn step_lines(&self) -> Vec<Line<'_>> {
+        let mut lines: Vec<_> = self.cards().map(Line::Card).collect();
         // In the order of their places.
-        for done in &self.done {
+        for done in &self.steps.done {
             lines.insert(done.at.min(lines.len()), Line::Done(done));
         }
         lines
+    }
+
+    /// The tasks with a next step, by the id of their reference: its symbol, and its card unless it was added.
+    pub fn linked_tasks(&self) -> HashMap<String, (&'static Icon, Option<i64>)> {
+        let mut found = HashMap::new();
+        if self.notes {
+            return found;
+        }
+        let cards = self.cards().map(|c| (&c.about, glyph(&c.shown.draft), Some(c.id)));
+        // What is still to do comes first.
+        for (about, icon, card) in cards.chain(self.steps.added.iter().map(|(about, icon)| (about, *icon, None))) {
+            if let Some((_, id)) = summary::task_for(&self.doc, about).filter(|(task, _)| !task.done) {
+                found.entry(id).or_insert((icon, card));
+            }
+        }
+        found
+    }
+}
+
+impl Steps {
+    fn card(&self, id: i64) -> Option<&Card> {
+        self.cards.iter().find(|c| c.id == id)
     }
 
     /// The other drafts, whose times are taken as well.
@@ -308,9 +345,9 @@ impl Steps {
 
     fn set(&mut self, new: Loaded) {
         let mut old = std::mem::take(&mut self.cards);
-        let Loaded { cards, targets, lists, days, state, event } = new;
+        let Loaded { cards, added, targets, lists, days, state, event } = new;
         let other_event = self.event != event;
-        self.cards = cards;
+        (self.cards, self.added) = (cards, added);
         self.done.retain(|d| self.cards.iter().all(|c| c.id != d.id));
         for card in &mut self.cards {
             if let Some(i) = old.iter().position(|o| o.id == card.id && (o.changed || o.busy)) {
@@ -377,6 +414,7 @@ impl Steps {
 
 struct Loaded {
     cards: Vec<Card>,
+    added: Vec<(summary::Step, &'static Icon)>,
     targets: Vec<Target>,
     lists: Vec<Target>,
     days: Vec<(String, String)>,
@@ -386,15 +424,29 @@ struct Loaded {
 
 fn load(conn: &Connection, planner: &Planner, meeting: &str) -> Result<Loaded> {
     let list = actions::list(conn, planner, meeting, now())?;
-    let sql = "SELECT event_id FROM meetings WHERE id = ?1";
-    let event = conn.query_row(sql, [meeting], |r| r.get(0)).optional()?.flatten();
-    let open: Vec<_> = list.actions.into_iter().filter(|a| !a.done).collect();
+    let sql = "SELECT event_id, transcript_version FROM meetings WHERE id = ?1";
+    let found = conn.query_row(sql, [meeting], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+    let (event, version) = found.unwrap_or_default();
+    let about = |a: &actions::Action| {
+        let seqs = a.sources.iter().filter_map(|(link, _)| link.rsplit_once('/')?.1.parse().ok());
+        actions::about(&a.draft, version, seqs)
+    };
+    let (done, open): (Vec<_>, Vec<_>) = list.actions.into_iter().partition(|a| a.done);
+    let added = done.iter().map(|a| (about(a), glyph(&a.draft))).collect();
     let mut cards = Vec::new();
     for action in &open {
         let others: Vec<_> = open.iter().filter(|o| o.id != action.id).map(|o| o.draft.clone()).collect();
         let shown = shown(conn, planner, &action.draft, &others, None)?;
         let sources = action.sources.clone();
-        cards.push(Card { id: action.id, sources, shown, changed: false, busy: false, error: None });
+        cards.push(Card {
+            id: action.id,
+            about: about(action),
+            sources,
+            shown,
+            changed: false,
+            busy: false,
+            error: None,
+        });
     }
     let places = |reminders: bool| {
         let any = open.iter().any(|a| match a.draft {
@@ -412,7 +464,7 @@ fn load(conn: &Connection, planner: &Planner, meeting: &str) -> Result<Loaded> {
         Ok((day, short_day(&db::day_of(conn, noon)?, true)))
     };
     let days = if open.is_empty() { vec![] } else { (0..7).map(day).collect::<Result<_>>()? };
-    Ok(Loaded { cards, targets, lists, days, state: list.state, event })
+    Ok(Loaded { cards, added, targets, lists, days, state: list.state, event })
 }
 
 impl State {
@@ -490,16 +542,24 @@ impl State {
 
     /// Open suggestions of this page.
     pub fn open_steps(&self) -> usize {
-        self.open.as_ref().filter(|o| !o.notes).map_or(0, |o| o.steps.cards.len())
+        self.open.as_ref().filter(|o| !o.notes).map_or(0, |o| o.cards().count())
     }
 
     /// Moves the focus to the first suggestion.
     pub fn go_to_steps(&self, tx: &mut Tx) {
-        if let Some(card) = self.open.as_ref().filter(|o| !o.notes).and_then(|o| o.steps.cards.first()) {
-            let key = format!("step-{}-title", card.id);
+        if let Some(card) = self.open.as_ref().filter(|o| !o.notes).and_then(|o| o.cards().next()) {
             tx.scroll_into_view("steps");
-            tx.focus(key, true);
+            tx.focus(format!("step-{}-title", card.id), true);
         }
+    }
+
+    /// From a task to its next step. `false`: it has none that is open.
+    pub fn go_to_step_of(&self, reference: &str, tx: &mut Tx) -> bool {
+        let linked = self.open.as_ref().map(Open::linked_tasks).unwrap_or_default();
+        let Some((_, Some(card))) = linked.get(reference) else { return false };
+        tx.scroll_into_view(format!("step-{card}"));
+        tx.focus(format!("step-{card}-title"), true);
+        true
     }
 
     fn step_card(&mut self, id: i64) -> Option<&mut Card> {
@@ -688,17 +748,15 @@ impl State {
     /// Leaves a line in place of the card, if it is still there to see.
     fn step_added(&mut self, id: i64, text: &str, tx: &mut Tx) -> bool {
         let Some(open) = &mut self.open else { return false };
+        let at = open.step_lines().iter().position(|l| matches!(l, Line::Card(c) if c.id == id));
+        let Some(at) = at else { return false };
+        let next = open.cards().find(|c| c.id != id).map(|c| format!("step-{}-title", c.id));
         let steps = &mut open.steps;
-        let Some(at) = steps.lines().iter().position(|l| matches!(l, Line::Card(c) if c.id == id)) else {
-            return false;
-        };
         let draft = &steps.card(id).unwrap().shown.draft;
         let done = Done { id, at, title: title(draft).to_owned(), text: text.to_owned() };
         steps.done.push(done);
         steps.done.sort_by_key(|d| d.at);
-        let last = steps.cards.len() == 1;
         steps.cards.retain(|c| c.id != id);
-        let next = steps.cards.iter().find(|_| !last).map(|c| format!("step-{}-title", c.id));
         tx.focus(next.unwrap_or_else(|| format!("step-{id}-undo")), false);
         !open.notes
     }
@@ -706,13 +764,16 @@ impl State {
     fn remove_step(&mut self, id: i64, tx: &mut Tx) {
         let Some(open) = &mut self.open else { return };
         let Some(i) = open.steps.cards.iter().position(|c| c.id == id) else { return };
-        if let Some(at) = open.steps.lines().iter().position(|l| matches!(l, Line::Card(c) if c.id == id)) {
+        let at = open.step_lines().iter().position(|l| matches!(l, Line::Card(c) if c.id == id));
+        let shown: Vec<i64> = open.cards().map(|c| c.id).collect();
+        if let Some(at) = at {
             open.steps.done.iter_mut().filter(|d| d.at > at).for_each(|d| d.at -= 1);
         }
         open.steps.cards.remove(i);
         // The keyboard goes on with the next one.
-        if let Some(next) = open.steps.cards.get(i).or(open.steps.cards.last()) {
-            tx.focus(format!("step-{}-title", next.id), false);
+        let next = shown.iter().skip_while(|c| **c != id).nth(1).or(shown.iter().rfind(|c| **c != id));
+        if let Some(next) = next {
+            tx.focus(format!("step-{next}-title"), false);
         }
     }
 
@@ -862,7 +923,7 @@ impl Steps {
 pub fn section(s: &State, open: &Open, k: &Kit) -> Option<El> {
     let steps = &open.steps;
     let quiet = |s: &str| text(s.to_owned()).font(k.ty.ui).color(k.c.text_muted).wrap();
-    let lines = steps.lines();
+    let lines = open.step_lines();
     let content = if !lines.is_empty() {
         let mut list = card(k);
         for (i, line) in lines.iter().enumerate() {
@@ -1277,8 +1338,8 @@ pub mod tests {
         let text = created(&dir);
         assert!(text.contains(&start.to_string()) && text.contains(&(start + 45 * 60_000).to_string()), "{text}");
         // The page says so itself, in place of the card.
-        let steps = &rt.state.open.as_ref().unwrap().steps;
-        assert!(matches!(steps.lines()[0], Line::Done(d) if d.text.contains(&shown.time)));
+        let open = rt.state.open.as_ref().unwrap();
+        assert!(matches!(open.step_lines()[0], Line::Done(d) if d.text.contains(&shown.time)));
         assert!(rt.state.manage.note.is_none());
         press(&mut rt, Key::Command('z'), true);
         wait(&mut rt, |s| cards(s).len() == 3 && s.open.as_ref().unwrap().steps.done.is_empty());
@@ -1293,6 +1354,65 @@ pub mod tests {
         wait(&mut rt, |s| cards(s).len() == 2 && s.manage.note.is_some());
         press(&mut rt, Key::Command('z'), true);
         wait(&mut rt, |s| cards(s).len() == 3);
+    }
+
+    #[test]
+    fn ticking_off_its_task_hides_a_card_and_loses_nothing() {
+        let (mut rt, dir, _say) = setup("steps-task");
+        let conn = db::open(&dir).unwrap();
+        let version: i64 = conn.query_row("SELECT transcript_version FROM meetings", [], |r| r.get(0)).unwrap();
+        let task = |text: &str, id| {
+            let pill = |id: &str| format!("<span data-pill=\"{id}\">\u{2060}</span>");
+            format!("<p>{}{text}{}</p>", pill("todo"), pill(id))
+        };
+        let own = format!("q{version}:1:0");
+        let html = task("Me: Write the offer (by Friday)", &own) + &task("Ben: Sort seeds", "q9:2:0");
+        conn.execute("UPDATE summaries SET html = ?1", [html]).unwrap();
+        // The list only counts for new ones.
+        conn.execute("UPDATE meetings SET started_at_ms = unixepoch() * 1000", []).unwrap();
+        rt.update(|s, _| s.steps_changed("m1"));
+        wait(&mut rt, |s| s.open.as_ref().unwrap().doc.text.contains("offer"));
+        let seen = |s: &State| s.open.as_ref().unwrap().cards().map(|c| c.id).collect::<Vec<_>>();
+        let linked = |s: &State| {
+            let linked = s.open.as_ref().unwrap().linked_tasks();
+            linked.into_iter().map(|(id, (icon, card))| (id, icon.name, card)).collect::<Vec<_>>()
+        };
+        assert_eq!(linked(&rt.state), [(own.clone(), glyphs::CALENDAR.name, Some(1))]);
+
+        // Changed, then ticked off and open again.
+        enter(&mut rt, "step-1-title", " for Anna");
+        let tick = |rt: &mut Runtime<State>, done| {
+            rt.update(move |s, tx| {
+                let key = summary::tasks(&s.open.as_ref().unwrap().doc)[0].key;
+                s.tick_task("m1", key, done, tx);
+            });
+            rt.frame(1.0 / 60.0);
+        };
+        tick(&mut rt, true);
+        assert_eq!((seen(&rt.state), rt.find("step-1").is_some()), (vec![2, 3], false));
+        assert!(linked(&rt.state).is_empty() && rt.state.open_steps() == 2);
+        wait(&mut rt, |s| s.meetings[0].steps == 2);
+        rt.update(|s, _| s.load_steps());
+        tick(&mut rt, false);
+        wait(&mut rt, |s| s.meetings[0].steps == 3);
+        assert_eq!(seen(&rt.state), [1, 2, 3]);
+        assert_eq!(title(&cards(&rt.state)[0].shown.draft), "Write offer for Anna");
+
+        // Not while it is being changed.
+        click(&mut rt, "step-1-minutes");
+        tick(&mut rt, true);
+        assert_eq!(seen(&rt.state), [1, 2, 3]);
+        press(&mut rt, Key::Escape, false);
+        assert_eq!(seen(&rt.state), [2, 3]);
+        tick(&mut rt, false);
+
+        // Added: the task stays open and says so, and ticking it off removes nothing from the calendar.
+        click(&mut rt, "step-1-add");
+        wait(&mut rt, |s| linked(s) == [(own.clone(), glyphs::CALENDAR.name, None)]);
+        assert!(!summary::tasks(&rt.state.open.as_ref().unwrap().doc)[0].done);
+        tick(&mut rt, true);
+        wait(&mut rt, |s| s.meetings[0].steps == 2);
+        assert!(created(&dir).contains("Write offer for Anna"));
     }
 
     #[test]

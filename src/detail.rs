@@ -1265,6 +1265,9 @@ fn editor(open: &Open, width: f32, k: &Kit) -> El {
                 s.go_to_moment(at, tx);
                 return true;
             }
+            if s.go_to_step_of(id, tx) {
+                return true;
+            }
             let is_todo = !id.starts_with('q');
             tx.text_offset_at(DOC, at.x, at.y, move |s: &mut State, byte, tx| {
                 let Some(byte) = byte else { return };
@@ -1323,7 +1326,7 @@ fn symbol(icon: &'static Icon, color: Color) -> Pixels {
         let svg = format!(
             r#"<svg xmlns="http://www.w3.org/2000/svg" width="22" height="16" viewBox="{} 0 22 16" fill="none">{}</svg>"#,
             // A checkbox is flush left above the text, a reference follows it with a little distance.
-            if icon.name == QUOTE.name { -3 } else { 1 },
+            if [BOX.name, BOX_DONE.name, moment::FLAG.name].contains(&icon.name) { 1 } else { -3 },
             icon.body
         );
         let options = rune_svg::SvgOptions { current_color: color, ..Default::default() };
@@ -1348,6 +1351,7 @@ fn doc_input(doc: &TextEdit, open: &Open, read_only: bool, k: &Kit) -> El {
         .map(|(_, id)| id)
         .chain(shown)
         .collect();
+    let linked = if read_only { HashMap::new() } else { open.linked_tasks() };
     let (strong, accent) = (k.c.text_muted, k.c.text_accent);
     let paragraphs = doc.paragraphs();
     let from_ai = |start| read_only || summary::is_ai(doc, start, &open.ai);
@@ -1385,6 +1389,13 @@ fn doc_input(doc: &TextEdit, open: &Open, read_only: bool, k: &Kit) -> El {
         .spans(spans)
         .text_highlights(lit)
         .pill_inline_image(move |id| {
+            if let Some((icon, card)) = linked.get(id) {
+                let (color, label, help) = match card {
+                    Some(_) => (accent, "Next step for this task", "Show the next step. References with ⌘E"),
+                    None => (strong, "Next step added", "Next step added. Show the references  ⌘E"),
+                };
+                return Some(InlineImage::new(symbol(icon, color), SYMBOL_WIDTH, 13.0, 3.0).label(label).help(help));
+            }
             let (icon, color, label) = match id {
                 summary::TODO => (&BOX, strong, "To do"),
                 summary::DONE => (&BOX_DONE, accent, "Done"),
