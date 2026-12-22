@@ -219,7 +219,8 @@ pub fn gather(conn: &Connection, events: &[Event], now: i64) -> Result<Vec<(Upco
         let mut history = history(conn, &found, event)?;
         history.folder = past.filed(conn, event)?;
         // Not even from the others: what is missing would look as if there were nothing.
-        let off = history.meetings.iter().any(|m| off.contains(m))
+        let off = gate::of_event(conn, event)?.is_some()
+            || history.meetings.iter().any(|m| off.contains(m))
             || history.folder.is_some_and(|f| past.closed.contains(&f));
         let stored: Option<(String, i64, Option<String>)> = conn
             .query_row("SELECT state, calls, points FROM briefings WHERE event_id = ?1", [&event.id], |r| {
@@ -503,7 +504,8 @@ pub fn write(conn: &mut Connection, ask: &Ask, event: &Event, h: &History) -> Re
     let about = format!("{}\nDate: {}", about_event(event), db::date_of(conn, event.start_ms)?);
     let input = ai::block("event", &about) + &ai::block("meetings", h.text.trim_end());
     let request = ai::Request { system: &system, input: &input, model: "sonnet", effort: "low", mcp: None };
-    let about = About { meetings: &h.meetings, folder: h.folder, others: false, confirmed: false };
+    let meetings: Vec<String> = [live::event_notes(&event.id)].into_iter().chain(h.meetings.iter().cloned()).collect();
+    let about = About { meetings: &meetings, folder: h.folder, others: None, confirmed: false };
     let points = match gate::ask(ask, conn, &about, request, &AtomicBool::new(false), &mut |_| {}) {
         Ok(answer) => parse(&answer, &h.sources),
         Err(e) if ai::is_about_the_text(&e) => None,

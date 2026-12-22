@@ -191,7 +191,7 @@ fn generate(
         input += &format!("Language: {code}. Title and notes are in this language, whatever the template is in.\n");
     }
     let request = ai::Request { system: &system, input: &input, model: "sonnet", effort: "low", mcp: None };
-    let about = About { meetings: &[id.to_owned()], folder: meeting.folder, others: false, confirmed };
+    let about = About { meetings: &[id.to_owned()], folder: meeting.folder, others: None, confirmed };
     let answer = gate::ask(ask, conn, &about, request, &run.cancel, &mut |event| {
         let ai::Event::Delta(delta) = event else { return };
         so_far += &delta;

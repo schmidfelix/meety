@@ -1,11 +1,13 @@
-//! `meety mcp`: MCP server over stdin and stdout, one JSON-RPC message per line. Read-only.
+//! `meety mcp`: MCP server over stdin and stdout, one JSON-RPC message per line. Read-only, except that it notes what it
+//! has shown for a chat of the app.
 //! Nothing but protocol goes to stdout.
 
 use std::collections::HashMap;
 use std::io::{self, BufRead, Write};
 use std::path::Path;
+use std::time::Duration;
 
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -44,6 +46,8 @@ pub enum Only<'a> {
 pub struct Source<'a> {
     pub dir: &'a Path,
     pub only: Only<'a>,
+    /// The question in a chat of the app it was started for.
+    pub turn: Option<i64>,
 }
 
 pub fn run(source: Source) {
@@ -131,6 +135,7 @@ fn respond(source: Source, method: &str, params: &Value) -> std::result::Result<
                 Value::Null => json!({}),
                 a => a.clone(),
             };
+            let asked = arguments["id"].clone();
             let result = match name {
                 "search_meetings" => search_meetings(source, arguments),
                 "list_meetings" => list_meetings(source, arguments),
@@ -138,6 +143,8 @@ fn respond(source: Source, method: &str, params: &Value) -> std::result::Result<
                 "get_summary" => get_summary(source, arguments),
                 _ => return Err((-32602, format!("Unknown tool: {name}"), Value::Null)),
             };
+            // Shows nothing it could not note.
+            let result = result.and_then(|v| note(source, asked, &v).map(|()| v));
             let (text, failed) = match result {
                 Ok(v) => (v.to_string(), false),
                 Err(e) => (e.to_string(), true),
@@ -153,6 +160,23 @@ fn respond(source: Source, method: &str, params: &Value) -> std::result::Result<
         }
     }
     Ok(result)
+}
+
+/// Adds the meetings in a result to those the answer may have something from.
+fn note(source: Source, asked: Value, result: &Value) -> Result<()> {
+    let Some(turn) = source.turn else { return Ok(()) };
+    let shown = result["meetings"].as_array().into_iter().flatten().map(|m| m["id"].clone());
+    let ids: Vec<Value> = shown.chain([asked]).filter(Value::is_string).collect();
+    let conn = Connection::open_with_flags(source.dir.join("meety.db"), OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    conn.busy_timeout(Duration::from_secs(5))?;
+    // NULL stays: then it is not even known what the question came with.
+    conn.execute(
+        "UPDATE turns SET read = (SELECT json_group_array(value) FROM
+             (SELECT value FROM json_each(turns.read) UNION SELECT value FROM json_each(?2)))
+         WHERE id = ?1 AND read IS NOT NULL",
+        params![turn, json!(ids).to_string()],
+    )?;
+    Ok(())
 }
 
 fn tools() -> Value {
@@ -631,7 +655,7 @@ mod tests {
     fn call_in(dir: &Path, only: Only, name: &str, arguments: Value) -> std::result::Result<Value, String> {
         let line = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call",
                            "params": { "name": name, "arguments": arguments } });
-        let answer = answer(Source { dir, only }, line.to_string().as_bytes()).unwrap();
+        let answer = answer(Source { dir, only, turn: Some(1) }, line.to_string().as_bytes()).unwrap();
         let text = answer["result"]["content"][0]["text"].as_str().unwrap().to_owned();
         if answer["result"]["isError"] == true { Err(text) } else { Ok(serde_json::from_str(&text).unwrap()) }
     }
@@ -642,12 +666,21 @@ mod tests {
 
     #[test]
     fn a_chat_about_an_event_sees_nothing_but_its_meetings() {
-        let (dir, _conn) = setup("mcp-termin");
+        let (dir, conn) = setup("mcp-termin");
+        conn.execute_batch(
+            "INSERT INTO chats (id, scope) VALUES (1, 'all');
+             INSERT INTO turns (id, chat_id, question, read) VALUES (1, 1, 'q', '[\"m-before\"]'), (2, 1, 'q', NULL);",
+        )
+        .unwrap();
         let only = ["m-garten".to_owned()];
         let ask = |name: &str, arguments| call_in(&dir, Only::Meetings(&only), name, arguments);
         let list = ask("list_meetings", json!({})).unwrap();
         assert_eq!((ids(&list), &list["folders"]), (vec!["m-garten"], &json!([])));
+        let read = || conn.query_row("SELECT read FROM turns WHERE id = 1", [], |r| r.get::<_, String>(0)).unwrap();
+        assert_eq!(read(), r#"["m-before","m-garten"]"#, "for when AI is turned off for one of them");
         assert!(ask("get_transcript", json!({ "id": "m-rabatt" })).unwrap_err().starts_with("Unknown meeting ID"));
+        call(&dir, "get_transcript", json!({ "id": "m-rabatt" })).unwrap();
+        assert_eq!(read(), r#"["m-before","m-garten","m-rabatt"]"#);
         let none = call_in(&dir, Only::Meetings(&[]), "list_meetings", json!({})).unwrap();
         assert_eq!(none["total"], 0);
     }
@@ -890,7 +923,7 @@ mod tests {
         ]
         .join("\n");
         let mut output = Vec::new();
-        serve(Source { dir: &dir, only: Only::All }, input.as_bytes(), &mut output).unwrap();
+        serve(Source { dir: &dir, only: Only::All, turn: None }, input.as_bytes(), &mut output).unwrap();
         let output = String::from_utf8(output).unwrap();
         let out: Vec<Value> = output.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
         assert_eq!(out.len(), 12);

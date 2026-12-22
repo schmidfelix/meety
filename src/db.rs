@@ -363,6 +363,11 @@ const MIGRATIONS: &[&str] = &[
     -- The series of the event, one id per line, as only the calendar knows it and not for long.
     ALTER TABLE notes ADD COLUMN event_series TEXT;
 ",
+    "
+    -- Every meeting the answer may have something from, as a list of ids, for when AI is turned off for one of them.
+    -- NULL: not known, as for answers from before.
+    ALTER TABLE turns ADD COLUMN read TEXT;
+",
 ];
 
 /// A meeting as it comes from the source.

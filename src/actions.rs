@@ -321,7 +321,7 @@ pub fn suggest(conn: &mut Connection, ask: &Ask, id: &str, now: i64) -> Result<(
             params![id, uncounted, error],
         )
     };
-    let about = About { meetings: &[id.to_owned()], folder: meeting.folder, others: false, confirmed: false };
+    let about = About { meetings: &[id.to_owned()], folder: meeting.folder, others: None, confirmed: false };
     let answer = match gate::ask(ask, conn, &about, request, &AtomicBool::new(false), &mut |_| {}) {
         Ok(answer) => parse(conn, &answer, &meeting, &transcript.lines, now)?,
         Err(e) if ai::is_about_the_text(&e) => None,

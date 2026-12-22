@@ -61,6 +61,7 @@ pub fn suggest(conn: &mut Connection, ask: &Ask) -> Result<bool> {
          WHERE m.id NOT IN (SELECT meeting_id FROM suggestions) GROUP BY m.id",
         [],
     )? > 0;
+    let before = gate::marked(conn)?;
     let due = due(conn)?;
     let mut seen = HashSet::new();
     // New ones first. After a useless answer in ever smaller groups (40, 10, 2), so that a meeting the AI can’t cope
@@ -85,7 +86,7 @@ pub fn suggest(conn: &mut Connection, ask: &Ask) -> Result<bool> {
     };
     // The network or the account say nothing about these meetings, so such an error does not count.
     let ids: Vec<String> = batch.iter().map(|d| d.id.clone()).collect();
-    let about = About { meetings: &ids, folder: None, others: true, confirmed: false };
+    let about = About { meetings: &ids, folder: None, others: Some(&before), confirmed: false };
     let names = match gate::ask(ask, conn, &about, request, &AtomicBool::new(false), &mut |_| {}) {
         Ok(answer) => parse(&answer, batch.len()),
         Err(e) if ai::is_about_the_text(&e) => None,

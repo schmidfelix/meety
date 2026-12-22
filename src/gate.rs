@@ -19,6 +19,7 @@ use crate::ui::State;
 use crate::{ai, calendar, filing};
 
 pub const OFF: &str = "AI is turned off for this meeting.";
+const EARLIER: &str = "AI is turned off for an earlier meeting this is about.";
 const CHANGED: &str = "AI was turned off for a meeting while Claude was at work, so the answer was dropped. Please try \
     again.";
 
@@ -40,12 +41,13 @@ type Call<'c> = dyn Fn(&Checked, &AtomicBool, &mut dyn FnMut(ai::Event)) -> Answ
 
 /// Whose content a request has.
 pub struct About<'a> {
-    /// Meetings, recordings or notes that are in the text itself.
+    /// Meetings, recordings or notes that are in the text itself, first the one it is about.
     pub meetings: &'a [String],
     /// Where they belong, if that is known in another way than by filing.
     pub folder: Option<i64>,
-    /// Also what is open to AI in general: names of folders, or tools that look into the meetings.
-    pub others: bool,
+    /// Also what is open to AI in general: names of folders, or tools that look into the meetings. What was `marked`
+    /// before any of it was read.
+    pub others: Option<&'a HashSet<String>>,
     /// The user wants this one call although AI is off.
     pub confirmed: bool,
 }
@@ -61,16 +63,21 @@ pub fn ask(
     on_event: &mut dyn FnMut(ai::Event),
 ) -> Answer {
     let marked = |conn: &Connection| marked(conn).map_err(|e| e.to_string());
-    let before = marked(conn)?;
     let check = |now: &HashSet<String>| {
-        let off = about.meetings.iter().any(|m| now.contains(m)) || about.folder.is_some_and(|f| now.contains(&key(f)));
-        match about.confirmed {
-            false if off => Err(OFF.to_owned()),
-            false if about.others && !now.is_subset(&before) => Err(CHANGED.to_owned()),
-            _ => Ok(()),
+        let off = |m: &String| now.contains(m);
+        if about.confirmed {
+            Ok(())
+        } else if about.meetings.first().is_some_and(off) || about.folder.is_some_and(|f| off(&key(f))) {
+            Err(OFF.to_owned())
+        } else if about.meetings.iter().any(off) {
+            Err(EARLIER.to_owned())
+        } else if about.others.is_some_and(|before| !now.is_subset(before)) {
+            Err(CHANGED.to_owned())
+        } else {
+            Ok(())
         }
     };
-    check(&before)?;
+    check(&marked(conn)?)?;
     let path = conn.path().map(str::to_owned);
     let answer = std::thread::scope(|scope| {
         let (running, over) = channel::<()>();
@@ -94,10 +101,10 @@ pub fn ask(
 
 /// The answer was refused or dropped here, so nothing is wrong.
 pub fn is_refusal(error: &str) -> bool {
-    [OFF, CHANGED].contains(&error)
+    [OFF, EARLIER, CHANGED].contains(&error)
 }
 
-fn key(folder: i64) -> String {
+pub fn key(folder: i64) -> String {
     format!("folder/{folder}")
 }
 
@@ -603,6 +610,57 @@ mod tests {
         crate::trash::purge(&mut conn, None).unwrap();
         add(&mut conn, "r1", 1, RARE, false);
         assert!(is_off(&conn, "r1").unwrap());
+    }
+
+    #[test]
+    fn an_earlier_answer_is_only_repeated_if_all_it_read_may_be() {
+        let dir = temp_dir("gate-history");
+        let mut conn = db::open(&dir).unwrap();
+        add(&mut conn, "secret", 2, RARE, true);
+        add(&mut conn, "open", 3, "Garden", true);
+        conn.execute_batch(&format!(
+            "INSERT INTO chats VALUES (1, 'all', NULL, NULL, 0);
+             INSERT INTO turns (id, chat_id, question, answer, read) VALUES
+                 (1, 1, 'q', 'From before', NULL), (2, 1, 'q', '{RARE} costs 42', '[\"open\", \"secret\"]'),
+                 (3, 1, 'q', 'Seeds', '[\"open\"]');
+             INSERT INTO turns (id, chat_id, question) VALUES (4, 1, 'Shorter'), (5, 1, 'Shorter'), (6, 1, 'Shorter');"
+        ))
+        .unwrap();
+        let answer = |turn: i64| {
+            let (sent, ask) = listener();
+            let hex = Path::new("/nonexistent");
+            chat::answer(&conn, (&dir, hex), (1, turn), &*ask, &AtomicBool::new(false), |_, _| {}).unwrap();
+            let read = conn.query_row("SELECT read FROM turns WHERE id = ?1", [turn], |r| r.get(0)).unwrap();
+            let read: Option<String> = read;
+            let mut read: Option<Vec<String>> = read.map(|r| serde_json::from_str(&r).unwrap());
+            read.iter_mut().for_each(|r| r.sort());
+            let sent = sent.lock().unwrap()[0].clone();
+            (["From before", RARE, "Seeds"].map(|t| sent.contains(t)), read)
+        };
+        assert_eq!(answer(4), ([true, true, true], None), "one of them is not known");
+        conn.execute("DELETE FROM turns WHERE id IN (1, 4)", []).unwrap();
+        assert_eq!(answer(5), ([false, true, true], Some(vec!["open".into(), "secret".into()])), "it rests on both");
+        conn.execute("INSERT INTO turns (id, chat_id, question, answer) VALUES (1, 1, 'q', 'From before')", [])
+            .unwrap();
+        set_meeting(&conn, "secret", true).unwrap();
+        assert_eq!(answer(6), ([false, false, true], Some(vec!["open".into()])));
+    }
+
+    #[test]
+    fn an_event_without_ai_gets_no_briefing() {
+        let mut conn = db::open(&temp_dir("gate-event")).unwrap();
+        add(&mut conn, "open", 2, "Garden", true);
+        filing::link(&mut conn, "open", Some(&event("past", NOW - 2 * HOUR)), true).unwrap();
+        let next = event("next", NOW + HOUR);
+        let gather = |conn: &Connection| briefing::gather(conn, std::slice::from_ref(&next), NOW).unwrap().remove(0);
+        let (before, history) = gather(&conn);
+        assert!(before.pending);
+        set_meeting(&conn, "event-next", true).unwrap();
+        assert!(!gather(&conn).0.pending);
+        // Turned off right before the call.
+        let (sent, ask) = listener();
+        briefing::write(&mut conn, &*ask, &next, &history).unwrap();
+        assert!(sent.lock().unwrap().is_empty());
     }
 
     #[test]

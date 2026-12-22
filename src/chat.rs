@@ -478,6 +478,7 @@ pub fn answer(
 ) -> Result<Reply> {
     let sql = "SELECT id, scope, meeting_id, folder_id FROM chats WHERE id = ?1";
     let scope = conn.query_row(sql, [chat], scope)?;
+    let off = gate::marked(conn)?;
     // Before anything is read: if a transcript is replaced from here on, its references count as outdated.
     let mut versions = db::transcript_versions(conn)?;
     let (known, removed) = (versions.clone(), removed(conn)?);
@@ -489,7 +490,7 @@ pub fn answer(
         Scope::Meeting(id) if live::is_event(id) => prep::upcoming(conn, id)?,
         _ => None,
     };
-    let (prompt, input) = input(conn, hex_dir, chat, turn, &scope, event.as_ref())?;
+    let (prompt, input, read) = input(conn, hex_dir, chat, turn, &scope, event.as_ref(), &off)?;
     let own = db::setting(conn, prompt.key())?;
     let about = ai::about(db::setting(conn, ai::ABOUT)?.as_deref());
     // Never for a chat about everything: it would take what holds for one client for the others.
@@ -503,7 +504,9 @@ pub fn answer(
     let services = connectors::chosen(db::setting(conn, connectors::KEY)?.as_deref());
     // The chat about one meeting has its transcript in the input, so it needs no server for meetings.
     let (config, mut allowed) = match prompt {
-        Prompt::AllMeetingsChat => tools(dir, &scope, event.as_ref()).map(|(config, tools)| (Some(config), tools))?,
+        Prompt::AllMeetingsChat => {
+            tools(dir, turn, &scope, event.as_ref()).map(|(config, tools)| (Some(config), tools))?
+        }
         _ => (None, Vec::new()),
     };
     allowed.extend(connectors::allowed(&services));
@@ -523,13 +526,16 @@ pub fn answer(
     let mut links = Links::new(conn, hex_dir, &scope);
     links.read = Some(versions.clone());
     let (mut so_far, mut shown, mut asked) = (String::new(), Instant::now(), Vec::new());
-    let meetings: Vec<String> = if let Scope::Meeting(id) = &scope { vec![id.clone()] } else { Vec::new() };
-    let folder = match meetings.first().filter(|id| !known.contains_key(*id) && event.is_none()) {
-        // A recording of an event whose series is filed.
-        Some(id) => folder.or(prep::upcoming(conn, id)?.and_then(|e| e.folder)),
-        None => folder,
-    };
-    let others = matches!(prompt, Prompt::AllMeetingsChat);
+    let mut meetings: Vec<String> = if let Scope::Meeting(id) = &scope { vec![id.clone()] } else { Vec::new() };
+    // As for a briefing: without one of them, it would look as if there was nothing.
+    meetings.extend(event.iter().flat_map(|e| e.meetings.clone()));
+    // What the tools read is added by the server, see `mcp`.
+    let read = read.map(|mut read| {
+        read.extend(meetings.iter().cloned().chain(folder.map(gate::key)));
+        json!(read).to_string()
+    });
+    conn.execute("UPDATE turns SET read = ?2 WHERE id = ?1", params![turn, read])?;
+    let others = matches!(prompt, Prompt::AllMeetingsChat).then_some(&off);
     let about = About { meetings: &meetings, folder, others, confirmed: false };
     let result = gate::ask(ask, conn, &about, request, cancel, &mut |event| match event {
         ai::Event::Delta(text) => {
@@ -615,8 +621,8 @@ fn status(tool: &str) -> &'static str {
 }
 
 /// This program as the server for the AI. A folder chat gets a server that knows nothing but the folder, one about an
-/// event nothing but its earlier meetings.
-fn tools(dir: &Path, scope: &Scope, event: Option<&Upcoming>) -> Result<(serde_json::Value, Vec<String>)> {
+/// event nothing but its earlier meetings. It notes for the turn which meetings it shows.
+fn tools(dir: &Path, turn: i64, scope: &Scope, event: Option<&Upcoming>) -> Result<(serde_json::Value, Vec<String>)> {
     let mut args = vec!["mcp".to_owned()];
     if let Scope::Meeting(_) = scope {
         args.push("--meetings".into());
@@ -630,12 +636,15 @@ fn tools(dir: &Path, scope: &Scope, event: Option<&Upcoming>) -> Result<(serde_j
     // A test is no server.
     let built = cfg!(test).then(|| concat!(env!("CARGO_MANIFEST_DIR"), "/target/debug/meety").into());
     let server = json!({ "command": built.map_or_else(std::env::current_exe, Ok)?, "args": args,
-                         "env": { "MEETY_DATA_DIR": std::path::absolute(dir)? } });
+                         "env": { "MEETY_DATA_DIR": std::path::absolute(dir)?, "MEETY_TURN": turn.to_string() } });
     let tools = ["search_meetings", "list_meetings", "get_transcript", "get_summary"];
     Ok((json!({ "mcpServers": { "meety": server } }), tools.map(|t| format!("mcp__meety__{t}")).into()))
 }
 
-/// Everything the AI gets to see besides the rules.
+/// Meetings that something may be from; `None` if that is not known.
+type Read = Option<HashSet<String>>;
+
+/// Everything the AI gets to see besides the rules, and what is in the earlier answers among it.
 fn input(
     conn: &Connection,
     hex_dir: &Path,
@@ -643,7 +652,8 @@ fn input(
     turn: i64,
     scope: &Scope,
     event: Option<&Upcoming>,
-) -> Result<(Prompt, String)> {
+    off: &HashSet<String>,
+) -> Result<(Prompt, String, Read)> {
     let clean = |s: &str| s.replace(['\n', '\r', '<'], " ");
     let (today, question, as_of): (String, String, Option<i64>) = conn.query_row(
         "SELECT strftime('%Y-%m-%d %H:%M', 'now', 'localtime'), question, as_of_ms FROM turns WHERE id = ?1",
@@ -710,31 +720,33 @@ fn input(
     };
     // Newest first until the space is used up. Raw text, so the AI finds its own references again.
     let mut q = conn.prepare(
-        "SELECT question, answer, versions FROM turns WHERE chat_id = ?1 AND id < ?2 AND answer IS NOT NULL
+        "SELECT question, answer, versions, read FROM turns WHERE chat_id = ?1 AND id < ?2 AND answer IS NOT NULL
          ORDER BY id DESC LIMIT ?3",
     )?;
     let mut links = Links::new(conn, hex_dir, scope);
-    let off = gate::marked(conn)?;
     let earlier = q.query_map([chat, turn, HISTORY_TURNS], |r| {
         let answer: String = r.get(1)?;
-        // From before AI was turned off for a meeting it is about.
-        if off.iter().any(|id| answer.contains(id)) {
-            return Ok(String::new());
+        let read: Read = r.get::<_, Option<String>>(3)?.and_then(|json| serde_json::from_str(&json).ok());
+        // From before AI was turned off for a meeting it has something from, or may have.
+        if read.as_ref().map_or(!off.is_empty(), |read| !read.is_disjoint(off)) {
+            return Ok(None);
         }
         links.read = read_versions(r.get(2)?);
         let answer = links.without_outdated(&connectors::without_asked(&answer));
-        Ok(format!("Question: {}\nAnswer: {answer}\n\n", r.get::<_, String>(0)?))
+        Ok(Some((format!("Question: {}\nAnswer: {answer}\n\n", r.get::<_, String>(0)?), read)))
     })?;
-    let (mut history, mut size) = (Vec::new(), 0);
+    let (mut history, mut size, mut all_read) = (Vec::new(), 0, Some(HashSet::new()));
     for turn in earlier {
-        let turn = turn?;
+        let Some((turn, read)) = turn? else { continue };
         size += turn.chars().count();
         if size > HISTORY_CHARS && !history.is_empty() {
             break;
         }
         history.push(turn.chars().take(HISTORY_CHARS).collect::<String>());
+        // The next answer can repeat what is in this one.
+        all_read = all_read.zip(read).map(|(all, read)| &all | &read);
     }
-    if history.iter().any(|h| !h.is_empty()) {
+    if !history.is_empty() {
         history.reverse();
         input += &ai::block("history", history.concat().trim_end());
     }
@@ -745,7 +757,7 @@ fn input(
     if QUICK.contains(&question.as_str()) || saved.iter().any(|q| q.text == question) {
         input += "Saved question: yes\n";
     }
-    Ok((prompt, input + &ai::block("question", &question)))
+    Ok((prompt, input + &ai::block("question", &question), all_read))
 }
 
 /// Leaves out the middle of an extremely long transcript and says so.
@@ -1563,7 +1575,7 @@ mod tests {
     fn a_chat_before_an_event_only_reaches_its_earlier_meetings() {
         let scope = Scope::Meeting("event-e1".into());
         let args = |event: Option<&Upcoming>| {
-            tools("/data".as_ref(), &scope, event).unwrap().0["mcpServers"]["meety"]["args"].clone()
+            tools("/data".as_ref(), 1, &scope, event).unwrap().0["mcpServers"]["meety"]["args"].clone()
         };
         assert_eq!(args(None), json!(["mcp", "--meetings", "none"]), "never all of them");
         let mut event = crate::today::tests::upcoming("e1", "");
@@ -1729,7 +1741,8 @@ mod tests {
         }
         // The AI does not get to see the old times again, but a new answer may use the new ones.
         save_question(&mut conn, 1, &Scope::Meeting("v".into()), &new_turn(3, "Also this?")).unwrap();
-        let (_, input) = input(&conn, NOWHERE.as_ref(), 1, 3, &Scope::Meeting("v".into()), None).unwrap();
+        let (_, input, _) =
+            input(&conn, NOWHERE.as_ref(), 1, 3, &Scope::Meeting("v".into()), None, &HashSet::new()).unwrap();
         assert!(input.contains("Answer: Is.\n") && !input.contains("Is [00:05]"), "{input}");
         assert_eq!(
             run(&mut conn, 3, "Also this?"),
@@ -2052,7 +2065,7 @@ mod tests {
         live::save_notes(&conn, "m1", "<p>Ask for the price</p><p>Only this</p>").unwrap();
         let scope = Scope::Meeting("m1".into());
         save_question(&mut conn, 1, &scope, &new_turn(1, "?")).unwrap();
-        let (_, input) = input(&conn, NOWHERE.as_ref(), 1, 1, &scope, None).unwrap();
+        let (_, input, _) = input(&conn, NOWHERE.as_ref(), 1, 1, &scope, None, &HashSet::new()).unwrap();
         assert!(!input.contains("pay late"), "{input}");
         assert!(input.contains(&ai::block("prepared", "Ask for the price")), "{input}");
     }
