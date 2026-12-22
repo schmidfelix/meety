@@ -444,9 +444,10 @@ pub fn toolbar(s: &State, k: &Kit) -> Option<El> {
         return ((home || event.is_some()) && s.back.is_some()).then(|| {
             let due = s.due().filter(|_| !starting && home);
             let label = match due {
-                Some(event) => format!("Record {}", event.title),
-                None if starting => "Starting…".into(),
-                None => if call { "Join & record" } else { "Record" }.into(),
+                // The event itself has "Join & record" then.
+                Some(event) if calendar::join_link(event).is_none() => format!("Record {}", event.title),
+                _ if starting => "Starting…".into(),
+                _ => if call { "Join & record" } else { "Record" }.into(),
             };
             let label = text(label).font(k.ty.ui_medium).color(k.c.text_base).truncate().shrink();
             let chip = chip(k, vec![dot(k), label]).max_w(240.0).key("record");
