@@ -11,7 +11,7 @@ use crate::db::{self, Result};
 use crate::detail::{self, Open, Overlay, line_icon};
 use crate::manage::{Note, Revert, pressed_chip, short_day, small};
 use crate::settings::Area;
-use crate::ui::{State, card, clock};
+use crate::ui::{State, card, clock, duration};
 
 const FIELD: &str = "step-field";
 const MINUTES: [i64; 6] = [15, 30, 45, 60, 90, 120];
@@ -271,11 +271,7 @@ fn parse_day(s: &str, days: &[(String, String)]) -> Option<String> {
 }
 
 fn length(minutes: i64) -> String {
-    match (minutes / 60, minutes % 60) {
-        (0, m) => format!("{m} min"),
-        (h, 0) => format!("{h} h"),
-        (h, m) => format!("{h} h {m} min"),
-    }
+    duration(minutes * 60_000)
 }
 
 /// Only for a click of the user: mail program and System Settings. A build for trying things out never does.
@@ -989,7 +985,9 @@ fn step(s: &State, steps: &Steps, c: &Card, k: &Kit) -> El {
         let link = link.clone();
         let label = row().child(text(clock(*ms)).font(k.ty.small).color(k.c.text_muted));
         let chip = pressed_chip(label, false, k).px(5.0).key(key(&format!("said-{i}")));
-        chip.help("Show where this was said").on_press(move |s: &mut State, tx: &mut Tx| s.open_reference(&link, tx))
+        chip.help("Show where this was said")
+            .label(format!("Show where this was said, at {}", clock(*ms)))
+            .on_press(move |s: &mut State, tx: &mut Tx| s.open_reference(&link, tx))
     });
     values = values.children(said.collect::<Vec<_>>());
 
@@ -1008,8 +1006,10 @@ fn step(s: &State, steps: &Steps, c: &Card, k: &Kit) -> El {
         .disabled(c.busy || !shown.is_complete())
         .on_press(move |s: &mut State, tx: &mut Tx| if mail { s.review_mail(id, tx) } else { s.add_step(id, tx) })
         .build(k)
+        .label(format!("{} “{}”", if mail { "Review" } else { "Add" }, title(&shown.draft)))
         .key(key("add"));
     let no = small(&glyphs::CLOSE, "Dismiss", &key("dismiss"), k)
+        .label(format!("Dismiss “{}”", title(&shown.draft)))
         .on_press(move |s: &mut State, tx: &mut Tx| s.dismiss_step(id, tx));
     let hint = |s: &str| text(s.to_owned()).font(k.ty.ui).color(k.c.text_muted).wrap().pt(6.0);
     let buttons = row().gap(4.0).center_y().child(add).child(no);

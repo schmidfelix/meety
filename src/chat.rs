@@ -1295,7 +1295,7 @@ pub fn panel_height(page: f32) -> f32 {
 
 /// The chat above the page, right on top of the question field. It leaves the page usable.
 pub fn panel(s: &State, talk: &Talk, height: f32, margin: f32, glass: bool, k: &Rc<Kit>) -> El {
-    let close = button(&glyphs::CLOSE, "Close chat  esc", "close-chat", k)
+    let close = button(&glyphs::CLOSE, "Close chat  Esc", "close-chat", k)
         .on_press(|s: &mut State, tx: &mut Tx| s.close_talk(tx));
     let head = row()
         .w_full()

@@ -913,7 +913,7 @@ impl State {
                     items.push(Item {
                         key: "pick-other".into(),
                         icon: &glyphs::CALENDAR,
-                        label: "Change event…".into(),
+                        label: "Choose event…".into(),
                         detail: String::new(),
                         checked: false,
                         act: Act::Pick(Pick::Event),
@@ -1310,12 +1310,14 @@ pub fn home_head(s: &State, title: El, k: &Kit) -> El {
         row().w_full().gap(8.0).center_y().children(mark).child(title.shrink()).children(about).children(more);
     let open: usize = s.suggestions().values().map(Vec::len).sum();
     let review = (open > 1 && s.at_all()).then(|| {
-        let label = text(format!("{open} suggestions")).font(k.ty.ui).color(k.c.text_muted);
+        let label = text(format!("{open} folder suggestions")).font(k.ty.ui).color(k.c.text_muted);
         let content = row().child(icon(&glyphs::SPARKLE, 14.0).color(k.c.text_accent)).child(label);
-        pressed_chip(content, false, k).key(REVIEW).help("Suggested folders").on_press(|s: &mut State, tx: &mut Tx| {
-            tx.instant();
-            s.manage.reviewing = true;
-        })
+        pressed_chip(content, false, k).key(REVIEW).help("Review the suggested folders").on_press(
+            |s: &mut State, tx: &mut Tx| {
+                tx.instant();
+                s.manage.reviewing = true;
+            },
+        )
     });
     let here = s.meetings.iter().filter(|m| folder.is_none() || m.folder == folder);
     let mut all: Vec<String> = tags(here).into_iter().map(|(t, _)| t).take(10).collect();
@@ -1391,7 +1393,7 @@ pub fn meta(s: &State, m: &Meeting, open: &Open, width: f32, k: &Kit) -> El {
             }
         };
         let place = wide.then(|| {
-            let chip = chip(None, format!("{at} of {count}"), "pick-event").px(4.0).help("All events in this series");
+            let chip = chip(None, format!("{at} of {count}"), "pick-event").px(4.0).help("All meetings in this series");
             pick(chip, "pick-event", Pick::Series)
         });
         let steps = row()
@@ -1479,13 +1481,13 @@ pub fn info(s: &State, m: &Meeting, k: &Kit) -> El {
     if m.event.is_some() || s.manage.access == Some(Access::Granted) {
         let (label, detail) = match &m.event {
             Some(_) => (m.planned.clone().unwrap_or_else(|| "Untitled event".into()), "Change"),
-            None => ("Assign event".into(), ""),
+            None => ("Choose event".into(), ""),
         };
         list = list.child(entry(&glyphs::CALENDAR, label, detail.into(), "info-event", Pick::Event));
     }
     if let Some((at, count)) = s.place_in_series(m) {
         let place = format!("{at} of {count}");
-        list = list.child(entry(&glyphs::CLOCK, "Events in this series".into(), place, "info-series", Pick::Series));
+        list = list.child(entry(&glyphs::CLOCK, "Meetings in this series".into(), place, "info-series", Pick::Series));
     }
     let tags = if m.tags.is_empty() { "Add tags".into() } else { hashed(&m.tags) };
     list.child(entry(&TAG, tags, String::new(), "info-tags", Pick::Tags))
@@ -1544,8 +1546,10 @@ fn suggestion(m: &Meeting, name: &str, key: &str, width: f32, k: &Kit) -> El {
         .min_w(0.0)
         .shrink()
         .help(format!("Suggested folder. Click to move to “{name}”"))
+        .label(format!("Move “{}” to the suggested folder “{name}”", m.title))
         .on_press(move |s: &mut State, _: &mut Tx| s.accept(list.clone()));
     let decline = small(&glyphs::CLOSE, "Dismiss suggestion", &format!("decline-{}", m.id), k)
+        .label(format!("Dismiss the folder “{name}” for “{}”", m.title))
         .on_press(move |s: &mut State, _: &mut Tx| s.decline(vec![id.clone()], true));
     row().max_w(width).min_w(0.0).shrink().center_y().child(accept).child(decline)
 }
@@ -1616,10 +1620,13 @@ pub fn folder_of(s: &State, m: &Meeting, chosen: bool, width: f32, k: &Kit) -> E
         None => (icon(&glyphs::PLUS, 14.0).color(k.c.icon_muted), "Add folder".into()),
     };
     let set = m.folder.is_some();
-    let content = row().child(mark).child(text(name).font(k.ty.ui).color(k.c.text_muted).truncate().shrink());
-    let mut chip = pressed_chip(content, false, k).max_w(width).key(key.clone()).help("Move to folder  ⌘O").on_press(
-        move |s: &mut State, tx: &mut Tx| s.pick(Pick::Folder, vec![id.clone()], Some(Anchor::Key(key.clone())), tx),
-    );
+    let content = row().child(mark).child(text(name.clone()).font(k.ty.ui).color(k.c.text_muted).truncate().shrink());
+    let chip = pressed_chip(content, false, k).max_w(width).key(key.clone()).help("Move to folder  ⌘O");
+    let label =
+        if set { format!("Folder of “{}”: {name}", m.title) } else { format!("Add “{}” to a folder", m.title) };
+    let mut chip = chip.label(label).on_press(move |s: &mut State, tx: &mut Tx| {
+        s.pick(Pick::Folder, vec![id.clone()], Some(Anchor::Key(key.clone())), tx)
+    });
     if !set && !chosen {
         chip = chip.group_opacity(0.0, 1.0);
     }
@@ -1785,7 +1792,7 @@ fn selection_bar(count: usize, k: &Kit) -> El {
                 .key("selection-delete")
                 .help("Delete  ⌘⌫"),
         )
-        .child(small(&glyphs::CLOSE, "Clear selection  esc", "selection-clear", k).on_press(
+        .child(small(&glyphs::CLOSE, "Clear selection  Esc", "selection-clear", k).on_press(
             |s: &mut State, tx: &mut Tx| {
                 tx.instant();
                 s.manage.marked.clear();
@@ -1895,8 +1902,8 @@ fn picker_view(s: &State, p: &Picker, k: &Rc<Kit>, glass: bool, layer: &mut Vec<
     let (label, placeholder) = match p.pick {
         Pick::Folder => ("Choose folder", "Find or create folder"),
         Pick::Tags => ("Tags", "Find or create tag"),
-        Pick::Series => ("Events in this series", "Find event"),
-        Pick::Event => ("Assign event", "Find event"),
+        Pick::Series => ("Meetings in this series", "Find meeting"),
+        Pick::Event => ("Choose event", "Find event"),
         Pick::Chats => ("Earlier chats", "Find chat"),
         Pick::Questions => ("Saved questions", "Find question"),
         Pick::Meetings => ("Add meetings", "Find meeting"),

@@ -715,6 +715,13 @@ impl State {
         self.reload();
     }
 
+    fn show_current(&mut self) {
+        self.save();
+        let Some(id) = self.open.as_ref().map(|o| o.id.clone()) else { return };
+        self.write_then(Place::Summary(id.clone()), move |conn| db::show_current(conn, &id));
+        self.reload();
+    }
+
     /// Changes between the summary and the user's notes.
     fn toggle_notes(&mut self, tx: &mut Tx) {
         self.save();
@@ -1006,8 +1013,8 @@ pub fn toolbar(s: &State, width: f32, k: &Kit) -> El {
         }
         let other = notes.and_then(|n| n.original.as_ref().filter(|o| **o != n.html));
         if if open.notes { other.is_some() } else { summary.has_previous } {
-            bar =
-                bar.child(button(&SWAP, "Show other version", "other").on_press(|s: &mut State, _: &mut Tx| s.swap()));
+            let label = if open.notes { "Show other version" } else { summary.other_label() };
+            bar = bar.child(button(&SWAP, label, "other").on_press(|s: &mut State, _: &mut Tx| s.swap()));
         }
         if summary.worthwhile && !summary.pending && !is_live(s, open) && !open.unsummarized() {
             bar = bar.child(
@@ -1190,6 +1197,10 @@ fn status(open: &Open, summary: &db::Summary, live: bool, blank: bool, k: &Kit) 
         ),
         None if blank && !summary.worthwhile => Some(line("Too little was said in this meeting to summarize it.")),
         None if blank => Some(line("No summary yet.").child(start("Summarize"))),
+        None if summary.is_older() => {
+            let show = button("Show current version", "show-current");
+            Some(line("This is an earlier version.").child(show.on_press(|s: &mut State, _: &mut Tx| s.show_current())))
+        }
         None => None,
     }
 }

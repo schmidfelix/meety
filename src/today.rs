@@ -150,16 +150,16 @@ fn event(s: &State, u: &Upcoming, open: bool, now: bool, width: f32, k: &Kit) ->
         let arrow = if open { &glyphs::CHEVRON_DOWN } else { &glyphs::CHEVRON_RIGHT };
         let key = id.clone();
         let label = if open { "Hide what to know" } else { "Show what to know" };
-        manage::small(arrow, label, &format!("fold-{id}"), k).expanded(open).on_press(
-            move |s: &mut State, tx: &mut Tx| {
-                tx.instant();
-                s.today.unfolded.insert(key.clone(), !open);
-            },
-        )
+        let button = manage::small(arrow, label, &format!("fold-{id}"), k).expanded(open);
+        button.label(format!("{label} for “{}”", u.event.title)).on_press(move |s: &mut State, tx: &mut Tx| {
+            tx.instant();
+            s.today.unfolded.insert(key.clone(), !open);
+        })
     });
     let of = u.event.clone();
     let record = (s.record.idle() && u.day.is_none()).then(|| {
         manage::small(&record::RECORD, "Record this meeting", &format!("record-{id}"), k)
+            .label(format!("Record “{}”", u.event.title))
             .on_press(move |s: &mut State, tx: &mut Tx| s.record_event(&of, tx))
     });
     let record = record.map(|r| if now { r } else { r.group_opacity(0.0, 1.0) });

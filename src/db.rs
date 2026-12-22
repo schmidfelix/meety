@@ -964,11 +964,35 @@ pub struct Summary {
     pub edited: bool,
     /// There is another version to bring back.
     pub has_previous: bool,
+    /// How often another version was brought to the front since the newest one was there. That is all versions
+    /// but one once the newest is next. -1: the newest has never been there.
+    turned: i64,
+    others: i64,
     pub error: Option<String>,
     /// The transcript has enough in it for a summary.
     pub worthwhile: bool,
     /// The AI will still get to it by itself.
     pub pending: bool,
+}
+
+impl Summary {
+    pub fn is_older(&self) -> bool {
+        self.has_previous && self.turned > 0
+    }
+
+    /// What the button for the other versions brings.
+    pub fn other_label(&self) -> &'static str {
+        match self.turned {
+            ..0 => "Show new version",
+            n if n > 0 && n >= self.others => "Show current version",
+            _ => "Show previous version",
+        }
+    }
+}
+
+/// Setting in which `turned` is kept for a summary.
+fn turned_key(id: &str) -> String {
+    format!("version-turned/{id}")
 }
 
 /// Below this (about 20 seconds of talking) there is nothing to summarize.
@@ -992,13 +1016,16 @@ fn pending() -> String {
 pub fn summary(conn: &Connection, id: &str) -> Result<Summary> {
     let sql = format!(
         "SELECT s.html, coalesce(s.edited, 0), EXISTS (SELECT 1 FROM versions v WHERE v.meeting_id = m.id),
-             s.error, {}, {}
+             s.error, {}, {}, (SELECT count(*) FROM versions v WHERE v.meeting_id = m.id),
+             coalesce((SELECT CAST(value AS INTEGER) FROM settings WHERE key = ?2), 0)
          FROM meetings m LEFT JOIN summaries s ON s.meeting_id = m.id WHERE m.id = ?1",
         worthwhile(),
         pending()
     );
-    Ok(conn.query_row(&sql, [id], |r| {
+    Ok(conn.query_row(&sql, [id, &turned_key(id)], |r| {
         Ok(Summary {
+            others: r.get(6)?,
+            turned: r.get(7)?,
             html: r.get(0)?,
             edited: r.get(1)?,
             has_previous: r.get(2)?,
@@ -1077,6 +1104,7 @@ pub fn finish_summary(
     index_text(&tx, id, "keywords", keywords.into())?;
     index_summary(&tx, id)?;
     trash::replaced(&tx, id)?;
+    set_setting(&tx, &turned_key(id), keep.then_some("-1"))?;
     tx.commit()?;
     Ok(keep)
 }
@@ -1138,6 +1166,7 @@ pub fn save_summary(conn: &mut Connection, id: &str, html: &str) -> Result<()> {
 
 /// Shows the next version; called as often as there are versions, the first one is back.
 pub fn swap_summary(conn: &mut Connection, id: &str) -> Result<()> {
+    let Summary { turned, others, .. } = summary(conn, id)?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let next = tx
         .query_row(
@@ -1158,8 +1187,18 @@ pub fn swap_summary(conn: &mut Connection, id: &str) -> Result<()> {
         "UPDATE summaries SET html = ?2, edited = ?3, stale = ?4, touched = 1 WHERE meeting_id = ?1",
         params![id, html, by_user, old],
     )?;
+    let turned = if (0..others).contains(&turned) { Some((turned + 1).to_string()) } else { None };
+    set_setting(&tx, &turned_key(id), turned.as_deref())?;
     index_summary(&tx, id)?;
     tx.commit()?;
+    Ok(())
+}
+
+/// Back to the newest version from an earlier one.
+pub fn show_current(conn: &mut Connection, id: &str) -> Result<()> {
+    while summary(conn, id)?.is_older() {
+        swap_summary(conn, id)?;
+    }
     Ok(())
 }
 
@@ -1402,9 +1441,25 @@ pub mod tests {
             begin_summary(&conn, "m1", 1).unwrap();
             finish_summary(&mut conn, "m1", "<p>AI</p>", None, "", false).unwrap();
         }
+        let state = |c: &Connection| {
+            let s = summary(c, "m1").unwrap();
+            (s.html.clone().unwrap(), s.is_older(), s.other_label())
+        };
+        assert_eq!(state(&conn), ("<p>AI</p>".into(), false, "Show previous version"));
         swap_summary(&mut conn, "m1").unwrap();
+        assert_eq!((state(&conn).1, state(&conn).2), (true, "Show previous version"));
         swap_summary(&mut conn, "m1").unwrap();
-        assert_eq!(summary(&conn, "m1").unwrap().html.unwrap(), "<p>Before</p>");
+        assert_eq!(state(&conn), ("<p>Before</p>".into(), true, "Show current version"));
+        swap_summary(&mut conn, "m1").unwrap();
+        assert_eq!(state(&conn), ("<p>AI</p>".into(), false, "Show previous version"));
+        swap_summary(&mut conn, "m1").unwrap();
+        show_current(&mut conn, "m1").unwrap();
+        assert_eq!(state(&conn), ("<p>AI</p>".into(), false, "Show previous version"));
+        // The user was writing: the new version waits behind.
+        finish_summary(&mut conn, "m1", "<p>New</p>", None, "", true).unwrap();
+        assert_eq!(state(&conn), ("<p>AI</p>".into(), false, "Show new version"));
+        swap_summary(&mut conn, "m1").unwrap();
+        assert_eq!(state(&conn), ("<p>New</p>".into(), false, "Show previous version"));
     }
 
     #[test]

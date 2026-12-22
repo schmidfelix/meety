@@ -683,7 +683,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 .variant(IconButtonVariant::GhostMuted)
                 .control_size(ControlSize::Large)
                 .help("Back")
-                .shortcut("esc")
+                .shortcut("Esc")
                 .build(k)
                 .mount_whole()
                 .on_press(
@@ -1049,8 +1049,8 @@ pub fn duration(ms: i64) -> String {
     match (ms + 30_000) / 60_000 {
         ..1 => "< 1 min".into(),
         m @ 1..60 => format!("{m} min"),
-        m if m % 60 == 0 => format!("{} hr", m / 60),
-        m => format!("{} hr {} min", m / 60, m % 60),
+        m if m % 60 == 0 => format!("{} h", m / 60),
+        m => format!("{} h {} min", m / 60, m % 60),
     }
 }
 
