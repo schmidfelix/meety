@@ -26,6 +26,7 @@ const KEY: &str = "recording_overlay";
 /// Setting: where the user dragged it, as "x,y".
 const PLACE: &str = "recording_overlay_place";
 /// Setting: whether Hex showed its own indicator before Meety turned it off. Without it, Meety has not touched it.
+/// "trying": it did, and Hex has not confirmed yet that it is off. It may be, as an answer can come too late.
 const BEFORE: &str = "hex_indicator_before";
 
 /// Threads and time. They sit in the middle of the window and never move; the rest opens towards the middle of the
@@ -69,7 +70,7 @@ pub struct Overlay {
     /// What it was last told.
     told: Option<Shown>,
     /// Why Hex's own indicator is not as it should be yet.
-    problem: Option<String>,
+    pub problem: Option<String>,
 }
 
 #[derive(Clone, PartialEq)]
@@ -144,10 +145,6 @@ impl State {
                 });
             }
         }
-        // Hex is certainly running now.
-        if begins && self.record.hud.problem.is_some() {
-            self.sync_indicator();
-        }
     }
 
     /// Stops this recording and no other.
@@ -207,17 +204,18 @@ fn indicator(dir: &Path, hex: &Hex) -> Result<(), String> {
     let conn = db::open(dir).map_err(text)?;
     let on = db::setting(&conn, KEY).map_err(text)?.as_deref() != Some("off");
     match (on, db::setting(&conn, BEFORE).map_err(text)?) {
-        (true, None) => {
-            let was = hex.indicator()?;
-            // First the note, then the change: the way back must not get lost in between.
-            db::set_setting(&conn, BEFORE, Some(if was { "on" } else { "off" })).map_err(text)?;
-            if was && let Err(e) = hex.set_indicator(false) {
-                db::set_setting(&conn, BEFORE, None).map_err(text)?;
-                return Err(e);
+        (true, before) if before.as_deref().is_none_or(|b| b == "trying") => {
+            let shows = hex.indicator()?;
+            if shows {
+                // First the note, then the change: the way back must not get lost in between.
+                db::set_setting(&conn, BEFORE, Some("trying")).map_err(text)?;
+                hex.set_indicator(false)?;
             }
+            let was = if shows || before.is_some() { "on" } else { "off" };
+            db::set_setting(&conn, BEFORE, Some(was)).map_err(text)?;
         }
         (false, Some(was)) => {
-            if was == "on" {
+            if was != "off" {
                 hex.set_indicator(true)?;
             }
             db::set_setting(&conn, BEFORE, None).map_err(text)?;
@@ -831,6 +829,51 @@ mod tests {
         set(Some("off"));
         indicator(&dir, &hex).unwrap();
         assert_eq!(asked(&hex), get, "it was off before, so it stays off");
+
+        says(false);
+        set(None);
+        db::set_setting(&db::open(&dir).unwrap(), BEFORE, Some("trying")).unwrap();
+        indicator(&dir, &hex).unwrap();
+        assert_eq!(asked(&hex), get, "Hex had turned it off after all");
+        set(Some("off"));
+        indicator(&dir, &hex).unwrap();
+        assert_eq!(asked(&hex), format!("{get}{}", put(true)), "and it was Meety that asked for it");
+    }
+
+    #[test]
+    fn a_refused_change_is_made_up_for() {
+        let hex = fake("anzeige-spaet");
+        let dir = hex.dir.clone();
+        let before = || db::setting(&db::open(&dir).unwrap(), BEFORE).unwrap();
+        let cli = hex.cli.clone().unwrap();
+        // Hex turns it off, but Meety gets no confirmation.
+        let late =
+            "#!/bin/sh\n[ \"$2\" = set ] && exit 1\necho '{\"status\":\"settings\",\"settings\":[{\"value\":true}]}'\n";
+        let new = cli.with_extension("new");
+        std::fs::copy(&cli, &new).unwrap();
+        std::fs::write(&new, late).unwrap();
+        std::fs::rename(&new, &cli).unwrap();
+        assert!(indicator(&dir, &hex).is_err());
+        assert_eq!(before().as_deref(), Some("trying"));
+    }
+
+    #[test]
+    fn without_the_overlay_a_recording_still_brings_the_indicator_back() {
+        let (mut rt, dir, _ai) = opened("overlay-aus", "Beet");
+        db::set_setting(&db::open(&dir).unwrap(), KEY, Some("off")).unwrap();
+        db::set_setting(&db::open(&dir).unwrap(), BEFORE, Some("on")).unwrap();
+        rt.state.record.hud.off = true;
+        rt.state.record.hud.problem = Some("Hex is not running.".into());
+        let hex = fake("overlay-aus-hex");
+        answer(&hex, 0, r#"{"status":"settings","settings":[{"value":true}]}"#);
+        rt.state.back.as_mut().unwrap().hex = hex;
+        let r = Recording { id: "7-1".into(), title: None, started_at_ms: now(), status: Status::Recording };
+        rt.update(|s, tx| s.recorded(Event::Changed(r), tx));
+        let back = || db::setting(&db::open(&dir).unwrap(), BEFORE).unwrap().is_none();
+        assert!((0..300).any(|_| back() || {
+            std::thread::sleep(Duration::from_millis(10));
+            false
+        }));
     }
 
     #[test]

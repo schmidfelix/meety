@@ -295,6 +295,10 @@ impl State {
             }
         }
         let recording = self.record.current.as_ref().is_some_and(|r| r.status != Status::Transcribing);
+        // Hex is certainly running now, whether the overlay is on or not.
+        if recording && !self.record.in_menu && self.record.hud.problem.is_some() {
+            self.sync_indicator();
+        }
         if recording != std::mem::replace(&mut self.record.in_menu, recording)
             && let Some(back) = &self.back
             && let Err(e) = back.app.set_menu(menu(recording))
