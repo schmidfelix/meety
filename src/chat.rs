@@ -1984,6 +1984,9 @@ mod tests {
         press(&mut rt, Key::Escape);
         press(&mut rt, Key::Command('j'));
         assert!(rt.state.full_talk().is_some_and(|t| t.turns.len() == 1));
+        // Its thread may still have to open the database, which would bring back the folder of this test.
+        rt.state.chat.runs.values().for_each(|r| r.cancel.store(true, Ordering::Relaxed));
+        wait(&mut rt, |s| s.chat.runs.is_empty());
     }
 
     #[test]

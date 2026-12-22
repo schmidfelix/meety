@@ -235,12 +235,25 @@ fn stamp(dir: &Path) -> String {
 pub mod tests {
     use super::*;
     use crate::db::tests::hits;
+    use std::cell::RefCell;
     use std::path::PathBuf;
+
+    /// Goes with the thread that asked for it, that is with the test.
+    struct TempDirs(Vec<PathBuf>);
+
+    impl Drop for TempDirs {
+        fn drop(&mut self) {
+            self.0.iter().for_each(|dir| _ = fs::remove_dir_all(dir));
+        }
+    }
+
+    thread_local!(static TEMP_DIRS: RefCell<TempDirs> = const { RefCell::new(TempDirs(Vec::new())) });
 
     pub fn temp_dir(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("meety-test-{}-{name}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
+        TEMP_DIRS.with_borrow_mut(|dirs| dirs.0.push(dir.clone()));
         dir
     }
 
