@@ -49,14 +49,16 @@ pub fn block(s: &State, width: f32, height: f32, k: &Kit) -> Option<El> {
     if today.list.is_empty() || !s.at_all() || s.manage.tag.is_some() {
         return None;
     }
+    // The list has to stay in view, also in the smallest window.
+    let few = if height < 520.0 { 1 } else { SHOWN };
     // Only the next one that has something to say.
-    let first = today.list.iter().take(SHOWN).find(|u| !points(u).is_empty()).filter(|_| height >= ROOMY);
-    let shown = if today.all { today.list.len() } else { SHOWN };
+    let first = today.list.iter().take(few).find(|u| !points(u).is_empty()).filter(|_| height >= ROOMY);
+    let shown = if today.all { today.list.len() } else { few };
     let events = today.list.iter().take(shown).map(|u| {
         let open = today.unfolded.get(&u.event.id).copied().unwrap_or(first.is_some_and(|f| f.event.id == u.event.id));
         event(s, u, open, width, k)
     });
-    let more = today.list.len().saturating_sub(SHOWN);
+    let more = today.list.len().saturating_sub(few);
     let more = (more > 0).then(|| {
         let label = if today.all { "Show less".into() } else { format!("{more} more") };
         let line = row().child(text(label).font(k.ty.ui).color(k.c.text_muted));
