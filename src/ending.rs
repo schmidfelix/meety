@@ -8,11 +8,14 @@ use crate::live::Heard;
 
 const SECOND: i64 = 1000;
 const MINUTE: i64 = 60 * SECOND;
-/// An app that had the microphone this long was in a call. Dictating a sentence is not one.
+/// An app that had the microphone this long without a break was in a call. Dictating a sentence is not one.
 const CALL: i64 = MINUTE;
 /// The call app has neither microphone nor sound anymore. Longer than Hex takes to stop by itself (33 s), and enough
 /// to join again after the connection was lost.
 const GONE: i64 = 90 * SECOND;
+/// Until the event is planned to end. Some apps let go of the microphone while muted, and cutting off a call is far
+/// worse than a minute too much.
+const GONE_EARLY: i64 = 3 * MINUTE;
 /// Nobody has said anything since.
 const SILENT: i64 = MINUTE;
 /// Without a call app, around one table: as long nobody has said anything, and the event is over by this much.
@@ -45,7 +48,7 @@ pub enum Hex {
 pub struct Ending {
     /// Whether to look out for it at all.
     pub hex: Hex,
-    /// How long each app has had the microphone during this recording.
+    /// How long each app has had the microphone without a break. From `CALL` on it stays.
     held: HashMap<String, i64>,
     /// Native call apps Hex does not know of, as they came to the microphone after the start.
     late: Vec<String>,
@@ -86,7 +89,12 @@ impl Ending {
         } else {
             self.quiet.get_or_insert(now);
         }
-        for app in processes.iter().filter(|p| p.input).map(|p| &p.app) {
+        for (app, held) in self.held.iter_mut().filter(|(_, held)| **held < CALL) {
+            if !processes.iter().any(|p| p.input && p.app == **app) {
+                *held = 0;
+            }
+        }
+        for app in processes.iter().filter(|p| p.input && !dictates(&p.app)).map(|p| &p.app) {
             if !self.held.contains_key(app) && self.seen_start && elapsed > START {
                 self.late.push(app.clone());
             }
@@ -117,7 +125,8 @@ impl Ending {
         }
         let silent = heard.until - heard.me.max(heard.others);
         if let Some(gone) = self.gone {
-            return now - gone >= GONE && silent >= SILENT;
+            let early = event_end.is_some_and(|end| now < end);
+            return now - gone >= if early { GONE_EARLY } else { GONE } && silent >= SILENT;
         }
         // Whoever left the microphone out may be talking all the time.
         let silent = silent.min(heard.until - left_out);
@@ -153,6 +162,12 @@ fn is_other(app: &str) -> bool {
     let call =
         is_browser(app) || ["facetime", "mobilephone", "avconference"].iter().any(|a| app.to_lowercase().contains(a));
     app.starts_with("anomaly.hex") || app.starts_with("de.felix-schmid.meety") || app.starts_with("com.apple.") && !call
+}
+
+/// It listens for a long time as well, but to one person.
+fn dictates(app: &str) -> bool {
+    let app = app.to_lowercase();
+    ["whisper", "wispr", "voiceink", "dictat"].iter().any(|d| app.contains(d))
 }
 
 /// Hex does not look for these when a recording is started by hand.
@@ -256,8 +271,32 @@ mod tests {
         let mut call = Call::new(Hex::Never);
         assert!(!call.go(3000, Some(uses("", false, false)), false), "around a table, and no event");
         let mut call = Call::new(Hex::Never);
-        call.go(30, Some(uses("com.example.dictation", true, false)), true);
+        call.go(30, Some(uses("com.example.notes", true, false)), true);
         assert!(!call.go(3000, Some(uses("", false, false)), false), "dictation is no call");
+    }
+
+    #[test]
+    fn dictating_now_and_then_is_no_call() {
+        for (app, seconds) in [("com.example.notes", 45), ("com.electron.wispr-flow", 300)] {
+            for hex in [Hex::Native, Hex::Never] {
+                let mut call = Call::new(hex);
+                call.event_end = Some(180 * MINUTE);
+                call.go(60, Some(uses("", false, false)), true);
+                for _ in 0..5 {
+                    call.go(seconds, Some(uses(app, true, false)), true);
+                    call.go(300, Some(uses("", false, false)), true);
+                }
+                assert!(!call.go(1800, Some(uses("", false, false)), false), "{app}, {hex:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn waits_longer_while_the_event_goes_on() {
+        let mut call = after_a_call(Hex::Never, HELIUM);
+        call.event_end = Some(60 * MINUTE);
+        assert!(!call.go(177, Some(uses(HELIUM, false, false)), false), "maybe only muted");
+        assert!(call.go(30, Some(uses(HELIUM, false, false)), false));
     }
 
     #[test]
