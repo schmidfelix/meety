@@ -110,6 +110,8 @@ pub struct Settings {
     services: Option<Chosen>,
     /// Their state in the order of `SERVICES`. `None`: still looking.
     found: Option<std::result::Result<Vec<Status>, String>>,
+    /// Also shows the services that are not connected.
+    all_services: bool,
 }
 
 /// Where one kind of next step can go.
@@ -733,11 +735,15 @@ fn services(settings: &Settings, k: &Kit) -> El {
             .child(text(state.to_owned()).font(k.ty.ui).color(k.c.text_muted).wrap());
         row().w_full().px(14.0).py(10.0).gap(12.0).center_y().child(names).children(button)
     };
-    let mut card = card(k);
+    let (mut lines, mut hidden) = (Vec::new(), 0);
     for (i, service) in SERVICES.iter().enumerate() {
         let on = settings.services.as_ref().is_some_and(|chosen| chosen.contains_key(service.name));
         let found = settings.found.as_ref().and_then(|found| found.as_ref().ok()).map(|found| &found[i]);
         let ready = matches!(found, Some(Status::Connected(_)));
+        if !on && !ready && !settings.all_services {
+            hidden += 1;
+            continue;
+        }
         let state = match found {
             Some(Status::Connected(_)) if on => "On, read-only",
             Some(Status::Connected(_)) => "Off",
@@ -752,24 +758,57 @@ fn services(settings: &Settings, k: &Kit) -> El {
                 .label(format!("{} {}", if on { "Turn off" } else { "Turn on" }, service.name))
                 .on_press(move |s: &mut State, _: &mut Tx| s.toggle_service(i))
         });
+        lines.push(line(service.name, state, toggle).key(format!("service-line-{i}")));
+    }
+    if hidden > 0 {
+        let what = match &settings.found {
+            None => "Looking for connected services…".into(),
+            Some(Err(_)) => format!("{hidden} not checked"),
+            Some(_) if lines.is_empty() => "No service is connected to your Claude account.".into(),
+            Some(_) => format!("{hidden} not connected"),
+        };
+        let more = settings.found.is_some().then(|| {
+            button("More", "more-services".into()).on_press(|s: &mut State, tx: &mut Tx| {
+                tx.instant();
+                if let Some(settings) = &mut s.settings {
+                    settings.all_services = true;
+                }
+            })
+        });
+        let what = text(what).font(k.ty.ui).color(k.c.text_muted).wrap().grow(1.0).min_w(0.0);
+        lines.push(
+            row()
+                .w_full()
+                .px(14.0)
+                .py(10.0)
+                .gap(12.0)
+                .center_y()
+                .min_h(48.0)
+                .child(what)
+                .children(more)
+                .key("other-services"),
+        );
+    }
+    let mut card = card(k);
+    for (i, line) in lines.into_iter().enumerate() {
         if i > 0 {
-            card = card.child(el().w_full().h(1.0).fill(k.c.border_muted));
+            card = card.child(el().w_full().h(1.0).fill(k.c.border_muted).key(format!("between-{i}")));
         }
-        card = card.child(line(service.name, state, toggle));
+        card = card.child(line);
     }
     // Something may have been missing: signing in at claude.ai needs a second look.
     let failed = match &settings.found {
         Some(Err(e)) => Some(format!("Couldn’t check the services: {e}")),
-        Some(Ok(found)) if found.iter().any(|f| !matches!(f, Status::Connected(_))) => {
+        Some(Ok(found)) if hidden == 0 && found.iter().any(|f| !matches!(f, Status::Connected(_))) => {
             Some("Changed something?".into())
         }
         _ => None,
     };
     let again = failed.map(|why| {
         let check = button("Check again", "check-services".into());
-        line(&why, "", Some(check.on_press(|s: &mut State, _: &mut Tx| s.check_services())))
+        line(&why, "", Some(check.on_press(|s: &mut State, _: &mut Tx| s.check_services()))).key("again")
     });
-    col().w_full().child(card).children(again)
+    col().w_full().child(card.key("services")).children(again)
 }
 
 fn about(edit: &TextEdit, k: &Kit) -> El {
@@ -994,6 +1033,9 @@ mod tests {
         show(&mut rt, Status::SignIn);
         rt.update(|s, _| s.toggle_service(0));
         assert!(stored(&rt).is_empty() && rt.find("service-0").is_none(), "nothing to turn on yet");
+        assert!(rt.find("check-services").is_none(), "only with those that are not connected");
+        crate::steps::tests::click(&mut rt, "more-services");
+        assert!(rt.find("check-services").is_some() && rt.find("more-services").is_none());
 
         show(&mut rt, Status::Connected(vec!["a".into()]));
         assert!(rt.find("service-0").is_some());
