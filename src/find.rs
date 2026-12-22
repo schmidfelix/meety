@@ -442,7 +442,7 @@ mod tests {
         let texts = vec![line.as_str(); 2400];
         let (mut rt, _dir, _say) = setup("find-long", &texts);
         command(&mut rt, 'f', false);
-        for (text, _) in [("e", 0), ("n", 0), ("d", 0)] {
+        for text in ["u", "n", "d"] {
             let start = std::time::Instant::now();
             rt.key(KeyEvent { key: Key::Text(text.into()), mods: Mods::default() });
             rt.frame(1.0 / 60.0);
