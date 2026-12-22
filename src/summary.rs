@@ -155,6 +155,22 @@ pub fn plain(html: &str) -> String {
     load(html).text.replace(LABEL, "")
 }
 
+/// Lesbarer Text mit Überschriften, Einzügen und Kästchen, aber ohne Belege.
+pub fn markdown(html: &str) -> String {
+    let edit = load(html);
+    let lines = edit.paragraphs().into_iter().map(|p| {
+        let text = edit.text[p.range.clone()].replace(LABEL, "");
+        let todo = edit.pills().find(|(r, id)| p.range.contains(&r.start) && [TODO, DONE].contains(id));
+        match (todo, p.block) {
+            (Some((_, id)), _) => format!("- [{}] {text}", if id == DONE { "x" } else { " " }),
+            (_, Block::Heading(_)) => format!("### {text}"),
+            (_, Block::Bullet(level)) => format!("{}- {text}", "  ".repeat(level.into())),
+            _ => text,
+        }
+    });
+    lines.collect::<Vec<_>>().join("\n")
+}
+
 /// Weder Text noch Symbole.
 pub fn is_blank(edit: &TextEdit) -> bool {
     edit.text.trim().is_empty()
@@ -271,6 +287,13 @@ mod tests {
         assert_eq!(back.to_html(), saved);
         assert_eq!(back.pills().filter(|(_, id)| *id == TODO).count(), 1);
         assert!(plain(&saved).starts_with("Beete\nMöhren säen\n"), "{:?}", plain(&saved));
+        let mut done = back;
+        let at = done.text.find("Ich").unwrap();
+        toggle_todo(&mut done, at);
+        assert_eq!(
+            markdown(&done.to_html()),
+            "### Beete\n- Möhren säen\n  - bis März\n- Wichtig: gießen\n### To-dos\n- [x] Ich: Saatgut"
+        );
         for bad in ["", "q", "q1", "q1:zz:1", "q1:ff:", "q1:ff:1,x", "todo"] {
             assert_eq!(Source::parse(bad), None, "{bad}");
         }

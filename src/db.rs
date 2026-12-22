@@ -7,7 +7,7 @@ use std::os::unix::fs::DirBuilderExt;
 use std::path::Path;
 use std::time::Duration;
 
-use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, Transaction, TransactionBehavior, params};
 
 use crate::summary;
 
@@ -197,6 +197,50 @@ pub fn open(data_dir: &Path) -> Result<Connection> {
     }
     tx.commit()?;
     Ok(conn)
+}
+
+/// Öffnet die vorhandene Datenbank nur zum Lesen, auch neben der laufenden App. Legt nichts an und hebt kein
+/// Schema an.
+pub fn open_read_only(data_dir: &Path) -> Result<Connection> {
+    let path = data_dir.join("meety.db");
+    if !path.is_file() {
+        return Err("Es gibt noch keine Meety-Datenbank. Bitte die App Meety einmal starten.".into());
+    }
+    let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    conn.busy_timeout(Duration::from_secs(5))?;
+    conn.execute_batch("PRAGMA query_only = ON;")?;
+    let version: usize = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if version < MIGRATIONS.len() {
+        return Err("Die Meety-Datenbank ist auf einem älteren Stand. Bitte die App Meety einmal starten.".into());
+    }
+    if version > MIGRATIONS.len() {
+        return Err("Die Meety-Datenbank ist neuer als dieser Server. Bitte ihn neu starten, etwa durch eine neue \
+                    Claude-Sitzung, und prüfen, ob er aus der aktuellen Meety-App stammt."
+            .into());
+    }
+    Ok(conn)
+}
+
+/// Kopfdaten eines Meetings für den MCP-Server.
+pub struct Brief {
+    pub id: String,
+    pub title: String,
+    /// Beginn in Ortszeit, `JJJJ-MM-TT HH:MM`.
+    pub date: String,
+    /// Aktuelle Fassung der Zusammenfassung als HTML.
+    pub html: Option<String>,
+}
+
+/// Meetings im Zeitraum (`JJJJ-MM-TT`, beide Tage eingeschlossen), neueste zuerst.
+pub fn briefs(conn: &Connection, from: &str, to: &str) -> Result<Vec<Brief>> {
+    let mut q = conn.prepare(&format!(
+        "SELECT id, {TITLE}, strftime('%Y-%m-%d %H:%M', started_at_ms / 1000, 'unixepoch', 'localtime') AS date, html
+         FROM meetings LEFT JOIN summaries ON meeting_id = id
+         WHERE substr(date, 1, 10) BETWEEN ?1 AND ?2 ORDER BY started_at_ms DESC, id"
+    ))?;
+    let rows =
+        q.query_map([from, to], |r| Ok(Brief { id: r.get(0)?, title: r.get(1)?, date: r.get(2)?, html: r.get(3)? }))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
 pub fn stamps(conn: &Connection) -> Result<HashMap<String, String>> {
@@ -585,7 +629,7 @@ fn find(conn: &Connection, term: &str) -> Result<HashMap<String, Vec<i64>>> {
 }
 
 /// Zerlegte Umlaute (`u` + U+0308) aus kopiertem Text sollen das Wort nicht trennen.
-fn is_combining(c: char) -> bool {
+pub fn is_combining(c: char) -> bool {
     ('\u{300}'..='\u{36f}').contains(&c)
 }
 

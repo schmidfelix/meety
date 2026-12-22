@@ -8,6 +8,7 @@ mod db;
 mod detail;
 mod hex;
 mod jobs;
+mod mcp;
 mod summary;
 mod ui;
 
@@ -24,16 +25,26 @@ fn main() {
     let data_dir = dir("MEETY_DATA_DIR", "Meety");
     let hex_dir = dir("MEETY_HEX_DIR", "hex/meetings");
 
-    // Ein Importdurchlauf ohne Fenster, für Tests und Diagnose.
-    if env::args().nth(1).as_deref() == Some("import") {
-        let report = hex::scan(&hex_dir, &mut db::open(&data_dir).expect("Datenbank"));
-        println!("{report:#?}");
-        return;
-    }
-
-    // Kalenderzugriff prüfen, ebenfalls ohne Fenster.
-    if env::args().nth(1).as_deref() == Some("kalender") {
-        return calendar::diagnose(env::args().nth(2).as_deref() == Some("fragen"));
+    let args: Vec<String> = env::args().skip(1).collect();
+    let command = args.first().map(String::as_str);
+    match command {
+        // Ein Importdurchlauf ohne Fenster, für Tests und Diagnose.
+        Some("import") => {
+            let report = hex::scan(&hex_dir, &mut db::open(&data_dir).expect("Datenbank"));
+            return println!("{report:#?}");
+        }
+        // Kalenderzugriff prüfen, ebenfalls ohne Fenster.
+        Some("kalender") => return calendar::diagnose(args.get(1).is_some_and(|a| a == "fragen")),
+        // Lesender Zugriff für Claude über stdin und stdout, ohne Fenster und ohne Import.
+        Some("mcp") => return mcp::run(&data_dir),
+        _ if starts_app(command, env::var_os("MEETY_DATA_DIR").is_some()) => {}
+        _ => {
+            let arg = command.unwrap_or_default();
+            eprintln!(
+                "Unbekannter Aufruf „{arg}“. Es gibt: import, kalender [fragen], mcp. Ohne Angabe startet die App."
+            );
+            std::process::exit(2);
+        }
     }
 
     let reader = db::open(&data_dir).map(|conn| Arc::new(Mutex::new(conn)));
@@ -92,4 +103,22 @@ fn dir(var: &str, default: &str) -> PathBuf {
     env::var_os(var)
         .map(PathBuf::from)
         .unwrap_or_else(|| env::home_dir().expect("Home-Verzeichnis").join("Library/Application Support").join(default))
+}
+
+/// Ein Tippfehler darf nicht das Fenster auf den echten Daten öffnen.
+fn starts_app(arg: Option<&str>, own_data: bool) -> bool {
+    match arg {
+        None => true,
+        // Ältere macOS-Versionen übergeben beim Start aus dem Finder eine Prozessnummer; `--…` sind
+        // Schalter von Rune für Bilder und Messungen, nur mit eigenem Datenordner.
+        Some(arg) => arg.starts_with("-psn_") || own_data && arg.starts_with("--"),
+    }
+}
+
+#[test]
+fn typos_do_not_start_the_app() {
+    assert!(starts_app(None, false) && starts_app(Some("-psn_0_1"), false) && starts_app(Some("--snap"), true));
+    for arg in ["mpc", "", "--snap", "-h"] {
+        assert!(!starts_app(Some(arg), false), "{arg}");
+    }
 }

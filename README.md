@@ -30,6 +30,23 @@ open -W --stdout /tmp/kalender.txt target/bundle/Meety.app --args kalender frage
 | `MEETY_APPEARANCE` | `hell` oder `dunkel` erzwingen | wie das System |
 | `MEETY_TEST_ANTWORT` | nur Debug: Datei statt KI-Antwort; beginnt sie mit `FEHLER`, schlägt der Aufruf fehl | echte KI |
 
+## Meetings in Claude Code (MCP)
+
+`meety mcp` ist ein MCP-Server über stdin und stdout. Er liest nur, öffnet kein Fenster und läuft neben der App. Einmal für alle Projekte eintragen:
+
+```sh
+claude mcp add --scope user meety -- /Users/schmid/Developer/private/meety/target/bundle/Meety.app/Contents/MacOS/meety mcp
+```
+
+| Werkzeug | Parameter |
+| --- | --- |
+| `search_meetings` | `queries` (1 bis 30 Alternativen), `sort` (`relevance`, `newest`), `from`, `to`, `limit` (10, höchstens 50) |
+| `list_meetings` | `from`, `to`, `limit` (50, höchstens 100), `offset` |
+| `get_transcript` | `id`, `start`, `end`; ab etwa 40.000 Zeichen in Teilen mit `next_start` |
+| `get_summary` | `id` |
+
+Was Claude damit liest, geht an Anthropic. Nach einem Update der App, das die Datenbank ändert, braucht eine offene Claude-Sitzung einen Neustart. `live_question` und `tool_times` in `src/mcp.rs` prüfen Antworten der echten KI und Antwortzeiten, beide nur auf Zuruf.
+
 ## Im Hintergrund prüfen
 
 Beim Entwickeln keine Fenster öffnen, sie reißen den Fokus an sich. Debug-Builds zeichnen ohne Fenster in eine Datei und melden dabei die Bildzeiten:
@@ -49,6 +66,7 @@ Echte Meeting-Inhalte gehören nicht ins Repo, auch nicht als Bildschirmfoto ode
 - `src/hex.rs`: Import aus dem Hex-Ordner
 - `src/ai.rs`, `prompts/`: Aufruf der `claude`-CLI und Zerlegen ihrer Antwort
 - `src/summary.rs`: Zusammenfassung als Editortext, Belege und Kästchen
+- `src/mcp.rs`: MCP-Server `meety mcp`, Suche für die KI
 - `src/jobs.rs`: Schreiber und Zusammenfassen im Hintergrund
 - `src/ui.rs`: Zustand, Liste, Suche, Tasten
 - `src/detail.rs`: Seite eines Meetings
