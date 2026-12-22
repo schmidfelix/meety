@@ -47,6 +47,7 @@ mod today;
 mod trash;
 mod ui;
 mod unsaved;
+mod voices;
 
 use std::env;
 use std::path::PathBuf;

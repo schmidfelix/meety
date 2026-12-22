@@ -374,6 +374,24 @@ const MIGRATIONS: &[&str] = &[
     -- Errors from before are final until the user tries again, now that attempts count across errors.
     UPDATE summaries SET attempts = 3 WHERE error IS NOT NULL;
 ",
+    "
+    -- Who was audible when in Google Meet, as the browser says, in Unix time. By recording, as there is no meeting yet;
+    -- gone once there is one, see voices.rs.
+    CREATE TABLE heard (
+        recording_id TEXT NOT NULL,
+        voice        INTEGER NOT NULL,
+        start_ms     INTEGER NOT NULL,
+        end_ms       INTEGER NOT NULL,
+        PRIMARY KEY (recording_id, voice, start_ms)
+    ) WITHOUT ROWID;
+    CREATE TABLE heard_names (
+        recording_id TEXT NOT NULL,
+        voice        INTEGER NOT NULL,
+        name         TEXT NOT NULL,
+        sure         REAL NOT NULL,
+        PRIMARY KEY (recording_id, voice)
+    ) WITHOUT ROWID;
+",
 ];
 
 /// A meeting as it comes from the source.
