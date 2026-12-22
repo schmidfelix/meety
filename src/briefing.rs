@@ -24,6 +24,8 @@ const MAX_POINTS: usize = 3;
 /// Only the last few meetings count.
 const MEETINGS: usize = 3;
 /// The AI is asked this long before an event at the earliest, by then most things have settled.
+/// This close to its start, "Record" is about the event.
+const NEAR: i64 = 10 * 60 * 1000;
 const AHEAD: i64 = 3 * 60 * 60 * 1000;
 /// The next day of work with events is looked for within this many days.
 const DAYS: i64 = 7;
@@ -45,6 +47,8 @@ pub struct Upcoming {
     pub day: Option<String>,
     /// It has begun.
     pub running: bool,
+    /// It begins within `NEAR`, or began no longer ago: what is recorded now is most likely this.
+    pub near: bool,
     /// Where its series is filed.
     pub folder: Option<i64>,
     /// The earlier meetings it rests on, newest first. Empty: nothing is known, so there is nothing to show.
@@ -244,8 +248,9 @@ pub fn gather(conn: &Connection, events: &[Event], now: i64) -> Result<Vec<(Upco
         let upcoming = Upcoming {
             event: event.clone(),
             when: conn.query_row(when, [event.start_ms, event.end_ms], |r| r.get(0))?,
-            day,
             running: event.start_ms <= now,
+            near: day.is_none() && (event.start_ms - now).abs() <= NEAR,
+            day,
             folder: history.folder,
             meetings: history.meetings.clone(),
             pending: soon && history.open,

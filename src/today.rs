@@ -245,6 +245,7 @@ pub mod tests {
             when: "14:00–14:30".into(),
             day: None,
             running: false,
+            near: false,
             folder: None,
             meetings: vec!["m1".into()],
             points: points.into_iter().collect(),

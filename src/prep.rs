@@ -447,6 +447,34 @@ pub mod tests {
     }
 
     #[test]
+    fn around_its_start_recording_is_about_the_event() {
+        let (mut rt, _dir) = start("prep-near");
+        let set = |rt: &mut Runtime<State>, near: [bool; 2], same: bool| {
+            let mut list = events();
+            list.iter_mut().zip(near).for_each(|(u, near)| u.near = near);
+            if same {
+                list[1].event.start_ms = list[0].event.start_ms;
+            }
+            rt.update(|s, _| s.set_today(list));
+        };
+        let press = |rt: &mut Runtime<State>| {
+            rt.update(|s, tx| s.record(tx));
+            let id = page(&rt.state).0.to_owned();
+            rt.update(|s, tx| {
+                s.record.starting = None;
+                s.back(tx);
+            });
+            id
+        };
+        set(&mut rt, [true, true], false);
+        assert_eq!(press(&mut rt), "event-b", "the next one, although the first is still on");
+        set(&mut rt, [true, true], true);
+        assert!(live::is_draft(&press(&mut rt)), "two at once: the user has to say which");
+        set(&mut rt, [false, false], false);
+        assert!(live::is_draft(&press(&mut rt)));
+    }
+
+    #[test]
     fn notes_for_another_day_never_join_what_is_recorded_now() {
         let (mut rt, dir) = start("prep-tomorrow");
         prepared(&mut rt);

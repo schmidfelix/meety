@@ -110,6 +110,9 @@ impl State {
         if let Some(id) = self.record.current.as_ref().map(|r| r.id.clone()).or(self.record.starting.clone()) {
             return self.open_recording(id, tx);
         }
+        if let Some(event) = self.due().cloned() {
+            return self.record_event(&event, tx);
+        }
         let folder = match self.manage.place {
             manage::Place::Folder(id) => Some(id),
             manage::Place::All => None,
@@ -117,6 +120,16 @@ impl State {
         let draft = live::draft_id();
         self.open_recording(draft.clone(), tx);
         self.start(draft, folder, None);
+    }
+
+    /// The event the button on the home page is about: the latest to begin around now, unless two do at once.
+    fn due(&self) -> Option<&calendar::Event> {
+        if self.open.is_some() || self.settings.is_some() || self.manage.place != manage::Place::All {
+            return None;
+        }
+        let near = || self.today.list.iter().filter(|u| u.near).map(|u| &u.event);
+        let event = near().max_by_key(|e| e.start_ms)?;
+        (near().filter(|e| e.start_ms == event.start_ms).count() == 1).then_some(event)
     }
 
     /// Records right from an event: it has its title, and it gets assigned to it even if it starts at another time.
@@ -418,8 +431,19 @@ pub fn toolbar(s: &State, k: &Kit) -> Option<El> {
         // Whatever is said now is not the meeting of another day.
         let event = event.and_then(|o| Some(o.event.as_ref().filter(|u| u.day.is_none())?.event.clone()));
         return ((home || event.is_some()) && s.back.is_some()).then(|| {
-            let label = text(if starting { "Starting…" } else { "Record" }).font(k.ty.ui_medium).color(k.c.text_base);
-            let chip = chip(k, vec![dot(k), label]).key("record");
+            let due = s.due().filter(|_| !starting && home);
+            let label = match due {
+                Some(event) => format!("Record {}", event.title),
+                None => if starting { "Starting…" } else { "Record" }.into(),
+            };
+            let label = text(label).font(k.ty.ui_medium).color(k.c.text_base).truncate().shrink();
+            let chip = chip(k, vec![dot(k), label]).max_w(240.0).key("record");
+            if let Some(event) = due {
+                return chip
+                    .label(format!("Record “{}”", event.title))
+                    .help("Record this meeting  ⌘N")
+                    .on_press(|s: &mut State, tx: &mut Tx| s.record(tx));
+            }
             match event {
                 Some(event) => chip
                     .help("Record this meeting")

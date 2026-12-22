@@ -61,7 +61,7 @@ With nix-darwin and `homebrew.onActivation.cleanup = "zap"`, declare the tap and
 
 ### Recording and notes
 
-Record (⌘N) starts a recording in Hex and opens a page for notes; from a folder, the meeting ends up in that folder. A recording started in Hex shows up by itself, as a red dot with the time that leads to it. During the meeting the transcript runs along in a column (⌘T), a few seconds behind, and ⌘J asks about what was said so far. Once Hex has transcribed a recording, the meeting is in the list.
+Record (⌘N) starts a recording in Hex and opens a page for notes; from a folder, the meeting ends up in that folder. Up to ten minutes before and after the start of an event, the button on the home page names it, and the recording belongs to it. A recording started in Hex shows up by itself, as a red dot with the time that leads to it. During the meeting the transcript runs along in a column (⌘T), a few seconds behind, and ⌘J asks about what was said so far. Once Hex has transcribed a recording, the meeting is in the list.
 
 Stop (⇧⌘S) ends the recording, and the summary builds on your notes: your lines stay word for word, the AI adds to them in gray. The notes themselves remain (⇧⌘M) and can be changed to summarize again. If nothing comes of a recording, its notes stay in the list.
 
