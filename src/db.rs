@@ -1052,11 +1052,12 @@ fn worthwhile() -> String {
     format!("(SELECT total(length(text)) FROM segments WHERE meeting_id = m.id) >= {MIN_CHARS}")
 }
 
-/// One attempt per transcript version, see `fail_summary` for those that do not count.
+/// One attempt per transcript version, see `fail_summary` for those that do not count. The length of the transcript
+/// comes last, as it takes the longest and this is asked for all meetings every few seconds.
 fn pending() -> String {
     format!(
-        "(m.id NOT IN (SELECT id FROM no_ai) AND coalesce(s.edited, 0) = 0 AND (s.tried_version IS NULL OR s.tried_version < m.transcript_version
-          OR (s.error IS NULL AND s.attempts > 0 AND s.attempts < {MAX_ATTEMPTS})) AND {})",
+        "iif(m.id NOT IN (SELECT id FROM no_ai) AND coalesce(s.edited, 0) = 0 AND (s.tried_version IS NULL OR s.tried_version < m.transcript_version
+             OR (s.error IS NULL AND s.attempts > 0 AND s.attempts < {MAX_ATTEMPTS})), {}, 0)",
         worthwhile()
     )
 }
