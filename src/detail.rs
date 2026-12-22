@@ -28,7 +28,7 @@ use crate::manage::{self, Tick};
 use crate::summary::{self, Source, TaskKey};
 use crate::ui::{Answer, BODY, QUICK, State, TIME, TITLE, clock, fold, pressable, rows, scroller};
 use crate::unsaved::{self, Place};
-use crate::{find, live, moment, names, passage, prep, record, search, steps, trash};
+use crate::{find, gate, live, moment, names, passage, prep, record, search, steps, trash};
 
 /// How long a transcript line stays highlighted after jumping to it.
 const MARK_SECONDS: f64 = 2.5;
@@ -106,6 +106,8 @@ pub struct Open {
     pub selected: Option<passage::Selected>,
     /// What still has a removed passage.
     pub leftovers: Option<trash::Leftovers>,
+    /// Without AI, also as long as there is no meeting; see gate.rs.
+    pub no_ai: bool,
     /// Suggestions for what to do now.
     pub steps: steps::Steps,
     /// Search in the transcript.
@@ -213,6 +215,7 @@ impl Open {
             rows: Vec::new(),
             selected: None,
             leftovers: None,
+            no_ai: false,
             steps: steps::Steps::default(),
             find: None,
             people: Vec::new(),
@@ -419,7 +422,8 @@ impl State {
                     _ => Some(db::summary(conn, &id).map_err(|e| e.to_string())),
                 };
                 let leftovers = trash::leftovers(conn, &id).ok().flatten();
-                (summary, live::notes(conn, &id).map_err(|e| e.to_string()), id, edits, leftovers)
+                let off = gate::is_off(conn, &id).unwrap_or(true);
+                (summary, live::notes(conn, &id).map_err(|e| e.to_string()), id, edits, leftovers, off)
             });
             app.update(move |s, tx| {
                 if let Some(loose) = loose {
@@ -429,9 +433,9 @@ impl State {
                     s.set_library(library);
                 }
                 s.stay_on_top(tx);
-                if let Some((summary, notes, id, edits, leftovers)) = loaded {
+                if let Some((summary, notes, id, edits, leftovers, off)) = loaded {
                     if let Some(open) = s.open.as_mut().filter(|o| o.id == id) {
-                        open.leftovers = leftovers;
+                        (open.leftovers, open.no_ai) = (leftovers, off);
                     }
                     s.loaded(&id, edits, summary, notes, tx);
                 }
@@ -464,9 +468,8 @@ impl State {
         };
         if let Some(html) = unsaved(Place::Notes(id.to_owned())) {
             let old = notes.take();
-            let (original, title, prep, no_ai) =
-                old.map_or((None, None, None, false), |n| (n.original, n.title, n.prep, n.no_ai));
-            notes = Some(live::Notes { html, original, title, prep, no_ai, changed: true });
+            let (original, title, prep) = old.map_or((None, None, None), |n| (n.original, n.title, n.prep));
+            notes = Some(live::Notes { html, original, title, prep, changed: true });
         }
         // Until the first pass of the import, a meeting that just ended is not in the list.
         let title = title.or(notes.as_ref().and_then(|n| n.title.clone())).or_else(|| self.record.title(id));

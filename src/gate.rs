@@ -1,8 +1,9 @@
 //! Meetings and folders without AI, and the only way to Claude for everything else.
 //!
-//! `meetings.no_ai` is what counts, for a recording that is no meeting yet `notes.no_ai`: 1 set there, 2 because of
-//! the folder. A meeting keeps its mark when it leaves such a folder or the folder is deleted, so that nothing gets out
-//! by being moved; only turning AI on again removes it. The MCP server never shows these meetings, see `db::briefs`.
+//! The table `no_ai` is what counts, for meetings as well as for recordings and notes that are none yet: by id, so it
+//! holds whatever happens to the rest. A meeting stays in there when it leaves a folder without AI or the folder is
+//! deleted, so that nothing gets out by being moved; only turning AI on again takes it out. The MCP server never shows
+//! these meetings, see `db::briefs`.
 
 use std::collections::HashSet;
 use std::ops::Deref;
@@ -15,7 +16,7 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction, Transactio
 
 use crate::db::{self, Result};
 use crate::ui::State;
-use crate::{ai, filing};
+use crate::{ai, calendar, filing};
 
 pub const OFF: &str = "AI is turned off for this meeting.";
 const CHANGED: &str = "AI was turned off for a meeting while Claude was at work, so the answer was dropped. Please try \
@@ -102,10 +103,8 @@ fn key(folder: i64) -> String {
 
 /// Ids of the meetings and notes without AI, and the `key` of such folders.
 pub fn marked(conn: &Connection) -> Result<HashSet<String>> {
-    let mut q = conn.prepare_cached(
-        "SELECT id FROM meetings WHERE no_ai UNION SELECT id FROM notes WHERE no_ai
-         UNION SELECT 'folder/' || id FROM folders WHERE no_ai",
-    )?;
+    let mut q =
+        conn.prepare_cached("SELECT id FROM no_ai UNION ALL SELECT 'folder/' || id FROM folders WHERE no_ai")?;
     Ok(q.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?)
 }
 
@@ -113,14 +112,52 @@ pub fn is_off(conn: &Connection, id: &str) -> Result<bool> {
     Ok(marked(conn)?.contains(id))
 }
 
-/// Everything in a folder without AI is without it as well. Has to follow every change of what is where, which
-/// `db::index_filing` sees to. Returns the meetings that are so from now on.
+/// The folder of every meeting, and the one that notes without a meeting are headed for.
+fn filed() -> String {
+    format!(
+        "SELECT id, {} AS folder FROM meetings UNION ALL
+         SELECT id, coalesce(folder_id, (SELECT s.folder_id FROM series s
+             WHERE instr(char(10) || event_series || char(10), char(10) || s.id || char(10)))) FROM notes
+         WHERE id NOT IN (SELECT id FROM meetings)",
+        db::FOLDER
+    )
+}
+
+/// Everything in a folder without AI is without it as well. Has to follow every change of what is where, for meetings
+/// `db::index_filing` sees to it. Returns what is so from now on.
 pub fn follow(conn: &Connection) -> Result<Vec<String>> {
-    let folders = "(SELECT id FROM folders WHERE no_ai)";
-    conn.execute(&format!("UPDATE notes SET no_ai = 2 WHERE NOT no_ai AND folder_id IN {folders}"), [])?;
-    let sql = format!("UPDATE meetings SET no_ai = 2 WHERE NOT no_ai AND {} IN {folders} RETURNING id", db::FOLDER);
-    let mut q = conn.prepare(&sql)?;
+    let mut q = conn.prepare(&format!(
+        "INSERT OR IGNORE INTO no_ai SELECT id, 1 FROM ({}) WHERE folder IN (SELECT id FROM folders WHERE no_ai)
+         RETURNING id",
+        filed()
+    ))?;
     Ok(q.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?)
+}
+
+/// What was said about notes goes along to the recording or meeting they belong to. It stays with them as well if they
+/// stay themselves, and with an event, as that can be recorded in two parts.
+pub fn hand_over(conn: &Connection, notes: &str, id: &str) -> Result<()> {
+    conn.execute(
+        "INSERT INTO no_ai SELECT ?2, by_folder FROM no_ai WHERE id = ?1
+         ON CONFLICT (id) DO UPDATE SET by_folder = min(by_folder, excluded.by_folder)",
+        [notes, id],
+    )?;
+    conn.execute(
+        "DELETE FROM no_ai WHERE id = ?1 AND id LIKE 'draft-%' AND id NOT IN (SELECT id FROM notes)",
+        [notes],
+    )?;
+    Ok(())
+}
+
+/// The id of the notes for this event, or for one of its copies, if AI is off for them. There may be no notes.
+pub fn of_event(conn: &Connection, event: &calendar::Event) -> Result<Option<String>> {
+    let mut q = conn.prepare(
+        "SELECT id, coalesce((SELECT event_id FROM notes WHERE notes.id = no_ai.id), substr(id, 7)) FROM no_ai
+         WHERE id LIKE 'event-%'",
+    )?;
+    let all = q.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    let all: Vec<(String, String)> = all.collect::<rusqlite::Result<_>>()?;
+    Ok(all.into_iter().find(|(_, of)| event.is(of)).map(|(id, _)| id))
 }
 
 fn begin(conn: &Connection) -> Result<Transaction<'_>> {
@@ -131,21 +168,15 @@ fn begin(conn: &Connection) -> Result<Transaction<'_>> {
 /// inside a folder without AI. On again, the AI does by itself what it has not done yet.
 pub fn set_meeting(conn: &Connection, id: &str, off: bool) -> Result<()> {
     let tx = begin(conn)?;
-    let sql = format!(
-        "SELECT name FROM folders WHERE no_ai AND id = coalesce(
-             (SELECT {} FROM meetings WHERE id = ?1), (SELECT folder_id FROM notes WHERE id = ?1))",
-        db::FOLDER
-    );
+    let sql = format!("SELECT name FROM folders WHERE no_ai AND id = (SELECT folder FROM ({}) WHERE id = ?1)", filed());
     let folder: Option<String> = tx.query_row(&sql, [id], |r| r.get(0)).optional()?;
     if let (Some(name), false) = (folder, off) {
         return Err(format!("AI is turned off for everything in “{name}”.").into());
     }
-    if tx.execute("UPDATE meetings SET no_ai = ?2 WHERE id = ?1", params![id, off])? == 0 {
-        tx.execute(
-            "INSERT INTO notes (id, no_ai) VALUES (?1, ?2) ON CONFLICT (id) DO UPDATE SET no_ai = excluded.no_ai",
-            params![id, off],
-        )?;
-    }
+    match off {
+        true => tx.execute("INSERT OR REPLACE INTO no_ai VALUES (?1, 0)", [id])?,
+        false => tx.execute("DELETE FROM no_ai WHERE id = ?1", [id])?,
+    };
     Ok(tx.commit()?)
 }
 
@@ -157,8 +188,8 @@ pub fn set_folder(conn: &Connection, id: i64, off: bool) -> Result<()> {
     if off {
         follow(&tx)?;
     } else {
-        tx.execute(&format!("UPDATE meetings SET no_ai = 0 WHERE no_ai = 2 AND {} = ?1", db::FOLDER), [id])?;
-        tx.execute("UPDATE notes SET no_ai = 0 WHERE no_ai = 2 AND folder_id = ?1", [id])?;
+        let sql = "DELETE FROM no_ai WHERE by_folder AND id IN";
+        tx.execute(&format!("{sql} (SELECT id FROM ({}) WHERE folder = ?1)", filed()), [id])?;
     }
     Ok(tx.commit()?)
 }
@@ -171,8 +202,7 @@ impl State {
             Some(m) => m.no_ai,
             None => {
                 let open = self.open.as_ref().filter(|o| o.id == id);
-                open.and_then(|o| o.written.as_ref()).is_some_and(|n| n.no_ai)
-                    || self.event_of(id).is_some_and(|e| folder(e.folder))
+                open.is_some_and(|o| o.no_ai) || self.event_of(id).is_some_and(|e| folder(e.folder))
             }
         }
     }
@@ -526,6 +556,78 @@ mod tests {
         add(&mut conn, "r1", 1, "Pond", false);
         assert!(!is_off(&conn, "r1").unwrap());
         assert_eq!(db::next_pending(&conn).unwrap().as_deref(), Some("r1"));
+    }
+
+    type Sent = std::sync::Arc<Mutex<Vec<String>>>;
+
+    /// Notes what is sent.
+    fn listener() -> (Sent, Box<Ask>) {
+        let sent = Sent::default();
+        let to = sent.clone();
+        let ask = move |r: &Checked, _: &AtomicBool, _: &mut dyn FnMut(ai::Event)| {
+            to.lock().unwrap().push(format!("{}\n{}", r.system, r.input));
+            Ok("[]".into())
+        };
+        (sent, Box::new(ask))
+    }
+
+    #[test]
+    fn it_does_not_depend_on_the_notes() {
+        let mut conn = db::open(&temp_dir("gate-notes")).unwrap();
+        // "Use notes" on the page of a finished meeting, with and without any text.
+        for (id, text) in [("m1", true), ("m2", false)] {
+            add(&mut conn, id, 2, RARE, false);
+            if text {
+                live::save_notes(&conn, "event-e", &format!("<p>{RARE}</p>")).unwrap();
+            }
+            set_meeting(&conn, "event-e", true).unwrap();
+            live::adopt_draft(&conn, "event-e", id).unwrap();
+        }
+        assert!(db::briefs(&conn, "", "~").unwrap().is_empty(), "the MCP server");
+        assert_eq!(db::next_pending(&conn).unwrap(), None);
+        let (sent, ask) = listener();
+        summarize(&mut conn, &[], &*ask);
+        assert!(sent.lock().unwrap().is_empty());
+        set_meeting(&conn, "m1", false).unwrap();
+        assert!(!is_off(&conn, "m1").unwrap());
+
+        // Deleted during the recording, and Hex finishes it after all.
+        live::save_notes(&conn, "r1", "<p>x</p>").unwrap();
+        set_meeting(&conn, "r1", true).unwrap();
+        crate::trash::delete(&mut conn, &["r1".into()], 1).unwrap();
+        live::save_notes(&conn, "r1", "<p>y</p>").unwrap();
+        crate::trash::restore(&mut conn, 1).unwrap();
+        let rows = conn.query_row("SELECT count(*) FROM notes WHERE id IN (SELECT id FROM no_ai)", [], |r| r.get(0));
+        assert_eq!(rows, Ok(2), "both, as neither replaces the other");
+        crate::trash::delete(&mut conn, &["r1".into()], 2).unwrap();
+        crate::trash::purge(&mut conn, None).unwrap();
+        add(&mut conn, "r1", 1, RARE, false);
+        assert!(is_off(&conn, "r1").unwrap());
+    }
+
+    #[test]
+    fn a_recording_knows_the_folder_of_its_series() {
+        let dir = temp_dir("gate-series");
+        let mut conn = db::open(&dir).unwrap();
+        add(&mut conn, "secret", 2, RARE, true);
+        filing::link(&mut conn, "secret", Some(&event("past", NOW - 2 * HOUR)), true).unwrap();
+        let folder = filing::create_folder(&conn, "Closed").unwrap();
+        place(&mut conn, &["secret".into()], Some(folder), Scope::Auto).unwrap();
+        // The folder is closed before the notes are written, or only during the recording.
+        for early in [true, false] {
+            set_folder(&conn, folder, early).unwrap();
+            let id = format!("r-{early}");
+            live::begin(&conn, "event-next", None, Some("next")).unwrap();
+            live::plan(&conn, "event-next", &event("next", NOW)).unwrap();
+            live::adopt_draft(&conn, "event-next", &id).unwrap();
+            set_folder(&conn, folder, true).unwrap();
+            // Long after the event, so the calendar does not have it anymore.
+            let (sent, ask) = listener();
+            let reply = chat(&conn, &dir, "meeting", Some(&id), None, &*ask);
+            assert_eq!((reply, sent.lock().unwrap().len()), (Said::Failed(OFF.into()), 0));
+            set_folder(&conn, folder, false).unwrap();
+            assert!(!is_off(&conn, &id).unwrap());
+        }
     }
 
     #[test]

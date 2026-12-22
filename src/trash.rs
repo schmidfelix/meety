@@ -98,7 +98,13 @@ pub fn restore(conn: &mut Connection, batch: i64) -> Result<Vec<String>> {
              (SELECT json_extract(row, '$.event_id') FROM trash WHERE batch = ?1 AND tbl = 'briefings')",
         [batch],
     )?;
-    // Notes whose recording Hex finished after all may have been written anew. Both stay.
+    // Notes whose recording Hex finished after all may have been written anew. Both stay, and without AI if they were.
+    tx.execute(
+        "INSERT INTO no_ai SELECT 'draft-' || batch || '-' || t.rowid, by_folder FROM trash t
+             JOIN no_ai ON id = json_extract(row, '$.id')
+         WHERE batch = ?1 AND tbl = 'notes' AND id IN (SELECT id FROM notes)",
+        [batch],
+    )?;
     tx.execute(
         "UPDATE trash SET row = json_set(row, '$.id', 'draft-' || batch || '-' || rowid)
          WHERE batch = ?1 AND tbl = 'notes' AND json_extract(row, '$.id') IN (SELECT id FROM notes)",

@@ -14,7 +14,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use crate::db::{self, Result, Segment, Transcript};
-use crate::{ai, calendar, ending, hex, summary, trash};
+use crate::{ai, calendar, ending, gate, hex, summary, trash};
 
 pub const NOT_RUNNING: &str = "Hex is not running. Open Hex and try again.";
 
@@ -609,8 +609,6 @@ pub struct Notes {
     pub title: Option<String>,
     /// What they were when the recording began, if they were written for its event.
     pub prep: Option<String>,
-    /// Without AI, as long as there is no meeting; see gate.rs.
-    pub no_ai: bool,
 }
 
 /// Notes without a meeting, because the recording failed, was discarded, never started or is still running.
@@ -669,16 +667,9 @@ pub fn is_draft(id: &str) -> bool {
 }
 
 pub fn notes(conn: &Connection, id: &str) -> Result<Option<Notes>> {
-    let sql = "SELECT html, original, html <> coalesce(used, ''), title, prep, no_ai FROM notes WHERE id = ?1";
+    let sql = "SELECT html, original, html <> coalesce(used, ''), title, prep FROM notes WHERE id = ?1";
     let notes = |r: &rusqlite::Row| {
-        Ok(Notes {
-            html: r.get(0)?,
-            original: r.get(1)?,
-            changed: r.get(2)?,
-            title: r.get(3)?,
-            prep: r.get(4)?,
-            no_ai: r.get(5)?,
-        })
+        Ok(Notes { html: r.get(0)?, original: r.get(1)?, changed: r.get(2)?, title: r.get(3)?, prep: r.get(4)? })
     };
     Ok(conn.query_row(sql, [id], notes).optional()?)
 }
@@ -701,20 +692,20 @@ pub fn save_notes(conn: &Connection, id: &str, html: &str) -> Result<()> {
 /// Assigns a draft, along with its title, to the recording it was written for. `false`: there is no such draft, or
 /// the recording already has notes; the draft then stays among the loose ones.
 pub fn adopt_draft(conn: &Connection, draft: &str, id: &str) -> Result<bool> {
-    if !is_draft(draft) {
-        return adopt_event(conn, draft, id);
-    }
-    let adopted = conn.execute("UPDATE OR IGNORE notes SET id = ?2 WHERE id = ?1", [draft, id])? > 0;
-    // The text stays apart, but not that there is to be no AI.
-    let sql = "UPDATE notes SET no_ai = 1 WHERE id = ?2 AND EXISTS (SELECT 1 FROM notes WHERE id = ?1 AND no_ai)";
-    conn.execute(sql, [draft, id])?;
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    let adopted = match is_draft(draft) {
+        true => tx.execute("UPDATE OR IGNORE notes SET id = ?2 WHERE id = ?1", [draft, id])? > 0,
+        false => adopt_event(&tx, draft, id)?,
+    };
+    // Even if the text stays apart, there is to be no AI.
+    gate::hand_over(&tx, draft, id)?;
+    tx.commit()?;
     Ok(adopted)
 }
 
 /// The same for the notes of an event, also from a recording of it that failed. Their chats come along, and they go
 /// above what the recording has already.
-fn adopt_event(conn: &Connection, notes: &str, id: &str) -> Result<bool> {
-    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+fn adopt_event(tx: &Transaction, notes: &str, id: &str) -> Result<bool> {
     let text = |id: &str| -> Result<Option<String>> {
         Ok(tx.query_row("SELECT html FROM notes WHERE id = ?1", [id], |r| r.get(0)).optional()?)
     };
@@ -726,27 +717,30 @@ fn adopt_event(conn: &Connection, notes: &str, id: &str) -> Result<bool> {
         tx.execute("UPDATE notes SET prep = ?2, html = ?3 WHERE id = ?1", [notes, &prep, html])?;
         tx.execute(
             "UPDATE notes SET original = old.original, used = old.used,
-                 title = coalesce(old.title, notes.title), folder_id = coalesce(old.folder_id, notes.folder_id),
-                 no_ai = max(old.no_ai, notes.no_ai)
+                 title = coalesce(old.title, notes.title), folder_id = coalesce(old.folder_id, notes.folder_id)
              FROM notes AS old WHERE notes.id = ?1 AND old.id = ?2",
             [notes, id],
         )?;
-        trash::replaced(&tx, id)?;
+        trash::replaced(tx, id)?;
         tx.execute("DELETE FROM notes WHERE id = ?1", [id])?;
         tx.execute("UPDATE notes SET id = ?2 WHERE id = ?1", [notes, id])?;
     }
     tx.execute("UPDATE chats SET meeting_id = ?2 WHERE meeting_id = ?1", [notes, id])?;
-    tx.commit()?;
     Ok(found)
 }
 
 /// Records what these notes were written for, as it is in the calendar now. Without notes, nothing happens.
 pub fn plan(conn: &Connection, notes: &str, event: &calendar::Event) -> Result<()> {
-    conn.execute(
-        "UPDATE notes SET event_id = ?2, event_title = ?3, event_start_ms = ?4, event_end_ms = ?5
-         WHERE id = ?1 AND (event_id, event_title, event_start_ms, event_end_ms) IS NOT (?2, ?3, ?4, ?5)",
-        params![notes, event.id, event.title, event.start_ms, event.end_ms],
+    let series = event.all_series().cloned().collect::<Vec<_>>().join("\n");
+    let changed = conn.execute(
+        "UPDATE notes SET event_id = ?2, event_title = ?3, event_start_ms = ?4, event_end_ms = ?5, event_series = ?6
+         WHERE id = ?1
+             AND (event_id, event_title, event_start_ms, event_end_ms, event_series) IS NOT (?2, ?3, ?4, ?5, ?6)",
+        params![notes, event.id, event.title, event.start_ms, event.end_ms, series],
     )?;
+    if changed > 0 {
+        gate::follow(conn)?;
+    }
     Ok(())
 }
 
@@ -769,12 +763,12 @@ pub fn set_not_for(conn: &Connection, notes: &str, recording: &str) -> Result<()
 /// Prepares the notes for a recording about to start, or tried again; it is to land in `folder` and belong to `event`.
 pub fn begin(conn: &Connection, draft: &str, folder: Option<i64>, event: Option<&str>) -> Result<()> {
     conn.execute(
-        "INSERT INTO notes (id, folder_id, event_id, no_ai)
-         VALUES (?1, ?2, ?3, coalesce((SELECT 2 * no_ai FROM folders WHERE id = ?2), 0)) ON CONFLICT (id) DO UPDATE
+        "INSERT INTO notes (id, folder_id, event_id) VALUES (?1, ?2, ?3) ON CONFLICT (id) DO UPDATE
          SET created_at_ms = CAST(unixepoch('subsec') * 1000 AS INTEGER),
-             event_id = coalesce(event_id, excluded.event_id), no_ai = max(no_ai, excluded.no_ai)",
+             event_id = coalesce(event_id, excluded.event_id)",
         params![draft, folder, event],
     )?;
+    gate::follow(conn)?;
     Ok(())
 }
 
@@ -1152,14 +1146,7 @@ pub mod tests {
         let get = |c: &Connection| notes(c, "m1").unwrap().unwrap();
         assert_eq!(
             get(&conn),
-            Notes {
-                html: "<p>eins zwei</p>".into(),
-                original: None,
-                changed: true,
-                title: None,
-                prep: None,
-                no_ai: false
-            }
+            Notes { html: "<p>eins zwei</p>".into(), original: None, changed: true, title: None, prep: None }
         );
         for html in ["<p>eins zwei</p>", "<p>später</p>", "<p>noch später</p>"] {
             save_notes(&conn, "m1", html).unwrap();
@@ -1167,9 +1154,7 @@ pub mod tests {
         let original = Some("<p>eins zwei</p>".to_owned());
         assert_eq!(
             get(&conn),
-            Notes {
-                html: "<p>noch später</p>".into(), original, changed: true, title: None, prep: None, no_ai: false
-            }
+            Notes { html: "<p>noch später</p>".into(), original, changed: true, title: None, prep: None }
         );
         // A title removed later does not come back with the next import.
         db::rename_meeting(&mut conn, "m1", "").unwrap();

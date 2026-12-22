@@ -345,6 +345,24 @@ const MIGRATIONS: &[&str] = &[
         PRIMARY KEY (meeting_id, kind)
     );
 ",
+    "
+    -- What is without AI, see gate.rs: meetings, recordings and notes, whether or not there is a row for them already
+    -- or still. Folders have a mark of their own.
+    CREATE TABLE no_ai (
+        id        TEXT PRIMARY KEY,
+        -- Only because of a folder it was in since.
+        by_folder INTEGER NOT NULL
+    );
+    INSERT OR IGNORE INTO no_ai
+        SELECT id, no_ai = 2 FROM meetings WHERE no_ai
+        UNION ALL SELECT id, no_ai = 2 FROM notes WHERE no_ai
+        UNION ALL SELECT json_extract(row, '$.id'), json_extract(row, '$.no_ai') = 2 FROM trash
+            WHERE tbl IN ('meetings', 'notes') AND json_extract(row, '$.no_ai');
+    ALTER TABLE meetings DROP COLUMN no_ai;
+    ALTER TABLE notes DROP COLUMN no_ai;
+    -- The series of the event, one id per line, as only the calendar knows it and not for long.
+    ALTER TABLE notes ADD COLUMN event_series TEXT;
+",
 ];
 
 /// A meeting as it comes from the source.
@@ -556,7 +574,7 @@ pub fn briefs(conn: &Connection, from: &str, to: &str) -> Result<Vec<Brief>> {
         "SELECT id, {TITLE}, strftime('%Y-%m-%d %H:%M', started_at_ms / 1000, 'unixepoch', 'localtime') AS date, html,
              {PLANNED}, (SELECT name FROM folders WHERE id = {FOLDER}), tags, series, attendees
          FROM meetings LEFT JOIN summaries ON meeting_id = id
-         WHERE substr(date, 1, 10) BETWEEN ?1 AND ?2 AND NOT no_ai ORDER BY started_at_ms DESC, id"
+         WHERE substr(date, 1, 10) BETWEEN ?1 AND ?2 AND id NOT IN (SELECT id FROM no_ai) ORDER BY started_at_ms DESC, id"
     ))?;
     let rows = q.query_map([from, to], |r| {
         Ok(Brief {
@@ -606,16 +624,12 @@ pub fn save(conn: &mut Connection, m: &NewMeeting) -> Result<()> {
          WHERE meetings.id = ?1 AND n.id = ?1 AND n.title IS NOT NULL",
         [&m.id],
     )?;
-    tx.execute(
-        "UPDATE meetings SET no_ai = n.no_ai FROM notes n WHERE meetings.id = ?1 AND n.id = ?1 AND n.no_ai",
-        [&m.id],
-    )?;
     let filed = tx.execute(
         "UPDATE meetings SET folder_id = n.folder_id, folder_by_user = 1 FROM notes n
          WHERE meetings.id = ?1 AND n.id = ?1 AND n.folder_id IS NOT NULL",
         [&m.id],
     )?;
-    tx.execute("UPDATE notes SET title = NULL, folder_id = NULL, no_ai = 0 WHERE id = ?1", [&m.id])?;
+    tx.execute("UPDATE notes SET title = NULL, folder_id = NULL WHERE id = ?1", [&m.id])?;
     // Tags from Hex only count while Meety knows none; otherwise removed ones would come back.
     let tags = m.tags.join("\n");
     let tagged =
@@ -885,7 +899,8 @@ pub fn meetings(conn: &Connection) -> Result<Vec<Meeting>> {
                  (SELECT coalesce(f.name, s.name) FROM suggestions s
                   LEFT JOIN folders f ON f.id = s.folder_id OR f.name = s.name
                   WHERE s.meeting_id = meetings.id AND NOT s.dismissed LIMIT 1) END, started_at_ms,
-             (SELECT count(*) FROM actions WHERE meeting_id = meetings.id AND status = 'open' AND state IS {TRANSCRIPT_STATE}), no_ai
+             (SELECT count(*) FROM actions WHERE meeting_id = meetings.id AND status = 'open' AND state IS {TRANSCRIPT_STATE}),
+             id IN (SELECT id FROM no_ai)
          FROM meetings ORDER BY started_at_ms DESC, id"
     ))?;
     let rows = q.query_map([], meeting)?;
@@ -1007,7 +1022,7 @@ fn worthwhile() -> String {
 /// One attempt per transcript version. After an error that is it until the user starts one.
 fn pending() -> String {
     format!(
-        "(NOT m.no_ai AND coalesce(s.edited, 0) = 0 AND (s.tried_version IS NULL OR s.tried_version < m.transcript_version
+        "(m.id NOT IN (SELECT id FROM no_ai) AND coalesce(s.edited, 0) = 0 AND (s.tried_version IS NULL OR s.tried_version < m.transcript_version
           OR (s.error IS NULL AND s.attempts > 0 AND s.attempts < {MAX_ATTEMPTS})) AND {})",
         worthwhile()
     )
@@ -1343,6 +1358,28 @@ pub mod tests {
         old.execute_batch(content).unwrap();
         old.pragma_update(None, "user_version", version).unwrap();
         dir
+    }
+
+    #[test]
+    fn what_was_without_ai_stays_so() {
+        let dir = at_version(
+            "no-ai-table",
+            24,
+            "INSERT INTO folders (id, name, no_ai) VALUES (1, 'A', 1);
+             INSERT INTO meetings (id, title, started_at_ms, source_stamp, folder_id, folder_by_user, no_ai)
+                 VALUES ('m1', 'x', 1, 'x', 1, 1, 2), ('m2', 'x', 1, 'x', NULL, 0, 0);
+             INSERT INTO summaries (meeting_id, html, edited) VALUES ('m1', '<p>Mine</p>', 1);
+             INSERT INTO notes (id, html, no_ai) VALUES ('m1', '<p>N</p>', 0), ('event-e', '<p>P</p>', 1);
+             INSERT INTO trash VALUES (5, 'notes', '{\"id\": \"r1\", \"html\": \"\", \"no_ai\": 1}');",
+        );
+        let conn = open(&dir).unwrap();
+        let mut q = conn.prepare("SELECT id || by_folder FROM no_ai ORDER BY id").unwrap();
+        let ids: Vec<String> = q.query_map([], |r| r.get(0)).unwrap().map(rusqlite::Result::unwrap).collect();
+        assert_eq!(ids, ["event-e0", "m11", "r10"]);
+        assert_eq!(summary(&conn, "m1").unwrap().html.as_deref(), Some("<p>Mine</p>"));
+        assert_eq!(crate::live::notes(&conn, "event-e").unwrap().unwrap().html, "<p>P</p>");
+        crate::gate::set_folder(&conn, 1, false).unwrap();
+        assert!(!crate::gate::is_off(&conn, "m1").unwrap());
     }
 
     #[test]

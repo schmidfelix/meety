@@ -136,7 +136,7 @@ fn due(conn: &Connection) -> Result<Vec<Due>> {
              (SELECT max(folder_attempts) FROM meetings o WHERE o.id = meetings.id OR o.series = meetings.series)
          FROM meetings JOIN summaries ON meeting_id = id
          WHERE html IS NOT NULL AND {} IS NULL AND NOT folder_by_user AND id NOT IN (SELECT meeting_id FROM suggestions)
-             AND NOT no_ai AND folder_attempts < {MAX_ATTEMPTS}
+             AND id NOT IN (SELECT id FROM no_ai) AND folder_attempts < {MAX_ATTEMPTS}
          ORDER BY started_at_ms DESC, id",
         db::TITLE,
         db::PLANNED,
@@ -168,7 +168,7 @@ fn due(conn: &Connection) -> Result<Vec<Due>> {
 fn suggested(conn: &Connection) -> Result<Vec<String>> {
     let mut q = conn.prepare(
         "SELECT DISTINCT name FROM suggestions JOIN meetings ON id = meeting_id
-         WHERE name IS NOT NULL AND NOT no_ai ORDER BY name",
+         WHERE name IS NOT NULL AND id NOT IN (SELECT id FROM no_ai) ORDER BY name",
     )?;
     Ok(q.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?)
 }

@@ -206,7 +206,7 @@ mod tests {
         assert!(!rt.state.offers_mail(turn));
         rt.update(|s, tx| s.set_question_mail(0, true, tx));
         assert!(rt.state.offers_mail(turn));
-        conn.execute("UPDATE meetings SET no_ai = 1 WHERE id = 'm1'", []).unwrap();
+        crate::gate::set_meeting(&conn, "m1", true).unwrap();
         assert_eq!(actions::add_mail(&conn, "m1", "A", "B").unwrap_err().to_string(), gate::OFF);
         rt.update(|s, _| s.reload());
         wait(&mut rt, |s| !s.offers_mail(turn));

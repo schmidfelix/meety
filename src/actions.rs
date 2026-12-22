@@ -279,7 +279,7 @@ impl Run {
 pub fn next(conn: &Connection, now: i64, auto: bool) -> Result<Option<String>> {
     let mut q = conn.prepare(
         "SELECT id, started_at_ms > ?1 FROM meetings LEFT JOIN action_runs ON meeting_id = id
-         WHERE NOT no_ai AND (wanted OR started_at_ms > ?1 AND ?2
+         WHERE id NOT IN (SELECT id FROM no_ai) AND (wanted OR started_at_ms > ?1 AND ?2
              -- Part of a transcript was just removed, or a meeting: wait until that can’t be undone anymore.
              AND NOT EXISTS (SELECT 1 FROM trash))
          ORDER BY coalesce(wanted, 0) DESC, started_at_ms DESC",

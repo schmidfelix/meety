@@ -146,7 +146,14 @@ impl State {
             open.title = TextEdit::new(event.title.clone());
         }
         self.save();
-        self.start(notes, None, Some(event.id.clone()));
+        self.start(notes.clone(), None, Some(event.id.clone()));
+        // Its series decides whether there is to be AI, and is not known anymore once the event is over.
+        let (Some(back), event) = (&self.back, event.clone()) else { return };
+        back.store.run(move |conn| {
+            if let Err(e) = live::plan(conn, &notes, &event) {
+                eprintln!("Cannot record the event of the notes: {e}");
+            }
+        });
     }
 
     /// The title on the page goes along to Hex.

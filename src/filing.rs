@@ -8,7 +8,7 @@ use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, 
 
 use crate::calendar::{self, Access, Assignment, Event, Recording, Reply};
 use crate::db::{self, Meeting, Result};
-use crate::{gate, live, suggest};
+use crate::{gate, suggest};
 
 const DAY: i64 = 24 * 60 * 60 * 1000;
 
@@ -324,7 +324,7 @@ pub fn undo(conn: &mut Connection, undo: &Undo) -> Result<()> {
         )?;
     }
     for id in &undo.no_ai {
-        tx.execute("UPDATE meetings SET no_ai = 0 WHERE id = ?1 AND no_ai = 2", [id])?;
+        tx.execute("DELETE FROM no_ai WHERE id = ?1 AND by_folder", [id])?;
     }
     for (id, before) in &undo.suggestions {
         match before {
@@ -414,10 +414,15 @@ pub fn link(conn: &mut Connection, id: &str, event: Option<&Event>, by_user: boo
         suggest::company(own).map_or(Ok(()), |own| suggest::remember_own_domain(&tx, &own))?;
     }
     // What the user said about the event before there was a meeting.
-    if let Some(notes) = event.map(|e| live::waiting_for(&tx, e)).transpose()?.flatten() {
-        let sql =
-            "UPDATE meetings SET no_ai = 1 WHERE id = ?1 AND EXISTS (SELECT 1 FROM notes WHERE id = ?2 AND no_ai)";
-        tx.execute(sql, [id, &notes])?;
+    if let Some(event) = event
+        && let Some(notes) = gate::of_event(&tx, event)?
+    {
+        // Unless its recording knew that already, and AI may have been turned on for it since.
+        let sql = "SELECT event_id FROM notes WHERE id = ?1";
+        let known: Option<String> = tx.query_row(sql, [id], |r| r.get(0)).optional()?.flatten();
+        if !known.is_some_and(|e| event.is(&e)) {
+            gate::hand_over(&tx, &notes, id)?;
+        }
     }
     db::index_title(&tx, id)?;
     finish(tx)
