@@ -1,0 +1,22 @@
+[
+  {
+    "name": "Follow-up email",
+    "text": "Write a short follow-up email to the others: one sentence of thanks, what we agreed on, who does what by when, and what happens next. Friendly, ready to send, with a subject line. If this chat is about several meetings, take the most recent one and say which it is."
+  },
+  {
+    "name": "What is still open?",
+    "text": "What is still open? List the tasks that were promised but are not done, each with who owes it, and the questions nobody has answered yet. The most important first."
+  },
+  {
+    "name": "Prepare the next call",
+    "text": "Prepare me for the next call with these people: where things stand, what they and I promised, what is unresolved, and what I should bring up or ask. If it is unclear who is meant, take the most recent meeting with people from outside and say so. Keep it short enough to read in a minute."
+  },
+  {
+    "name": "Decisions",
+    "text": "Which decisions were made, and what was the reason for each? Leave out what was only considered."
+  },
+  {
+    "name": "Numbers and dates",
+    "text": "Which prices, amounts, deadlines and dates were mentioned? Say what each refers to and whether it is agreed."
+  }
+]

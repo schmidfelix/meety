@@ -13,6 +13,7 @@ mod jobs;
 mod live;
 mod manage;
 mod mcp;
+mod questions;
 mod record;
 mod settings;
 mod suggest;

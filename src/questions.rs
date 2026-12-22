@@ -1,0 +1,243 @@
+//! Saved questions: what people ask again and again. In a chat, "/" offers them; they are edited in the settings.
+
+use rune::{El, Tx, col, el, icon, row, text};
+use rune_kit::{Button, ButtonVariant, ControlSize, Kit, TextArea, TextInput, glyphs};
+use serde::{Deserialize, Serialize};
+
+use crate::ui::{BODY, State};
+use crate::unsaved::Place;
+
+pub const KEY: &str = "questions";
+/// Key of the section in the settings.
+pub const SECTION: &str = "saved-questions";
+const NAME: &str = "question-name";
+
+#[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Question {
+    pub name: String,
+    pub text: String,
+}
+
+impl Question {
+    pub fn label(&self) -> &str {
+        if self.name.trim().is_empty() { &self.text } else { &self.name }
+    }
+
+    pub fn is_blank(&self) -> bool {
+        self.name.trim().is_empty() && self.text.trim().is_empty()
+    }
+}
+
+/// From the database. Nothing there, or nothing readable: the defaults.
+pub fn saved(json: Option<&str>) -> Vec<Question> {
+    let defaults = || serde_json::from_str(include_str!("../prompts/questions.json")).expect("valid defaults");
+    json.and_then(|json| serde_json::from_str(json).ok()).unwrap_or_else(defaults)
+}
+
+/// The question being edited, with name and text.
+pub type Editing = (usize, rune::TextEdit, rune::TextEdit);
+
+impl State {
+    pub fn keep_questions(&mut self) {
+        let filled: Vec<_> = self.questions.iter().filter(|q| !q.is_blank()).collect();
+        let json = serde_json::json!(filled).to_string();
+        self.keep(Place::Setting(KEY), Some(json));
+    }
+
+    /// Opens a question for editing, or closes it. `None`: a new one.
+    fn edit_question(&mut self, i: Option<usize>, tx: &mut Tx) {
+        tx.instant();
+        self.save_template();
+        let Some(settings) = &mut self.settings else { return };
+        let old = settings.question.take().map(|(i, ..)| i);
+        let blank = old.filter(|i| self.questions.get(*i).is_some_and(Question::is_blank));
+        if let Some(blank) = blank {
+            self.questions.remove(blank);
+            self.keep_questions();
+        }
+        if i.is_some() && i == old {
+            return;
+        }
+        // The blank one was above it.
+        let i = i.map(|i| i - blank.is_some_and(|blank| blank < i) as usize).unwrap_or_else(|| {
+            self.questions.push(Question::default());
+            self.questions.len() - 1
+        });
+        let (Some(q), Some(settings)) = (self.questions.get(i), &mut self.settings) else { return };
+        settings.question = Some((i, rune::TextEdit::new(&q.name), rune::TextEdit::new(&q.text)));
+        tx.focus_when_shown(NAME, false);
+    }
+
+    fn question_changed(&mut self, tx: &mut Tx) {
+        let Some((i, name, text)) = self.settings.as_ref().and_then(|s| s.question.as_ref()) else { return };
+        let Some(q) = self.questions.get_mut(*i) else { return };
+        *q = Question { name: name.text.trim().to_owned(), text: text.text.trim().to_owned() };
+        self.settings_changed(KEY, tx);
+    }
+
+    /// Puts a deleted question back in its place.
+    pub fn restore_question(&mut self, i: usize, question: Question) {
+        if let Some(settings) = &mut self.settings {
+            settings.question = None;
+        }
+        self.questions.insert(i.min(self.questions.len()), question);
+        self.keep_questions();
+    }
+
+    fn delete_question(&mut self, i: usize, tx: &mut Tx) {
+        tx.instant();
+        self.save_template();
+        if let Some(settings) = &mut self.settings {
+            settings.question = None;
+        }
+        if i >= self.questions.len() {
+            return;
+        }
+        let question = self.questions.remove(i);
+        self.keep_questions();
+        if !question.is_blank() {
+            self.question_deleted(i, question, tx);
+        }
+    }
+}
+
+/// The list in the settings.
+pub fn section(s: &State, editing: Option<&Editing>, k: &Kit) -> El {
+    let mut card = col().w_full().mt(10.0).radius(12.0).border(1.0, k.c.border_muted);
+    for (i, q) in s.questions.iter().enumerate() {
+        let editing = editing.filter(|(open, ..)| *open == i);
+        card = card.child(line(i, q, editing, k).key(format!("question-{i}")));
+        card = card.child(el().w_full().h(1.0).fill(k.c.border_muted));
+    }
+    let add = Button::new("Add question")
+        .variant(ButtonVariant::Neutral)
+        .control_size(ControlSize::Regular)
+        .on_press(|s: &mut State, tx: &mut Tx| s.edit_question(None, tx))
+        .build(k)
+        .key("add-question");
+    card.child(row().w_full().px(14.0).py(10.0).child(add))
+}
+
+fn line(i: usize, q: &Question, editing: Option<&Editing>, k: &Kit) -> El {
+    let title = if q.is_blank() { "New question" } else { q.label() };
+    let names = col()
+        .grow(1.0)
+        .min_w(0.0)
+        .child(text(title.to_owned()).font(BODY).color(k.c.text_base).truncate())
+        .children(editing.is_none().then(|| text(q.text.clone()).font(k.ty.ui).color(k.c.text_muted).truncate()));
+    let arrow = if editing.is_some() { &glyphs::CHEVRON_UP } else { &glyphs::CHEVRON_DOWN };
+    let head = row()
+        .key("head")
+        .w_full()
+        .px(14.0)
+        .py(10.0)
+        .gap(12.0)
+        .radius(12.0)
+        .center_y()
+        .role("button")
+        .label(title.to_owned())
+        .focusable(true)
+        .child(names)
+        .child(icon(arrow, 14.0).color(k.c.icon_muted));
+    let head = k
+        .focus_ring(k.interactive(head), 2.0, 0.0)
+        .on_press(move |s: &mut State, tx: &mut Tx| s.edit_question(Some(i), tx));
+    let Some((_, name, question)) = editing else { return col().w_full().child(head) };
+    let name = TextInput::new(name)
+        .label("Name")
+        .placeholder("Name")
+        .width(None)
+        .on_edit_opt(|s: &mut State| Some(&mut s.settings.as_mut()?.question.as_mut()?.1))
+        .on_change(|s: &mut State, tx: &mut Tx| s.question_changed(tx))
+        .build(k)
+        .key(NAME);
+    let field = TextArea::new(question)
+        .width(None)
+        .auto_grow(3, 12)
+        .return_inserts_newline(true)
+        .line_home_end(true)
+        .scroll_bar(true)
+        .label("Question")
+        .placeholder("What Claude is asked. Without this, the question is not offered.")
+        .on_edit_opt(|s: &mut State| Some(&mut s.settings.as_mut()?.question.as_mut()?.2))
+        .on_change(|s: &mut State, tx: &mut Tx| s.question_changed(tx))
+        .build(k)
+        .key("question-text");
+    let delete = Button::new("Delete")
+        .variant(ButtonVariant::GhostMuted)
+        .on_press(move |s: &mut State, tx: &mut Tx| s.delete_question(i, tx))
+        .build(k)
+        .key("delete-question");
+    let foot = row().w_full().justify_end().child(delete);
+    col()
+        .w_full()
+        .child(head)
+        .child(col().key("edit").w_full().px(14.0).pb(12.0).gap(8.0).child(name).child(field).child(foot))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db;
+    use crate::ui::tests::{wait, with_ai};
+    use rune::{Key, KeyEvent, Mods, Runtime};
+
+    #[test]
+    fn unreadable_questions_become_the_defaults_and_none_stay_none() {
+        assert!(saved(None).len() >= 3 && saved(None).iter().all(|q| !q.is_blank()));
+        assert_eq!(saved(Some("{")), saved(None));
+        assert_eq!(saved(Some("[]")), []);
+        assert_eq!(saved(Some(r#"[{"text":"What?"}]"#))[0].label(), "What?");
+    }
+
+    #[test]
+    fn a_slash_finds_and_asks_a_question_edited_in_the_settings() {
+        let (mut rt, dir, _say) = with_ai("fragen");
+        let press = |rt: &mut Runtime<State>, key: Key| {
+            rt.key(KeyEvent { key, mods: Mods::default() });
+            rt.frame(1.0 / 60.0);
+        };
+        let stored = |rt: &Runtime<State>| {
+            rt.state.back.as_ref().unwrap().store.flush();
+            saved(db::setting(&db::open(&dir).unwrap(), KEY).unwrap().as_deref())
+        };
+        let count = rt.state.questions.len();
+        rt.update(|s, tx| s.open_settings(tx));
+        wait(&mut rt, |s| s.settings.as_ref().unwrap().is_loaded());
+        rt.update(|s, tx| s.edit_question(None, tx));
+        rt.frame(1.0 / 60.0);
+        rt.update(|s, tx| s.edit_question(Some(0), tx));
+        assert_eq!(rt.state.questions.len(), count, "a blank one does not stay");
+        rt.update(|s, tx| s.edit_question(None, tx));
+        rt.frame(1.0 / 60.0);
+        press(&mut rt, Key::Text("Risiken".into()));
+        rt.update(|_, tx| tx.focus("question-text", false));
+        rt.frame(1.0 / 60.0);
+        press(&mut rt, Key::Text("Welche Risiken gibt es?".into()));
+        rt.update(|s, tx| s.close_settings(tx));
+        rt.frame(1.0 / 60.0);
+        let own = Question { name: "Risiken".into(), text: "Welche Risiken gibt es?".into() };
+        assert_eq!(stored(&rt).last(), Some(&own));
+
+        press(&mut rt, Key::Command('j'));
+        press(&mut rt, Key::Text("/".into()));
+        assert!(rt.state.manage.picker.is_some());
+        rt.frame(1.0 / 60.0);
+        press(&mut rt, Key::Text("risik".into()));
+        press(&mut rt, Key::Enter);
+        assert!(rt.state.manage.picker.is_none());
+        wait(&mut rt, |s| s.talk().is_some_and(|t| t.answered()));
+        assert_eq!(rt.state.talk().unwrap().question(), own.text);
+        // Anywhere but at the beginning, a slash is a slash.
+        press(&mut rt, Key::Text("km".into()));
+        press(&mut rt, Key::Text("/".into()));
+        assert!(rt.state.manage.picker.is_none());
+
+        rt.update(|s, tx| s.open_settings(tx));
+        rt.update(|s, tx| s.delete_question(count, tx));
+        assert_eq!(stored(&rt).len(), count);
+        rt.update(|s, _| s.undo());
+        assert_eq!(stored(&rt).last(), Some(&own));
+    }
+}

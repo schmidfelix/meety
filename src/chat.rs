@@ -24,10 +24,10 @@ use crate::detail::line_icon;
 use crate::jobs::spoken;
 use crate::manage::{Pick, Place, small};
 use crate::ui::{BODY, State, clock};
-use crate::{connectors, copy, filing, live, mcp, summary, trash};
+use crate::{connectors, copy, filing, live, mcp, questions, summary, trash};
 
 /// Key of the field for questions; every view has one at most.
-const FIELD: &str = "ask";
+pub const FIELD: &str = "ask";
 /// Height of the buttons above a floating chat.
 const PANEL_HEAD: f32 = 40.0;
 /// Key of the button with earlier chats.
@@ -50,6 +50,10 @@ const TRANSCRIPT_CHARS: usize = 400_000;
 static SEND: Icon = line_icon(
     "send",
     r#"<path d="M8 12.5V3.5 M4 7.5L8 3.5L12 7.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>"#,
+);
+static SLASH: Icon = line_icon(
+    "saved-questions",
+    r#"<rect x="2.5" y="2.5" width="11" height="11" rx="3.25" stroke="currentColor"/><path d="M9.25 5.25L6.75 10.75" stroke="currentColor" stroke-linecap="round"/>"#,
 );
 static STOP: Icon =
     line_icon("stop", r#"<rect x="4.5" y="4.5" width="7" height="7" rx="1.5" fill="currentColor" stroke="none"/>"#);
@@ -465,6 +469,7 @@ fn answer(
     }
     let (prompt, input) = input(conn, hex_dir, chat, turn, &scope)?;
     let own = db::setting(conn, prompt.key())?;
+    let about = ai::about(db::setting(conn, ai::ABOUT)?.as_deref());
     let services = connectors::chosen(db::setting(conn, connectors::KEY)?.as_deref());
     // The chat about one meeting has its transcript in the input, so it needs no server for meetings.
     let (config, mut allowed) = match prompt {
@@ -479,7 +484,7 @@ fn answer(
     let denied: Vec<&str> = denied.iter().map(String::as_str).collect();
     let mcp = ai::Mcp { config: config.as_deref(), tools: &allowed, denied: &denied, only: only.as_deref() };
     let request = ai::Request {
-        system: &(ai::system(&[(prompt, own.as_deref())]) + &connectors::rules(&services)),
+        system: &(about + &ai::system(&[(prompt, own.as_deref())]) + &connectors::rules(&services)),
         input: &input,
         model: "sonnet",
         effort: "low",
@@ -622,6 +627,10 @@ fn input(conn: &Connection, hex_dir: &Path, chat: i64, turn: i64, scope: &Scope)
         history.reverse();
         input += &ai::block("history", history.concat().trim_end());
     }
+    let saved = questions::saved(db::setting(conn, questions::KEY)?.as_deref());
+    if QUICK.contains(&question.as_str()) || saved.iter().any(|q| q.text == question) {
+        input += "Saved question: yes\n";
+    }
     Ok((prompt, input + &ai::block("question", &question)))
 }
 
@@ -654,6 +663,11 @@ impl Talk {
 
     fn last(&self) -> Option<&Turn> {
         self.turns.last()
+    }
+
+    #[cfg(test)]
+    pub fn question(&self) -> &str {
+        &self.last().unwrap().question
     }
 
     #[cfg(test)]
@@ -712,6 +726,19 @@ impl State {
         let question = self.draft().text.trim().to_owned();
         if self.ask_for(question, tx) {
             *self.draft() = TextEdit::new("");
+        }
+    }
+
+    fn pick_question(&mut self, tx: &mut Tx) {
+        let ids = vec![self.open.as_ref().map_or_else(String::new, |o| o.id.clone())];
+        self.pick(Pick::Questions, ids, None, tx);
+    }
+
+    /// Asks a saved question, or puts it in the field while another one is being answered.
+    pub fn ask_saved(&mut self, question: &str, tx: &mut Tx) {
+        if !self.ask_for(question.trim().to_owned(), tx) {
+            *self.draft() = TextEdit::new(question.trim());
+            tx.focus_when_shown(FIELD, false);
         }
     }
 
@@ -989,6 +1016,10 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
 }
 
 fn field_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if ev.key == Key::Text("/".into()) && s.draft().text.is_empty() {
+        s.pick_question(tx);
+        return true;
+    }
     // A popover above closes first.
     if ev.key != Key::Escape || s.floating() {
         return false;
@@ -1040,6 +1071,7 @@ pub fn field(s: &State, hint: &str, k: &Kit) -> El {
         .on_key(field_key)
         .build(k)
         .key(FIELD);
+    let saved = small(&SLASH, "Saved questions  /", "saved", k).size(28.0, 28.0).radius(14.0).mb(2.5);
     let mut line = row()
         .key("ask-box")
         .w_full()
@@ -1051,7 +1083,8 @@ pub fn field(s: &State, hint: &str, k: &Kit) -> El {
         .radius(18.0)
         .fill(k.c.bg_base)
         .border(1.0, if draft.focused { k.c.text_accent.alpha(0.6) } else { k.c.border_base })
-        .child(input.grow(1.0).min_w(0.0));
+        .child(input.grow(1.0).min_w(0.0))
+        .child(saved.on_press(|s: &mut State, tx: &mut Tx| s.pick_question(tx)));
     if s.chats().next().is_some() {
         line = line.child(
             small(&glyphs::CLOCK, "Earlier chats", HISTORY, k).size(28.0, 28.0).radius(14.0).mb(2.5).on_press(
@@ -1345,6 +1378,13 @@ mod tests {
         let (text, _, input, mcp) = run(&mut conn, 10, &meeting);
         assert!(mcp.is_none() && !input.contains("Missive") && !text.contains("Also searched"));
         assert!(run(&mut conn, 20, &Scope::All).3.unwrap().2.is_none());
+        // What users wrote about themselves goes along; only stored questions are marked as such.
+        db::set_setting(&conn, ai::ABOUT, Some("Mia Berg")).unwrap();
+        db::set_setting(&conn, questions::KEY, Some(r#"[{"text":"Any mail?"}]"#)).unwrap();
+        let input = run(&mut conn, 13, &meeting).2;
+        assert!(input.starts_with("<about>\nMia Berg") && input.contains("Saved question: yes\n<question>"));
+        db::set_setting(&conn, questions::KEY, None).unwrap();
+        assert!(!run(&mut conn, 14, &meeting).2.contains("Saved question: yes\n<question>"));
 
         db::set_setting(&conn, connectors::KEY, Some(r#"{"Missive":["deliver_draft"]}"#)).unwrap();
         let (text, states, _, mcp) = run(&mut conn, 11, &meeting);

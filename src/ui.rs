@@ -29,6 +29,7 @@ use crate::filing::{self, Library};
 use crate::jobs::Store;
 use crate::live;
 use crate::manage::{self, Manage, Place};
+use crate::questions::{self, Question};
 use crate::record::{self, Recorder};
 use crate::settings::{self, Settings};
 use crate::unsaved::{self, Unsaved};
@@ -77,6 +78,7 @@ pub struct State {
     pub unsaved: Unsaved,
     /// Key of the button that says "Copied", and until when.
     pub copied: Option<(String, f64)>,
+    pub questions: Vec<Question>,
     query: TextEdit,
     pub open: Option<Open>,
     pub live: Option<Live>,
@@ -129,6 +131,7 @@ impl State {
             problems: Vec::new(),
             unsaved: Unsaved::default(),
             copied: None,
+            questions: Vec::new(),
             query: TextEdit::new(""),
             open: None,
             live: None,
@@ -150,10 +153,13 @@ impl State {
             Ok(reader) => {
                 // A small table, read once before the first frame, so the app starts filled.
                 let conn = reader.lock().unwrap();
-                let read = chat::purge(&conn).and_then(|()| Ok((filing::library(&conn)?, chat::list(&conn)?)));
+                let read = chat::purge(&conn).and_then(|()| {
+                    Ok((filing::library(&conn)?, chat::list(&conn)?, db::setting(&conn, questions::KEY)?))
+                });
                 drop(conn);
                 match read {
-                    Ok((library, chats)) => {
+                    Ok((library, chats, saved)) => {
+                        s.questions = questions::saved(saved.as_deref());
                         s.set_library(library);
                         s.chat.list = chats;
                     }

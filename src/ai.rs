@@ -347,6 +347,9 @@ pub enum Prompt {
 
 /// The prompt is a command line argument, so its size is limited.
 pub const MAX_TEMPLATE_CHARS: usize = 20_000;
+/// Under this name, the database holds what the user wrote about themselves.
+pub const ABOUT: &str = "about";
+pub const MAX_ABOUT_CHARS: usize = 4_000;
 
 impl Prompt {
     /// Under this name, the database holds the user's own template.
@@ -384,11 +387,23 @@ impl Prompt {
 pub fn system(parts: &[(Prompt, Option<&str>)]) -> String {
     let templates = parts.iter().map(|(prompt, own)| {
         let text = own.filter(|t| !t.trim().is_empty()).unwrap_or(prompt.template());
-        // A NUL would keep the CLI from starting.
-        let text: String = text.chars().filter(|c| *c != '\0').take(MAX_TEMPLATE_CHARS).collect();
-        block("template", text.trim())
+        argument("template", text, MAX_TEMPLATE_CHARS)
     });
     templates.chain(parts.iter().map(|(prompt, _)| format!("\n{}", prompt.rules()))).collect()
+}
+
+/// What the user wrote about themselves, for the beginning of a system prompt. Empty if there is nothing.
+pub fn about(text: Option<&str>) -> String {
+    match text.filter(|t| !t.trim().is_empty()) {
+        Some(text) => argument("about", text, MAX_ABOUT_CHARS) + "\n" + include_str!("../prompts/about.rules.md"),
+        None => String::new(),
+    }
+}
+
+fn argument(tag: &str, text: &str, max: usize) -> String {
+    // A NUL would keep the CLI from starting.
+    let text: String = text.chars().filter(|c| *c != '\0').take(max).collect();
+    block(tag, text.trim())
 }
 
 /// Wraps foreign text so that it cannot close its own block.

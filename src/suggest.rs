@@ -76,7 +76,7 @@ fn suggest(conn: &mut Connection, ask: &Ask) -> Result<bool> {
     let folders = filing::folders(conn)?;
     let suggested = suggested(conn)?;
     let request = ai::Request {
-        system: include_str!("../prompts/folders.md"),
+        system: &(ai::about(db::setting(conn, ai::ABOUT)?.as_deref()) + include_str!("../prompts/folders.md")),
         input: &(ai::block("own", &list_or_none(&own_domains(conn)?)) + &input(conn, &folders, &suggested, &batch)?),
         model: "sonnet",
         effort: "low",
@@ -356,9 +356,11 @@ mod tests {
         let ids: Vec<_> = due(&conn).unwrap().into_iter().map(|d| d.id).collect();
         assert_eq!(ids, ["m7", "m6", "m5", "m4"]);
 
+        db::set_setting(&conn, ai::ABOUT, Some("Mia Berg")).unwrap();
         // m7, m6 and one for the series.
         let ask = |r: &ai::Request, _: &AtomicBool, _: &mut dyn FnMut(ai::Event)| {
             assert!(r.input.contains("- Garten GmbH (for example: Titel 3; Titel 1)"), "{}", r.input);
+            assert!(r.system.starts_with("<about>\nMia Berg") && r.system.contains("You suggest folders"));
             assert!(r.input.contains("Meeting 3") && !r.input.contains("Meeting 4"), "{}", r.input);
             Ok(r#"Sure: [{"meeting":1,"folder":"garten"},{"meeting":2,"folder":null},{"meeting":3,"folder":"Nordwind"}]"#.into())
         };

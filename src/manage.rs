@@ -15,6 +15,7 @@ use crate::chat;
 use crate::db::{self, Meeting};
 use crate::detail::{self, Open, Overlay, line_icon};
 use crate::filing::{self, Folder, Placed, Scope, Undo};
+use crate::questions::{self, Question};
 use crate::ui::{QUICK, State, duration, fold};
 use crate::{live, suggest, trash, unsaved};
 
@@ -96,6 +97,8 @@ pub enum Pick {
     Event,
     /// Earlier chats about what is open.
     Chats,
+    /// Saved questions for the chat.
+    Questions,
 }
 
 /// A field with a list below, the same for everything one can pick.
@@ -125,6 +128,8 @@ enum Revert {
     Chat(i64),
     /// Brings declined folder suggestions back.
     Declined(Vec<String>),
+    /// Puts a saved question back in its place.
+    Question(usize, Question),
     /// Brings deleted meetings and notes back. Which ones, all under the same number.
     Deleted(i64, Vec<String>),
 }
@@ -159,6 +164,8 @@ enum Act {
     Pick(Pick),
     Link(Option<usize>),
     Chat(i64),
+    Ask(String),
+    EditQuestions,
 }
 
 impl State {
@@ -408,6 +415,7 @@ impl State {
             Some(Revert::Filing(undo)) => self.change(move |conn| filing::undo(conn, &undo), |_, (), _| {}),
             Some(Revert::Chat(id)) => self.delete_chat(id, false),
             Some(Revert::Declined(ids)) => self.decline(ids, false),
+            Some(Revert::Question(i, question)) => self.restore_question(i, question),
             Some(Revert::Deleted(batch, _)) => self.undelete(batch),
             None => {}
         }
@@ -428,6 +436,14 @@ impl State {
                 }
             },
         );
+    }
+
+    pub fn question_deleted(&mut self, i: usize, question: Question, tx: &mut Tx) {
+        let text = match question.name.trim() {
+            "" => "Deleted the question.".into(),
+            name => format!("Deleted “{name}”."),
+        };
+        self.note(Note { text, undo: Some(Revert::Question(i, question)), instead: None, until: 0.0 }, tx);
     }
 
     /// What ⌘⌫ applies to: like `targets`, and notes without a meeting while they are open.
@@ -567,6 +583,7 @@ impl State {
         let anchor = anchor.unwrap_or_else(|| {
             let key = match pick {
                 Pick::Chats => chat::HISTORY.into(),
+                Pick::Questions => chat::FIELD.into(),
                 _ if self.open.is_none() && !self.manage.marked.is_empty() => "selection-bar".into(),
                 _ if self.open.is_none() => first.clone(),
                 Pick::Folder => "pick-folder".into(),
@@ -728,6 +745,31 @@ impl State {
                     });
                 }
             }
+            Pick::Questions => {
+                let ready = self.questions.iter().enumerate().filter(|(_, q)| !q.text.trim().is_empty());
+                let mut found: Vec<_> = ready.filter(|(_, q)| fits(&q.name) || fits(&q.text)).collect();
+                found.sort_by_key(|(_, q)| !fits(q.label()));
+                for (i, q) in found {
+                    items.push(Item {
+                        key: format!("pick-{i}"),
+                        icon: &glyphs::SPARKLE,
+                        label: q.label().to_owned(),
+                        detail: if q.name.is_empty() { String::new() } else { q.text.replace('\n', " ") },
+                        checked: false,
+                        act: Act::Ask(q.text.clone()),
+                    });
+                }
+                if query.is_empty() {
+                    items.push(Item {
+                        key: "pick-edit".into(),
+                        icon: &detail::NOTES,
+                        label: "Edit questions…".into(),
+                        detail: String::new(),
+                        checked: false,
+                        act: Act::EditQuestions,
+                    });
+                }
+            }
         }
         items
     }
@@ -755,6 +797,11 @@ impl State {
             Act::Pick(pick) => self.pick(pick, ids, Some(anchor), tx),
             Act::Link(choice) => self.link(choice),
             Act::Chat(id) => self.open_chat(id, tx),
+            Act::Ask(question) => self.ask_saved(&question, tx),
+            Act::EditQuestions => {
+                self.open_settings(tx);
+                tx.scroll_key_to(questions::SECTION, 0.0);
+            }
             Act::Tag(..) => {}
         }
     }
@@ -1393,7 +1440,7 @@ fn note_bar(note: &Note, k: &Kit) -> El {
             tx.instant();
             let before = s.manage.note.take().and_then(|n| match n.undo? {
                 Revert::Filing(undo) => Some(undo),
-                Revert::Chat(_) | Revert::Declined(_) | Revert::Deleted(..) => None,
+                Revert::Chat(_) | Revert::Declined(_) | Revert::Question(..) | Revert::Deleted(..) => None,
             });
             s.place(ids.clone(), folder, scope, before);
         }));
@@ -1534,6 +1581,7 @@ fn picker_view(s: &State, p: &Picker, k: &Rc<Kit>, glass: bool, layer: &mut Vec<
         Pick::Series => ("Events in this series", "Find event"),
         Pick::Event => ("Assign event", "Find event"),
         Pick::Chats => ("Earlier chats", "Find chat"),
+        Pick::Questions => ("Saved questions", "Find question"),
     };
     let items = s.items(p);
     let field = TextInput::new(&p.query)
@@ -1615,7 +1663,7 @@ fn picker_view(s: &State, p: &Picker, k: &Rc<Kit>, glass: bool, layer: &mut Vec<
         .width(match p.pick {
             Pick::Folder | Pick::Tags | Pick::Event => 320.0,
             Pick::Series => 400.0,
-            Pick::Chats => 460.0,
+            Pick::Chats | Pick::Questions => 460.0,
         })
         .child(field)
         .child(el().h(6.0))

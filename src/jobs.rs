@@ -132,6 +132,7 @@ fn generate(
     let mut shown = Instant::now();
     let own = db::setting(conn, ai::Prompt::Summary.key())?;
     let own_notes = db::setting(conn, ai::Prompt::Notes.key())?;
+    let about = ai::about(db::setting(conn, ai::ABOUT)?.as_deref());
     let mut system = vec![(ai::Prompt::Summary, own.as_deref())];
     let mut input = prompt(&meeting, &transcript.lines);
     let numbered = ai::numbered(&notes);
@@ -139,8 +140,13 @@ fn generate(
         system.push((ai::Prompt::Notes, own_notes.as_deref()));
         input += &ai::block("notes", numbered.trim_end());
     }
-    let request =
-        ai::Request { system: &ai::system(&system), input: &input, model: "sonnet", effort: "low", mcp: None };
+    let request = ai::Request {
+        system: &(about + &ai::system(&system)),
+        input: &input,
+        model: "sonnet",
+        effort: "low",
+        mcp: None,
+    };
     let answer = ask(&request, &run.cancel, &mut |event| {
         let ai::Event::Delta(delta) = event else { return };
         so_far += &delta;
