@@ -1,3 +1,5 @@
+<img src="docs/icon.webp" alt="" width="96" height="96">
+
 # Meety
 
 Meety is a Mac app that turns the meetings [Hex](https://anoma.ly/hex) records into summaries you can check, search and ask questions about.
@@ -257,7 +259,7 @@ Meety is written in Rust with [Rune](https://github.com/anomalyco/rune). [DESIGN
 
 ### Build, run, test
 
-All it takes is Nix, `flake.nix` brings the rest. The first build takes a few minutes.
+All it takes is Nix, `flake.nix` brings the rest. Only `bundle.sh` also needs Xcode 26 or later, which compiles the icon. The first build takes a few minutes.
 
 ```sh
 nix develop -c cargo run            # start the app
@@ -338,7 +340,8 @@ Real meeting content does not belong in the repository, not even as a screenshot
 - `src/settings.rs`: settings
 - `src/calendar.rs`: read events from macOS and match meetings, add blocks and reminders. With `MEETY_TEST_CALENDAR`, a debug build reads made-up events from that file and writes to `….created.json` next to it; `MEETY_TEST_REMINDERS` is `not-asked` or `denied`
 - `DESIGN.md`: design rules
-- `docs/`: the pictures in this file, made without a window from made-up meetings
+- `Meety.icon`: the app icon, opens in Icon Composer (part of Xcode)
+- `docs/`: the icon and the pictures in this file, made without a window from made-up meetings
 
 ### Release a new version
 

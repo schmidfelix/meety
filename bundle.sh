@@ -2,6 +2,12 @@
 # Builds target/bundle/Meety.app. Usage: nix develop -c ./bundle.sh
 set -euo pipefail
 cd "$(dirname "$0")"
+# The icon is compiled by actool, which only comes with Xcode. The Nix shell has an xcrun of its own that knows no Xcode.
+with_xcode() { env -u DEVELOPER_DIR -u SDKROOT PATH="/usr/bin:$PATH" "$@"; }
+with_xcode xcrun -f actool >/dev/null 2>&1 || {
+  echo "Xcode is needed to build the icon. Install it, open it once and run: sudo xcode-select -s /Applications/Xcode.app" >&2
+  exit 1
+}
 rev=$(sed -n 's/^rune = .*rev = "\([0-9a-f]*\)".*/\1/p' Cargo.toml)
 [ -x target/tools/bin/rune ] || cargo install --git https://github.com/anomalyco/rune --rev "$rev" --root target/tools rune-cli
 cargo build --release
@@ -17,4 +23,4 @@ fi
 # With a fixed identity, macOS recognizes the app after every build and keeps its permissions.
 identity=${APPLE_SIGN_IDENTITY:-$(security find-identity -v -p codesigning | awk '/"Apple Development/ {print $2; exit}')}
 [ -n "$identity" ] || echo "No signing identity found, the app is signed ad hoc." >&2
-target/tools/bin/rune bundle --sign-identity "${identity:--}" --entitlements entitlements.plist --bin-path target/bundle-bin/meety
+with_xcode target/tools/bin/rune bundle --sign-identity "${identity:--}" --entitlements entitlements.plist --bin-path target/bundle-bin/meety

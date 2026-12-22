@@ -30,6 +30,7 @@ opt-level = 2
 
 [package.metadata.rune.bundle]
 name = "Meety"
+icon = "Meety.icon"
 id = "de.felix-schmid.meety"
 min_macos = "14.0"
 formats = ["app"]

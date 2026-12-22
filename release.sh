@@ -43,6 +43,14 @@ check_zip() {
     die "Not signed with Apple Development. An ad hoc signature loses the calendar permission on every update."
   [ "$(plutil -extract CFBundleShortVersionString raw "$app/Contents/Info.plist")" = "$version" ] ||
     die "The app does not carry version $version."
+  local key file
+  for key in CFBundleIconName CFBundleIconFile; do
+    [ "$(plutil -extract "$key" raw "$app/Contents/Info.plist")" = Meety ] || die "Info.plist does not name the icon ($key)."
+  done
+  # The first is for macOS 26 and later, the second for older systems.
+  for file in Assets.car Meety.icns; do
+    [ -s "$app/Contents/Resources/$file" ] || die "The icon is missing in the app ($file)."
+  done
 }
 
 [ "$(git branch --show-current)" = main ] || require "not on main."
