@@ -17,11 +17,12 @@ Meety is not notarized, so macOS blocks the first start. Allow it once under Sys
 
 ```sh
 brew update && brew upgrade --cask meety              # update
-brew uninstall --cask meety                           # remove the app, keep all meetings
-brew uninstall --zap --cask meety                     # also move ~/Library/Application Support/Meety to the Trash
+brew uninstall --cask meety                           # remove the app
 ```
 
-With nix-darwin and `homebrew.onActivation.cleanup = "zap"`, declare the tap and the cask before the next `darwin-rebuild`. Otherwise it removes Meety with `--zap`, including the meetings.
+Homebrew never touches your meetings, not even with `--zap`. To delete them, move `~/Library/Application Support/Meety` to the Trash yourself.
+
+With nix-darwin and `homebrew.onActivation.cleanup = "zap"`, declare the tap and the cask, or the next `darwin-rebuild` removes the app again.
 
 To let Claude Code read the meetings, register the installed app:
 

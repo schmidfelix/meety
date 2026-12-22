@@ -45,12 +45,6 @@ cask "meety" do
 
   uninstall quit: "de.felix-schmid.meety"
 
-  # Includes the database with all meetings and edits. Only runs with --zap.
-  zap trash: [
-    "~/Library/Application Support/Meety",
-    "~/Library/Caches/de.felix-schmid.meety",
-    "~/Library/HTTPStorages/de.felix-schmid.meety",
-    "~/Library/Preferences/de.felix-schmid.meety.plist",
-    "~/Library/Saved Application State/de.felix-schmid.meety.savedState",
-  ]
+  # No zap on purpose: ~/Library/Application Support/Meety holds the meetings, and nix-darwin
+  # with cleanup = "zap" would remove them together with an undeclared cask.
 end
