@@ -245,6 +245,21 @@ const MIGRATIONS: &[&str] = &[
     ALTER TABLE folders ADD COLUMN context TEXT;
     ALTER TABLE folders ADD COLUMN template TEXT;
 ",
+    "
+    -- What to know before an event, from earlier meetings; see briefing.rs. Gone once the event is over.
+    CREATE TABLE briefings (
+        event_id TEXT PRIMARY KEY,
+        end_ms   INTEGER NOT NULL,
+        -- Every meeting the AI got to see, as a JSON list of ids. Deleting one deletes the briefing.
+        meetings TEXT NOT NULL,
+        -- Transcript versions and summaries it rests on. If they differ by now, it is out of date.
+        state    TEXT NOT NULL,
+        -- Calls to the AI for this event, counted before they begin.
+        calls    INTEGER NOT NULL,
+        -- JSON, empty list: nothing worth knowing. NULL: no usable answer yet.
+        points   TEXT
+    ) WITHOUT ROWID;
+",
 ];
 
 /// A meeting as it comes from the source.

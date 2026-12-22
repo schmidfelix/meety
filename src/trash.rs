@@ -9,7 +9,7 @@ use crate::db::{self, Result};
 
 /// Every table with something about a meeting, and which rows; `?1` is a JSON list of meetings. In the order for
 /// bringing them back, because later ones refer to earlier ones. A new table belongs in here, a test reminds of it.
-const TABLES: [(&str, &str); 11] = [
+const TABLES: [(&str, &str); 12] = [
     ("meetings", "id IN (SELECT value FROM json_each(?1))"),
     ("speakers", OF_MEETING),
     ("segments", OF_MEETING),
@@ -21,6 +21,11 @@ const TABLES: [(&str, &str); 11] = [
     ("notes", "id IN (SELECT value FROM json_each(?1))"),
     ("chats", OF_MEETING),
     ("turns", "chat_id IN (SELECT id FROM chats WHERE meeting_id IN (SELECT value FROM json_each(?1)))"),
+    (
+        "briefings",
+        "event_id IN (SELECT b.event_id FROM briefings b, json_each(b.meetings) m
+             WHERE m.value IN (SELECT value FROM json_each(?1)))",
+    ),
 ];
 const OF_MEETING: &str = "meeting_id IN (SELECT value FROM json_each(?1))";
 
@@ -62,6 +67,12 @@ pub fn restore(conn: &mut Connection, batch: i64) -> Result<Vec<String>> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     // A folder may have been deleted meanwhile.
     tx.execute_batch("PRAGMA defer_foreign_keys = ON;")?;
+    // The event may have a new briefing by now, from the meetings that were left.
+    tx.execute(
+        "DELETE FROM briefings WHERE event_id IN
+             (SELECT json_extract(row, '$.event_id') FROM trash WHERE batch = ?1 AND tbl = 'briefings')",
+        [batch],
+    )?;
     for (table, _) in TABLES {
         let columns = columns(&tx, table)?;
         let values = columns.iter().map(|c| format!("json_extract(row, '$.{c}')")).collect::<Vec<_>>().join(", ");
@@ -154,6 +165,8 @@ mod tests {
             conn.execute("INSERT INTO speaker_names (meeting_id, key, name) VALUES (?1, 'spk1', ?2)", [id, text])
                 .unwrap();
             conn.execute("INSERT INTO suggestions (meeting_id, name) VALUES (?1, ?2)", [id, text]).unwrap();
+            let sql = "INSERT INTO briefings VALUES ('e-' || ?1, 1, json_array('other', ?1), '', 1, ?2)";
+            conn.execute(sql, [id, text]).unwrap();
         }
         let folder = filing::create_folder(&conn, "Garten").unwrap();
         filing::place(&mut conn, &["m1".into()], Some(folder), filing::Scope::Auto).unwrap();
@@ -181,6 +194,7 @@ mod tests {
             assert!(before.iter().any(|r| r.starts_with(&format!("{table}: "))), "{table} is covered");
         }
         delete(&mut conn, &ids(), 7).unwrap();
+        conn.execute("INSERT INTO briefings VALUES ('e-m1', 1, '[\"m2\"]', '', 1, 'new')", []).unwrap();
         let rest: Vec<_> = dump(&conn).into_iter().filter(|r| !r.starts_with("trash: ")).collect();
         assert!(!rest.iter().any(|r| r.contains("ǂ")), "gone everywhere: {rest:?}");
         assert!(rest.contains(&"deleted: 'm1'".into()) && !rest.contains(&"deleted: 'lose'".into()));
