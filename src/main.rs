@@ -66,8 +66,14 @@ fn main() {
     match command {
         // One import pass without a window, for tests and diagnosis.
         Some("import") => {
-            let report = hex::scan(&hex_dir, &mut db::open(&data_dir).expect("database"));
-            return println!("{report:#?}");
+            match db::open(&data_dir) {
+                Ok(mut conn) => println!("{:#?}", hex::scan(&hex_dir, &mut conn)),
+                Err(e) => {
+                    eprintln!("Meety can’t open its database: {e}");
+                    std::process::exit(1);
+                }
+            }
+            return;
         }
         // Check calendar access, also without a window.
         Some("calendar") => return calendar::diagnose(args.get(1).is_some_and(|a| a == "request")),

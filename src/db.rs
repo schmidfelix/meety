@@ -456,6 +456,28 @@ pub struct Segment {
 
 /// Opens (and creates) `meety.db` in the data folder and brings the schema up to date.
 pub fn open(data_dir: &Path) -> Result<Connection> {
+    open_and_migrate(data_dir).map_err(|e| {
+        let backups = data_dir.join("backups");
+        if !is_damaged(&*e) || std::fs::read_dir(&backups).map_or(0, Iterator::count) == 0 {
+            return e;
+        }
+        format!(
+            "The database is damaged ({e}). Copies from before updates of Meety are in {}. To go back to the latest \
+             one, quit Meety, move meety.db, meety.db-wal and meety.db-shm to another folder and put the copy in the \
+             place of meety.db. What you did since then is missing in it.",
+            backups.display()
+        )
+        .into()
+    })
+}
+
+fn is_damaged(e: &(dyn std::error::Error + 'static)) -> bool {
+    use rusqlite::ErrorCode::{DatabaseCorrupt, NotADatabase};
+    let code = e.downcast_ref::<rusqlite::Error>().and_then(|e| e.sqlite_error_code());
+    matches!(code, Some(DatabaseCorrupt | NotADatabase))
+}
+
+fn open_and_migrate(data_dir: &Path) -> Result<Connection> {
     // Readable only by the user, like Hex's folder.
     std::fs::DirBuilder::new().recursive(true).mode(0o700).create(data_dir)?;
     // One process at a time backs up and migrates; whoever comes later finds the work done. Released on return.
@@ -469,10 +491,14 @@ pub fn open(data_dir: &Path) -> Result<Connection> {
     // A new database has nothing to lose yet.
     if (1..MIGRATIONS.len()).contains(&version) {
         back_up(&conn, data_dir, version).map_err(|e| {
+            if is_damaged(&*e) {
+                return e;
+            }
             format!(
                 "This version of Meety has to update its database, but could not back it up first. Nothing was \
                  changed. Make sure there is enough free disk space and start Meety again. ({e})"
             )
+            .into()
         })?;
     }
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -1391,6 +1417,17 @@ pub mod tests {
         )
         .unwrap();
         drop(old);
+
+        // A damaged one says where the copies are, if there are any.
+        let good = std::fs::read(dir.join("meety.db")).unwrap();
+        std::fs::write(dir.join("meety.db"), "no database, but long enough to be looked at".repeat(200)).unwrap();
+        let error = || open(&dir).unwrap_err().to_string();
+        assert!(!error().contains("backups"));
+        std::fs::create_dir_all(&backups).unwrap();
+        std::fs::write(backups.join("meety-20200101-000000-v1.db"), "").unwrap();
+        assert!(error().contains(backups.to_str().unwrap()));
+        std::fs::remove_dir_all(&backups).unwrap();
+        std::fs::write(dir.join("meety.db"), good).unwrap();
 
         // No backup, no migration.
         std::fs::write(&backups, "in the way").unwrap();
