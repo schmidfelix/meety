@@ -901,7 +901,12 @@ mod tests {
             input: &crate::ai::block("question", &std::env::var("MEETY_QUESTION").unwrap()),
             model: "sonnet",
             effort: "low",
-            mcp: Some(crate::ai::Mcp { config: &config, tools: &tools.each_ref().map(String::as_str) }),
+            mcp: Some(crate::ai::Mcp {
+                config: Some(&config),
+                tools: &tools.each_ref().map(String::as_str),
+                denied: &[],
+                only: None,
+            }),
         };
         let t = Instant::now();
         let answer = crate::ai::run(&request, &Default::default(), |e| {

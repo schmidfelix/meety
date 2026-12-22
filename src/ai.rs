@@ -38,9 +38,13 @@ pub struct Request<'a> {
 
 pub struct Mcp<'a> {
     /// JSON like {"mcpServers":{"meety":{"command":"/abs/path","args":["mcp"]}}}
-    pub config: &'a str,
+    pub config: Option<&'a str>,
     /// Full names such as "mcp__meety__search". All others are refused.
     pub tools: &'a [&'a str],
+    /// Hidden from the AI, or refused although in `tools`.
+    pub denied: &'a [&'a str],
+    /// CLI settings that say which connectors of the Claude account to let in besides `config`. `None`: none.
+    pub only: Option<&'a str>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -134,7 +138,9 @@ fn talk(
     result
 }
 
-fn command(req: &Request) -> Result<Command, String> {
+/// The CLI without anything of its own: no settings, tools, hooks or files. Reaches the connectors of the Claude
+/// account unless `--strict-mcp-config` or `allowedMcpServers` is added.
+pub fn bare() -> Result<Command, String> {
     let exe = find_cli().ok_or(
         "The program “claude” was not found. Install Claude Code (https://claude.com/claude-code) and sign in there once.",
     )?;
@@ -151,17 +157,37 @@ fn command(req: &Request) -> Result<Command, String> {
         // Critical for security: without it the CLI reads files that the transcript mentions as @/path.
         .env("CLAUDE_CODE_DISABLE_ATTACHMENTS", "1")
         .env("CLAUDE_CODE_MAX_RETRIES", "3")
-        .args(["-p", "--output-format", "stream-json", "--verbose", "--include-partial-messages"])
+        .args(["-p", "--output-format", "stream-json", "--verbose"])
         .args(["--no-session-persistence", "--restricted", "--disable-slash-commands"])
-        .args(["--setting-sources", "", "--tools", "", "--strict-mcp-config"])
-        .args(["--permission-mode", "dontAsk"])
-        .args(["--model", req.model, "--effort", req.effort, "--system-prompt", req.system])
+        .args(["--setting-sources", "", "--tools", "", "--permission-mode", "dontAsk"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    Ok(c)
+}
+
+fn command(req: &Request) -> Result<Command, String> {
+    let mut c = bare()?;
+    c.args(["--include-partial-messages", "--model", req.model, "--effort", req.effort])
+        .args(["--system-prompt", req.system]);
     if let Some(mcp) = &req.mcp {
-        c.args(["--mcp-config", mcp.config, "--allowedTools", &mcp.tools.join(",")]);
+        c.args(mcp.config.iter().flat_map(|config| ["--mcp-config", *config]));
+        c.args(["--allowedTools", &mcp.tools.join(",")]);
+        if !mcp.denied.is_empty() {
+            c.args(["--disallowedTools", &mcp.denied.join(",")]);
+        }
     }
+    match req.mcp.as_ref().and_then(|mcp| mcp.only) {
+        // Waits for the services, or the AI would not have their tools yet, but at most about 7 s: whichever has not
+        // answered by then is left out. A call may take a minute.
+        Some(only) => c
+            .args(["--settings", only])
+            .env("MCP_CONNECTION_NONBLOCKING", "0")
+            .env("MCP_CONNECT_TIMEOUT_MS", "5000")
+            .env("CLAUDE_CODE_MCP_STARTUP_WAIT_MS", "0")
+            .env("MCP_TOOL_TIMEOUT", "60000"),
+        None => c.arg("--strict-mcp-config"),
+    };
     Ok(c)
 }
 
@@ -256,7 +282,9 @@ impl Parser {
         let s = |p: &str| v.pointer(p).and_then(Value::as_str).unwrap_or_default();
         match s("/type") {
             "system" if s("/subtype") == "init" => {
-                let failed = v["mcp_servers"].as_array().is_some_and(|a| a.iter().any(|m| m["status"] == "failed"));
+                // Other services may be down; the meetings can still be asked about.
+                let is_search_down = |m: &Value| m["name"] == "meety" && m["status"] == "failed";
+                let failed = v["mcp_servers"].as_array().is_some_and(|a| a.iter().any(is_search_down));
                 if failed {
                     return Step::Done(Err("Claude could not start the meeting search.".into()));
                 }
@@ -613,6 +641,29 @@ mod tests {
             }
         }
         assert_eq!(lines(md, "# Budget\nmax", 5, true)[3].text, "- [ ] Me: x (by {May})");
+    }
+
+    #[test]
+    fn connectors_stay_out_unless_named() {
+        let args = |only: Option<Option<&str>>| {
+            let mcp = only.map(|only| Mcp { config: None, tools: &["a"], denied: &["b"], only });
+            let req = Request { system: "s", input: "", model: "m", effort: "low", mcp };
+            command(&req).map(|c| c.get_args().map(|a| a.to_string_lossy().into_owned()).collect::<Vec<_>>())
+        };
+        // Without the CLI there is nothing to check.
+        let Ok(plain) = args(None) else { return };
+        for (args, strict) in
+            [(plain, true), (args(Some(None)).unwrap(), true), (args(Some(Some("{}"))).unwrap(), false)]
+        {
+            assert_eq!(args.contains(&"--strict-mcp-config".into()), strict, "{args:?}");
+            assert_eq!(args.contains(&"--settings".into()), !strict, "{args:?}");
+            let pairs: Vec<_> = args.windows(2).map(|w| (w[0].as_str(), w[1].as_str())).collect();
+            assert!(
+                [("--setting-sources", ""), ("--tools", ""), ("--permission-mode", "dontAsk")]
+                    .iter()
+                    .all(|p| pairs.contains(p))
+            );
+        }
     }
 
     /// Costs one small call: cargo test -- --ignored

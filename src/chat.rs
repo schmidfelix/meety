@@ -22,7 +22,7 @@ use crate::detail::line_icon;
 use crate::jobs::spoken;
 use crate::manage::{Pick, Place, small};
 use crate::ui::{BODY, State, clock};
-use crate::{filing, mcp, summary};
+use crate::{connectors, filing, mcp, summary};
 
 /// Key of the field for questions; every view has one at most.
 const FIELD: &str = "ask";
@@ -398,18 +398,29 @@ fn answer(
     let versions = db::transcript_versions(conn)?;
     let (prompt, input) = input(conn, chat, turn, &scope)?;
     let own = db::setting(conn, prompt.key())?;
-    let (config, tools) = tools(dir, &scope)?;
-    let tools: Vec<&str> = tools.iter().map(String::as_str).collect();
+    let services = connectors::chosen(db::setting(conn, connectors::KEY)?.as_deref());
+    // The chat about one meeting has its transcript in the input, so it needs no server for meetings.
+    let (config, mut allowed) = match prompt {
+        Prompt::AllMeetingsChat => tools(dir, &scope).map(|(config, tools)| (Some(config), tools))?,
+        _ => (None, Vec::new()),
+    };
+    allowed.extend(connectors::allowed(&services));
+    let denied = connectors::denied(&services);
+    let only = (!services.is_empty()).then(|| connectors::only(&services, config.as_ref()));
+    let config = config.map(|c| c.to_string());
+    let allowed: Vec<&str> = allowed.iter().map(String::as_str).collect();
+    let denied: Vec<&str> = denied.iter().map(String::as_str).collect();
+    let mcp = ai::Mcp { config: config.as_deref(), tools: &allowed, denied: &denied, only: only.as_deref() };
     let request = ai::Request {
-        system: &ai::system(&[(prompt, own.as_deref())]),
+        system: &(ai::system(&[(prompt, own.as_deref())]) + &connectors::rules(&services)),
         input: &input,
         model: "sonnet",
         effort: "low",
-        mcp: (prompt == Prompt::AllMeetingsChat).then_some(ai::Mcp { config: &config, tools: &tools }),
+        mcp: (!allowed.is_empty()).then_some(mcp),
     };
     let mut links = Links::new(conn, &scope);
     links.read = Some(versions.clone());
-    let (mut so_far, mut shown) = (String::new(), Instant::now());
+    let (mut so_far, mut shown, mut asked) = (String::new(), Instant::now(), Vec::new());
     let result = ask(&request, cancel, &mut |event| match event {
         ai::Event::Delta(text) => {
             so_far += &text;
@@ -421,11 +432,12 @@ fn answer(
         }
         ai::Event::Tool(name) => {
             so_far.clear();
+            asked.extend(connectors::of_tool(&name).map(|s| s.name).filter(|s| !asked.contains(s)));
             show(None, status(&name));
         }
     });
     let text = match result {
-        Ok(text) => text,
+        Ok(text) => connectors::with_asked(&text, &asked),
         Err(e) => {
             conn.execute("UPDATE turns SET answer = NULL, error = ?2 WHERE id = ?1", params![turn, e])?;
             return Ok(Reply::Failed(e));
@@ -443,6 +455,9 @@ fn answer(
 }
 
 fn status(tool: &str) -> &'static str {
+    if let Some(service) = connectors::of_tool(tool) {
+        return service.status;
+    }
     match tool.rsplit("__").next() {
         Some("get_transcript") => "Reading transcripts…",
         Some("get_summary") => "Reading summaries…",
@@ -451,7 +466,7 @@ fn status(tool: &str) -> &'static str {
 }
 
 /// This program as the server for the AI. A folder chat gets a server that knows nothing but the folder.
-fn tools(dir: &Path, scope: &Scope) -> Result<(String, Vec<String>)> {
+fn tools(dir: &Path, scope: &Scope) -> Result<(serde_json::Value, Vec<String>)> {
     let mut args = vec!["mcp".to_owned()];
     if let Scope::Folder(id) = scope {
         args.extend(["--folder".into(), id.ok_or("The folder of this chat no longer exists.")?.to_string()]);
@@ -459,7 +474,7 @@ fn tools(dir: &Path, scope: &Scope) -> Result<(String, Vec<String>)> {
     let server = json!({ "command": std::env::current_exe()?, "args": args,
                          "env": { "MEETY_DATA_DIR": std::path::absolute(dir)? } });
     let tools = ["search_meetings", "list_meetings", "get_transcript", "get_summary"];
-    Ok((json!({ "mcpServers": { "meety": server } }).to_string(), tools.map(|t| format!("mcp__meety__{t}")).into()))
+    Ok((json!({ "mcpServers": { "meety": server } }), tools.map(|t| format!("mcp__meety__{t}")).into()))
 }
 
 /// Everything the AI gets to see besides the rules.
@@ -502,7 +517,7 @@ fn input(conn: &Connection, chat: i64, turn: i64, scope: &Scope) -> Result<(Prom
     let mut links = Links::new(conn, scope);
     let earlier = q.query_map([chat, turn, HISTORY_TURNS], |r| {
         links.read = read_versions(r.get(2)?);
-        let answer = links.without_outdated(&r.get::<_, String>(1)?);
+        let answer = links.without_outdated(&connectors::without_asked(&r.get::<_, String>(1)?));
         Ok(format!("Question: {}\nAnswer: {answer}\n\n", r.get::<_, String>(0)?))
     })?;
     let (mut history, mut size) = (Vec::new(), 0);
@@ -1013,6 +1028,53 @@ mod tests {
     }
 
     #[test]
+    fn services_only_join_when_turned_on_and_leave_the_folder_closed() {
+        let (dir, mut conn, folder) = setup("chat-services");
+        let seen = Arc::new(Mutex::new((String::new(), None::<(Option<String>, String, Option<String>)>)));
+        let requests = seen.clone();
+        let ask = move |r: &ai::Request, _: &AtomicBool, on: &mut dyn FnMut(ai::Event)| {
+            let mcp = r.mcp.as_ref().map(|m| (m.config.map(Into::into), m.tools.join(","), m.only.map(Into::into)));
+            *requests.lock().unwrap() = (r.system.to_owned() + r.input, mcp);
+            if r.system.contains("Missive") {
+                on(ai::Event::Tool("mcp__claude_ai_Missive__search_conversations".into()));
+            }
+            Ok("Yes (Missive, 2026-03-04) [Missive].".into())
+        };
+        let run = |conn: &mut Connection, turn, scope: &Scope| {
+            save_question(conn, turn / 10, scope, turn, "Any mail?").unwrap();
+            let mut states = Vec::new();
+            let reply = answer(conn, &dir, (turn / 10, turn), &ask, &AtomicBool::new(false), |_, s| states.push(s));
+            let Reply::Answer(text) = reply.unwrap() else { panic!() };
+            let (text_seen, mcp) = seen.lock().unwrap().clone();
+            (text.to_string(), states, text_seen, mcp)
+        };
+        let meeting = Scope::Meeting("m1".into());
+        let (text, _, input, mcp) = run(&mut conn, 10, &meeting);
+        assert!(mcp.is_none() && !input.contains("Missive") && !text.contains("Also searched"));
+        assert!(run(&mut conn, 20, &Scope::All).3.unwrap().2.is_none());
+
+        db::set_setting(&conn, connectors::KEY, Some(r#"{"Missive":["deliver_draft"]}"#)).unwrap();
+        let (text, states, _, mcp) = run(&mut conn, 11, &meeting);
+        assert_eq!(text, "Yes (Missive, 2026-03-04) [Missive].\n\n*Also searched: Missive*");
+        assert_eq!(states, ["Searching Missive…"]);
+        let (config, tools, only) = mcp.unwrap();
+        assert!(config.is_none() && !tools.contains("meety") && !only.unwrap().contains("serverCommand"));
+        // The line is Meety's; the AI does not get to see it.
+        assert!(!run(&mut conn, 12, &meeting).2.contains("Also searched"));
+
+        let (config, _, only) = run(&mut conn, 30, &Scope::Folder(Some(folder))).3.unwrap();
+        assert!(config.unwrap().contains("--folder"));
+        let only: serde_json::Value = serde_json::from_str(&only.unwrap()).unwrap();
+        assert_eq!(only["allowedMcpServers"].as_array().unwrap().len(), 2);
+        // Also a server for all meetings that the user registered with Claude Code must not get in.
+        let command = &only["allowedMcpServers"][1]["serverCommand"];
+        assert_eq!(
+            (&command[1], &command[2], &command[3]),
+            (&"mcp".into(), &"--folder".into(), &folder.to_string().into())
+        );
+    }
+
+    #[test]
     fn only_existing_references_become_links() {
         let (_, mut conn, _) = setup("chat-links");
         db::rename_meeting(&mut conn, "m1", "Beds [new] and *plans* for the coming garden season").unwrap();
@@ -1118,7 +1180,7 @@ mod tests {
             asked.lock().unwrap().push((
                 r.system.to_owned(),
                 r.input.to_owned(),
-                r.mcp.as_ref().map(|m| m.config.to_owned()),
+                r.mcp.as_ref().map(|m| m.config.unwrap_or_default().to_owned()),
             ));
             Ok(serde_json::to_string(&*asked.lock().unwrap()).unwrap())
         };

@@ -6,7 +6,9 @@ Meety summarizes every new meeting through the signed-in `claude` CLI, which sen
 
 Ask questions about one meeting, a folder or all meetings, for example "What is still open from the last call with Nordwind, and how high was the offer?". Answers name the meetings and times they rest on, and a click opens them there. For meetings without a folder, the AI suggests one; nothing moves until you accept.
 
-⌘, opens the settings: prompt templates, calendar, the Claude account and the command that connects Claude Code. Templates are saved on this Mac.
+If you turn it on, the chat also looks things up in Missive, Gmail, Google Calendar, Google Drive, Notion and Asana, as far as they are connected to your Claude account: "What did the client write after the call?" It can only read there.
+
+⌘, opens the settings: prompt templates, calendar, other services, the Claude account and the command that connects Claude Code. Templates are saved on this Mac.
 
 ### What is sent to Anthropic
 
@@ -15,6 +17,7 @@ Everything goes through the `claude` CLI and its account. Guests are sent by nam
 - **Summary**: transcript with speaker names, date, event title, people invited, your template.
 - **Question about one meeting**: its title, date, transcript and summary, the chat so far, your template.
 - **Question about a folder or all meetings**: the question, the chat so far, your template, and whatever Claude looks up for it: titles, dates, guests, folders, tags, summaries and transcripts.
+- **Other services**, off by default and only for questions: what Claude finds in the services you turned on. Its search terms go to the service.
 - **Folder suggestion**, once per meeting without a folder: its title, event title, people invited and their web domains, tags, search terms and the start of the summary; besides that the names of your folders with up to five meeting titles each, the folder names already suggested and the web domain of your own company. No transcript.
 
 ## Install with Homebrew
@@ -95,6 +98,21 @@ open -W --stdout /tmp/calendar.txt target/bundle/Meety.app --args calendar reque
 
 Whatever Claude reads this way goes to Anthropic. After an app update that changes the database, an open Claude session needs a restart. `live_question` and `tool_times` in `src/mcp.rs` check answers of the real AI and response times, both only on request.
 
+## Other services in the chat
+
+They come from the connectors of the Claude account (claude.ai, Customize > Connectors); the CLI signs in to them. Servers added with `claude mcp add` cannot be used: their configuration would have to be read from `~/.claude.json`, credentials included, and nobody has checked which of their tools only read.
+
+What keeps this read-only does not depend on the prompt:
+
+- `--settings` with `allowedMcpServers` lets in only the services turned on and Meety's own server, by address and exact command.
+- `src/connectors.rs` lists the tools that may run. With `--permission-mode dontAsk`, the CLI refuses all others, also new ones and those that call themselves read-only. A tool belongs on the list only if it cannot change, send, share or open web addresses.
+- Tools that are not on the list are hidden from the AI as far as known. The settings note them whenever they are opened.
+- The line "Also searched" below an answer comes from the calls, not from the AI.
+
+What remains: text in a mail or transcript can still mislead the AI into a wrong answer or into searching for something, and search terms are visible to that service. A folder limits the meetings, not the services.
+
+`cargo test -- --ignored --nocapture live_check` compares the list with the real services (free, reads no content); `live_services_can_only_be_read` tries forbidden calls against a made-up service (one small call to the AI). Run both after CLI updates.
+
 ## Check in the background
 
 Do not open windows while developing, they steal the focus. Debug builds draw into a file without a window and report frame times:
@@ -119,6 +137,7 @@ Real meeting content does not belong in the repository, not even as a screenshot
 - `src/suggest.rs`: folder suggestions by the AI. `live_suggestions` checks them with the real AI, only on request
 - `src/unsaved.rs`: what the user wrote and the database does not have yet; retries, and quitting waits for it
 - `src/chat.rs`: questions and answers, references to meetings
+- `src/connectors.rs`: other services for the chat and which of their tools may run
 - `src/jobs.rs`: writer and summarizing in the background
 - `src/ui.rs`: state, list, search, keys
 - `src/detail.rs`: page of a meeting

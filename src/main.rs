@@ -4,6 +4,7 @@
 mod ai;
 mod calendar;
 mod chat;
+mod connectors;
 mod db;
 mod detail;
 mod filing;

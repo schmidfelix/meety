@@ -8,6 +8,7 @@ use rune_kit::{Button, ButtonVariant, Callout, ControlSize, Kit, TextArea, glyph
 
 use crate::ai::{self, Account, Prompt};
 use crate::calendar::Access;
+use crate::connectors::{self, Chosen, SERVICES, Status};
 use crate::db;
 use crate::manage;
 use crate::ui::{BODY, State, TITLE, scroller};
@@ -39,6 +40,10 @@ pub struct Settings {
     /// `None`: still looking.
     account: Option<Account>,
     copied: bool,
+    /// Services that are turned on. `None`: not read yet, so none can be turned on or off.
+    services: Option<Chosen>,
+    /// Their state in the order of `SERVICES`. `None`: still looking.
+    found: Option<std::result::Result<Vec<Status>, String>>,
 }
 
 impl State {
@@ -50,12 +55,21 @@ impl State {
         self.settings = Some(Settings::default());
         self.dismiss();
         self.check_account();
+        self.check_services();
         let Some(back) = &self.back else { return };
         let app = back.app.clone();
         back.store.run(move |conn| {
             let own: db::Result<Vec<_>> = PROMPTS.iter().map(|(prompt, ..)| db::setting(conn, prompt.key())).collect();
             let own = own.map_err(|e| e.to_string());
-            app.update(move |s: &mut State, tx: &mut Tx| s.templates_loaded(own, tx));
+            let services = db::setting(conn, connectors::KEY).ok();
+            app.update(move |s: &mut State, tx: &mut Tx| {
+                s.templates_loaded(own, tx);
+                let unsaved = s.unsaved.value(&Place::Setting(connectors::KEY)).cloned();
+                if let Some(settings) = &mut s.settings {
+                    settings.services = unsaved.or(services).map(|json| connectors::chosen(json.as_deref()));
+                }
+                s.refresh_services();
+            });
         });
     }
 
@@ -95,6 +109,58 @@ impl State {
                 }
             });
         });
+    }
+
+    fn check_services(&mut self) {
+        let (Some(settings), Some(back)) = (&mut self.settings, &self.back) else { return };
+        settings.found = None;
+        // Tests must not depend on the account of whoever runs them.
+        if cfg!(test) {
+            return;
+        }
+        let app = back.app.clone();
+        std::thread::spawn(move || {
+            let found = connectors::check();
+            app.update(move |s: &mut State, _: &mut Tx| {
+                if let Some(settings) = &mut s.settings {
+                    settings.found = Some(found);
+                }
+                s.refresh_services();
+            });
+        });
+    }
+
+    /// Notes which tools the services that are turned on have by now, to hide new ones from the AI.
+    fn refresh_services(&mut self) {
+        let Some(Settings { services: Some(chosen), found: Some(Ok(found)), .. }) = &self.settings else { return };
+        let mut new = chosen.clone();
+        for (service, status) in SERVICES.iter().zip(found) {
+            if let (Some(known), Status::Connected(tools)) = (new.get_mut(service.name), status) {
+                known.clone_from(tools);
+            }
+        }
+        if new != *chosen {
+            self.store_services(new);
+        }
+    }
+
+    fn toggle_service(&mut self, i: usize) {
+        let Some(Settings { services: Some(chosen), found, .. }) = &self.settings else { return };
+        let mut new = chosen.clone();
+        if new.remove(SERVICES[i].name).is_none() {
+            let Some(Ok(found)) = found else { return };
+            let Status::Connected(tools) = &found[i] else { return };
+            new.insert(SERVICES[i].name.into(), tools.clone());
+        }
+        self.store_services(new);
+    }
+
+    fn store_services(&mut self, new: Chosen) {
+        let json = (!new.is_empty()).then(|| serde_json::json!(new).to_string());
+        if let Some(settings) = &mut self.settings {
+            settings.services = Some(new);
+        }
+        self.keep(Place::Setting(connectors::KEY), json);
     }
 
     fn edit_template(&mut self, i: usize, tx: &mut Tx) {
@@ -266,10 +332,68 @@ pub fn page(s: &State, settings: &Settings, k: &Rc<Kit>) -> El {
         .child(heading("Claude"))
         .child(note("Writes the summaries and answers your questions. Transcripts are sent to Anthropic for that."))
         .child(line(text(claude).font(BODY).color(k.c.text_base).wrap(), again.then_some(check)))
+        .child(heading("Other services in the chat"))
+        .child(note(
+            "From your Claude account, off until you turn them on. Claude can then look things up there to answer a \
+             question, but can’t send, create, change or delete anything. What it finds is sent to Anthropic, and its \
+             search terms go to the service. Chats about a folder can also search all of the service.",
+        ))
+        .child(services(settings, k))
         .child(heading("Meetings in Claude Code"))
         .child(note("Run this once in Terminal so that Claude Code can read your meetings. It can’t change them."))
         .child(line(text(command).font(mono).color(k.c.text_base).wrap().selectable(true), Some(copy)));
     k.scroll_bar(scroller(PAGE.into(), page))
+}
+
+fn services(settings: &Settings, k: &Kit) -> El {
+    let button = |label: &str, key: String| {
+        Button::new(label).variant(ButtonVariant::Neutral).control_size(ControlSize::Regular).build(k).key(key)
+    };
+    let line = |name: &str, state: &str, button: Option<El>| {
+        let names = col()
+            .grow(1.0)
+            .min_w(0.0)
+            .child(text(name.to_owned()).font(BODY).color(k.c.text_base))
+            .child(text(state.to_owned()).font(k.ty.ui).color(k.c.text_muted).wrap());
+        row().w_full().px(14.0).py(10.0).gap(12.0).center_y().child(names).children(button)
+    };
+    let mut card = col().w_full().mt(10.0).radius(12.0).border(1.0, k.c.border_muted);
+    for (i, service) in SERVICES.iter().enumerate() {
+        let on = settings.services.as_ref().is_some_and(|chosen| chosen.contains_key(service.name));
+        let found = settings.found.as_ref().and_then(|found| found.as_ref().ok()).map(|found| &found[i]);
+        let ready = matches!(found, Some(Status::Connected(_)));
+        let state = match found {
+            Some(Status::Connected(_)) if on => "On, read-only",
+            Some(Status::Connected(_)) => "Off",
+            Some(Status::SignIn) => "Sign in again at claude.ai under Customize > Connectors",
+            Some(Status::Unreachable) => "Not reachable right now",
+            Some(Status::Missing) => "Not in your Claude account. Add it at claude.ai under Customize > Connectors",
+            None if settings.found.is_some() => "Unknown",
+            None => "Checking…",
+        };
+        let toggle = (settings.services.is_some() && (on || ready)).then(|| {
+            button(if on { "Turn off" } else { "Turn on" }, format!("service-{i}"))
+                .label(format!("{} {}", if on { "Turn off" } else { "Turn on" }, service.name))
+                .on_press(move |s: &mut State, _: &mut Tx| s.toggle_service(i))
+        });
+        if i > 0 {
+            card = card.child(el().w_full().h(1.0).fill(k.c.border_muted));
+        }
+        card = card.child(line(service.name, state, toggle));
+    }
+    // Something may have been missing: signing in at claude.ai needs a second look.
+    let failed = match &settings.found {
+        Some(Err(e)) => Some(format!("Couldn’t check the services: {e}")),
+        Some(Ok(found)) if found.iter().any(|f| !matches!(f, Status::Connected(_))) => {
+            Some("Changed something?".into())
+        }
+        _ => None,
+    };
+    let again = failed.map(|why| {
+        let check = button("Check again", "check-services".into());
+        line(&why, "", Some(check.on_press(|s: &mut State, _: &mut Tx| s.check_services())))
+    });
+    col().w_full().child(card).children(again)
 }
 
 fn template(settings: &Settings, i: usize, k: &Kit) -> El {
@@ -392,6 +516,42 @@ mod tests {
         press(&mut rt, Key::Text(" ".into()));
         settle(&mut rt);
         assert_eq!(stored(), None);
+    }
+
+    #[test]
+    fn services_are_off_until_turned_on_and_can_always_be_turned_off() {
+        let (mut rt, dir, _say) = with_ai("dienste");
+        let conn = db::open(&dir).unwrap();
+        let stored = |rt: &Runtime<State>| {
+            rt.state.back.as_ref().unwrap().store.flush();
+            connectors::chosen(db::setting(&conn, connectors::KEY).unwrap().as_deref())
+        };
+        let show = |rt: &mut Runtime<State>, first: Status| {
+            let mut found = vec![Status::Missing; SERVICES.len()];
+            found[0] = first;
+            rt.update(|s, _| {
+                s.settings.as_mut().unwrap().found = Some(Ok(found));
+                s.refresh_services();
+            });
+            rt.frame(1.0 / 60.0);
+        };
+        rt.update(|s, tx| s.open_settings(tx));
+        wait(&mut rt, |s| s.settings.as_ref().unwrap().services.is_some());
+        assert!(stored(&rt).is_empty() && rt.find("service-0").is_none());
+        show(&mut rt, Status::SignIn);
+        rt.update(|s, _| s.toggle_service(0));
+        assert!(stored(&rt).is_empty() && rt.find("service-0").is_none(), "nothing to turn on yet");
+
+        show(&mut rt, Status::Connected(vec!["a".into()]));
+        assert!(rt.find("service-0").is_some());
+        rt.update(|s, _| s.toggle_service(0));
+        assert_eq!(stored(&rt)["Missive"], ["a"]);
+        show(&mut rt, Status::Connected(vec!["a".into(), "new".into()]));
+        assert_eq!(stored(&rt)["Missive"], ["a", "new"]);
+        show(&mut rt, Status::Unreachable);
+        assert!(rt.find("service-0").is_some());
+        rt.update(|s, _| s.toggle_service(0));
+        assert!(stored(&rt).is_empty());
     }
 
     #[test]
