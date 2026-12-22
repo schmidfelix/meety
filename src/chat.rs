@@ -28,8 +28,10 @@ use crate::{filing, mcp, summary};
 const FIELD: &str = "ask";
 /// Key of the button with earlier chats.
 pub const HISTORY: &str = "chats";
-/// Links to a place in a meeting: `meety:<id>/<seq>`, without a place `meety:<id>/`.
+/// Links to a place in a meeting: `meety:<id>/<seq>`, without a place `meety:<id>/`, and with one that is no longer
+/// known `meety:<id>/old-<second>`.
 const LINK: &str = "meety:";
+const OLD: &str = "old-";
 /// How much of the chat so far goes along with a follow-up question.
 const HISTORY_TURNS: i64 = 10;
 const HISTORY_CHARS: usize = 20_000;
@@ -139,11 +141,15 @@ fn scope(r: &rusqlite::Row) -> rusqlite::Result<Scope> {
 fn load(conn: &Connection, chat: i64) -> Result<(Scope, Vec<Turn>)> {
     let sql = "SELECT id, scope, meeting_id, folder_id FROM chats WHERE id = ?1";
     let scope = conn.query_row(sql, [chat], scope)?;
-    let mut q = conn.prepare("SELECT id, question, answer, error FROM turns WHERE chat_id = ?1 ORDER BY id")?;
+    let mut q =
+        conn.prepare("SELECT id, question, answer, error, versions FROM turns WHERE chat_id = ?1 ORDER BY id")?;
     let mut links = Links::new(conn, &scope);
     let turns = q.query_map([chat], |r| {
         let reply = match (r.get::<_, Option<String>>(2)?, r.get(3)?) {
-            (Some(answer), _) => Reply::Answer(links.resolve(&answer, true).into()),
+            (Some(answer), _) => {
+                links.read = read_versions(r.get(4)?);
+                Reply::Answer(links.resolve(&answer, true).into())
+            }
             (None, Some(error)) => Reply::Failed(error),
             (None, None) => Reply::None,
         };
@@ -151,6 +157,14 @@ fn load(conn: &Connection, chat: i64) -> Result<(Scope, Vec<Turn>)> {
     })?;
     let turns = turns.collect::<rusqlite::Result<_>>()?;
     Ok((scope, turns))
+}
+
+/// Transcript versions an answer rests on; `None` for answers from before they were recorded.
+type Versions = Option<HashMap<String, i64>>;
+
+fn read_versions(json: Option<String>) -> Versions {
+    // Unreadable counts as recorded without any, so nothing leads to a wrong place.
+    json.map(|json| serde_json::from_str(&json).unwrap_or_default())
 }
 
 /// Saves a question before it is asked; one that exists already is asked again.
@@ -167,7 +181,7 @@ fn save_question(conn: &mut Connection, chat: i64, scope: &Scope, turn: i64, que
     )?;
     tx.execute(
         "INSERT INTO turns (id, chat_id, question) VALUES (?1, ?2, ?3)
-         ON CONFLICT (id) DO UPDATE SET answer = NULL, error = NULL",
+         ON CONFLICT (id) DO UPDATE SET answer = NULL, error = NULL, versions = NULL",
         params![turn, chat, question],
     )?;
     tx.commit()?;
@@ -195,15 +209,21 @@ struct Links<'a> {
     known: HashMap<String, Option<Known>>,
     /// Meeting of the mark right before.
     last: Option<String>,
+    /// What the text rests on.
+    read: Versions,
 }
 
-/// Title of a meeting and the first line in each second.
-type Known = (String, HashMap<i64, i64>);
+struct Known {
+    title: String,
+    version: i64,
+    /// The first line in each second.
+    lines: HashMap<i64, i64>,
+}
 
 impl<'a> Links<'a> {
     fn new(conn: &'a Connection, scope: &Scope) -> Self {
         let only = if let Scope::Meeting(id) = scope { Some(id.clone()) } else { None };
-        Links { conn, only, known: HashMap::new(), last: None }
+        Links { conn, only, known: HashMap::new(), last: None, read: None }
     }
 
     /// `done: false`: the text is still being written, so a reference at the end may be incomplete.
@@ -254,6 +274,28 @@ impl<'a> Links<'a> {
         out + rest
     }
 
+    /// The text as the AI wrote it, without references that no longer lead anywhere: it would repeat them.
+    fn without_outdated(&mut self, text: &str) -> String {
+        let (mut out, mut rest) = (String::new(), text);
+        while let Some((before, body)) = rest.split_once('[') {
+            out += before;
+            let inside = body.find(['[', ']', '\n']).filter(|e| body[*e..].starts_with(']')).map(|e| &body[..e]);
+            let marks = inside.and_then(|inside| self.marks(inside)).unwrap_or_default();
+            let old = format!("/{OLD}");
+            rest = match inside.filter(|_| marks.iter().any(|m| m.contains(&old))) {
+                Some(inside) => {
+                    out.truncate(out.trim_end_matches(' ').len());
+                    &body[inside.len() + 1..]
+                }
+                None => {
+                    out.push('[');
+                    body
+                }
+            };
+        }
+        out + rest
+    }
+
     /// The links for the inside of a pair of brackets; `None` if it is no reference but ordinary text.
     fn marks(&mut self, inside: &str) -> Option<Vec<String>> {
         let mut id = self.only.clone();
@@ -279,14 +321,21 @@ impl<'a> Links<'a> {
             let Some(id) = id.as_deref() else { continue };
             let whole = self.only.is_none();
             let named = self.last.as_deref() == Some(id);
-            let Some((title, lines)) = self.place(id) else { continue };
+            let read = self.read.as_ref().map(|read| read.get(id).copied());
+            let Some(known) = self.place(id) else { continue };
+            // Unknown: only a transcript that was never replaced is certain to be the one.
+            let current = read.map_or(known.version == 1, |read| read == Some(known.version));
             let (label, seq) = match second {
-                None => (short(title), String::new()),
+                None => (short(&known.title), String::new()),
                 Some(second) => {
-                    let Some(seq) = lines.get(&second) else { continue };
+                    let (note, seq) = match known.lines.get(&second) {
+                        _ if !current => (" · outdated", format!("{OLD}{second}")),
+                        Some(seq) => ("", seq.to_string()),
+                        None => continue,
+                    };
                     let at = clock(second * 1000);
-                    let label = if whole && !named { format!("{} · {at}", short(title)) } else { at };
-                    (label, seq.to_string())
+                    let title = if whole && !named { format!("{} · ", short(&known.title)) } else { String::new() };
+                    (format!("{title}{at}{note}"), seq)
                 }
             };
             let url = format!("{LINK}{id}/{seq}");
@@ -305,10 +354,11 @@ impl<'a> Links<'a> {
             // Must fit between the angle brackets of a link.
             let title = db::title(conn, id).ok()?.filter(|_| !id.contains(['<', '>', '\\', '\n']))?;
             let mut lines = HashMap::new();
-            for l in db::transcript(conn, id).ok()?.lines {
+            let transcript = db::transcript(conn, id).ok()?;
+            for l in transcript.lines {
                 lines.entry(l.start_ms.max(0) / 1000).or_insert(l.seq);
             }
-            Some((title, lines))
+            Some(Known { title, version: transcript.version, lines })
         };
         self.known.entry(id.to_owned()).or_insert_with(look).as_ref()
     }
@@ -344,6 +394,8 @@ fn answer(
 ) -> Result<Reply> {
     let sql = "SELECT id, scope, meeting_id, folder_id FROM chats WHERE id = ?1";
     let scope = conn.query_row(sql, [chat], scope)?;
+    // Before anything is read: if a transcript is replaced from here on, its references count as outdated.
+    let versions = db::transcript_versions(conn)?;
     let (prompt, input) = input(conn, chat, turn, &scope)?;
     let own = db::setting(conn, prompt.key())?;
     let (config, tools) = tools(dir, &scope)?;
@@ -356,6 +408,7 @@ fn answer(
         mcp: (prompt == Prompt::AllMeetingsChat).then_some(ai::Mcp { config: &config, tools: &tools }),
     };
     let mut links = Links::new(conn, &scope);
+    links.read = Some(versions.clone());
     let (mut so_far, mut shown) = (String::new(), Instant::now());
     let result = ask(&request, cancel, &mut |event| match event {
         ai::Event::Delta(text) => {
@@ -371,15 +424,22 @@ fn answer(
             show(None, status(&name));
         }
     });
-    let (answer, error) = match &result {
-        Ok(text) => (Some(text), None),
-        Err(e) => (None, Some(e)),
+    let text = match result {
+        Ok(text) => text,
+        Err(e) => {
+            conn.execute("UPDATE turns SET answer = NULL, error = ?2 WHERE id = ?1", params![turn, e])?;
+            return Ok(Reply::Failed(e));
+        }
     };
-    conn.execute("UPDATE turns SET answer = ?2, error = ?3 WHERE id = ?1", params![turn, answer, error])?;
-    Ok(match result {
-        Ok(text) => Reply::Answer(links.resolve(&text, true).into()),
-        Err(e) => Reply::Failed(e),
-    })
+    // Against the transcripts as they are now.
+    links.known.clear();
+    let resolved = links.resolve(&text, true);
+    let used: HashMap<_, _> = versions.into_iter().filter(|(id, _)| links.known.contains_key(id)).collect();
+    conn.execute(
+        "UPDATE turns SET answer = ?2, error = NULL, versions = ?3 WHERE id = ?1",
+        params![turn, text, serde_json::to_string(&used)?],
+    )?;
+    Ok(Reply::Answer(resolved.into()))
 }
 
 fn status(tool: &str) -> &'static str {
@@ -436,11 +496,14 @@ fn input(conn: &Connection, chat: i64, turn: i64, scope: &Scope) -> Result<(Prom
     };
     // Newest first until the space is used up. Raw text, so the AI finds its own references again.
     let mut q = conn.prepare(
-        "SELECT question, answer FROM turns WHERE chat_id = ?1 AND id < ?2 AND answer IS NOT NULL
+        "SELECT question, answer, versions FROM turns WHERE chat_id = ?1 AND id < ?2 AND answer IS NOT NULL
          ORDER BY id DESC LIMIT ?3",
     )?;
+    let mut links = Links::new(conn, scope);
     let earlier = q.query_map([chat, turn, HISTORY_TURNS], |r| {
-        Ok(format!("Question: {}\nAnswer: {}\n\n", r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        links.read = read_versions(r.get(2)?);
+        let answer = links.without_outdated(&r.get::<_, String>(1)?);
+        Ok(format!("Question: {}\nAnswer: {answer}\n\n", r.get::<_, String>(0)?))
     })?;
     let (mut history, mut size) = (Vec::new(), 0);
     for turn in earlier {
@@ -597,6 +660,26 @@ impl State {
         }
     }
 
+    /// Checks the references of the open chats again after transcripts have changed.
+    pub fn reload_talks(&self) {
+        let Some(back) = &self.back else { return };
+        let talks = self.chat.talk.iter().chain(self.open.iter().filter_map(|o| o.talk.as_ref()));
+        for id in talks.map(|t| t.id) {
+            let app = back.app.clone();
+            back.store.run(move |conn| {
+                let Ok((_, loaded)) = load(conn, id) else { return };
+                app.update(move |s: &mut State, _: &mut Tx| {
+                    // Only finished answers: one may have arrived or been asked for again in the meantime.
+                    for new in loaded.into_iter().filter(|t| matches!(t.reply, Reply::Answer(_))) {
+                        if !s.chat.runs.contains_key(&new.id) {
+                            s.answered(new.id, new.reply);
+                        }
+                    }
+                });
+            });
+        }
+    }
+
     fn cancel_answer(&mut self) {
         if let Some(run) = self.waiting() {
             run.cancel.store(true, Ordering::Relaxed);
@@ -667,6 +750,8 @@ impl State {
             // The transcript takes the place of the chat for the time being.
             open.to_talk = Some(self.transcript_open);
             open.talk_shown = false;
+            // Even without a place, for looking oneself.
+            self.transcript_open = true;
         }
         self.open(id, seq, tx);
         tx.blur();
@@ -965,6 +1050,64 @@ mod tests {
     }
 
     #[test]
+    fn references_are_outdated_once_the_transcript_was_replaced() {
+        let (dir, mut conn, _) = setup("chat-version");
+        let seg = |ms, text: &str| db::NewSegment {
+            source: "system",
+            speaker: None,
+            start_ms: ms,
+            end_ms: ms + 1,
+            text: text.into(),
+        };
+        let mut meeting = db::tests::meeting("v", 1);
+        meeting.segments = vec![seg(5_000, "The offer is 40,000 euros.")];
+        db::save(&mut conn, &meeting).unwrap();
+        let shown = |conn: &Connection, turn: usize| match &load(conn, 1).unwrap().1[turn].reply {
+            Reply::Answer(a) => a.to_string(),
+            r => format!("{r:?}"),
+        };
+        let ask = |r: &ai::Request, _: &AtomicBool, _: &mut dyn FnMut(ai::Event)| {
+            assert!(r.input.contains("Also this") || !r.input.contains("<history>") || r.input.contains("Is [00:05]."));
+            Ok("Is [00:05].".into())
+        };
+        let run = |conn: &mut Connection, turn, question: &str| {
+            save_question(conn, 1, &Scope::Meeting("v".into()), turn, question).unwrap();
+            answer(conn, &dir, (1, turn), &ask, &AtomicBool::new(false), |_, _| {}).unwrap()
+        };
+        run(&mut conn, 1, "How much?");
+        // As from before versions were recorded.
+        run(&mut conn, 2, "And again?");
+        conn.execute("UPDATE turns SET versions = NULL WHERE id = 2", []).unwrap();
+        assert_eq!(
+            (shown(&conn, 0), shown(&conn, 1)),
+            ("Is. [0:05](<meety:v/0>)".into(), "Is. [0:05](<meety:v/0>)".into())
+        );
+
+        meeting.segments = vec![seg(5_000, "Good morning everybody."), seg(9_000, "The offer is 40,000 euros.")];
+        db::save(&mut conn, &meeting).unwrap();
+        for turn in 0..2 {
+            assert_eq!(shown(&conn, turn), "Is. [0:05 · outdated](<meety:v/old-5>)");
+        }
+        // The AI does not get to see the old times again, but a new answer may use the new ones.
+        save_question(&mut conn, 1, &Scope::Meeting("v".into()), 3, "Also this?").unwrap();
+        let (_, input) = input(&conn, 1, 3, &Scope::Meeting("v".into())).unwrap();
+        assert!(input.contains("Answer: Is.\n") && !input.contains("Is [00:05]"), "{input}");
+        assert_eq!(run(&mut conn, 3, "Also this?"), Reply::Answer("Is. [0:05](<meety:v/0>)".into()));
+
+        // Replaced while the AI is answering: what it read is no longer there.
+        let replaced = std::sync::Mutex::new((db::open(&dir).unwrap(), meeting));
+        let ask = move |_: &ai::Request, _: &AtomicBool, _: &mut dyn FnMut(ai::Event)| {
+            let (conn, meeting) = &mut *replaced.lock().unwrap();
+            meeting.segments.remove(0);
+            db::save(conn, meeting).unwrap();
+            Ok("Is [00:09].".into())
+        };
+        save_question(&mut conn, 1, &Scope::Meeting("v".into()), 4, "Now?").unwrap();
+        let reply = answer(&conn, &dir, (1, 4), &ask, &AtomicBool::new(false), |_, _| {}).unwrap();
+        assert_eq!(reply, Reply::Answer("Is. [0:09 · outdated](<meety:v/old-9>)".into()));
+    }
+
+    #[test]
     fn a_follow_up_gets_the_chat_so_far_and_the_own_template() {
         let (dir, mut conn, folder) = setup("chat-verlauf");
         db::set_setting(&conn, Prompt::AllMeetingsChat.key(), Some("Talk like a gardener.")).unwrap();
@@ -1098,6 +1241,22 @@ mod tests {
         press(&mut rt, Key::Escape);
         assert!(rt.state.talk().is_none());
         assert_eq!(rt.state.chats().map(|c| c.question.as_str()).collect::<Vec<_>>(), ["How much?"]);
+    }
+
+    #[test]
+    fn an_open_chat_notices_a_new_transcript() {
+        let (mut rt, dir, _say) = with_ai("chat-neu");
+        type_question(&mut rt, "How much?");
+        wait(&mut rt, |s| matches!(reply(s), Reply::Answer(_)));
+        let mut meeting = db::tests::meeting("m1", 1_767_260_000_000);
+        meeting.segments[0].text = "Something else.".into();
+        db::save(&mut db::open(&dir).unwrap(), &meeting).unwrap();
+        rt.update(|s, _| s.imported(None, crate::calendar::Access::Denied, true, vec![]));
+        wait(&mut rt, |s| matches!(reply(s), Reply::Answer(a) if a.contains("outdated")));
+        // Within the meeting: the transcript opens, but at no particular line.
+        rt.update(|s, tx| s.open_reference("meety:m1/old-0", tx));
+        wait(&mut rt, |s| s.open.as_ref().is_some_and(|o| o.transcript.is_some()));
+        assert!(rt.state.open.as_ref().unwrap().marked.is_none());
     }
 
     #[test]

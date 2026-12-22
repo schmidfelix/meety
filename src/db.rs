@@ -189,6 +189,11 @@ const MIGRATIONS: &[&str] = &[
     -- How often the AI gave no usable answer about a folder when this meeting was among those asked about.
     ALTER TABLE meetings ADD COLUMN folder_attempts INTEGER NOT NULL DEFAULT 0;
 ",
+    "
+    -- Transcript version of each meeting the answer refers to, as JSON: {\"<id>\": 1}. A time in the answer only
+    -- leads to the right place while the meeting still has that version. NULL: from before this was recorded.
+    ALTER TABLE turns ADD COLUMN versions TEXT;
+",
 ];
 
 /// A meeting as it comes from the source.
@@ -556,6 +561,13 @@ pub fn day_of(conn: &Connection, ms: i64) -> Result<String> {
             Ok(day_label(&day, r.get(1)?, &today, &yesterday))
         },
     )?)
+}
+
+/// The current transcript version of every meeting.
+pub fn transcript_versions(conn: &Connection) -> Result<HashMap<String, i64>> {
+    let mut q = conn.prepare("SELECT id, transcript_version FROM meetings")?;
+    let rows = q.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
 /// Displayed title of a meeting; `None` if there is no such meeting.

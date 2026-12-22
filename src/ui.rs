@@ -213,6 +213,7 @@ impl State {
             self.load_transcript();
             self.reload();
             self.load_choices();
+            self.reload_talks();
         }
     }
 
