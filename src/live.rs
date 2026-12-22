@@ -32,6 +32,9 @@ const STOP_ANY: &str = "labs.stop_any_call_recording";
 const STOP_OWN: &str = "meetings.stop_when_call_ends";
 pub const REMINDER: &str = "meetings.calendar.remind";
 
+/// Refused because a switch in Labs is off.
+pub const DISABLED: &str = "disabled";
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Status {
     Starting,
@@ -193,11 +196,14 @@ impl Hex {
     }
 
     /// Leaves the microphone out of exactly this recording, or takes it back in. The call itself goes on unchanged.
-    pub fn mute(&self, id: &str, out: bool) -> std::result::Result<(), String> {
+    pub fn mute(&self, id: &str, out: bool) -> std::result::Result<(), Refusal> {
         let command = if out { "mute" } else { "unmute" };
-        self.call(&["meetings", command, "--json", &format!("--id={id}")]).map(|_| ()).map_err(|e| match &*e.code {
-            "disabled" => "Hex can do this once “Mute the microphone while recording” is on in Hex, under Labs.".into(),
-            _ => e.message,
+        self.call(&["meetings", command, "--json", &format!("--id={id}")]).map(|_| ()).map_err(|mut e| {
+            if e.code == DISABLED {
+                e.message =
+                    "Hex can do this once “Mute the microphone while recording” is on in Hex, under Labs.".into();
+            }
+            e
         })
     }
 
@@ -288,8 +294,9 @@ fn run(command: &mut Command) -> std::io::Result<(ExitStatus, Vec<u8>)> {
     ai::finish(command.spawn()?, PATIENCE)
 }
 
+#[derive(Debug, PartialEq)]
 pub struct Refusal {
-    code: String,
+    pub code: String,
     pub message: String,
 }
 
@@ -917,7 +924,7 @@ pub mod tests {
         assert_eq!((hex.mute("7-1", true), hex.mute("7-1", false)), (Ok(()), Ok(())));
         assert!(asked(&hex).ends_with("\nmeetings|mute|--json|--id=7-1|\nmeetings|unmute|--json|--id=7-1|\n"));
         answer(&hex, 1, r#"{"status":"error","code":"disabled","message":"x"}"#);
-        assert!(hex.mute("7-1", true).unwrap_err().contains("under Labs"));
+        assert!(hex.mute("7-1", true).unwrap_err().message.contains("under Labs"));
 
         let status = |meeting: &str| {
             answer(&hex, 0, &format!(r#"{{"status":"ready","meeting":{meeting}}}"#));

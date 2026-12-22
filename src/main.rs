@@ -40,6 +40,7 @@ mod spelling;
 mod steps;
 mod suggest;
 mod summary;
+mod takeover;
 mod today;
 mod trash;
 mod ui;
@@ -157,8 +158,7 @@ fn main() {
             }
             let Some((requests, changed)) = channels.take() else { return };
             handle.update(|s: &mut ui::State, _| {
-                s.sync_indicator();
-                s.sync_reminder();
+                s.sync_hex();
             });
             let (app, dir) = (handle.clone(), data_dir.clone());
             std::thread::spawn(move || match db::open(&dir) {
@@ -193,7 +193,10 @@ fn main() {
             });
             let (app, dir, hex) = (handle.clone(), data_dir.clone(), live::Hex::new(&hex_dir));
             std::thread::spawn(move || match db::open(&dir) {
-                Ok(conn) => call::watch(&conn, &hex, |due| app.update(move |s: &mut ui::State, _| s.remind(due))),
+                Ok(conn) => {
+                    let synced = || app.update(|s: &mut ui::State, _| s.sync_hex());
+                    call::watch(&conn, &hex, synced, |due| app.update(move |s: &mut ui::State, _| s.remind(due)))
+                }
                 Err(e) => eprintln!("Cannot remind of calls: {e}"),
             });
             let (app, recorder) = (handle.clone(), live::Hex::new(&hex_dir));

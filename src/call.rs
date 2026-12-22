@@ -2,7 +2,6 @@
 //! click. Nothing here ever starts, stops or opens anything by itself.
 
 use std::rc::Rc;
-use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use rune::{El, Tx, col, row, text};
@@ -11,11 +10,12 @@ use rusqlite::Connection;
 
 use crate::calendar::{self, Access, Event};
 use crate::db::{self, Result};
-use crate::hud::{Prompt, take_over};
+use crate::hud::{self, Prompt};
 use crate::live::{self, Hex, Status};
 use crate::manage;
 use crate::record::now;
 use crate::steps;
+use crate::takeover::{ONE_AT_A_TIME, REMINDER, take_over};
 use crate::ui::{BODY, State};
 use crate::unsaved::Place;
 
@@ -26,9 +26,7 @@ const DEFAULT_LEAD: i64 = 1;
 /// Setting: "on" or "off", whether Meety may turn off the reminder of Hex, as there must never be two.
 const REPLACE: &str = "call_reminder_replaces_hex";
 /// Whether it may if the user has not said anything.
-const REPLACE_UNASKED: bool = false;
-/// Setting: how the reminder of Hex was before, as for its indicator.
-const BEFORE: &str = "hex_reminder_before";
+const REPLACE_UNASKED: bool = true;
 /// Setting: the events the user has been reminded of, so that a restart does not do it again.
 const REMINDED: &str = "calls_reminded";
 
@@ -51,18 +49,39 @@ pub struct Calls {
     waiting: Option<(Event, i64)>,
     minutes: Option<i64>,
     replace: Option<bool>,
-    /// Hex reminds as well. `None`: not known yet.
-    hex: Option<std::result::Result<bool, String>>,
+    /// `None`: not known yet.
+    who: Option<Who>,
+}
+
+/// Who reminds of calls.
+#[derive(Debug, PartialEq)]
+pub enum Who {
+    Meety,
+    /// Only one of both ever does.
+    Hex,
+    /// Meety can't, for lack of the calendar or of the capsule. So Hex may.
+    NoAccess,
+    NoOverlay,
+    /// It is unclear whether Hex does.
+    Unknown(String),
 }
 
 /// Runs as long as the app and says which events to remind of whenever that changes.
-pub fn watch(conn: &Connection, hex: &Hex, show: impl Fn(Vec<Event>)) {
+pub fn watch(conn: &Connection, hex: &Hex, synced: impl Fn(), show: impl Fn(Vec<Event>)) {
     let (mut due, mut events, mut read) = (Vec::new(), Vec::new(), None::<Instant>);
+    let mut tried = None::<Instant>;
     loop {
         let before = due.clone();
         let mut round = || -> Result<()> {
             let lead = lead(db::setting(conn, LEAD)?.as_deref()) * MINUTE;
-            if lead == 0 || calendar::access() != Access::Granted {
+            let granted = calendar::access() == Access::Granted;
+            let works = lead > 0 && granted && hud::is_on(conn)?;
+            // As soon as the calendar is connected or taken away, and again if Hex did not answer.
+            if due_for_change(conn, works)? && tried.is_none_or(|at| at.elapsed() >= READ) {
+                tried = Some(Instant::now());
+                synced();
+            }
+            if !works {
                 due.clear();
                 return Ok(());
             }
@@ -148,19 +167,51 @@ fn reminds(hex: &Hex) -> std::result::Result<bool, String> {
     Ok(true)
 }
 
-/// Turns the reminder of Hex off or back on, if the user agreed to that, and says how it is then.
-fn sync(conn: &Connection, hex: &Hex) -> (i64, bool, std::result::Result<bool, String>) {
-    static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+fn replaces(conn: &Connection) -> Result<bool> {
+    Ok(db::setting(conn, REPLACE)?.map_or(REPLACE_UNASKED, |s| s == "on"))
+}
+
+/// The reminder of Hex is not yet as it should be. `works`: Meety itself is able to remind.
+fn due_for_change(conn: &Connection, works: bool) -> Result<bool> {
+    let taken = db::setting(conn, REMINDER.note)?;
+    Ok(match works && replaces(conn)? {
+        true => taken.is_none_or(|t| t == "trying"),
+        false => taken.is_some(),
+    })
+}
+
+/// Turns the reminder of Hex off or back on, and says who reminds then.
+pub fn sync(conn: &Connection, hex: &Hex) -> Result<(i64, bool, Who)> {
+    settle(conn, hex, calendar::access() == Access::Granted)
+}
+
+fn settle(conn: &Connection, hex: &Hex, granted: bool) -> Result<(i64, bool, Who)> {
     let _one = ONE_AT_A_TIME.lock();
-    let read = |key| db::setting(conn, key).map_err(|e| e.to_string());
-    let minutes = lead(read(LEAD).ok().flatten().as_deref());
-    let replace = read(REPLACE).ok().flatten().map_or(REPLACE_UNASKED, |s| s == "on");
-    let done = take_over(conn, hex, live::REMINDER, BEFORE, minutes > 0 && replace);
-    let reminds = match done {
-        Err(e) if e != live::NOT_RUNNING => Err(e),
-        _ => reminds(hex),
+    let (minutes, replace, overlay) = (lead(db::setting(conn, LEAD)?.as_deref()), replaces(conn)?, hud::is_on(conn)?);
+    // Only while Meety is able to remind, or nobody would.
+    let done = take_over(conn, hex, &REMINDER, minutes > 0 && granted && overlay && replace);
+    let who = match done {
+        _ if !granted => Who::NoAccess,
+        _ if !overlay => Who::NoOverlay,
+        Err(e) if e != live::NOT_RUNNING => Who::Unknown(e),
+        _ => match reminds(hex) {
+            Ok(true) => Who::Hex,
+            Ok(false) => Who::Meety,
+            Err(e) => Who::Unknown(e),
+        },
     };
-    (minutes, replace, reminds)
+    Ok((minutes, replace, who))
+}
+
+impl Calls {
+    pub fn synced(&mut self, to: Result<(i64, bool, Who)>) {
+        match to {
+            Ok((minutes, replace, who)) => {
+                (self.minutes, self.replace, self.who) = (Some(minutes), Some(replace), Some(who));
+            }
+            Err(e) => eprintln!("Cannot read the reminder: {e}"),
+        }
+    }
 }
 
 /// Opens the call of an event, wherever it is shown. `None` if it has no link, or one is in it already.
@@ -280,27 +331,17 @@ impl State {
         self.open_event(event, tx);
     }
 
-    /// Finds out whether Hex reminds as well, and changes that if the user agreed.
-    pub fn sync_reminder(&self) {
-        let Some(back) = &self.back else { return };
-        let (dir, hex, app) = (back.dir.clone(), back.hex.clone(), back.app.clone());
-        std::thread::spawn(move || match db::open(&dir) {
-            Ok(conn) => {
-                let (minutes, replace, reminds) = sync(&conn, &hex);
-                app.update(move |s: &mut State, _| {
-                    (s.calls.minutes, s.calls.replace, s.calls.hex) = (Some(minutes), Some(replace), Some(reminds));
-                });
-            }
-            Err(e) => eprintln!("Cannot read the reminder: {e}"),
-        });
+    pub fn leave_reminder_to_hex(&mut self) {
+        self.calls.replace = Some(false);
+        self.set_reminder(REPLACE, "off".into());
     }
 
     fn set_reminder(&mut self, key: &'static str, value: String) {
-        self.calls.hex = None;
+        self.calls.who = None;
         self.keep(Place::Setting(key), Some(value));
         let Some(app) = self.back.as_ref().map(|b| b.app.clone()) else { return };
         self.write_then(Place::Setting(key), move |_| {
-            app.update(|s: &mut State, _| s.sync_reminder());
+            app.update(|s: &mut State, _| s.sync_hex());
             Ok(())
         });
     }
@@ -324,29 +365,31 @@ pub fn setting(s: &State, k: &Rc<Kit>) -> El {
                 s.set_reminder(LEAD, lead.to_string());
             })
     });
-    let (words, button) = match &calls.hex {
-        _ if minutes == 0 => (None, None),
-        Some(Ok(true)) if calls.replace == Some(true) => {
-            (Some("Its reminder was turned on again in Hex, so Meety stays quiet.".into()), None)
+    let mut button = None;
+    let words = match &calls.who {
+        _ if minutes == 0 => None,
+        Some(Who::Meety) if calls.replace == Some(true) => {
+            Some("In place of Hex’s reminder. While Meety is not running, nobody reminds you.".to_owned())
         }
-        Some(Ok(true)) => (
-            Some("Hex reminds you already, so Meety stays quiet. Two reminders would be one too many.".to_owned()),
-            Some(("Use Meety’s reminder instead of Hex’s", "on")),
-        ),
-        Some(Ok(false)) if calls.replace == Some(true) => (
-            Some("In place of the reminder of Hex, which comes back when you turn this one off.".into()),
-            Some(("Use Hex’s reminder again", "off")),
-        ),
-        Some(Err(e)) => (Some(format!("It is unclear whether Hex reminds you, so Meety stays quiet. {e}")), None),
-        _ => (None, None),
+        Some(Who::Hex) if calls.replace == Some(true) => {
+            Some("Its reminder was turned on again in Hex, so Meety stays quiet.".into())
+        }
+        Some(Who::Hex) => {
+            button = Some(Button::new("Use Meety’s reminder instead of Hex’s"));
+            Some("Hex reminds you already, so Meety stays quiet. Two reminders would be one too many.".into())
+        }
+        Some(Who::NoAccess) => Some("Meety can only remind you once the calendar is connected.".into()),
+        Some(Who::NoOverlay) => Some("Meety can only remind you while the recording overlay is on.".into()),
+        Some(Who::Unknown(e)) => Some(format!("It is unclear whether Hex reminds you, so Meety stays quiet. {e}")),
+        Some(Who::Meety) | None => None,
     };
-    let button = button.map(|(label, value)| {
-        Button::new(label)
+    let button = button.map(|button| {
+        button
             .variant(ButtonVariant::Neutral)
             .control_size(ControlSize::Regular)
             .on_press(move |s: &mut State, _: &mut Tx| {
-                s.calls.replace = Some(value == "on");
-                s.set_reminder(REPLACE, value.into());
+                s.calls.replace = Some(true);
+                s.set_reminder(REPLACE, "on".into());
             })
             .build(k)
             .key("replace-hex-reminder")
@@ -466,19 +509,40 @@ mod tests {
         let conn = db::open(&hex.dir).unwrap();
         let says = |on: bool| answer(&hex, 0, &format!(r#"{{"status":"settings","settings":[{{"value":{on}}}]}}"#));
         let put = |on: bool| format!("settings|set|meetings.calendar.remind|{on}|--json|\n");
+        let set = |key, value| db::set_setting(&conn, key, value).unwrap();
         says(true);
-        assert_eq!(sync(&conn, &hex), (1, false, Ok(true)), "Hex reminds, Meety stays quiet");
-        assert!(!asked(&hex).contains("|set|"), "nothing changes without consent");
-        db::set_setting(&conn, REPLACE, Some("on")).unwrap();
+        assert_eq!(settle(&conn, &hex, false).unwrap().2, Who::NoAccess);
+        set("recording_overlay", Some("off"));
+        assert_eq!(settle(&conn, &hex, true).unwrap().2, Who::NoOverlay);
+        assert!(!asked(&hex).contains("|set|"), "Meety can't remind, so Hex goes on");
+        assert!(!due_for_change(&conn, false).unwrap());
+        set("recording_overlay", None);
+        set(REPLACE, Some("off"));
+        assert_eq!(settle(&conn, &hex, true).unwrap(), (1, false, Who::Hex));
+        assert!(!asked(&hex).contains("|set|"), "the user does not want it");
+        set(REPLACE, None);
+
+        answer(&hex, 1, r#"{"status":"error","code":"new","message":"no"}"#);
+        assert!(matches!(settle(&conn, &hex, true).unwrap().2, Who::Unknown(_)), "so Meety stays quiet");
+        assert!(due_for_change(&conn, true).unwrap(), "and tries again");
         says(true);
-        sync(&conn, &hex).2.unwrap();
+        settle(&conn, &hex, true).unwrap();
         assert!(asked(&hex).contains(&put(false)));
+        assert!(!due_for_change(&conn, true).unwrap());
         says(true);
-        assert_eq!(sync(&conn, &hex).2, Ok(true), "the user turned it on again in Hex");
-        assert!(!asked(&hex).contains("|set|"));
-        db::set_setting(&conn, LEAD, Some("0")).unwrap();
+        assert_eq!(settle(&conn, &hex, true).unwrap().2, Who::Hex, "the user turned it on again in Hex");
         says(false);
-        sync(&conn, &hex).2.unwrap();
+        assert_eq!(settle(&conn, &hex, true).unwrap().2, Who::Meety);
+        assert!(!asked(&hex).contains("|set|"));
+
+        assert!(due_for_change(&conn, false).unwrap());
+        settle(&conn, &hex, false).unwrap();
+        assert!(asked(&hex).contains(&put(true)), "without the calendar, Hex takes over again");
+        says(true);
+        settle(&conn, &hex, true).unwrap();
+        set(LEAD, Some("0"));
+        says(false);
+        settle(&conn, &hex, true).unwrap();
         assert!(asked(&hex).contains(&put(true)), "as it was before");
         answer(&hex, 3, "");
         assert_eq!(reminds(&hex), Ok(false), "it does not even run");

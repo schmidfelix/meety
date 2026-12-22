@@ -20,6 +20,7 @@ use crate::hud;
 use crate::manage;
 use crate::questions::{self, Editing};
 use crate::steps;
+use crate::takeover;
 use crate::ui::{BODY, State, TITLE, card, card_row, scroller};
 use crate::unsaved::{self, Place};
 
@@ -158,7 +159,7 @@ impl State {
         self.check_account();
         self.check_services();
         self.load_places();
-        self.sync_reminder();
+        self.sync_hex();
         let Some(back) = &self.back else { return };
         let app = back.app.clone();
         back.store.run(move |conn| {
@@ -516,7 +517,10 @@ pub fn page(s: &State, settings: &Settings, sidebar: bool, k: &Rc<Kit>, layer: &
             hud::setting(s, k),
             heading("Before a call"),
             call::setting(s, k),
-        ],
+        ]
+        .into_iter()
+        .chain(takeover::setting(s, k).into_iter().flat_map(|changed| [heading("Changed in Hex"), changed]))
+        .collect(),
         Area::Calendar => {
             let connect = (access != Some(Access::Granted)).then(|| note(manage::connect_text(denied)));
             let hours = settings.hours.as_ref().map(|(saved, edits)| hours(saved, edits, k));

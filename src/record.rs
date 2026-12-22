@@ -345,7 +345,7 @@ impl State {
         }
         // Hex is certainly running now, whether the overlay is on or not.
         if recording && !self.record.in_menu && self.record.hud.problem.is_some() {
-            self.sync_indicator();
+            self.sync_hex();
         }
         if recording != std::mem::replace(&mut self.record.in_menu, recording)
             && let Some(back) = &self.back

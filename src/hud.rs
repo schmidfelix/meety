@@ -2,9 +2,9 @@
 //! microphone and a button to stop. It never takes the focus, and it does nothing while nothing is recorded. Measures,
 //! colours and springs are those of Hex's own capsule, which it stands in for.
 
-use std::path::Path;
+use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::{LazyLock, Mutex};
+use std::sync::LazyLock;
 use std::time::Duration;
 
 use rune::{
@@ -25,6 +25,7 @@ use crate::ending::Ending;
 use crate::live::{self, Heard, Hex, Missing, Status};
 use crate::moment;
 use crate::record::{RECORD, now};
+use crate::takeover::{self, INDICATOR, ONE_AT_A_TIME, take_over};
 use crate::ui::{self, BODY, Back, State, card, clock};
 use crate::unsaved::Place;
 
@@ -34,10 +35,6 @@ const KEY: &str = "recording_overlay";
 const AUTO_STOP: &str = "stop_after_call";
 /// Setting: where the user dragged it, as "x,y".
 const PLACE: &str = "recording_overlay_place";
-/// Setting: whether Hex showed its own indicator before Meety turned it off. Without it, Meety has not touched it.
-/// "trying": it did, and Hex has not confirmed yet that it is off. It may be, as an answer can come too late.
-const BEFORE: &str = "hex_indicator_before";
-
 /// Threads and time. They sit in the middle of the window and never move; the rest opens towards the middle of the
 /// screen, so a click on the time can't hit a button that just came up.
 const LEAD: f32 = 150.0;
@@ -145,7 +142,7 @@ impl Overlay {
             db::open(&back.dir).map(|conn| [KEY, PLACE, AUTO_STOP].map(|key| db::setting(&conn, key).ok().flatten()));
         let [on, place, auto_stop] = read.unwrap_or_default();
         let place = place.and_then(|p| p.split_once(',').and_then(|(x, y)| Some([x.parse().ok()?, y.parse().ok()?])));
-        let hud = Hud::new(back.app.clone(), back.hex.clone(), place);
+        let hud = Hud::new(back.app.clone(), back.dir.clone(), back.hex.clone(), place);
         let options = OverlayOptions {
             keys: KeyPolicy::None,
             input: OverlayInput::Regions,
@@ -270,64 +267,26 @@ impl State {
         let Some(app) = self.back.as_ref().map(|b| b.app.clone()) else { return };
         // Only once it is written: what is in the database counts.
         self.write_then(Place::Setting(KEY), move |_| {
-            app.update(|s: &mut State, _| s.sync_indicator());
+            app.update(|s: &mut State, _| s.sync_hex());
             Ok(())
         });
     }
-
-    /// Two indicators would be one too many. What Hex can't do now, it does with the next recording or start.
-    pub fn sync_indicator(&self) {
-        let Some(back) = &self.back else { return };
-        let (dir, hex, app) = (back.dir.clone(), back.hex.clone(), back.app.clone());
-        std::thread::spawn(move || {
-            let problem = indicator(&dir, &hex).err();
-            app.update(move |s: &mut State, _| s.record.hud.problem = problem);
-        });
-    }
 }
 
-fn indicator(dir: &Path, hex: &Hex) -> Result<(), String> {
-    static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+/// The one of Hex goes while this overlay is there.
+pub fn indicator(conn: &Connection, hex: &Hex) -> Result<(), String> {
     let _one = ONE_AT_A_TIME.lock();
-    let conn = db::open(dir).map_err(|e| e.to_string())?;
-    let on = db::setting(&conn, KEY).map_err(|e| e.to_string())?.as_deref() != Some("off");
-    take_over(&conn, hex, live::INDICATOR, BEFORE, on)
+    take_over(conn, hex, &INDICATOR, is_on(conn).map_err(|e| e.to_string())?)
 }
 
-/// Turns a setting of Hex off once and remembers in `was` how it was, or puts it back. If the user turns it on again
-/// in Hex, it stays on.
-pub fn take_over(conn: &Connection, hex: &Hex, key: &str, was: &str, on: bool) -> Result<(), String> {
-    // A copy for trying things out must not touch the settings of the real Hex.
-    let set = |name| std::env::var_os(name).is_some();
-    if set("MEETY_DATA_DIR") && !set("MEETY_HEX_DIR") {
-        return Ok(());
-    }
-    let text = |e: Box<dyn std::error::Error + Send + Sync>| e.to_string();
-    match (on, db::setting(conn, was).map_err(text)?) {
-        (true, before) if before.as_deref().is_none_or(|b| b == "trying") => {
-            let shows = hex.setting(key)?;
-            if shows {
-                // First the note, then the change: the way back must not get lost in between.
-                db::set_setting(conn, was, Some("trying")).map_err(text)?;
-                hex.set(key, false)?;
-            }
-            let before = if shows || before.is_some() { "on" } else { "off" };
-            db::set_setting(conn, was, Some(before)).map_err(text)?;
-        }
-        (false, Some(before)) => {
-            if before != "off" {
-                hex.set(key, true)?;
-            }
-            db::set_setting(conn, was, None).map_err(text)?;
-        }
-        _ => {}
-    }
-    Ok(())
+pub fn is_on(conn: &Connection) -> db::Result<bool> {
+    Ok(db::setting(conn, KEY)?.as_deref() != Some("off"))
 }
 
 /// The overlay itself. It has a state of its own and lives on while the main window is closed.
 pub struct Hud {
     app: AppHandle<State>,
+    dir: PathBuf,
     hex: Hex,
     me: Option<OverlayHandle<Hud>>,
     kit: Rc<Kit>,
@@ -383,9 +342,10 @@ struct Mic {
 }
 
 impl Hud {
-    fn new(app: AppHandle<State>, hex: Hex, place: Option<[f32; 2]>) -> Self {
+    fn new(app: AppHandle<State>, dir: PathBuf, hex: Hex, place: Option<[f32; 2]>) -> Self {
         Hud {
             app,
+            dir,
             hex,
             me: None,
             // Dark on any screen, as in Hex.
@@ -607,10 +567,10 @@ impl Hud {
         }
         self.mic.asked += 1;
         (self.mic.waiting, self.mic.switching) = (true, out.is_some());
-        let (id, me, hex, known, number) =
-            (shown.id.clone(), me.clone(), self.hex.clone(), self.mic.known, self.mic.asked);
+        let (id, me, known, number) = (shown.id.clone(), me.clone(), self.mic.known, self.mic.asked);
+        let (dir, hex) = (self.dir.clone(), self.hex.clone());
         std::thread::spawn(move || {
-            let refused = out.and_then(|out| hex.mute(&id, out).err());
+            let refused = out.and_then(|out| takeover::mute(&dir, &hex, &id, out).err());
             // Asked for every recording, so an update of Hex is enough.
             let known = known || hex.can_mute();
             let answer = if known { hex.muted(&id) } else { Ok(None) };
@@ -1101,7 +1061,7 @@ pub mod tests {
 
     pub fn hud() -> Runtime<Hud> {
         let hex = Hex { dir: "/nowhere".into(), cli: crate::live::Cli::Instead(None) };
-        let hud = Hud::new(App::new(ui::spec()).handle(), hex, None);
+        let hud = Hud::new(App::new(ui::spec()).handle(), hex.dir.clone(), hex, None);
         let mut rt = Runtime::new(hud, view, SIZE, Env { system_dark: false, scale: 1.0 });
         let shown = Shown {
             id: "7-1".into(),
@@ -1288,31 +1248,31 @@ pub mod tests {
         let put = |value: bool| format!("settings|set|meetings.show_recording_indicator|{value}|--json|\n");
 
         answer(&hex, 3, "");
-        assert!(indicator(&dir, &hex).unwrap_err().contains("not running"));
+        assert!(indicator(&db::open(&dir).unwrap(), &hex).unwrap_err().contains("not running"));
         says(true);
-        indicator(&dir, &hex).unwrap();
+        indicator(&db::open(&dir).unwrap(), &hex).unwrap();
         assert_eq!(asked(&hex), format!("{get}{}", put(false)), "made up for");
         says(true);
-        indicator(&dir, &hex).unwrap();
+        indicator(&db::open(&dir).unwrap(), &hex).unwrap();
         assert_eq!(asked(&hex), "", "turned on again by the user: stays on");
         set(Some("off"));
-        indicator(&dir, &hex).unwrap();
+        indicator(&db::open(&dir).unwrap(), &hex).unwrap();
         assert_eq!(asked(&hex), put(true));
 
         says(false);
         set(None);
-        indicator(&dir, &hex).unwrap();
+        indicator(&db::open(&dir).unwrap(), &hex).unwrap();
         set(Some("off"));
-        indicator(&dir, &hex).unwrap();
+        indicator(&db::open(&dir).unwrap(), &hex).unwrap();
         assert_eq!(asked(&hex), get, "it was off before, so it stays off");
 
         says(false);
         set(None);
-        db::set_setting(&db::open(&dir).unwrap(), BEFORE, Some("trying")).unwrap();
-        indicator(&dir, &hex).unwrap();
+        db::set_setting(&db::open(&dir).unwrap(), INDICATOR.note, Some("trying")).unwrap();
+        indicator(&db::open(&dir).unwrap(), &hex).unwrap();
         assert_eq!(asked(&hex), get, "Hex had turned it off after all");
         set(Some("off"));
-        indicator(&dir, &hex).unwrap();
+        indicator(&db::open(&dir).unwrap(), &hex).unwrap();
         assert_eq!(asked(&hex), format!("{get}{}", put(true)), "and it was Meety that asked for it");
     }
 
@@ -1320,7 +1280,7 @@ pub mod tests {
     fn a_refused_change_is_made_up_for() {
         let hex = fake("anzeige-spaet");
         let dir = hex.dir.clone();
-        let before = || db::setting(&db::open(&dir).unwrap(), BEFORE).unwrap();
+        let before = || db::setting(&db::open(&dir).unwrap(), INDICATOR.note).unwrap();
         let cli = hex.cli().unwrap();
         // Hex turns it off, but Meety gets no confirmation.
         let late =
@@ -1329,7 +1289,7 @@ pub mod tests {
         std::fs::copy(&cli, &new).unwrap();
         std::fs::write(&new, late).unwrap();
         std::fs::rename(&new, &cli).unwrap();
-        assert!(indicator(&dir, &hex).is_err());
+        assert!(indicator(&db::open(&dir).unwrap(), &hex).is_err());
         assert_eq!(before().as_deref(), Some("trying"));
     }
 
@@ -1337,7 +1297,7 @@ pub mod tests {
     fn without_the_overlay_a_recording_still_brings_the_indicator_back() {
         let (mut rt, dir, _ai) = opened("overlay-aus", "Beet");
         db::set_setting(&db::open(&dir).unwrap(), KEY, Some("off")).unwrap();
-        db::set_setting(&db::open(&dir).unwrap(), BEFORE, Some("on")).unwrap();
+        db::set_setting(&db::open(&dir).unwrap(), INDICATOR.note, Some("on")).unwrap();
         rt.state.record.hud.off = true;
         rt.state.record.hud.problem = Some("Hex is not running.".into());
         let hex = fake("overlay-aus-hex");
@@ -1345,7 +1305,7 @@ pub mod tests {
         rt.state.back.as_mut().unwrap().hex = hex;
         let r = Recording { id: "7-1".into(), title: None, started_at_ms: now(), status: Status::Recording };
         rt.update(|s, tx| s.recorded(Event::Changed(r), tx));
-        let back = || db::setting(&db::open(&dir).unwrap(), BEFORE).unwrap().is_none();
+        let back = || db::setting(&db::open(&dir).unwrap(), INDICATOR.note).unwrap().is_none();
         assert!((0..300).any(|_| back() || {
             std::thread::sleep(Duration::from_millis(10));
             false

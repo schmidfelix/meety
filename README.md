@@ -46,7 +46,7 @@ brew update && brew upgrade --cask meety              # update
 brew uninstall --cask meety                           # remove the app
 ```
 
-Before you remove the app, turn off "Recording overlay" and, if you let it take the place of Hex's reminder, "Before a call" in its settings, or Hex keeps its own indicator and reminder turned off. Your meetings stay on the Mac, see [Backups and removing everything](#backups-and-removing-everything).
+Before you remove the app, click "Put back" next to everything under "Changed in Hex" in its settings, or Hex keeps its own indicator and reminder turned off. Your meetings stay on the Mac, see [Backups and removing everything](#backups-and-removing-everything).
 
 With nix-darwin and `homebrew.onActivation.cleanup = "zap"`, declare the tap and the cask, or the next `darwin-rebuild` removes the app again.
 
@@ -76,7 +76,7 @@ Closing the window leaves Meety running, so imports, summaries and answers go on
 
 While Hex records, a small capsule with the time stays above all windows, also with the window of Meety closed and no matter where the recording was started. A click on the time opens the meeting, everything around it drags the capsule. Under the pointer it opens and offers Stop, which asks once more.
 
-- **Leave me out** keeps your own microphone out of the recording, for a word with someone in the room. It does not mute you in the call; the others still hear you. The button needs a version of Hex with `hex meetings mute` and, in Hex under Labs, "Mute the microphone while recording".
+- **Leave me out** keeps your own microphone out of the recording, for a word with someone in the room. It does not mute you in the call; the others still hear you. The button needs a version of Hex with `hex meetings mute`. The first time, Meety turns on "Mute the microphone while recording" in Hex, under Labs.
 - **Mark this moment** (also ⌘D in the window) puts a line with a flag and the time into your notes, also if the page is not open or there are no notes yet. The summary then takes care to cover what was said in the minute before it, without making more of it than was said. A click on the flag leads to that place in the transcript. Delete the line and the mark is gone; what you write next to it is a note like any other.
 - **If someone is missing**, the capsule says so once and calmly, instead of the summary after the call: the others for five minutes although you keep waiting for an answer, you for fifteen minutes (ten if you never said a word) or at once if Hex reports a silent microphone, or nobody for ten. It goes by what Hex has transcribed so far, so a late transcript or a microphone you left out raises nothing, and it goes away by itself as soon as they are heard, or with a click. Around one table, where only your microphone hears everyone, it can be wrong.
 - **When the call is over** and the recording is not, the capsule says "Call seems over" and stops it a minute later. "Keep recording" settles it for the rest of this recording, and it takes the question back by itself as soon as somebody speaks or the call goes on. It never goes by one sign alone: the app or browser of the call has let go of microphone and sound for one and a half minutes and nobody has spoken for one, or, around a table, nobody has spoken for ten minutes and the event ended five minutes ago. In doubt it keeps recording, for example while another app uses the microphone. macOS tells which apps use the microphone without asking you, and nothing is listened to. Recordings Hex stops by itself are left to Hex. You can turn this off in the settings; without the capsule it does nothing.
@@ -91,7 +91,7 @@ One minute before an event with guests or a link to a call, the capsule offers "
 - **While something is being recorded**, it says "Next call" without the name, as your screen may be shared. "Join" leaves the recording alone; "Stop, then record the next" ends it, and the next one begins once Hex has transcribed the last.
 - **Not for** events that are canceled, declined, all day or without guests and link, nor for those of colleagues.
 - **Links** only open if they lead to Google Meet, Zoom, Teams, Webex, Whereby or Jitsi with https. The address shows when the pointer rests on the button. Any other event has "Record" and "Open event".
-- **Hex can remind you as well.** As long as it does, Meety stays quiet, unless you choose "Use Meety's reminder instead of Hex's". Meety then turns off the one in Hex once, and puts it back when you turn off its own.
+- **Instead of Hex's reminder.** There are never two: Meety turns off the one in Hex once it can remind you itself, which takes the calendar and the recording overlay, and puts it back when one of these is gone or you turn off its own. If Hex reminds you all the same, Meety stays quiet. While Meety is not running, nobody reminds you.
 
 ### Summaries
 
@@ -218,7 +218,7 @@ Claude Code sends whatever it reads through the [MCP server](#meetings-in-claude
 
 - **Calendar and Reminders**: only what you click to add, after you have seen all of it: a block of time in a calendar you choose, without guests, or a reminder. Undo removes it again unless it has been changed since. Other events and reminders are never changed. Connecting the calendar allows Meety to read all calendars in the Calendar app.
 - **Mail**: opens as a draft in your mail program. Meety never sends any.
-- **Hex**: Meety only reads the Hex folder and never writes to it. Everything else goes through the `hex` CLI: starting and stopping a recording and leaving out your microphone when you click it, stopping a recording [after its call](#recording-overlay) unless you object, adding a name to the vocabulary if "Teach Hex" is on, turning off Hex's reminder of calls if you [agree to that](#before-a-call), and turning off Hex's own recording indicator. Only the last one and that stop happen without a click, see [Recording overlay](#recording-overlay).
+- **Hex**: Meety only reads the Hex folder and never writes to it. Everything else goes through the `hex` CLI: starting and stopping a recording and leaving out your microphone when you click it, stopping a recording [after its call](#recording-overlay) unless you object, adding a name to the vocabulary if "Teach Hex" is on, and changing three settings of Hex, each only once: its own recording indicator and [its reminder of calls](#before-a-call) go off, and "Leave me out" turns on the switch it needs. The settings of Meety list them under "Changed in Hex", with "Put back". The indicator, the reminder and that stop happen without a click.
 - **Other services** and **Claude Code**: nothing, both can only read.
 
 ### Deleting meetings
@@ -337,9 +337,10 @@ Real meeting content does not belong in the repository, not even as a screenshot
 - `src/live.rs`: follows, starts and stops the recording in Hex, reads the transcript while it grows, keeps the user's notes. `live_notes` in `src/jobs.rs` checks a summary with notes with the real AI, only on request
 - `src/record.rs`: the recording in the interface: start, stop, notes without a meeting
 - `src/listen.rs`: plays a line of the transcript from the recording in the Hex folder, never into a removed passage or during a recording
-- `src/hud.rs`: the capsule above all windows during a recording, the microphone switch and Hex's own indicator
+- `src/hud.rs`: the capsule above all windows during a recording and the microphone switch
 - `src/ending.rs`: when a call is over although it is still being recorded; `src/audio.rs` asks macOS which apps use the microphone. With `MEETY_TEST_AUDIO`, a debug build reads made-up ones from that file
-- `src/call.rs`: the reminder before a call, joining and recording it, and Hex's own reminder
+- `src/call.rs`: the reminder before a call, joining and recording it
+- `src/takeover.rs`: the settings of Hex that Meety changes, and putting them back
 - `src/moment.rs`: moments marked during the recording, as lines in the notes. `live_marked` in `src/jobs.rs` checks them with the real AI, only on request
 - `src/spelling.rs`: teaches misheard names to Hex and corrects them in existing meetings; the database keeps what Hex wrote
 - `src/names.rs`: finds misheard names of guests and terms on this Mac, one suggestion per meeting, and the name for the only other voice

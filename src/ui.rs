@@ -41,6 +41,7 @@ use crate::record::{self, Recorder};
 use crate::search::{self, Inside};
 use crate::settings::{self, Settings};
 use crate::steps;
+use crate::takeover::Changed;
 use crate::today::{self, Today};
 use crate::unsaved::{self, Unsaved};
 
@@ -116,6 +117,7 @@ pub struct State {
     pub manage: Manage,
     pub today: Today,
     pub calls: Calls,
+    pub changed: Changed,
     pub chat: chat::Chats,
     /// Covers everything else while open.
     pub settings: Option<Settings>,
@@ -198,6 +200,7 @@ impl State {
             manage: Manage::default(),
             today: Today::default(),
             calls: Calls::default(),
+            changed: Changed::default(),
             chat: chat::Chats::default(),
             settings: None,
             list_offset: Rc::default(),
