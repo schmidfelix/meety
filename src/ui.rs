@@ -966,7 +966,7 @@ fn home(s: &State, k: &Rc<Kit>, (width, height): (f32, f32), glass: bool) -> El 
         .children([unsaved::notice(s, k), problems(s, k)].into_iter().flatten().map(|p| p.mt(16.0)))
         .children((s.no_hex && !empty && s.at_all()).then(|| {
             let line = text("Meety needs Hex to record").font(k.ty.ui).color(k.c.text_muted).grow(1.0);
-            row().w_full().gap(8.0).pt(10.0).center_y().child(line).children(hex_buttons(k)).key("no-hex")
+            row().w_full().gap(8.0).pt(10.0).center_y().child(line).children(hex_buttons(false, k)).key("no-hex")
         }))
         .children(login::offer(s, k).filter(|_| !empty && s.at_all()))
         .children(block)
@@ -999,7 +999,7 @@ fn first_steps(s: &State, k: &Kit) -> El {
     let page = if s.no_hex {
         let body = "Hex records and transcribes your meetings. Meety has Claude summarize them, so their transcripts are sent \
                     to Anthropic.";
-        let buttons = row().gap(8.0).pt(8.0).children(hex_buttons(k)).key("no-hex");
+        let buttons = row().gap(8.0).pt(8.0).children(hex_buttons(true, k)).key("no-hex");
         // One step at a time.
         return message(k, "Meety needs Hex to record", body).child(buttons);
     } else {
@@ -1010,9 +1010,15 @@ fn first_steps(s: &State, k: &Kit) -> El {
     page.children(manage::connect_offer(s, k))
 }
 
-fn hex_buttons(k: &Kit) -> [El; 2] {
+/// `alone` on the first page, where getting Hex is all there is to do.
+fn hex_buttons(alone: bool, k: &Kit) -> [El; 2] {
     let button = |label: &str, key: &str| {
-        Button::new(label).variant(ButtonVariant::Outline).control_size(ControlSize::Small).build(k).key(key.to_owned())
+        let (variant, size) = match (alone, key) {
+            (true, "get-hex") => (ButtonVariant::Contrast, ControlSize::Regular),
+            (true, _) => (ButtonVariant::Neutral, ControlSize::Regular),
+            _ => (ButtonVariant::Outline, ControlSize::Small),
+        };
+        Button::new(label).variant(variant).control_size(size).build(k).key(key.to_owned())
     };
     [
         button("Get Hex", "get-hex").on_press(|s: &mut State, tx: &mut Tx| {
