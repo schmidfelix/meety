@@ -148,6 +148,11 @@ impl State {
 
     /// Records right from an event: it has its title, and it gets assigned to it even if it starts at another time.
     pub fn record_event(&mut self, event: &calendar::Event, tx: &mut Tx) {
+        self.record_event_on(event, true, tx);
+    }
+
+    /// `page`: goes to its page. Not if it begins by itself while the user is busy on another one.
+    pub fn record_event_on(&mut self, event: &calendar::Event, page: bool, tx: &mut Tx) {
         if self.record_next(Some(event), None, tx) {
             return;
         }
@@ -155,15 +160,18 @@ impl State {
             return self.record(tx);
         }
         // Maybe still with a recording that came to nothing.
-        let waiting = self.notes_for(event).map(|l| l.id.clone()).filter(|id| !self.record.is_busy(id));
-        let notes = waiting.unwrap_or_else(|| live::event_notes(&event.id));
-        self.open_recording(notes.clone(), tx);
+        let waiting = self.notes_for(event).filter(|l| !self.record.is_busy(&l.id));
+        let title = waiting.and_then(|l| l.title.clone()).unwrap_or_else(|| event.title.clone());
+        let notes = waiting.map_or_else(|| live::event_notes(&event.id), |l| l.id.clone());
+        if page {
+            self.open_recording(notes.clone(), tx);
+        }
         // The list of what is coming up leaves out some events one can still be reminded of.
-        if let Some(open) = self.open.as_mut().filter(|o| o.title.text.is_empty()) {
+        if let Some(open) = self.open.as_mut().filter(|o| o.id == notes && o.title.text.is_empty()) {
             open.title = TextEdit::new(event.title.clone());
         }
         self.save();
-        self.start(notes.clone(), None, Some(event.id.clone()));
+        self.start(notes.clone(), None, Some((event.id.clone(), title)));
         // Its series decides whether there is to be AI, and is not known anymore once the event is over.
         let (Some(back), event) = (&self.back, event.clone()) else { return };
         back.store.run(move |conn| {
@@ -173,10 +181,11 @@ impl State {
         });
     }
 
-    /// The title on the page goes along to Hex.
-    pub fn start(&mut self, draft: String, folder: Option<i64>, event: Option<String>) {
+    /// The title on the page goes along to Hex. `event`: its id, and the title in case another page is open.
+    pub fn start(&mut self, draft: String, folder: Option<i64>, event: Option<(String, String)>) {
         self.stop_listening();
-        let title = self.open.as_ref().filter(|o| o.id == draft).map(Open::title);
+        let (event, title) = event.unzip();
+        let title = self.open.as_ref().filter(|o| o.id == draft).map(Open::title).or(title);
         let Some(back) = &self.back else { return };
         let (hex, app) = (back.hex.clone(), back.app.clone());
         let id = draft.clone();
@@ -265,28 +274,30 @@ impl State {
 
     /// The draft was written for the recording that now has an id. The page stays as it is, with cursor and undo.
     pub fn adopt(&mut self, draft: &str, id: String, tx: &mut Tx) {
-        if live::is_draft(draft) {
-            if let Some(open) = self.open.as_mut().filter(|o| o.id == draft) {
-                open.id = id.clone();
-            }
+        // The recording may have notes already, unless it has only just begun for this draft.
+        let join = !live::is_draft(draft) || self.calls.passed_over.as_ref().is_some_and(|(notes, _)| notes == draft);
+        self.has_recording(draft);
+        if join {
+            // Under the old id, as it was written before the recording.
+            self.save();
+            self.join_notes(draft, &id);
+            self.adopted(draft, &id);
+        }
+        if let Some(open) = self.open.as_mut().filter(|o| o.id == draft) {
+            open.id = id.clone();
+        }
+        if join {
+            self.adopt_joined(draft, &id);
+        } else {
             let (from, to) = (draft.to_owned(), id.clone());
             if let Some(back) = &self.back {
-                back.store.run(move |conn| match live::adopt_draft(conn, &from, &to) {
+                back.store.run(move |conn| match live::assign(conn, &from, &to, false) {
                     Ok(_) => {}
                     // The text follows below; the draft at least stays among the notes without a recording.
                     Err(e) => eprintln!("Cannot assign notes: {e}"),
                 });
             }
             self.move_unsaved(draft, &id);
-        } else {
-            // Under the old id, as it was written before the recording.
-            self.save();
-            self.join_notes(draft, &id);
-            self.adopted(draft, &id);
-            if let Some(open) = self.open.as_mut().filter(|o| o.id == draft) {
-                open.id = id.clone();
-            }
-            self.adopt_event(draft, &id);
         }
         self.record.failed.remove(draft);
         self.save();
@@ -372,7 +383,7 @@ impl State {
         {
             eprintln!("Cannot update the menu: {e:?}");
         }
-        self.record_waiting(tx);
+        self.record_waiting(false, tx);
         self.refresh_hud();
         self.record_tick(tx);
     }
@@ -889,7 +900,7 @@ pub mod tests {
         rt.update(|s, tx| s.open("draft-1".into(), None, tx));
         wait(&mut rt, |s| page(s).1 == "Vorbereitet");
         // Whether or not Hex managed to start by itself.
-        rt.update(|s, _| s.start("draft-1".into(), None, Some("e1".into())));
+        rt.update(|s, _| s.start("draft-1".into(), None, Some(("e1".into(), "Beet".into()))));
         wait(&mut rt, |s| !s.record.failed.is_empty());
         news(&mut rt, "r1", Status::Recording);
         assert_eq!(page(&rt.state), ("r1", "Vorbereitet", true));

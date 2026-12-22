@@ -125,7 +125,7 @@ pub struct Open {
     /// Notes were written after the recording had ended, so they stay until the user is done.
     pub wrote: bool,
     /// What there is on disk has arrived. Until then, anything written here comes on top of it.
-    loaded: bool,
+    pub loaded: bool,
     /// The notes as saved.
     pub written: Option<live::Notes>,
     /// Wording of the lines that come from the AI.
@@ -548,7 +548,7 @@ impl State {
         self.reload();
     }
 
-    /// Puts the notes for the event above those of the recording on the open page already, as `live::adopt_draft` does
+    /// Puts the notes for the event above those of the recording on the open page already, as `live::assign` does
     /// on disk: whatever is written next replaces the text there. Call `save` first. A page that is not loaded, or for
     /// which one of the two is not known for sure, gets all of it from the disk.
     pub fn join_notes(&mut self, notes: &str, recording: &str) {

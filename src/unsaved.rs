@@ -147,16 +147,16 @@ impl State {
         });
     }
 
-    /// The notes for an event go above those of its recording, on the writer, as only it knows what both have by then.
+    /// These notes go above those of the recording, on the writer, as only it knows what both have by then.
     /// If something can’t be written, they stay apart and nothing is lost.
-    pub fn adopt_event(&mut self, notes: &str, recording: &str) {
+    pub fn adopt_joined(&mut self, notes: &str, recording: &str) {
         let own = Place::Notes(recording.to_owned());
         let change = self.unsaved.changes.get(&own).cloned();
         self.unsaved.outdates(recording);
         let (from, to) = (notes.to_owned(), recording.to_owned());
         self.write_then(Place::Notes(notes.to_owned()), move |conn| {
             change.map_or(Ok(()), |c| c.write(conn, &own))?;
-            live::adopt_draft(conn, &from, &to).map(|_| ())
+            live::assign(conn, &from, &to, true).map(|_| ())
         });
         self.move_change(&Place::Title(notes.to_owned()), Place::Title(recording.to_owned()));
     }

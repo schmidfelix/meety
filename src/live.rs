@@ -749,12 +749,17 @@ pub fn save_notes(conn: &Connection, id: &str, html: &str) -> Result<()> {
 }
 
 /// Assigns a draft, along with its title, to the recording it was written for. `false`: there is no such draft, or
-/// the recording already has notes; the draft then stays among the loose ones.
+/// the recording already has notes; the draft then stays among the loose ones. Those of an event join them.
 pub fn adopt_draft(conn: &Connection, draft: &str, id: &str) -> Result<bool> {
+    assign(conn, draft, id, !is_draft(draft))
+}
+
+/// The same, where a draft can `join` the notes of the recording as well.
+pub fn assign(conn: &Connection, draft: &str, id: &str, join: bool) -> Result<bool> {
     let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
-    let adopted = match is_draft(draft) {
-        true => tx.execute("UPDATE OR IGNORE notes SET id = ?2 WHERE id = ?1", [draft, id])? > 0,
-        false => adopt_event(&tx, draft, id)?,
+    let adopted = match join {
+        true => join_notes(&tx, draft, id)?,
+        false => tx.execute("UPDATE OR IGNORE notes SET id = ?2 WHERE id = ?1", [draft, id])? > 0,
     };
     // Even if the text stays apart, there is to be no AI.
     gate::hand_over(&tx, draft, id)?;
@@ -762,9 +767,9 @@ pub fn adopt_draft(conn: &Connection, draft: &str, id: &str) -> Result<bool> {
     Ok(adopted)
 }
 
-/// The same for the notes of an event, also from a recording of it that failed. Their chats come along, and they go
+/// The same for notes the user or their event assigns, also from a recording of it that failed. Their chats come along, and they go
 /// above what the recording has already.
-fn adopt_event(tx: &Transaction, notes: &str, id: &str) -> Result<bool> {
+fn join_notes(tx: &Transaction, notes: &str, id: &str) -> Result<bool> {
     let text = |id: &str| -> Result<Option<String>> {
         Ok(tx.query_row("SELECT html FROM notes WHERE id = ?1", [id], |r| r.get(0)).optional()?)
     };
@@ -824,10 +829,11 @@ pub fn set_not_for(conn: &Connection, notes: &str, recording: &str) -> Result<()
 }
 
 /// Prepares the notes for a recording about to start, or tried again; it is to land in `folder` and belong to `event`.
+/// The folder may be gone by now.
 pub fn begin(conn: &Connection, draft: &str, folder: Option<i64>, event: Option<&str>) -> Result<()> {
     conn.execute(
         "INSERT INTO notes (id, folder_id, event_id, tried_at_ms)
-             VALUES (?1, ?2, ?3, CAST(unixepoch('subsec') * 1000 AS INTEGER))
+             VALUES (?1, (SELECT id FROM folders WHERE id = ?2), ?3, CAST(unixepoch('subsec') * 1000 AS INTEGER))
          ON CONFLICT (id) DO UPDATE SET created_at_ms = excluded.tried_at_ms, tried_at_ms = excluded.tried_at_ms,
              event_id = coalesce(event_id, excluded.event_id)",
         params![draft, folder, event],
