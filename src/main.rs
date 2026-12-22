@@ -1,7 +1,9 @@
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)] // Ausnahme nur in calendar.rs
 
 #[allow(dead_code)] // Werkzeuge und Notizen folgen in Etappe 4 und 5.
 mod ai;
+#[allow(dead_code)] // Zuordnung und Feldzugriffe nutzt erst Etappe 3
+mod calendar;
 mod db;
 mod detail;
 mod hex;
@@ -27,6 +29,11 @@ fn main() {
         let report = hex::scan(&hex_dir, &mut db::open(&data_dir).expect("Datenbank"));
         println!("{report:#?}");
         return;
+    }
+
+    // Kalenderzugriff prüfen, ebenfalls ohne Fenster.
+    if env::args().nth(1).as_deref() == Some("kalender") {
+        return calendar::diagnose(env::args().nth(2).as_deref() == Some("fragen"));
     }
 
     let reader = db::open(&data_dir).map(|conn| Arc::new(Mutex::new(conn)));
