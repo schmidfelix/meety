@@ -8,6 +8,7 @@ mod detail;
 mod filing;
 mod hex;
 mod jobs;
+mod manage;
 mod mcp;
 mod summary;
 mod ui;
@@ -90,8 +91,9 @@ fn main() {
                 };
                 hex::watch(&hex_dir, &mut conn, |conn, report| {
                     let (changed, mut problems) = (report.changed, report.problems.clone());
-                    let meetings = db::meetings(conn).map_err(|e| problems.push(e.to_string())).ok();
-                    handle.update(move |s, _| s.imported(meetings, changed, problems));
+                    let library = filing::library(conn).map_err(|e| problems.push(e.to_string())).ok();
+                    let access = calendar::access();
+                    handle.update(move |s, _| s.imported(library, access, changed, problems));
                 });
             });
         })

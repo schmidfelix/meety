@@ -161,6 +161,8 @@ pub struct Meeting {
     pub tags: Vec<String>,
     /// Kennung des zugeordneten Termins.
     pub event: Option<String>,
+    /// Der Nutzer hat den Termin gewählt oder ausdrücklich keinen.
+    pub event_by_user: bool,
     /// Kennung der Serie, zu der der Termin gehört.
     pub series: Option<String>,
     /// Eingeladene außer mir.
@@ -404,6 +406,7 @@ fn meeting(r: &Row) -> rusqlite::Result<Meeting> {
         event: r.get(12)?,
         series: r.get(13)?,
         attendees: split_lines(r.get(14)?),
+        event_by_user: r.get(15)?,
     })
 }
 
@@ -439,7 +442,7 @@ fn day_label(day: &str, weekday: usize, today: &str, yesterday: &str) -> String 
 /// Alle Meetings, neueste zuerst.
 pub fn meetings(conn: &Connection) -> Result<Vec<Meeting>> {
     let mut q = conn.prepare(&format!(
-        "SELECT {MEETING_COLUMNS}, id, {TITLE}, {PLANNED}, {FOLDER}, tags, event_id, series, attendees
+        "SELECT {MEETING_COLUMNS}, id, {TITLE}, {PLANNED}, {FOLDER}, tags, event_id, series, attendees, event_by_user
          FROM meetings ORDER BY started_at_ms DESC, id"
     ))?;
     let rows = q.query_map([], meeting)?;

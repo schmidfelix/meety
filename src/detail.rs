@@ -17,21 +17,23 @@ use rune_kit::{
 
 use crate::ai;
 use crate::db::{self, Meeting, Segment, Transcript};
+use crate::filing::{self, Choice};
 use crate::jobs::{Progress, Run};
+use crate::manage;
 use crate::summary::{self, Source};
-use crate::ui::{Answer, BODY, QUICK, State, TIME, TITLE, clock, duration, enter, pressable, rows, scroller};
+use crate::ui::{Answer, BODY, QUICK, State, TIME, TITLE, clock, duration, enter, fold, pressable, rows, scroller};
 
 /// So lange bleibt eine angesprungene Transkriptstelle hervorgehoben.
 const MARK_SECONDS: f64 = 2.5;
 /// So lange nach der letzten Eingabe wird gespeichert.
 const SAVE_SECONDS: f64 = 0.6;
-const DOC: &str = "zusammenfassung";
+pub const DOC: &str = "zusammenfassung";
 const TITLE_FIELD: &str = "titel";
 const NAME_FIELD: &str = "sprechername";
 const SYMBOL_WIDTH: f32 = 22.0;
 const AGAIN: &str = "neu";
 
-const fn line_icon(name: &'static str, body: &'static str) -> Icon {
+pub const fn line_icon(name: &'static str, body: &'static str) -> Icon {
     Icon { name, view: 16.0, body }
 }
 static QUOTE: Icon = line_icon(
@@ -90,6 +92,8 @@ pub struct Open {
     /// Textstelle unter dem Mauszeiger.
     hover: Option<usize>,
     pub overlay: Option<Overlay>,
+    /// Termine, die man zuordnen kann.
+    pub choices: Vec<Choice>,
     /// Während der Nutzer schrieb, kam eine neue KI-Fassung an.
     fresh_version: bool,
 }
@@ -140,6 +144,7 @@ impl Open {
             edits: 0,
             hover: None,
             overlay: None,
+            choices: Vec::new(),
             fresh_version: false,
         }
     }
@@ -166,6 +171,7 @@ impl State {
         self.open = Some(Open::new(id, target, title));
         self.load_transcript();
         self.reload();
+        self.load_choices();
     }
 
     /// Verlässt das offene Meeting; Ungespeichertes geht vorher auf den Weg.
@@ -205,14 +211,14 @@ impl State {
         let open = self.open.as_ref().map(|o| (o.id.clone(), o.edits));
         let app = back.app.clone();
         back.store.run(move |conn| {
-            let meetings = db::meetings(conn).ok();
+            let library = filing::library(conn).ok();
             let loaded = open.map(|(id, edits)| {
                 let summary = db::summary(conn, &id).map_err(|e| e.to_string());
                 (id, edits, summary)
             });
             app.update(move |s, _| {
-                if let Some(meetings) = meetings {
-                    s.set_meetings(meetings);
+                if let Some(library) = library {
+                    s.set_library(library);
                 }
                 if let Some((id, edits, summary)) = loaded {
                     s.loaded(&id, edits, summary);
@@ -437,7 +443,7 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
 }
 
 fn doc_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
-    if on_key(s, ev, tx) {
+    if manage::on_key(s, ev, tx) || on_key(s, ev, tx) {
         return true;
     }
     let Some(open) = &mut s.open else { return false };
@@ -473,7 +479,7 @@ pub fn view(s: &State, open: &Open, k: &Rc<Kit>, width: f32, glass: bool, layer:
         return crate::ui::message(k, "Meeting nicht gefunden", "Es ist nicht mehr in der Meety-Datenbank.");
     };
     if let Some(overlay) = &open.overlay {
-        overlay_view(open, overlay, k, glass, layer);
+        overlay_view(open, m, overlay, k, glass, layer);
     }
     let split = (s.transcript_open && width >= SPLIT_MIN).then(|| (width * 0.42).clamp(300.0, 440.0));
     let page_width = width - split.unwrap_or(0.0);
@@ -596,7 +602,8 @@ fn is_live(s: &State, open: &Open) -> bool {
 
 fn summary_page(s: &State, open: &Open, m: &Meeting, width: f32, k: &Rc<Kit>) -> El {
     let facts = [Some(m.day.clone()), Some(format!("{} Uhr", m.time)), m.duration_ms.map(duration), m.app.clone()];
-    let planned = m.planned.clone().filter(|p| *p != open.title.text);
+    // Ein zugeordneter Termin steht darunter mit eigenem Knopf.
+    let planned = m.planned.clone().filter(|p| *p != open.title.text && m.event.is_none());
     let title = text_input(&open.title, TITLE)
         .key(TITLE_FIELD)
         .label("Titel")
@@ -644,6 +651,7 @@ fn summary_page(s: &State, open: &Open, m: &Meeting, width: f32, k: &Rc<Kit>) ->
                 .wrap()
                 .pt(4.0),
         )
+        .child(manage::chips(s, m, open, k))
         .children((!open.people.is_empty()).then_some(people))
         .child(el().h(22.0));
     if let Some(error) = &open.save_error {
@@ -879,12 +887,14 @@ fn doc_input(doc: &TextEdit, open: &Open, read_only: bool, k: &Kit) -> El {
     input
 }
 
-fn overlay_view(open: &Open, overlay: &Overlay, k: &Rc<Kit>, glass: bool, layer: &mut Vec<El>) {
-    let popover = |key: &str, label: &str| {
-        let p = Popover::new(key).label(label).open(true).on_close_tx(close_overlay).padding(8.0);
-        // Liegt im Fenster über dem Inhalt; natives Glas gibt es nur hinter dem Fenster.
-        if glass { p.backdrop_blur(28.0).surface_fill(k.c.layer_01.alpha(if k.dark { 0.72 } else { 0.78 })) } else { p }
-    };
+/// Glas über dem Inhalt. Liegt im Fenster; natives Glas gibt es nur hinter dem Fenster.
+pub fn popover(key: &str, label: &str, k: &Kit, glass: bool) -> Popover {
+    let p = Popover::new(key).label(label).open(true).padding(8.0);
+    if glass { p.backdrop_blur(28.0).surface_fill(k.c.layer_01.alpha(if k.dark { 0.72 } else { 0.78 })) } else { p }
+}
+
+fn overlay_view(open: &Open, m: &Meeting, overlay: &Overlay, k: &Rc<Kit>, glass: bool, layer: &mut Vec<El>) {
+    let popover = |key: &str, label: &str| popover(key, label, k, glass).on_close_tx(close_overlay);
     let note = |s: &str| text(s.to_owned()).font(k.ty.ui).color(k.c.text_muted).wrap().px(10.0).py(6.0);
     match overlay {
         Overlay::Sources { rect, source, changed, writing, .. } => {
@@ -927,11 +937,34 @@ fn overlay_view(open: &Open, overlay: &Overlay, k: &Rc<Kit>, glass: bool, layer:
                 .variant(ButtonVariant::Contrast)
                 .on_press(|s: &mut State, tx: &mut Tx| s.renamed(tx))
                 .build(k);
+            // Eingeladene, die noch keinem Sprecher gehören; nach dem ersten Tippen nur passende.
+            let typed = name.text.trim();
+            let typed = if open.people.iter().any(|(_, n)| n == typed) { "" } else { typed };
+            let free = m.attendees.iter().filter(|a| !open.people.iter().any(|(_, n)| n == *a));
+            let free: Vec<_> = free.filter(|a| fold(a).contains(&fold(typed)) && *a != typed).take(6).collect();
+            let guests = (!free.is_empty()).then(|| {
+                free.into_iter().fold(row().key("gaeste").flex_wrap().gap(4.0).pt(8.0), |line, guest| {
+                    let name = guest.clone();
+                    let pick = move |s: &mut State, tx: &mut Tx| {
+                        if let Some(Overlay::Rename { name: field, .. }) =
+                            s.open.as_mut().and_then(|o| o.overlay.as_mut())
+                        {
+                            *field = TextEdit::new(&name);
+                        }
+                        s.renamed(tx);
+                    };
+                    let button = Button::new(guest.clone()).variant(ButtonVariant::Neutral);
+                    line.child(
+                        button.control_size(ControlSize::Small).on_press(pick).build(k).key(format!("gast-{guest}")),
+                    )
+                })
+            });
             popover("umbenennen", "Sprecher umbenennen")
                 .anchor_key(anchor.clone())
                 .placement(Placement::BottomStart)
                 .max_width(340.0)
                 .child(row().gap(8.0).center_y().child(field).child(save))
+                .child(col().children(guests))
                 .child(note("Gilt für dieses Meeting und seine nächsten Zusammenfassungen."))
                 .build_overlay(k, layer);
         }

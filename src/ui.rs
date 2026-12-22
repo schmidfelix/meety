@@ -13,14 +13,17 @@ use rune::{
     SystemMaterial, TextEdit, Transition, Tx, col, el, hex, icon, row, text,
 };
 use rune_kit::shell::{
-    self, PaneMotion, PaneState, Sidebar, SidebarHeader, SidebarPeek, SidebarRow, SidebarToggle, SplitView, Toolbar,
+    self, PaneMotion, PaneState, Sidebar, SidebarPeek, SidebarRow, SidebarToggle, SplitView, Toolbar,
 };
 use rune_kit::{Callout, ControlSize, IconButton, IconButtonVariant, Kit, PaletteSeed, Radius, TextInput, glyphs};
 use rusqlite::Connection;
 
+use crate::calendar::Access;
 use crate::db::{self, Meeting, Transcript};
 use crate::detail::{self, Live, Open, page_key, transcript_key};
+use crate::filing::{self, Library};
 use crate::jobs::Store;
+use crate::manage::{self, Manage, Place};
 
 /// Gemeinsame Leseverbindung; der Import schreibt über seine eigene.
 pub type Reader = Arc<Mutex<Connection>>;
@@ -65,11 +68,12 @@ pub struct State {
     /// Das Transkript ist eingeblendet; gilt für alle Meetings.
     pub transcript_open: bool,
     /// Gewähltes Meeting, als wievieltes der Liste.
-    cursor: Option<usize>,
+    pub cursor: Option<usize>,
+    pub manage: Manage,
     /// Scrollstand der Liste, für den Rückweg aus einem Meeting.
     list_offset: Rc<Cell<f32>>,
     transcripts: Latest<(String, Answer<Transcript>)>,
-    sidebar: PaneState,
+    pub sidebar: PaneState,
     /// Erzwungene Darstellung; `None` folgt dem System.
     force_dark: Option<bool>,
     kits: [Rc<Kit>; 2],
@@ -101,6 +105,7 @@ impl State {
             live: None,
             transcript_open: false,
             cursor: None,
+            manage: Manage::default(),
             list_offset: Rc::default(),
             transcripts: Latest::default(),
             sidebar: PaneState::new(248.0).range(200.0, 380.0),
@@ -110,9 +115,9 @@ impl State {
         match reader {
             Ok(reader) => {
                 // Eine kleine Tabelle, einmal vor dem ersten Bild: So startet die App gefüllt.
-                let list = db::meetings(&reader.lock().unwrap());
-                match list {
-                    Ok(meetings) => s.set_meetings(meetings),
+                let library = filing::library(&reader.lock().unwrap());
+                match library {
+                    Ok(library) => s.set_library(library),
                     Err(e) => s.fatal = Some(e.to_string()),
                 }
                 s.reader = Some(reader);
@@ -122,12 +127,28 @@ impl State {
         s
     }
 
-    pub fn set_meetings(&mut self, meetings: Vec<Meeting>) {
+    pub fn set_library(&mut self, (meetings, folders): Library) {
+        // Die Auswahl hängt an der Zeile, nicht an ihrer Nummer.
+        let chosen = self.chosen().map(|m| m.id.clone());
         self.meetings = meetings;
+        self.manage.folders = folders;
+        if let Place::Folder(id) = self.manage.place
+            && self.folder(Some(id)).is_none()
+        {
+            self.manage.place = Place::All;
+        }
         self.filter();
+        self.cursor = chosen.and_then(|id| self.listed().position(|m| m.id == id));
+        let listed: std::collections::HashSet<String> = self.listed().map(|m| m.id.clone()).collect();
+        self.manage.marked.retain(|id| listed.contains(id));
     }
 
-    /// Baut die Startseite aus den Meetings, deren Titel alle Suchwörter enthält.
+    pub fn searching(&self) -> bool {
+        !self.query.text.trim().is_empty()
+    }
+
+    /// Baut die Startseite: beim Suchen alle Meetings, deren Titel alle Suchwörter enthält, sonst die
+    /// des gewählten Ordners und Tags.
     fn filter(&mut self) {
         let query = fold(&self.query.text);
         let words: Vec<&str> = query.split_whitespace().collect();
@@ -135,7 +156,16 @@ impl State {
         let mut day = None;
         for (i, m) in self.meetings.iter().enumerate() {
             let title = fold(&format!("{} {}", m.title, m.planned.as_deref().unwrap_or_default()));
-            if !words.iter().all(|w| title.contains(w)) {
+            let fits = if words.is_empty() {
+                let folder = match self.manage.place {
+                    Place::All => true,
+                    Place::Folder(id) => m.folder == Some(id),
+                };
+                folder && self.manage.tag.as_ref().is_none_or(|t| m.tags.contains(t))
+            } else {
+                words.iter().all(|w| title.contains(w))
+            };
+            if !fits {
                 continue;
             }
             if day != Some(&m.day) {
@@ -147,15 +177,17 @@ impl State {
     }
 
     /// Ergebnis eines Importdurchlaufs; frischt auch das offene Meeting auf.
-    pub fn imported(&mut self, meetings: Option<Vec<Meeting>>, changed: bool, problems: Vec<String>) {
-        if let Some(meetings) = meetings {
-            self.set_meetings(meetings);
+    pub fn imported(&mut self, library: Option<Library>, access: Access, changed: bool, problems: Vec<String>) {
+        if let Some(library) = library {
+            self.set_library(library);
         }
+        self.manage.access = Some(access);
         self.scanned = true;
         self.problems = problems;
         if changed {
             self.load_transcript();
             self.reload();
+            self.load_choices();
         }
     }
 
@@ -169,7 +201,7 @@ impl State {
         }
     }
 
-    fn go_home(&mut self, tx: &mut Tx) {
+    pub fn go_home(&mut self, tx: &mut Tx) {
         self.query = TextEdit::new("");
         self.query_changed(tx);
     }
@@ -182,23 +214,24 @@ impl State {
         }
     }
 
-    fn query_changed(&mut self, tx: &mut Tx) {
+    pub fn query_changed(&mut self, tx: &mut Tx) {
         self.close();
+        self.manage.marked.clear();
         self.filter();
         // Beim Suchen ist der erste Treffer gewählt, die Eingabetaste öffnet ihn.
-        self.cursor = (!self.query.text.trim().is_empty()).then_some(0);
+        self.cursor = self.searching().then_some(0);
         tx.scroll_to_y(LIST, 0.0);
     }
 
     /// Die sichtbaren Meetings, von oben nach unten.
-    fn listed(&self) -> impl Iterator<Item = &Meeting> {
+    pub fn listed(&self) -> impl Iterator<Item = &Meeting> {
         self.home.iter().filter_map(|row| match row {
             HomeRow::Meeting(i) => Some(&self.meetings[*i]),
             HomeRow::Day(_) => None,
         })
     }
 
-    fn chosen(&self) -> Option<&Meeting> {
+    pub fn chosen(&self) -> Option<&Meeting> {
         self.listed().nth(self.cursor?)
     }
 
@@ -229,7 +262,7 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     if let Some((id, transcript)) = loaded {
         s.transcript_loaded(&id, transcript, tx);
     }
-    s.tick(now) || changed
+    s.tick(now) | s.note_faded(now) | changed
 }
 
 fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
@@ -240,7 +273,10 @@ fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
             s.sidebar.toggle();
         }
         tx.focus_when_shown(SEARCH_FIELD, false);
-    } else if s.open.is_some() && detail::on_key(s, ev, tx) {
+    } else if manage::on_key(s, ev, tx)
+        || s.open.is_some() && detail::on_key(s, ev, tx)
+        || manage::on_free_key(s, ev, tx)
+    {
     } else if let Some(open) = &s.open {
         let key = if s.transcript_open { transcript_key(&open.id) } else { page_key(&open.id) };
         match ev.key {
@@ -259,8 +295,13 @@ fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
 /// Tasten der Liste; das Suchfeld reicht sie durch, damit Tippen und Blättern zusammengehen.
 fn list_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     match ev.key {
-        Key::Down => s.step(1, tx),
-        Key::Up => s.step(-1, tx),
+        Key::Down | Key::Up => {
+            let from = s.chosen().map(|m| m.id.clone());
+            s.step(if ev.key == Key::Down { 1 } else { -1 }, tx);
+            if ev.mods.shift {
+                s.extend_marks(from);
+            }
+        }
         Key::Enter => {
             let Some(id) = s.chosen().map(|m| m.id.clone()) else { return false };
             tx.instant();
@@ -308,6 +349,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         // Hält den Platz des Zurück-Pfeils, damit die Leiste beim Öffnen nicht wächst.
         toolbar = toolbar.leading(el().size(28.0, 28.0).mount_whole().key("platz"));
     }
+    manage::overlays(s, k, sidebar_width, glass, &mut layer);
     let main = enter(main, 0.0, 6.0);
     let ms = Duration::from_millis;
     let shell = SplitView::new(main)
@@ -359,35 +401,18 @@ fn sidebar(s: &State, k: &Rc<Kit>) -> El {
             .on_action(|s: &mut State, tx: &mut Tx| s.go_home(tx));
     }
     let search = search.build(k).key(SEARCH_FIELD);
-    let at_home = s.open.is_none() && s.query.text.trim().is_empty();
+    let at_home = s.open.is_none() && !s.searching() && s.manage.place == Place::All;
     let start = SidebarRow::new("Alle Meetings")
-        .icon(&glyphs::CALENDAR)
+        .icon(&glyphs::FILE_TEXT)
         .selected(at_home)
         .height(32.0)
-        .on_select(|s: &mut State, tx: &mut Tx| s.go_home(tx))
+        .on_select(|s: &mut State, tx: &mut Tx| s.go(Place::All, tx))
         .build(k)
         .radius(16.0)
         .motion(QUICK)
         .key("start");
-    let mut bar = Sidebar::new().label("Navigation").header_gap(8.0).header(search).header(start);
-    if !s.meetings.is_empty() {
-        bar = bar.child(SidebarHeader::new("Zuletzt").build(k).key("zuletzt"));
-    }
-    for m in s.meetings.iter().take(12) {
-        let id = m.id.clone();
-        bar = bar.child(
-            SidebarRow::new(m.title.clone())
-                .icon(&glyphs::FILE_TEXT)
-                .selected(s.open.as_ref().is_some_and(|o| o.id == m.id))
-                .on_select(move |s: &mut State, tx: &mut Tx| s.open(id.clone(), None, tx))
-                .height(32.0)
-                .build(k)
-                .radius(16.0)
-                .motion(QUICK)
-                .key(format!("zuletzt-{}", m.id)),
-        );
-    }
-    bar.build(k)
+    let bar = Sidebar::new().label("Navigation").header_gap(8.0).header(search).header(start);
+    manage::sidebar(s, bar, k).build(k)
 }
 
 /// Eine Ansicht steht ab dem ersten Bild voll da und rückt nur noch kurz nach; geht sie, ist sie sofort weg.
@@ -453,7 +478,7 @@ fn home(s: &State, k: &Rc<Kit>) -> El {
             message(k, "Meetings werden importiert", "Das dauert nur einen Moment.")
         };
     }
-    if s.home.is_empty() && !s.query.text.trim().is_empty() {
+    if s.home.is_empty() && s.searching() {
         return message(k, "Kein Meeting gefunden", &format!("Kein Titel passt zu „{}“.", s.query.text.trim()));
     }
     let kit = k.clone();
@@ -469,13 +494,30 @@ fn home(s: &State, k: &Rc<Kit>) -> El {
             HomeRow::Day(day) => {
                 text(day.clone()).font(kit.ty.ui_medium).color(kit.c.text_muted).pt(22.0).pb(6.0).role("heading")
             }
-            HomeRow::Meeting(m) => meeting_row(&s.meetings[*m], chosen.as_deref() == Some(&s.meetings[*m].id), &kit),
+            HomeRow::Meeting(m) => {
+                let m = &s.meetings[*m];
+                let folder = s.folder(m.folder).filter(|_| s.searching() || s.manage.place == Place::All);
+                let chosen = chosen.as_deref() == Some(&m.id) || s.manage.marked.contains(&m.id);
+                meeting_row(m, chosen, folder.map(|f| f.name.clone()), &kit)
+            }
         },
     );
+    let title = match s.manage.place {
+        _ if s.searching() => "Suche".to_owned(),
+        Place::Folder(id) => s.folder(Some(id)).map_or_else(String::new, |f| f.name.clone()),
+        Place::All => "Meetings".to_owned(),
+    };
     let content = col()
-        .child(text("Meetings").font(TITLE).color(k.c.text_base).role("heading"))
+        .child(manage::home_head(s, text(title).font(TITLE).color(k.c.text_base).truncate().role("heading"), k))
         .children(problems(s, k).map(|p| p.mt(16.0)))
-        .child(list);
+        .child(list)
+        .children(s.home.is_empty().then(|| {
+            text("Hier liegt noch nichts. Zieh Meetings auf den Ordner oder wähl sie aus und drück ⌘O.")
+                .font(BODY)
+                .color(k.c.text_muted)
+                .wrap()
+                .pt(20.0)
+        }));
     let offset = s.list_offset.clone();
     k.scroll_bar(scroller(LIST.into(), content).on_scroll_offset(move |p| offset.set(p.offset[1])))
 }
@@ -487,9 +529,10 @@ pub fn pressable(line: El, chosen: bool, k: &Kit) -> El {
     if chosen { line.fill(k.c.pressed) } else { line }
 }
 
-fn meeting_row(m: &Meeting, chosen: bool, k: &Kit) -> El {
+fn meeting_row(m: &Meeting, chosen: bool, folder: Option<String>, k: &Kit) -> El {
     let id = m.id.clone();
-    let facts = [m.app.clone(), m.duration_ms.map(duration)].into_iter().flatten().collect::<Vec<_>>().join(" · ");
+    let facts =
+        [folder, m.duration_ms.map(duration), m.app.clone()].into_iter().flatten().collect::<Vec<_>>().join(" · ");
     let tile = row()
         .size(36.0, 36.0)
         .radius(10.0)
@@ -509,8 +552,8 @@ fn meeting_row(m: &Meeting, chosen: bool, k: &Kit) -> El {
         .child(tile)
         .child(names)
         .child(text(m.time.clone()).font(k.ty.ui).color(k.c.text_muted))
-        .on_press(move |s: &mut State, tx: &mut Tx| s.open(id.clone(), None, tx));
-    col().w_full().child(line)
+        .on_press(move |s: &mut State, tx: &mut Tx| s.row_pressed(id.clone(), tx));
+    col().w_full().child(manage::row_actions(line, m))
 }
 
 /// Für die Titelsuche: Groß-/Kleinschreibung und Umlaute zählen nicht.
@@ -556,6 +599,7 @@ mod tests {
     use std::sync::mpsc::channel;
 
     /// Lässt Bilder laufen, bis `done` gilt; die Abfragen antworten von Hintergrundthreads.
+    #[track_caller]
     fn wait(rt: &mut Runtime<State>, done: impl Fn(&State) -> bool) {
         for _ in 0..500 {
             rt.frame(1.0 / 60.0);
@@ -662,6 +706,62 @@ mod tests {
         rt.key(KeyEvent { key: Key::Text("Rabatt".into()), mods: Default::default() });
         rt.frame(1.0 / 60.0);
         assert!(doc(&rt.state).starts_with("Rabatt steht"), "{}", doc(&rt.state));
+    }
+
+    #[test]
+    fn meetings_are_filed_by_mouse_and_keyboard() {
+        let (mut rt, dir, _say) = with_ai("filing-ui");
+        let mut conn = db::open(&dir).unwrap();
+        let garden = filing::create_folder(&conn, "Garden").unwrap();
+        let event = crate::calendar::Event {
+            id: "e".into(),
+            series: Some("weekly".into()),
+            title: "Weekly".into(),
+            start_ms: 0,
+            end_ms: 1,
+            all_day: false,
+            canceled: false,
+            attendees: vec![],
+            link: None,
+            calendar: String::new(),
+        };
+        for id in ["m1", "m2"] {
+            filing::link(&mut conn, id, Some(&event), false).unwrap();
+        }
+        rt.update(|s, _| s.reload());
+        wait(&mut rt, |s| s.manage.folders.len() == 1);
+        let folders = |s: &State| s.meetings.iter().map(|m| m.folder).collect::<Vec<_>>();
+        let press = |rt: &mut Runtime<State>, key: Key, mods: rune::Mods| {
+            rt.key(KeyEvent { key, mods });
+            rt.frame(1.0 / 60.0);
+        };
+        let cmd = rune::Mods { cmd: true, ..Default::default() };
+        let shift = rune::Mods { shift: true, ..Default::default() };
+
+        // Dragging one meeting files its whole series, and undo takes that back.
+        let (from, to) = (rt.find("m1").unwrap(), rt.find(&format!("ordner-{garden}")).unwrap());
+        rt.pointer_down(from.0, from.1);
+        for i in 1..=10 {
+            let t = i as f32 / 10.0;
+            rt.pointer_move(from.0 + (to.0 - from.0) * t, from.1 + (to.1 - from.1) * t);
+            rt.frame(1.0 / 60.0);
+        }
+        rt.pointer_up(to.0, to.1);
+        wait(&mut rt, |s| folders(s) == [Some(garden); 2]);
+        assert!(rt.state.open.is_none(), "a drag does not open the meeting");
+        press(&mut rt, Key::Command('z'), cmd);
+        wait(&mut rt, |s| folders(s) == [None; 2]);
+
+        // Select both with the keyboard, then type a new folder name.
+        press(&mut rt, Key::Down, Default::default());
+        press(&mut rt, Key::Down, shift);
+        assert_eq!(rt.state.manage.marked.len(), 2);
+        press(&mut rt, Key::Command('o'), cmd);
+        rt.frame(1.0 / 60.0);
+        press(&mut rt, Key::Text("Boats".into()), Default::default());
+        press(&mut rt, Key::Enter, Default::default());
+        wait(&mut rt, |s| s.manage.folders.len() == 2 && folders(s).iter().all(|f| f.is_some_and(|f| f != garden)));
+        assert!(rt.state.manage.marked.is_empty() && rt.state.manage.picker.is_none());
     }
 
     #[test]

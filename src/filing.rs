@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 
 use crate::calendar::{self, Access, Assignment, Event, Recording, Reply};
-use crate::db::{self, Result};
+use crate::db::{self, Meeting, Result};
 
 const DAY: i64 = 24 * 60 * 60 * 1000;
 
@@ -64,6 +64,13 @@ pub fn folders(conn: &Connection) -> Result<Vec<Folder>> {
     let mut folders: Vec<Folder> = rows.collect::<rusqlite::Result<_>>()?;
     folders.sort_by_cached_key(|f| crate::ui::fold(&f.name));
     Ok(folders)
+}
+
+/// Was die Oberfläche immer im Speicher hat.
+pub type Library = (Vec<Meeting>, Vec<Folder>);
+
+pub fn library(conn: &Connection) -> Result<Library> {
+    Ok((db::meetings(conn)?, folders(conn)?))
 }
 
 /// Legt einen Ordner an; gibt es den Namen schon, ist es dieser.
@@ -257,14 +264,34 @@ fn link_sure(conn: &mut Connection, events: impl Fn(i64, i64) -> Result<Vec<Even
     Ok(changed)
 }
 
-/// Termine, die zu einem Meeting passen könnten, beste zuerst.
-pub fn candidates(conn: &Connection, id: &str) -> Result<Vec<Event>> {
+/// Ein Termin, den man einem Meeting zuordnen kann.
+pub struct Choice {
+    pub event: Event,
+    pub when: String,
+    /// Überschneidet sich mit der Aufnahme.
+    pub likely: bool,
+}
+
+/// Termine rund um ein Meeting: erst die passenden, beste zuerst, dann die zeitlich nächsten.
+pub fn choices(conn: &Connection, id: &str) -> Result<Vec<Choice>> {
     let m = unlinked(conn, Some(id))?.pop().ok_or("Das Meeting gibt es nicht mehr.")?;
     let events = calendar::events(m.start_ms - DAY, m.start_ms + DAY)?;
-    Ok(match calendar::assign(&m.recording(), &events) {
-        Assignment::Sure(e) => vec![e.clone()],
-        Assignment::Open(list) => list.into_iter().take(6).cloned().collect(),
-    })
+    let fitting = match calendar::assign(&m.recording(), &events) {
+        Assignment::Sure(e) => vec![e],
+        Assignment::Open(list) => list,
+    };
+    let mut others: Vec<&Event> = events.iter().filter(|e| !e.all_day && !e.canceled).collect();
+    others.retain(|e| !fitting.iter().any(|f| f.id == e.id));
+    others.sort_by_key(|e| e.start_ms.abs_diff(m.start_ms));
+    others.dedup_by(|a, b| a.id == b.id);
+    let list = fitting.into_iter().map(|e| (e, true)).chain(others.into_iter().map(|e| (e, false)));
+    let when = |e: &Event| -> Result<String> {
+        let sql = "SELECT strftime('%H:%M', ?1 / 1000, 'unixepoch', 'localtime')
+                   || '–' || strftime('%H:%M', ?2 / 1000, 'unixepoch', 'localtime')";
+        let time: String = conn.query_row(sql, [e.start_ms, e.end_ms], |r| r.get(0))?;
+        Ok(if e.all_day { "ganztägig".into() } else { time })
+    };
+    list.take(8).map(|(e, likely)| Ok(Choice { when: when(e)?, event: e.clone(), likely })).collect()
 }
 
 /// Hält die Zuordnung aktuell; läuft im Import nach jeder Runde.
@@ -298,8 +325,8 @@ impl Linker {
 mod tests {
     use super::*;
     use crate::calendar::Attendee;
+    use crate::db::NewMeeting;
     use crate::db::tests::hits;
-    use crate::db::{Meeting, NewMeeting};
 
     fn setup(name: &str, count: i64) -> Connection {
         let mut conn = db::open(&crate::hex::tests::temp_dir(name)).unwrap();

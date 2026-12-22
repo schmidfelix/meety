@@ -1,0 +1,1120 @@
+//! Oberfläche für Ordner, Tags, Termine und Serien: Seitenleiste, Auswahl, Menüs und Hinweise.
+
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
+
+use rune::{El, Icon, Key, KeyEvent, LiveRegion, TextEdit, Tx, col, el, icon, row, text};
+use rune_kit::shell::{Sidebar, SidebarHeader, SidebarRow};
+use rune_kit::{
+    Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, Menu, MenuItem, Placement, TextInput,
+    glyphs,
+};
+
+use crate::calendar::{self, Access};
+use crate::db::{self, Meeting};
+use crate::detail::{self, Open, line_icon};
+use crate::filing::{self, Folder, Placed, Scope, Undo};
+use crate::ui::{QUICK, State, fold};
+
+const FOLDER_FIELD: &str = "ordnername";
+const PICKER_FIELD: &str = "auswahlfeld";
+const PICKER_LIST: &str = "auswahlliste";
+const CALENDAR_ROW: &str = "kalender";
+/// So lange bleibt ein Hinweis mit „Rückgängig“ stehen.
+const NOTE_SECONDS: f64 = 8.0;
+
+static TAG: Icon = line_icon(
+    "tag",
+    r#"<path d="M2.75 3.75C2.75 3.2 3.2 2.75 3.75 2.75H7.9C8.2 2.75 8.45 2.85 8.65 3.05L12.95 7.35C13.35 7.75 13.35 8.35 12.95 8.75L8.75 12.95C8.35 13.35 7.75 13.35 7.35 12.95L3.05 8.65C2.85 8.45 2.75 8.2 2.75 7.9V3.75Z M5.75 5.75H5.76" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/>"#,
+);
+static MORE: Icon = line_icon(
+    "mehr",
+    r#"<path d="M3.5 8H3.51 M8 8H8.01 M12.5 8H12.51" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>"#,
+);
+
+/// Was die Startseite zeigt, solange nicht gesucht wird.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Place {
+    #[default]
+    All,
+    Folder(i64),
+}
+
+#[derive(Default)]
+pub struct Manage {
+    pub folders: Vec<Folder>,
+    pub place: Place,
+    /// Zeigt nur Meetings mit diesem Tag.
+    pub tag: Option<String>,
+    /// Mehrfachauswahl der Startseite.
+    pub marked: HashSet<String>,
+    /// Name in Arbeit: `Some(None)` legt einen neuen Ordner an.
+    renaming: Option<Option<i64>>,
+    folder_name: TextEdit,
+    pub picker: Option<Picker>,
+    menu: Option<(MenuFor, f32, f32)>,
+    note: Option<Note>,
+    /// Ordner, über dem gerade Meetings schweben.
+    drop_on: Option<i64>,
+    /// `None`: noch nicht abgefragt.
+    pub access: Option<Access>,
+    connecting: bool,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Pick {
+    Folder,
+    Tags,
+    /// Alle Termine der Serie des offenen Meetings.
+    Series,
+    /// Termine rund um das offene Meeting.
+    Event,
+}
+
+/// Feld mit Liste darunter, dieselbe für alles, was man auswählt.
+pub struct Picker {
+    pick: Pick,
+    ids: Vec<String>,
+    query: TextEdit,
+    cursor: usize,
+    anchor: Anchor,
+}
+
+#[derive(Clone)]
+enum Anchor {
+    Key(String),
+    Point(f32, f32),
+}
+
+#[derive(Clone)]
+enum MenuFor {
+    Meetings(Vec<String>),
+    Folder(i64),
+}
+
+struct Note {
+    text: String,
+    undo: Option<Undo>,
+    /// Dasselbe noch einmal, aber für die ganze Serie oder nur für diese Termine.
+    instead: Option<(&'static str, Vec<String>, Option<i64>, Scope)>,
+    until: f64,
+}
+
+/// Meetings, die gerade gezogen werden.
+struct Dragged(Vec<String>);
+
+struct Item {
+    key: String,
+    icon: &'static Icon,
+    label: String,
+    detail: String,
+    checked: bool,
+    act: Act,
+}
+
+#[derive(Clone)]
+enum Act {
+    Place(Option<i64>),
+    Create(String),
+    Tag(String, bool),
+    Open(String),
+    Pick(Pick),
+    Link(Option<usize>),
+}
+
+impl State {
+    pub fn folder(&self, id: Option<i64>) -> Option<&Folder> {
+        self.manage.folders.iter().find(|f| Some(f.id) == id)
+    }
+
+    fn meeting(&self, id: &str) -> Option<&Meeting> {
+        self.meetings.iter().find(|m| m.id == id)
+    }
+
+    /// Worauf sich Befehle beziehen: das offene Meeting, sonst die Auswahl der Liste.
+    fn targets(&self) -> Vec<String> {
+        if let Some(open) = &self.open {
+            vec![open.id.clone()]
+        } else if !self.manage.marked.is_empty() {
+            self.listed().filter(|m| self.manage.marked.contains(&m.id)).map(|m| m.id.clone()).collect()
+        } else {
+            self.chosen().map(|m| m.id.clone()).into_iter().collect()
+        }
+    }
+
+    /// Klick auf eine Zeile der Liste: öffnen, mit ⌘ oder ⇧ auswählen.
+    pub fn row_pressed(&mut self, id: String, tx: &mut Tx) {
+        let mods = tx.mods();
+        let Some(at) = self.listed().position(|m| m.id == id) else { return };
+        if mods.shift {
+            let from = self.cursor.unwrap_or(at);
+            let range = from.min(at)..=from.max(at);
+            let ids: Vec<_> =
+                self.listed().enumerate().filter(|(i, _)| range.contains(i)).map(|(_, m)| &m.id).collect();
+            let ids: Vec<String> = ids.into_iter().cloned().collect();
+            self.manage.marked.extend(ids);
+            self.cursor.get_or_insert(at);
+        } else if mods.cmd {
+            // Eine mit den Pfeilen gewählte Zeile gehört zur Auswahl dazu.
+            if self.manage.marked.is_empty()
+                && let Some(chosen) = self.chosen().map(|m| m.id.clone()).filter(|c| *c != id)
+            {
+                self.manage.marked.insert(chosen);
+            }
+            if !self.manage.marked.remove(&id) {
+                self.manage.marked.insert(id);
+            }
+            self.cursor = Some(at);
+        } else {
+            self.manage.marked.clear();
+            self.open(id, None, tx);
+        }
+    }
+
+    /// Nach einer Bewegung mit ⇧ und Pfeil: `from` und die neue Zeile sind ausgewählt; zurück nimmt weg.
+    pub fn extend_marks(&mut self, from: Option<String>) {
+        let Some(to) = self.chosen().map(|m| m.id.clone()) else { return };
+        match from.filter(|f| *f != to) {
+            Some(from) if self.manage.marked.contains(&to) => _ = self.manage.marked.remove(&from),
+            from => self.manage.marked.extend(from.into_iter().chain([to])),
+        }
+    }
+
+    pub fn go(&mut self, place: Place, tx: &mut Tx) {
+        self.manage.place = place;
+        self.manage.tag = None;
+        self.go_home(tx);
+    }
+
+    /// Führt eine Änderung auf dem Schreiber aus; `then` läuft danach auf dem UI-Thread.
+    fn change<T: Send + 'static>(
+        &mut self,
+        work: impl FnOnce(&mut rusqlite::Connection) -> db::Result<T> + Send + 'static,
+        then: impl FnOnce(&mut State, T, &mut Tx) + Send + 'static,
+    ) {
+        let Some(back) = &self.back else { return };
+        let app = back.app.clone();
+        back.store.run(move |conn| {
+            let result = work(conn).map_err(|e| e.to_string());
+            app.update(move |s: &mut State, tx: &mut Tx| match result {
+                Ok(value) => then(s, value, tx),
+                Err(e) => s.note(Note { text: e, undo: None, instead: None, until: 0.0 }, tx),
+            });
+        });
+        self.reload();
+    }
+
+    fn note(&mut self, mut note: Note, tx: &mut Tx) {
+        note.until = tx.clock() + NOTE_SECONDS;
+        tx.wake_at(note.until);
+        tx.instant();
+        tx.announce(note.text.clone(), LiveRegion::Polite);
+        self.manage.note = Some(note);
+    }
+
+    fn place(&mut self, ids: Vec<String>, folder: Option<i64>, scope: Scope, before: Option<Undo>) {
+        if ids.is_empty() {
+            return;
+        }
+        self.manage.marked.clear();
+        let targets = ids.clone();
+        self.change(
+            move |conn| {
+                if let Some(before) = before {
+                    filing::undo(conn, &before)?;
+                }
+                let folders = filing::folders(conn)?;
+                let name = folders.into_iter().find(|f| Some(f.id) == folder).map(|f| f.name);
+                Ok((filing::place(conn, &targets, folder, scope)?, name))
+            },
+            move |s, ((undo, placed), name), tx| {
+                let only = if ids.len() == 1 { "Nur dieser Termin" } else { "Nur diese Termine" };
+                let count = if ids.len() == 1 { "Das Meeting".into() } else { format!("{} Meetings", ids.len()) };
+                let verb = |one: bool| match (one, &name) {
+                    (true, Some(_)) => "liegt",
+                    (true, None) => "ist",
+                    (false, Some(_)) => "liegen",
+                    (false, None) => "sind",
+                };
+                let to = name.as_ref().map_or("in keinem Ordner".into(), |n| format!("in „{n}“"));
+                let one = ids.len() == 1;
+                let text = match placed {
+                    Placed::Meetings => format!("{count} {} jetzt {to}.", verb(one)),
+                    Placed::Series => format!("Die ganze Serie {} jetzt {to}, auch künftige Termine.", verb(true)),
+                    Placed::Exception => format!("{only} {} jetzt {to}.", verb(one)),
+                };
+                let instead = match placed {
+                    Placed::Meetings => None,
+                    Placed::Series => Some((only, ids, folder, Scope::Single)),
+                    Placed::Exception => Some(("Ganze Serie", ids, folder, Scope::Series)),
+                };
+                s.note(Note { text, undo: Some(undo), instead, until: 0.0 }, tx);
+            },
+        );
+    }
+
+    fn undo(&mut self) {
+        if let Some(undo) = self.manage.note.take().and_then(|n| n.undo) {
+            self.change(move |conn| filing::undo(conn, &undo), |_, (), _| {});
+        }
+    }
+
+    /// Läuft in jedem Bild. `true`: Der Hinweis ist abgelaufen.
+    pub fn note_faded(&mut self, now: f64) -> bool {
+        self.manage.note.take_if(|n| now >= n.until).is_some()
+    }
+
+    fn start_rename(&mut self, folder: Option<i64>, tx: &mut Tx) {
+        if !self.sidebar.is_open() {
+            self.sidebar.toggle();
+        }
+        let mut name = TextEdit::new(self.folder(folder).map_or("", |f| &f.name));
+        name.set_selection(0, name.text.len());
+        name.focused = true;
+        self.manage.folder_name = name;
+        self.manage.renaming = Some(folder);
+        tx.instant();
+        tx.focus_when_shown(FOLDER_FIELD, false);
+    }
+
+    fn finish_rename(&mut self, tx: &mut Tx) {
+        let Some(folder) = self.manage.renaming.take() else { return };
+        tx.instant();
+        let name = self.manage.folder_name.text.clone();
+        if name.trim().is_empty() {
+            return;
+        }
+        match folder {
+            Some(id) => self.change(move |conn| filing::rename_folder(conn, id, &name), |_, (), _| {}),
+            None => self.change(move |conn| filing::create_folder(conn, &name), |_, _, _| {}),
+        }
+    }
+
+    fn delete_folder(&mut self, id: i64) {
+        let Some(name) = self.folder(Some(id)).map(|f| f.name.clone()) else { return };
+        self.change(
+            move |conn| filing::delete_folder(conn, id),
+            move |s, undo, tx| {
+                let text = format!("Ordner „{name}“ gelöscht. Seine Meetings sind noch da.");
+                s.note(Note { text, undo: Some(undo), instead: None, until: 0.0 }, tx);
+            },
+        );
+    }
+
+    /// Öffnet die Auswahl am zugehörigen Knopf der Detailseite oder an der Zeile der Liste.
+    fn pick(&mut self, pick: Pick, ids: Vec<String>, anchor: Option<Anchor>, tx: &mut Tx) {
+        let Some(first) = ids.first() else { return };
+        let anchor = anchor.unwrap_or_else(|| {
+            let key = match pick {
+                _ if self.open.is_none() && !self.manage.marked.is_empty() => "auswahlleiste".into(),
+                _ if self.open.is_none() => first.clone(),
+                Pick::Folder => "ordner-wahl".into(),
+                Pick::Tags => "tag-wahl".into(),
+                Pick::Series | Pick::Event => "termin-wahl".into(),
+            };
+            Anchor::Key(key)
+        });
+        tx.instant();
+        tx.focus_when_shown(PICKER_FIELD, false);
+        let mut picker = Picker { pick, ids, query: TextEdit::new(""), cursor: 0, anchor };
+        if pick == Pick::Series {
+            // Beim offenen Termin beginnen.
+            picker.cursor = self.items(&picker).iter().position(|i| i.checked).unwrap_or(0);
+        }
+        self.manage.picker = Some(picker);
+        self.manage.menu = None;
+    }
+
+    fn items(&self, p: &Picker) -> Vec<Item> {
+        let query = p.query.text.split_whitespace().collect::<Vec<_>>().join(" ");
+        let fits = |s: &str| fold(s).contains(&fold(&query));
+        let of = |id: &String| self.meeting(id);
+        let mut items = Vec::new();
+        match p.pick {
+            Pick::Folder => {
+                let current: HashSet<_> = p.ids.iter().filter_map(of).map(|m| m.folder).collect();
+                for f in self.manage.folders.iter().filter(|f| fits(&f.name)) {
+                    items.push(Item {
+                        key: format!("wahl-{}", f.id),
+                        icon: &glyphs::FOLDER,
+                        label: f.name.clone(),
+                        detail: String::new(),
+                        checked: current.len() == 1 && current.contains(&Some(f.id)),
+                        act: Act::Place(Some(f.id)),
+                    });
+                }
+                if !query.is_empty()
+                    && !self.manage.folders.iter().any(|f| f.name.to_lowercase() == query.to_lowercase())
+                {
+                    items.push(Item {
+                        key: "wahl-neu".into(),
+                        icon: &glyphs::PLUS,
+                        label: format!("„{query}“ anlegen"),
+                        detail: String::new(),
+                        checked: false,
+                        act: Act::Create(query),
+                    });
+                } else if query.is_empty() && current.iter().any(Option::is_some) {
+                    items.push(Item {
+                        key: "wahl-kein".into(),
+                        icon: &glyphs::CLOSE,
+                        label: "Aus dem Ordner nehmen".into(),
+                        detail: String::new(),
+                        checked: false,
+                        act: Act::Place(None),
+                    });
+                }
+            }
+            Pick::Tags => {
+                let all = tags(&self.meetings);
+                for (tag, _) in all.iter().filter(|(t, _)| fits(t)) {
+                    let on = !p.ids.is_empty() && p.ids.iter().filter_map(of).all(|m| m.tags.contains(tag));
+                    items.push(Item {
+                        key: format!("wahl-{tag}"),
+                        icon: &TAG,
+                        label: tag.clone(),
+                        detail: String::new(),
+                        checked: on,
+                        act: Act::Tag(tag.clone(), !on),
+                    });
+                }
+                if !query.is_empty() && !all.iter().any(|(t, _)| t.to_lowercase() == query.to_lowercase()) {
+                    items.push(Item {
+                        key: "wahl-neu".into(),
+                        icon: &glyphs::PLUS,
+                        label: format!("„{query}“ anlegen"),
+                        detail: String::new(),
+                        checked: false,
+                        act: Act::Tag(query, true),
+                    });
+                }
+            }
+            Pick::Series => {
+                for m in p.ids.first().and_then(of).map(|m| self.series(m)).into_iter().flatten() {
+                    let label = format!("{}, {}", m.day, m.time);
+                    if fits(&label) || fits(&m.title) {
+                        items.push(Item {
+                            key: format!("wahl-{}", m.id),
+                            icon: &glyphs::FILE_TEXT,
+                            label,
+                            detail: m.title.clone(),
+                            checked: p.ids.contains(&m.id),
+                            act: Act::Open(m.id.clone()),
+                        });
+                    }
+                }
+                if query.is_empty() {
+                    items.push(Item {
+                        key: "wahl-anderer".into(),
+                        icon: &glyphs::CALENDAR,
+                        label: "Termin ändern …".into(),
+                        detail: String::new(),
+                        checked: false,
+                        act: Act::Pick(Pick::Event),
+                    });
+                }
+            }
+            Pick::Event => {
+                let current = p.ids.first().and_then(of);
+                let choices = self.open.as_ref().map_or(&[][..], |o| &o.choices);
+                for (i, c) in choices.iter().enumerate().filter(|(_, c)| fits(&c.event.title)) {
+                    items.push(Item {
+                        key: format!("wahl-{i}"),
+                        icon: &glyphs::CALENDAR,
+                        label: c.when.clone(),
+                        detail: c.event.title.clone(),
+                        checked: current.is_some_and(|m| m.event.as_ref() == Some(&c.event.id)),
+                        act: Act::Link(Some(i)),
+                    });
+                }
+                if query.is_empty() {
+                    items.push(Item {
+                        key: "wahl-kein".into(),
+                        icon: &glyphs::CLOSE,
+                        label: "Kein Termin".into(),
+                        detail: String::new(),
+                        checked: current.is_some_and(|m| m.event.is_none() && m.event_by_user),
+                        act: Act::Link(None),
+                    });
+                }
+            }
+        }
+        items
+    }
+
+    fn act(&mut self, act: Act, tx: &mut Tx) {
+        let Some(picker) = &mut self.manage.picker else { return };
+        let ids = picker.ids.clone();
+        tx.instant();
+        if let Act::Tag(name, on) = act {
+            // Bleibt offen: Oft folgt noch ein Tag.
+            picker.query = TextEdit::new("");
+            picker.query.focused = true;
+            return self.change(move |conn| filing::tag(conn, &ids, &name, on), |_, (), _| {});
+        }
+        let anchor = picker.anchor.clone();
+        self.manage.picker = None;
+        match act {
+            Act::Place(folder) => self.place(ids, folder, Scope::Auto, None),
+            Act::Create(name) => self.change(
+                move |conn| filing::create_folder(conn, &name),
+                move |s, folder, _| s.place(ids, Some(folder), Scope::Auto, None),
+            ),
+            Act::Open(id) => self.open(id, None, tx),
+            Act::Pick(pick) => self.pick(pick, ids, Some(anchor), tx),
+            Act::Link(choice) => self.link(choice),
+            Act::Tag(..) => {}
+        }
+    }
+
+    fn link(&mut self, choice: Option<usize>) {
+        let Some(open) = &self.open else { return };
+        let id = open.id.clone();
+        let event = choice.and_then(|i| open.choices.get(i)).map(|c| c.event.clone());
+        self.change(move |conn| filing::link(conn, &id, event.as_ref(), true), |_, (), _| {});
+    }
+
+    /// Fragt die Termine rund um das offene Meeting ab.
+    pub fn load_choices(&mut self) {
+        let (Some(open), Some(back)) = (&self.open, &self.back) else { return };
+        if self.manage.access != Some(Access::Granted) {
+            return;
+        }
+        let (id, app) = (open.id.clone(), back.app.clone());
+        back.store.run(move |conn| {
+            let choices = filing::choices(conn, &id).unwrap_or_else(|e| {
+                eprintln!("Termine lesen: {e}");
+                Vec::new()
+            });
+            app.update(move |s: &mut State, _: &mut Tx| {
+                if let Some(open) = s.open.as_mut().filter(|o| o.id == id) {
+                    open.choices = choices;
+                }
+            });
+        });
+    }
+
+    /// Alle Termine der Serie, neueste zuerst. Ohne Serie leer.
+    fn series<'a>(&'a self, m: &'a Meeting) -> impl Iterator<Item = &'a Meeting> {
+        self.meetings.iter().filter(|o| o.series.is_some() && o.series == m.series)
+    }
+
+    /// Zum vorigen (`-1`) oder nächsten (`1`) Termin der Serie.
+    fn neighbour(&self, by: isize) -> Option<String> {
+        let m = self.meeting(&self.open.as_ref()?.id)?;
+        let all: Vec<_> = self.series(m).collect();
+        let at = all.iter().position(|o| o.id == m.id)?;
+        Some(all.get(at.checked_add_signed(-by)?)?.id.clone())
+    }
+
+    fn connect(&mut self) {
+        let Some(back) = &self.back else { return };
+        let app = back.app.clone();
+        // Der Import merkt die Freigabe von selbst und ordnet dann zu.
+        calendar::request_access(move |access| {
+            app.update(move |s: &mut State, _: &mut Tx| {
+                s.manage.access = Some(access);
+                s.manage.connecting &= access == Access::Denied;
+            });
+        });
+    }
+}
+
+/// Tasten, die überall gelten, auch während im Text geschrieben wird.
+pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    let step = |s: &mut State, by, tx: &mut Tx| {
+        if let Some(id) = s.neighbour(by) {
+            tx.instant();
+            s.open(id, None, tx);
+        }
+    };
+    if ev.is_command('o') {
+        s.pick(Pick::Folder, s.targets(), None, tx);
+    } else if ev.is_command('t') && ev.mods.shift {
+        s.pick(Pick::Tags, s.targets(), None, tx);
+    } else if ev.is_command('n') && ev.mods.shift {
+        s.start_rename(None, tx);
+    } else if ev.mods.cmd && ev.mods.alt && ev.key == Key::Left && s.open.is_some() {
+        step(s, -1, tx);
+    } else if ev.mods.cmd && ev.mods.alt && ev.key == Key::Right && s.open.is_some() {
+        step(s, 1, tx);
+    } else if let Some(n) = ('1'..='9').position(|c| ev.is_command(c)) {
+        let place = if n == 0 { Some(Place::All) } else { s.manage.folders.get(n - 1).map(|f| Place::Folder(f.id)) };
+        if let Some(place) = place {
+            tx.instant();
+            s.go(place, tx);
+        }
+    } else {
+        return false;
+    }
+    true
+}
+
+/// Tasten, die nur gelten, solange kein Textfeld sie braucht.
+pub fn on_free_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if ev.is_command('z') && s.manage.note.as_ref().is_some_and(|n| n.undo.is_some()) {
+        tx.instant();
+        s.undo();
+    } else if ev.is_command('a') && s.open.is_none() {
+        s.manage.marked = s.listed().map(|m| m.id.clone()).collect();
+    } else if ev.key == Key::Escape && s.open.is_none() && !s.manage.marked.is_empty() {
+        s.manage.marked.clear();
+    } else {
+        return false;
+    }
+    true
+}
+
+/// Tags nach Häufigkeit, bei Gleichstand nach Alphabet.
+pub fn tags<'a>(meetings: impl IntoIterator<Item = &'a Meeting>) -> Vec<(String, usize)> {
+    let mut count: HashMap<&str, usize> = HashMap::new();
+    for tag in meetings.into_iter().flat_map(|m| &m.tags) {
+        *count.entry(tag).or_default() += 1;
+    }
+    let mut tags: Vec<_> = count.into_iter().map(|(t, n)| (t.to_owned(), n)).collect();
+    tags.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| fold(&a.0).cmp(&fold(&b.0))));
+    tags
+}
+
+fn small(icon: &'static Icon, label: &str, key: &str, k: &Kit) -> El {
+    IconButton::new(icon)
+        .variant(IconButtonVariant::GhostMuted)
+        .control_size(ControlSize::Small)
+        .help(label.to_owned())
+        .build(k)
+        .key(key.to_owned())
+}
+
+/// Ordner und Kalenderhinweis der Seitenleiste.
+pub fn sidebar(s: &State, mut bar: Sidebar, k: &Rc<Kit>) -> Sidebar {
+    let m = &s.manage;
+    let plus = small(&glyphs::PLUS, "Neuer Ordner  ⇧⌘N", "neuer-ordner", k)
+        .on_press(|s: &mut State, tx: &mut Tx| s.start_rename(None, tx));
+    bar = bar.child(SidebarHeader::new("Ordner").action(plus).build(k).key("ordner"));
+    let shown = match &s.open {
+        Some(open) => s.meeting(&open.id).and_then(|m| m.folder),
+        None if s.searching() => None,
+        None => match m.place {
+            Place::Folder(id) => Some(id),
+            Place::All => None,
+        },
+    };
+    let editing = |row: SidebarRow| {
+        row.renaming(
+            &m.folder_name,
+            |s: &mut State| &mut s.manage.folder_name,
+            |s: &mut State, tx: &mut Tx| s.finish_rename(tx),
+            |s: &mut State, tx: &mut Tx| {
+                tx.instant();
+                s.manage.renaming = None;
+            },
+        )
+    };
+    let mut count: HashMap<i64, usize> = HashMap::new();
+    for id in s.meetings.iter().filter_map(|m| m.folder) {
+        *count.entry(id).or_default() += 1;
+    }
+    let base = |label: &str, open: bool| {
+        SidebarRow::new(label).icon(if open { &glyphs::FOLDER_OPEN } else { &glyphs::FOLDER }).height(32.0)
+    };
+    for f in &m.folders {
+        let id = f.id;
+        let selected = shown == Some(id);
+        let mut line = base(&f.name, selected).selected(selected);
+        if m.renaming == Some(Some(id)) {
+            bar = bar.child(editing(line).build(k).radius(16.0).key(format!("ordner-{id}")));
+            continue;
+        }
+        if let Some(n) = count.get(&id) {
+            line = line.detail(n.to_string());
+        }
+        let mut line = line
+            .on_select(move |s: &mut State, tx: &mut Tx| s.go(Place::Folder(id), tx))
+            .on_double_click(move |s: &mut State, tx: &mut Tx| s.start_rename(Some(id), tx))
+            .build(k)
+            .radius(16.0)
+            .motion(QUICK)
+            .key(format!("ordner-{id}"))
+            .on_secondary_press(move |s: &mut State, at, tx: &mut Tx| {
+                tx.instant();
+                s.manage.menu = Some((MenuFor::Folder(id), at.x, at.y));
+            })
+            .on_payload_hover(move |s: &mut State, hover, _: &mut Tx| {
+                if !hover.left() {
+                    s.manage.drop_on = Some(id);
+                } else if s.manage.drop_on == Some(id) {
+                    s.manage.drop_on = None;
+                }
+            })
+            .on_payload_drop_as::<State, Dragged>(move |s, dragged, _, _| {
+                s.manage.drop_on = None;
+                s.place(dragged.0.clone(), Some(id), Scope::Auto, None);
+            });
+        if m.drop_on == Some(id) {
+            line = line.fill(k.c.text_accent.alpha(0.18)).border(1.5, k.c.text_accent);
+        }
+        bar = bar.child(line);
+    }
+    if m.renaming == Some(None) {
+        bar = bar.child(editing(base("", false)).build(k).radius(16.0).key("ordner-neu"));
+    } else if m.folders.is_empty() && !s.meetings.is_empty() {
+        bar = bar.child(
+            text("Ein Ordner je Kunde oder Projekt hält Meetings zusammen.")
+                .font(k.ty.ui)
+                .color(k.c.text_faint)
+                .wrap()
+                .px(8.0)
+                .py(4.0),
+        );
+    }
+    if matches!(m.access, Some(Access::NotAsked | Access::Denied)) {
+        bar = bar.footer(
+            SidebarRow::new("Kalender verbinden")
+                .icon(&glyphs::CALENDAR)
+                .height(32.0)
+                .selected(m.connecting)
+                .on_select(|s: &mut State, tx: &mut Tx| {
+                    tx.instant();
+                    s.manage.connecting = true;
+                })
+                .build(k)
+                .radius(16.0)
+                .key(CALENDAR_ROW),
+        );
+    }
+    bar
+}
+
+/// Kopf der Startseite: Titel und Tags zum Filtern.
+pub fn home_head(s: &State, title: El, k: &Kit) -> El {
+    let folder = match s.manage.place {
+        Place::Folder(id) if !s.searching() => Some(id),
+        _ => None,
+    };
+    let more = folder.map(|id| {
+        // Auch ohne Maus erreichbar, anders als das Kontextmenü.
+        small(&MORE, "Ordner bearbeiten", "ordner-mehr", k).on_press(move |s: &mut State, tx: &mut Tx| {
+            let at = tx.press_point().map(|p| (p.window_x, p.window_y));
+            let (x, y) = at.unwrap_or((s.sidebar.width() + 40.0, 90.0));
+            tx.instant();
+            s.manage.menu = Some((MenuFor::Folder(id), x, y));
+        })
+    });
+    let mut head = col().w_full().child(row().w_full().gap(8.0).center_y().child(title.shrink()).children(more));
+    let here = s.meetings.iter().filter(|m| folder.is_none() || m.folder == folder);
+    let mut all: Vec<String> = tags(here).into_iter().map(|(t, _)| t).take(10).collect();
+    if let Some(tag) = s.manage.tag.as_ref().filter(|t| !all.contains(t)) {
+        all.push(tag.clone());
+    }
+    if !s.searching() && !all.is_empty() {
+        let mut line = row().w_full().flex_wrap().gap(6.0).pt(10.0).ml(-8.0);
+        for tag in all {
+            let on = s.manage.tag.as_ref() == Some(&tag);
+            let color = if on { k.c.text_accent } else { k.c.text_muted };
+            let label = text(format!("#{tag}")).font(k.ty.ui).color(color).truncate();
+            let chip = pressed_chip(row().child(label), on, k).checked(on).key(format!("filter-{tag}"));
+            line = line.child(chip.on_press(move |s: &mut State, tx: &mut Tx| {
+                tx.instant();
+                s.manage.tag = (!on).then(|| tag.clone());
+                s.query_changed(tx);
+            }));
+        }
+        head = head.child(line);
+    }
+    head
+}
+
+fn pressed_chip(chip: El, on: bool, k: &Kit) -> El {
+    let chip = chip.gap(6.0).px(8.0).py(3.0).radius(10.0).center_y().max_w(320.0).role("button").focusable(true);
+    let chip = k.focus_ring(k.interactive(chip), 2.0, 0.0);
+    if on { chip.fill(k.c.pressed) } else { chip }
+}
+
+/// Zeile der Detailseite mit Ordner, Termin und Tags.
+pub fn chips(s: &State, m: &Meeting, open: &Open, k: &Kit) -> El {
+    let chip = |glyph: &'static Icon, label: String, set: bool, key: &str, pick: Pick| {
+        let color = if set { k.c.text_base } else { k.c.text_muted };
+        let content = row()
+            .child(icon(glyph, 14.0).color(k.c.icon_muted))
+            .child(text(label).font(k.ty.ui).color(color).truncate().shrink());
+        pressed_chip(content, false, k)
+            .key(key.to_owned())
+            .on_press(move |s: &mut State, tx: &mut Tx| s.pick(pick, s.targets(), None, tx))
+    };
+    let folder = s.folder(m.folder).map(|f| f.name.clone());
+    let set = folder.is_some();
+    let label = folder.unwrap_or_else(|| "Ordner".into());
+    let mut line = row().w_full().flex_wrap().gap(6.0).pt(10.0).ml(-8.0);
+    line = line.child(chip(&glyphs::FOLDER, label, set, "ordner-wahl", Pick::Folder).help("In Ordner legen  ⌘O"));
+
+    let name = m.planned.clone().unwrap_or_else(|| "Termin".into());
+    let all: Vec<_> = s.series(m).collect();
+    if let Some(at) = all.iter().position(|o| o.id == m.id) {
+        let label = format!("{name} · {} von {}", all.len() - at, all.len());
+        let step = |icon, help: &str, key: &str, by: isize| {
+            let id = s.neighbour(by);
+            let button = small(icon, help, key, k);
+            match id {
+                Some(id) => button.on_press(move |s: &mut State, tx: &mut Tx| {
+                    tx.instant();
+                    s.open(id.clone(), None, tx);
+                }),
+                None => button.opacity(0.35).focusable(false),
+            }
+        };
+        line = line.child(
+            row()
+                .center_y()
+                .child(step(&glyphs::CHEVRON_LEFT, "Voriger Termin  ⌥⌘←", "serie-zurueck", -1))
+                .child(chip(&glyphs::CALENDAR, label, true, "termin-wahl", Pick::Series).help("Alle Termine der Serie"))
+                .child(step(&glyphs::CHEVRON_RIGHT, "Nächster Termin  ⌥⌘→", "serie-vor", 1)),
+        );
+    } else if s.manage.access == Some(Access::Granted) || m.event.is_some() {
+        let set = m.event.is_some();
+        let label = if set { name } else { "Termin".into() };
+        line = line.child(chip(&glyphs::CALENDAR, label, set, "termin-wahl", Pick::Event).help("Termin zuordnen"));
+    }
+    let tags = if m.tags.is_empty() {
+        "Tags".into()
+    } else {
+        m.tags.iter().map(|t| format!("#{t}")).collect::<Vec<_>>().join("  ")
+    };
+    line = line.child(chip(&TAG, tags, !m.tags.is_empty(), "tag-wahl", Pick::Tags).help("Tags  ⇧⌘T"));
+
+    let mut block = col().w_full().child(line);
+    let likely: Vec<_> = open.choices.iter().enumerate().filter(|(_, c)| c.likely).take(3).collect();
+    if m.event.is_none() && !m.event_by_user && !likely.is_empty() {
+        let ask = text("Welcher Termin war das?").font(k.ty.ui).color(k.c.text_muted).mr(2.0);
+        let mut line = row().key("terminfrage").w_full().flex_wrap().gap(6.0).pt(10.0).center_y().child(ask);
+        let button = |label: String, when: String, key: String, choice: Option<usize>| {
+            let content = row()
+                .child(text(label).font(k.ty.ui).color(k.c.text_base).truncate().shrink())
+                .children((!when.is_empty()).then(|| text(when).font(k.ty.ui).color(k.c.text_muted)));
+            pressed_chip(content, false, k).border(1.0, k.c.border_base).key(key).on_press(
+                move |s: &mut State, tx: &mut Tx| {
+                    tx.instant();
+                    s.link(choice);
+                },
+            )
+        };
+        for (i, c) in likely {
+            line = line.child(button(c.event.title.clone(), c.when.clone(), format!("vorschlag-{i}"), Some(i)));
+        }
+        block = block.child(line.child(button("Kein Termin".into(), String::new(), "kein-termin".into(), None)));
+    }
+    if !m.attendees.is_empty() {
+        const SHOWN: usize = 8;
+        let mut names = m.attendees.iter().take(SHOWN).cloned().collect::<Vec<_>>().join(", ");
+        if m.attendees.len() > SHOWN {
+            names += &format!(" und {} weitere", m.attendees.len() - SHOWN);
+        }
+        let line = text(format!("Eingeladen: {names}")).font(k.ty.ui).color(k.c.text_muted).wrap();
+        block = block.child(line.key("eingeladen").pt(8.0));
+    }
+    block
+}
+
+/// Macht eine Zeile der Liste ziehbar und gibt ihr das Kontextmenü.
+pub fn row_actions(line: El, m: &Meeting) -> El {
+    let (id, dragged) = (m.id.clone(), m.id.clone());
+    let selection = |s: &State, id: &String| {
+        if s.manage.marked.contains(id) { s.targets() } else { vec![id.clone()] }
+    };
+    line.on_drag_payload(move |s: &State| Some(rune::DragPayload::new(Dragged(selection(s, &dragged)))))
+        .drag_preview_label(m.title.clone())
+        .on_secondary_press(move |s: &mut State, at, tx: &mut Tx| {
+            tx.instant();
+            let ids = selection(s, &id);
+            s.manage.menu = Some((MenuFor::Meetings(ids), at.x, at.y));
+        })
+}
+
+/// Was über allem schwebt. `left`: Breite der Seitenleiste, `glass`: Transparenz ist erlaubt.
+pub fn overlays(s: &State, k: &Rc<Kit>, left: f32, glass: bool, layer: &mut Vec<El>) {
+    let m = &s.manage;
+    let mut bars = Vec::new();
+    if let Some(note) = &m.note {
+        bars.push(note_bar(note, k));
+    }
+    if !m.marked.is_empty() && s.open.is_none() {
+        bars.push(selection_bar(m.marked.len(), k));
+    }
+    if !bars.is_empty() {
+        let bars = bars.into_iter().map(|bar| {
+            let bar = bar
+                .gap(6.0)
+                .pl(16.0)
+                .pr(8.0)
+                .py(6.0)
+                .min_h(44.0)
+                .radius(22.0)
+                .center_y()
+                .border(1.0, k.c.border_base)
+                .shadow(8.0, 28.0, rune::Color::BLACK.alpha(if k.dark { 0.45 } else { 0.16 }));
+            if glass {
+                bar.backdrop_blur(28.0).fill(k.c.layer_01.alpha(if k.dark { 0.72 } else { 0.78 }))
+            } else {
+                bar.fill(k.c.layer_01)
+            }
+        });
+        let stack = col().key("leisten").pin(Some(left), None, Some(0.0), Some(20.0));
+        layer.push(stack.px(16.0).gap(8.0).items_center().children(bars));
+    }
+    if let Some((target, x, y)) = &m.menu {
+        menu(s, target, *x, *y, k, glass, layer);
+    }
+    if let Some(picker) = &m.picker {
+        picker_view(s, picker, k, glass, layer);
+    }
+    if m.connecting {
+        connect_view(m.access == Some(Access::Denied), k, glass, layer);
+    }
+}
+
+fn note_bar(note: &Note, k: &Kit) -> El {
+    let line = text(note.text.clone()).font(k.ty.ui).color(k.c.text_base).wrap().shrink();
+    let button = |label: &str, key: &str| {
+        Button::new(label).variant(ButtonVariant::Ghost).control_size(ControlSize::Small).build(k).key(key.to_owned())
+    };
+    let mut bar = row().key("hinweis").max_w(640.0).child(line);
+    if let Some((label, ids, folder, scope)) = &note.instead {
+        let (ids, folder, scope) = (ids.clone(), *folder, *scope);
+        bar = bar.child(button(label, "stattdessen").on_press(move |s: &mut State, tx: &mut Tx| {
+            tx.instant();
+            let before = s.manage.note.take().and_then(|n| n.undo);
+            s.place(ids.clone(), folder, scope, before);
+        }));
+    }
+    if note.undo.is_some() {
+        bar = bar.child(button("Rückgängig", "rueckgaengig").on_press(|s: &mut State, tx: &mut Tx| {
+            tx.instant();
+            s.undo();
+        }));
+    }
+    bar.child(small(&glyphs::CLOSE, "Schließen", "hinweis-zu", k).on_press(|s: &mut State, tx: &mut Tx| {
+        tx.instant();
+        s.manage.note = None;
+    }))
+}
+
+fn selection_bar(count: usize, k: &Kit) -> El {
+    let button = |icon: &'static Icon, label: &str, key: &str, pick: Pick| {
+        Button::new(label)
+            .icon(icon)
+            .variant(ButtonVariant::Ghost)
+            .control_size(ControlSize::Small)
+            .on_press(move |s: &mut State, tx: &mut Tx| s.pick(pick, s.targets(), None, tx))
+            .build(k)
+            .key(key.to_owned())
+    };
+    row()
+        .key("auswahlleiste")
+        .child(text(format!("{count} ausgewählt")).font(k.ty.ui_medium).color(k.c.text_base).mr(4.0))
+        .child(button(&glyphs::FOLDER, "Ordner", "auswahl-ordner", Pick::Folder).help("In Ordner legen  ⌘O"))
+        .child(button(&TAG, "Tags", "auswahl-tags", Pick::Tags).help("Tags  ⇧⌘T"))
+        .child(small(&glyphs::CLOSE, "Auswahl aufheben  esc", "auswahl-zu", k).on_press(
+            |s: &mut State, tx: &mut Tx| {
+                tx.instant();
+                s.manage.marked.clear();
+            },
+        ))
+}
+
+fn menu(s: &State, target: &MenuFor, x: f32, y: f32, k: &Kit, glass: bool, layer: &mut Vec<El>) {
+    let mut menu =
+        Menu::new("kontextmenue").at(x, y).open(true).min_width(200.0).on_close_tx(|s: &mut State, tx: &mut Tx| {
+            tx.instant();
+            s.manage.menu = None;
+        });
+    if glass {
+        menu = menu.backdrop_blur(28.0).surface_fill(k.c.layer_01.alpha(if k.dark { 0.72 } else { 0.78 }));
+    }
+    match target {
+        MenuFor::Folder(id) => {
+            let id = *id;
+            menu = menu
+                .item(
+                    MenuItem::new("Umbenennen")
+                        .on_select_tx(move |s: &mut State, tx: &mut Tx| s.start_rename(Some(id), tx)),
+                )
+                .separator()
+                .item(
+                    MenuItem::new("Ordner löschen")
+                        .danger(true)
+                        .on_select_tx(move |s: &mut State, _: &mut Tx| s.delete_folder(id)),
+                );
+        }
+        MenuFor::Meetings(ids) => {
+            if let [id] = &ids[..] {
+                let id = id.clone();
+                menu = menu
+                    .item(MenuItem::new("Öffnen").icon(&glyphs::FILE_TEXT).on_select_tx(
+                        move |s: &mut State, tx: &mut Tx| {
+                            s.manage.marked.clear();
+                            s.open(id.clone(), None, tx);
+                        },
+                    ))
+                    .separator();
+            }
+            let pick = |label: &str, shortcut: &str, icon, pick| {
+                let ids = ids.clone();
+                MenuItem::new(label).icon(icon).shortcut(shortcut).on_select_tx(move |s: &mut State, tx: &mut Tx| {
+                    s.pick(pick, ids.clone(), Some(Anchor::Point(x, y)), tx)
+                })
+            };
+            menu = menu.item(pick("In Ordner legen …", "⌘O", &glyphs::FOLDER, Pick::Folder)).item(pick(
+                "Tags …",
+                "⇧⌘T",
+                &TAG,
+                Pick::Tags,
+            ));
+            if ids.iter().filter_map(|id| s.meeting(id)).any(|m| m.folder.is_some()) {
+                let ids = ids.clone();
+                menu = menu.separator().item(
+                    MenuItem::new("Aus dem Ordner nehmen")
+                        .icon(&glyphs::CLOSE)
+                        .on_select_tx(move |s: &mut State, _: &mut Tx| s.place(ids.clone(), None, Scope::Auto, None)),
+                );
+            }
+        }
+    }
+    menu.build_overlay(k, layer);
+}
+
+fn picker_view(s: &State, p: &Picker, k: &Rc<Kit>, glass: bool, layer: &mut Vec<El>) {
+    let (label, placeholder) = match p.pick {
+        Pick::Folder => ("Ordner wählen", "Ordner suchen oder anlegen"),
+        Pick::Tags => ("Tags", "Tag suchen oder anlegen"),
+        Pick::Series => ("Termine der Serie", "Termin suchen"),
+        Pick::Event => ("Termin zuordnen", "Termin suchen"),
+    };
+    let items = s.items(p);
+    let field = TextInput::new(&p.query)
+        .label(label)
+        .placeholder(placeholder)
+        .width(None)
+        .on_edit_opt(|s: &mut State| s.manage.picker.as_mut().map(|p| &mut p.query))
+        .on_change(|s: &mut State, _: &mut Tx| {
+            if let Some(p) = &mut s.manage.picker {
+                p.cursor = 0;
+            }
+        })
+        .on_key(|s: &mut State, ev, tx: &mut Tx| {
+            let Some(p) = &s.manage.picker else { return false };
+            let items = s.items(p);
+            let cursor = p.cursor.min(items.len().saturating_sub(1));
+            let next = match ev.key {
+                Key::Down => (cursor + 1).min(items.len().saturating_sub(1)),
+                Key::Up => cursor.saturating_sub(1),
+                Key::Enter => {
+                    if let Some(item) = items.into_iter().nth(cursor) {
+                        s.act(item.act, tx);
+                    }
+                    return true;
+                }
+                _ => return false,
+            };
+            tx.instant();
+            if let Some(item) = items.get(next) {
+                tx.scroll_into_view_in(PICKER_LIST, item.key.clone());
+            }
+            if let Some(p) = &mut s.manage.picker {
+                p.cursor = next;
+            }
+            true
+        })
+        .build(k)
+        .key(PICKER_FIELD);
+    let cursor = p.cursor.min(items.len().saturating_sub(1));
+    let mut list = col().key(PICKER_LIST).w_full().max_h(280.0).scroll(Default::default()).role("listbox");
+    if items.is_empty() {
+        let hint = match p.pick {
+            Pick::Folder => "Noch kein Ordner. Tipp einen Namen, um ihn anzulegen.",
+            Pick::Tags => "Noch keine Tags. Tipp einen Namen, um ihn anzulegen.",
+            _ => "Nichts gefunden.",
+        };
+        list = list.child(text(hint).font(k.ty.ui).color(k.c.text_muted).wrap().px(10.0).py(8.0));
+    }
+    for (i, item) in items.into_iter().enumerate() {
+        let act = item.act;
+        let line = row()
+            .key(item.key)
+            .w_full()
+            .min_h(32.0)
+            .px(10.0)
+            .gap(8.0)
+            .radius(8.0)
+            .center_y()
+            .role("option")
+            .checked(item.checked)
+            // Das Feld behält den Fokus, damit man weitertippen kann.
+            .focusable(false)
+            .preserve_focus_on_press(true)
+            .child(icon(item.icon, 14.0).color(k.c.icon_muted))
+            .child(text(item.label).font(k.ty.ui).color(k.c.text_base).truncate().shrink())
+            .child(text(item.detail).font(k.ty.ui).color(k.c.text_muted).truncate().grow(1.0).min_w(0.0))
+            .children(item.checked.then(|| icon(&glyphs::CHECK, 14.0).color(k.c.text_accent)))
+            .on_press(move |s: &mut State, tx: &mut Tx| s.act(act.clone(), tx));
+        let line = k.interactive(line);
+        list = list.child(if i == cursor { line.fill(k.c.pressed) } else { line });
+    }
+    let writing = s.open.as_ref().is_some_and(|o| o.doc.focused);
+    let mut popover = detail::popover("auswahl", label, k, glass)
+        .on_close_tx(|s: &mut State, tx: &mut Tx| {
+            tx.instant();
+            s.manage.picker = None;
+        })
+        .placement(Placement::BottomStart)
+        .width(if p.pick == Pick::Series { 400.0 } else { 320.0 })
+        .child(field)
+        .child(el().h(6.0))
+        .child(list);
+    popover = match &p.anchor {
+        Anchor::Key(key) => popover.anchor_key(key.clone()).focus_return_key(if writing { detail::DOC } else { key }),
+        Anchor::Point(x, y) => popover.at(*x, *y),
+    };
+    popover.build_overlay(k, layer);
+}
+
+fn connect_view(denied: bool, k: &Rc<Kit>, glass: bool, layer: &mut Vec<El>) {
+    let (body, label) = if denied {
+        (
+            "Meety darf deinen Kalender noch nicht lesen. Schalte es in den Systemeinstellungen unter Datenschutz & \
+             Sicherheit, Kalender ein: „Voller Zugriff“.",
+            "Systemeinstellungen öffnen",
+        )
+    } else {
+        (
+            "Mit deinem Kalender bekommen Meetings Titel, Teilnehmer und Serie ihres Termins. Meety liest nur, ändert \
+             nichts und fragt macOS erst, wenn du hier klickst. Titel und Namen der Eingeladenen helfen der KI beim \
+             Zusammenfassen und gehen dafür mit dem Transkript an Anthropic.",
+            "Kalender verbinden",
+        )
+    };
+    let go = Button::new(label)
+        .variant(ButtonVariant::Contrast)
+        .on_press(move |s: &mut State, _: &mut Tx| {
+            if !denied {
+                return s.connect();
+            }
+            // Runes `open_url` lässt nur Webadressen zu.
+            let pane = "x-apple.systempreferences:com.apple.preference.security?Privacy_Calendars";
+            if let Err(e) = std::process::Command::new("/usr/bin/open").arg(pane).spawn() {
+                s.problems.push(format!("Die Systemeinstellungen lassen sich nicht öffnen: {e}"));
+            }
+        })
+        .build(k)
+        .key("kalender-los");
+    detail::popover("kalenderhinweis", "Kalender verbinden", k, glass)
+        .on_close_tx(|s: &mut State, tx: &mut Tx| {
+            tx.instant();
+            s.manage.connecting = false;
+        })
+        .anchor_key(CALENDAR_ROW)
+        .focus_return_key(CALENDAR_ROW)
+        .placement(Placement::TopStart)
+        .width(320.0)
+        .child(text(body).font(k.ty.ui).color(k.c.text_base).wrap().px(8.0).py(6.0))
+        .child(row().w_full().justify_end().pt(6.0).child(go))
+        .build_overlay(k, layer);
+}
