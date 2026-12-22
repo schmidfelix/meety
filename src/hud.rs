@@ -632,14 +632,20 @@ impl Hud {
 
     /// Speaks up once if someone seems to be missing, and takes it back as soon as they are heard.
     fn listen(&mut self, id: &str, heard: Heard, tx: &mut Tx) {
-        if self.shown.as_ref().is_none_or(|s| s.id != id || s.stopping) {
-            return;
-        }
+        let Some(shown) = self.shown.as_ref().filter(|s| s.id == id && !s.stopping) else { return };
+        let ms = (now() - shown.started_at_ms).max(0);
         self.heard = heard;
+        // First, as the same silence may mean that the call is over, which says it better.
+        self.look_for_end(ms, tx);
         let missing = heard.missing(self.left_out).map(|(who, _)| who);
         self.hint.take_if(|who| Some(*who) != missing);
-        if let Some(who) = missing.filter(|who| !self.hinted.contains(who) && self.ending.stops_at.is_none()) {
+        let ends = self.ending.stops_at.is_some();
+        let new = |who: &Missing| !self.hinted.contains(who) && (!ends || *who == Missing::Everyone);
+        if let Some(who) = missing.filter(new) {
             self.hinted.push(who);
+            if ends {
+                return;
+            }
             self.hint = Some(who);
             let (what, next) = self.missing(who);
             tx.announce(format!("{what}. {next}"), LiveRegion::Polite);
@@ -1211,6 +1217,25 @@ pub mod tests {
         rt.pointer_up(x, y);
         rt.frame(0.1);
         assert_eq!((rt.state.hint, rt.state.hovered), (None, false), "clicked away");
+    }
+
+    #[test]
+    fn one_silence_is_not_told_twice() {
+        let mut rt = hud();
+        let silent = Heard { until: 1_200_000, me: 500_000, others: 400_000, waits: 0, dead_mic: false };
+        rt.update(|h, tx| {
+            let shown = h.shown.as_mut().unwrap();
+            (shown.started_at_ms, shown.event_end) = (now() - 1_210_000, Some(now() - 600_000));
+            h.ending.hex = crate::ending::Hex::Never;
+            h.ending.look(now(), 1_210_000, Some(vec![]));
+            h.listen("7-1", silent, tx);
+        });
+        assert_eq!((rt.state.hint, rt.state.ending.stops_at.is_some()), (None, true));
+        rt.update(|h, tx| {
+            h.ending.keep();
+            h.listen("7-1", silent, tx);
+        });
+        assert_eq!(rt.state.hint, None, "the user has just said that it goes on");
     }
 
     #[test]
