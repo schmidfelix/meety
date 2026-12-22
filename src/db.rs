@@ -635,13 +635,25 @@ fn back_up(conn: &Connection, data_dir: &Path, version: usize) -> Result<()> {
 /// Opens the existing database only for reading, also next to the running app. Creates nothing and does not
 /// migrate the schema.
 pub fn open_read_only(data_dir: &Path) -> Result<Connection> {
+    let conn = open_as_is(data_dir, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    conn.execute_batch("PRAGMA query_only = ON;")?;
+    Ok(conn)
+}
+
+/// The same for writing.
+pub fn open_existing(data_dir: &Path) -> Result<Connection> {
+    let conn = open_as_is(data_dir, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA secure_delete = ON;")?;
+    Ok(conn)
+}
+
+fn open_as_is(data_dir: &Path, flags: OpenFlags) -> Result<Connection> {
     let path = data_dir.join("meety.db");
     if !path.is_file() {
         return Err("There is no Meety database yet. Please start the Meety app once.".into());
     }
-    let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let conn = Connection::open_with_flags(path, flags)?;
     conn.busy_timeout(Duration::from_secs(5))?;
-    conn.execute_batch("PRAGMA query_only = ON;")?;
     let version: usize = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     if version < MIGRATIONS.len() {
         return Err("The Meety database is from an older version. Please start the Meety app once.".into());

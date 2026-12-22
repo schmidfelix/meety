@@ -19,6 +19,7 @@ use crate::detail::{QUOTE, line_icon};
 use crate::hud;
 use crate::login;
 use crate::manage;
+use crate::meet::{self, Meet};
 use crate::questions::{self, Editing};
 use crate::steps;
 use crate::takeover;
@@ -113,6 +114,7 @@ pub struct Settings {
     found: Option<std::result::Result<Vec<Status>, String>>,
     /// Also shows the services that are not connected.
     all_services: bool,
+    pub meet: Meet,
 }
 
 /// Where one kind of next step can go.
@@ -162,6 +164,7 @@ impl State {
         self.check_account();
         self.check_services();
         self.load_places();
+        self.follow_meet();
         self.sync_hex();
         self.check_login();
         let Some(back) = &self.back else { return };
@@ -521,6 +524,8 @@ pub fn page(s: &State, settings: &Settings, sidebar: bool, k: &Rc<Kit>, layer: &
             hud::setting(s, k),
             heading("Before a call"),
             call::setting(s, k),
+            heading("Names from Google Meet"),
+            meet::setting(&settings.meet, s.back.as_ref().map(|b| b.dir.as_path()), k),
         ]
         .into_iter()
         .chain(login::setting(s, k).into_iter().flat_map(|(words, button)| {
@@ -975,7 +980,17 @@ mod tests {
             s.is_loaded() && s.places.is_some() && s.hours.is_some() && s.own.is_some()
         });
         rt.frame(1.0 / 60.0);
-        let all = ["about", "overlay", "hours", "places", "prompt-0", "prompt-3", "add-question", "copy-mcp"];
+        let all = [
+            "about",
+            "overlay",
+            "names-from-meet",
+            "hours",
+            "places",
+            "prompt-0",
+            "prompt-3",
+            "add-question",
+            "copy-mcp",
+        ];
         let mut seen = Vec::new();
         for area in Area::ALL {
             assert_eq!(rt.state.settings.as_ref().unwrap().area, area);

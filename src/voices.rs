@@ -29,7 +29,6 @@ pub struct Named {
 
 /// Keeps what the browser says while `recording`, the id from Hex, runs. The latest name of a voice counts. The caller
 /// has checked everything. What comes after the import, or for something deleted, is too late.
-#[cfg_attr(not(test), expect(dead_code, reason = "called by the receiver"))]
 pub fn keep(conn: &mut Connection, recording: &str, heard: &[Heard], named: &[Named]) -> Result<()> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let imported = "SELECT EXISTS (SELECT 1 FROM meetings WHERE id = ?1)";

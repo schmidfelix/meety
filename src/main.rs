@@ -26,6 +26,7 @@ mod live;
 mod login;
 mod manage;
 mod mcp;
+mod meet;
 mod moment;
 mod names;
 mod passage;
@@ -90,6 +91,10 @@ fn main() {
         Some("mcp") if args.len() > 2 && args[1] == "--meetings" => {
             return serve(mcp::Only::Meetings(&args[2..]));
         }
+        // The browser starts this for its extension, see meet.rs.
+        origin if meet::started_by_browser(origin) => {
+            return meet::run(origin.unwrap_or_default(), &data_dir, &hex_dir);
+        }
         _ if starts_app(command, env::var_os("MEETY_DATA_DIR").is_some()) => {}
         _ => {
             let arg = command.unwrap_or_default();
@@ -125,6 +130,8 @@ fn main() {
             }
         });
         store.tidy();
+        let dir = data_dir.clone();
+        store.run(move |conn| meet::renew(&dir, conn));
     }
     let back = store.map(|store| ui::Back {
         app: handle.clone(),

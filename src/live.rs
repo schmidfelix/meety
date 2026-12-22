@@ -467,6 +467,21 @@ impl Watcher {
     }
 }
 
+/// The recording that is running, from a single look at the folder and without asking Hex. After a crash of Hex its
+/// manifest still says so, but nothing is written anymore.
+pub fn recording_now(dir: &Path) -> Option<Recording> {
+    let day = Duration::from_secs(24 * 60 * 60);
+    let running = fs::read_dir(dir).ok()?.flatten().filter_map(|entry| {
+        let path = entry.path().join("manifest.json");
+        if age(fs::metadata(&path).ok()?.modified().ok()?) > day {
+            return None;
+        }
+        let (rec, _) = recording(entry.file_name().to_str()?, &fs::read(path).ok()?)?;
+        (rec.status == Status::Recording).then_some(rec)
+    });
+    running.max_by_key(|r| r.started_at_ms).filter(|r| age(last_write(&dir.join(&r.id))) < QUIET)
+}
+
 fn age(time: SystemTime) -> Duration {
     time.elapsed().unwrap_or_default()
 }
