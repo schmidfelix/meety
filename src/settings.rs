@@ -10,6 +10,7 @@ use crate::ai::{self, Account, Prompt};
 use crate::calendar::Access;
 use crate::connectors::{self, Chosen, SERVICES, Status};
 use crate::db;
+use crate::hud;
 use crate::manage;
 use crate::questions::{self, Editing};
 use crate::ui::{BODY, State, TITLE, card, card_row, scroller};
@@ -373,6 +374,8 @@ pub fn page(s: &State, settings: &Settings, k: &Rc<Kit>) -> El {
         .child(heading("Calendar"))
         .children((access != Some(Access::Granted)).then(|| note(manage::connect_text(denied))))
         .child(calendar)
+        .child(heading("Recording overlay"))
+        .child(hud::setting(s, k))
         .child(heading("Claude"))
         .child(note("Writes the summaries and answers your questions. Transcripts are sent to Anthropic for that."))
         .child(line(text(claude).font(BODY).color(k.c.text_base).wrap(), again.then_some(check)))

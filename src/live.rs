@@ -20,6 +20,9 @@ const POLL: Duration = Duration::from_secs(1);
 /// If a recording writes nothing for this long, ask Hex whether it still exists.
 const QUIET: Duration = Duration::from_secs(30);
 
+/// Setting of Hex.
+const INDICATOR: &str = "meetings.show_recording_indicator";
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Status {
     Starting,
@@ -101,6 +104,40 @@ impl Hex {
         self.call(&["meetings", "stop", "--json", &format!("--id={id}")]).map(|_| ()).map_err(|e| e.message)
     }
 
+    /// The installed version can leave the microphone out of a recording. Only asks for the help text.
+    pub fn can_mute(&self) -> bool {
+        let Some(cli) = &self.cli else { return false };
+        let help = Command::new(cli).args(["meetings", "mute", "--help"]).stdin(Stdio::null()).output();
+        help.is_ok_and(|o| o.status.success())
+    }
+
+    /// Leaves the microphone out of exactly this recording, or takes it back in. The call itself goes on unchanged.
+    pub fn mute(&self, id: &str, out: bool) -> std::result::Result<(), String> {
+        let command = if out { "mute" } else { "unmute" };
+        self.call(&["meetings", command, "--json", &format!("--id={id}")]).map(|_| ()).map_err(|e| match &*e.code {
+            "disabled" => "Hex can do this once “Mute the microphone while recording” is on in Hex, under Labs.".into(),
+            _ => e.message,
+        })
+    }
+
+    /// Whether Hex leaves the microphone out of this recording. `None`: it does not say, as its switch in Labs is off.
+    pub fn muted(&self, id: &str) -> std::result::Result<Option<bool>, String> {
+        let reply = self.call(&["status", "--json"]).map_err(|e| e.message)?;
+        let meeting = &reply["meeting"];
+        Ok(meeting["microphone_muted"].as_bool().filter(|_| meeting["id"] == id))
+    }
+
+    /// Whether Hex shows its own indicator while recording.
+    pub fn indicator(&self) -> std::result::Result<bool, String> {
+        let reply = self.call(&["settings", "get", INDICATOR, "--json"]).map_err(|e| e.message)?;
+        reply["settings"][0]["value"].as_bool().ok_or("Hex gave no clear answer. An update of Hex may help.".into())
+    }
+
+    pub fn set_indicator(&self, on: bool) -> std::result::Result<(), String> {
+        let value = if on { "true" } else { "false" };
+        self.call(&["settings", "set", INDICATOR, value, "--json"]).map(|_| ()).map_err(|e| e.message)
+    }
+
     // ponytail: relies on the CLI giving up by itself after 15 seconds, as documented.
     pub fn call(&self, args: &[&str]) -> std::result::Result<Value, Refusal> {
         let refusal = |code: &str, message: String| Refusal { code: code.into(), message };
@@ -122,9 +159,10 @@ impl Hex {
             "not-running" => "Hex is not running. Open Hex and try again.".into(),
             "feature-off" => "Meetings are turned off in Hex. Turn them on there under Meetings.".into(),
             "not-ready" => "Hex is not set up yet. Open Hex and finish the setup.".into(),
+            "not-recording" => "Hex is not recording a meeting right now.".into(),
             "busy" => format!("Hex is busy. Try again in a moment. ({detail})"),
             "meeting-mismatch" => {
-                "This recording is not the one Hex is making right now, so nothing was stopped.".into()
+                "This recording is not the one Hex is making right now, so nothing was changed.".into()
             }
             _ if detail.is_empty() => "Hex gave no clear answer. An update of Hex may help.".into(),
             _ => format!("Hex reported an error: {detail}"),
@@ -580,6 +618,27 @@ pub mod tests {
     }
 
     /// One pass; events as "id status" or "id from: texts".
+    #[test]
+    fn leaves_the_microphone_out_of_the_named_recording() {
+        let hex = fake("mikrofon");
+        answer(&hex, 2, "");
+        assert!(!hex.can_mute(), "a Hex from before this command");
+        answer(&hex, 0, r#"{"status":"done","changed":true}"#);
+        assert!(hex.can_mute());
+        assert_eq!((hex.mute("7-1", true), hex.mute("7-1", false)), (Ok(()), Ok(())));
+        assert!(asked(&hex).ends_with("\nmeetings|mute|--json|--id=7-1|\nmeetings|unmute|--json|--id=7-1|\n"));
+        answer(&hex, 1, r#"{"status":"error","code":"disabled","message":"x"}"#);
+        assert!(hex.mute("7-1", true).unwrap_err().contains("under Labs"));
+
+        let status = |meeting: &str| {
+            answer(&hex, 0, &format!(r#"{{"status":"ready","meeting":{meeting}}}"#));
+            hex.muted("7-1").unwrap()
+        };
+        assert_eq!(status(r#"{"state":"recording","id":"7-1","microphone_muted":true}"#), Some(true));
+        assert_eq!(status(r#"{"state":"recording","id":"7-1"}"#), None, "its switch in Labs is off");
+        assert_eq!(status(r#"{"state":"recording","id":"8-1","microphone_muted":true}"#), None, "another recording");
+    }
+
     fn pass(w: &mut Watcher) -> Vec<String> {
         let mut out = Vec::new();
         w.pass(&mut |event| {

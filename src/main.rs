@@ -11,6 +11,7 @@ mod detail;
 mod filing;
 mod folder;
 mod hex;
+mod hud;
 mod jobs;
 mod live;
 mod manage;
@@ -68,7 +69,7 @@ fn main() {
 
     let reader = db::open(&data_dir).map(|conn| Arc::new(Mutex::new(conn)));
     let can_import = reader.is_ok();
-    let app = App::new(ui::spec());
+    let mut app = App::new(ui::spec());
     let handle = app.handle();
     // For screenshots and for trying things out, independent of the system setting.
     let force_dark = match env::var("MEETY_APPEARANCE").as_deref() {
@@ -100,8 +101,14 @@ fn main() {
         hex: live::Hex::new(&hex_dir),
         ask: Arc::new(jobs::ask_claude),
     });
+    let overlay = back.as_ref().map(|back| hud::Overlay::new(&mut app, back, force_dark)).unwrap_or_default();
     let app = record::menu(false).into_iter().fold(app, |app, item| app.menu_item(item));
-    app.init(move || ui::State::new(reader, back, force_dark))
+    let init = move || {
+        let mut s = ui::State::new(reader, back, force_dark);
+        s.record.hud = overlay;
+        s
+    };
+    app.init(init)
         .chrome(Chrome { full_size_content: true, traffic_lights: Some((18.0, 25.0)), drag_regions: true })
         .transparent(true)
         .centered()
@@ -123,6 +130,7 @@ fn main() {
                 return;
             }
             let Some((requests, changed)) = channels.take() else { return };
+            handle.update(|s: &mut ui::State, _| s.sync_indicator());
             let (app, dir) = (handle.clone(), data_dir.clone());
             std::thread::spawn(move || match db::open(&dir) {
                 Ok(mut conn) => jobs::summarize(&mut conn, &requests, jobs::ask_claude, |id, progress| {

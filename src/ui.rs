@@ -114,6 +114,19 @@ pub struct State {
     pub kits: [Rc<Kit>; 2],
 }
 
+/// Light and dark.
+pub fn kits() -> [Rc<Kit>; 2] {
+    let kit = |bg, fg, accent| {
+        let c = |s| hex(s).expect("valid color");
+        let mut kit = Kit::from_palette(PaletteSeed { bg: c(bg), fg: c(fg), accent: c(accent) });
+        kit.radius = Radius { xs: 6.0, sm: 8.0, md: 10.0, lg: 14.0, xl: 18.0 };
+        // Off by default; Escape then only takes the focus from the field in the popover.
+        kit.popover_escape = true;
+        Rc::new(kit)
+    };
+    [kit("#ffffff", "#1d1d1f", "#2a6ae0"), kit("#1c1c1e", "#ececee", "#7fb0ff")]
+}
+
 enum HomeRow {
     Day(String),
     Meeting(usize),
@@ -123,14 +136,6 @@ enum HomeRow {
 
 impl State {
     pub fn new(reader: db::Result<Reader>, back: Option<Back>, force_dark: Option<bool>) -> Self {
-        let kit = |bg, fg, accent| {
-            let c = |s| hex(s).expect("valid color");
-            let mut kit = Kit::from_palette(PaletteSeed { bg: c(bg), fg: c(fg), accent: c(accent) });
-            kit.radius = Radius { xs: 6.0, sm: 8.0, md: 10.0, lg: 14.0, xl: 18.0 };
-            // Off by default; Escape then only takes the focus from the field in the popover.
-            kit.popover_escape = true;
-            Rc::new(kit)
-        };
         let mut s = State {
             back,
             reader: None,
@@ -159,7 +164,7 @@ impl State {
             transcripts: Latest::default(),
             sidebar: PaneState::new(248.0).range(200.0, 380.0),
             force_dark,
-            kits: [kit("#ffffff", "#1d1d1f", "#2a6ae0"), kit("#1c1c1e", "#ececee", "#7fb0ff")],
+            kits: kits(),
         };
         match reader {
             Ok(reader) => {

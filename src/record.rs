@@ -9,6 +9,7 @@ use rune_kit::{Button, ButtonVariant, Callout, ControlSize, Kit, Spinner};
 
 use crate::db::{Segment, Transcript};
 use crate::detail::{DOC, NOTES, Open, line_icon};
+use crate::hud;
 use crate::live::{self, Event, Loose, Recording, Status};
 use crate::manage::{self, MenuFor};
 use crate::ui::{BODY, State, TIME, clock, list_row};
@@ -30,13 +31,15 @@ pub struct Recorder {
     /// Draft for which Hex is being asked to start.
     starting: Option<String>,
     /// Hex was asked to stop the current recording.
-    stopping: bool,
+    pub stopping: bool,
     /// Finished in Hex, on its way through the import.
     ended: Option<String>,
     /// Why there is no transcript for these notes.
     failed: HashMap<String, String>,
     /// Notes without a meeting, newest first.
     pub loose: Vec<Loose>,
+    /// The capsule that shows the recording above all windows.
+    pub hud: hud::Overlay,
     /// The menu offers to stop.
     in_menu: bool,
     /// The time last shown, in seconds.
@@ -48,7 +51,7 @@ pub fn now() -> i64 {
 }
 
 impl Recorder {
-    fn is_current(&self, id: &str) -> bool {
+    pub fn is_current(&self, id: &str) -> bool {
         self.current.as_ref().is_some_and(|r| r.id == id)
     }
 
@@ -167,18 +170,21 @@ impl State {
         let Some(back) = &self.back else { return };
         let (hex, app) = (back.hex.clone(), back.app.clone());
         self.record.stopping = true;
+        self.refresh_hud();
         std::thread::spawn(move || {
             let result = hex.stop(&id);
             app.update(move |s: &mut State, tx: &mut Tx| {
                 if let (Err(e), true) = (result, s.record.is_current(&id)) {
                     s.record.stopping = false;
+                    s.refresh_hud();
+                    s.record.hud.failed(&e);
                     s.failed(e, tx);
                 }
             });
         });
     }
 
-    fn open_recording(&mut self, id: String, tx: &mut Tx) {
+    pub fn open_recording(&mut self, id: String, tx: &mut Tx) {
         self.open(id, None, tx);
         tx.focus_when_shown(DOC, false);
     }
@@ -262,6 +268,7 @@ impl State {
         {
             eprintln!("Cannot update the menu: {e:?}");
         }
+        self.refresh_hud();
         self.record_tick(tx);
     }
 
@@ -318,11 +325,11 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
 
 // Views
 
-fn dot(k: &Kit) -> El {
+pub fn dot(k: &Kit) -> El {
     el().size(8.0, 8.0).radius(4.0).fill(k.c.danger.fg)
 }
 
-fn time(ms: i64, k: &Kit) -> El {
+pub fn time(ms: i64, k: &Kit) -> El {
     text(clock(ms)).font(TIME).color(k.c.text_base)
 }
 

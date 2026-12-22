@@ -1,8 +1,10 @@
 # Meety
 
-Turns the meeting transcripts from Hex into a searchable Mac app. Built in Rust with [Rune](https://github.com/anomalyco/rune). New recordings show up on their own once Hex has transcribed them. Meety only reads the Hex folder and never writes to it; it starts and stops recordings through the `hex` CLI.
+Turns the meeting transcripts from Hex into a searchable Mac app. Built in Rust with [Rune](https://github.com/anomalyco/rune). New recordings show up on their own once Hex has transcribed them. Meety only reads the Hex folder and never writes to it; everything it changes in Hex goes through the `hex` CLI.
 
 Record (⌘N) starts a recording in Hex and opens a page for notes; from a folder, the meeting ends up in that folder. A recording started in Hex shows up by itself, as a red dot with the time that leads to it. During the meeting the transcript runs along in a column (⌘T), a few seconds behind, and ⌘J asks about what was said so far. Stop (⇧⌘S) ends the recording, and the summary then builds on the notes: your lines stay word for word, the AI adds to them in gray. The notes themselves remain (⇧⌘M) and can be changed to summarize again. If nothing comes of a recording, its notes stay in the list.
+
+While Hex records, a small capsule with the time stays above all windows, also with the window closed and no matter where the recording was started. A click on the time opens the meeting, everything around it drags the capsule. Under the pointer it offers Stop, which asks once more. "Leave me out" keeps your own microphone out of the recording, for a word with someone in the room; it does not mute you in the call, the others still hear you. That button needs a version of Hex with `hex meetings mute` and, in Hex under Labs, "Mute the microphone while recording". The capsule takes the place of Hex's own indicator: Meety turns that off once and puts it back when "Recording overlay" in the settings is turned off. While Meety is not running, neither shows. The capsule asks macOS to stay out of screen sharing, which not every app respects, so it never shows a title.
 
 Closing the window leaves Meety running, so imports, summaries and answers go on. The Dock icon brings the window back, ⌘Q quits. "New Meeting" and "Stop Recording" are also in the File menu, so they work without the window.
 
@@ -14,7 +16,7 @@ Tasks in a summary can be ticked, and a tick stays when the summary is written a
 
 If you turn it on, the chat also looks things up in Missive, Gmail, Google Calendar, Google Drive, Notion and Asana, as far as they are connected to your Claude account: "What did the client write after the call?" It can only read there.
 
-⌘, opens the settings: a few lines about you (name, role, company, spellings), prompt templates, saved questions, calendar, other services, the Claude account and the command that connects Claude Code. All of it is saved on this Mac.
+⌘, opens the settings: a few lines about you (name, role, company, spellings), prompt templates, saved questions, calendar, the recording overlay, other services, the Claude account and the command that connects Claude Code. All of it is saved on this Mac.
 
 ### Deleting meetings and passages
 
@@ -100,7 +102,7 @@ open -W --stdout /tmp/calendar.txt target/bundle/Meety.app --args calendar reque
 
 | Variable | Meaning | Default |
 | --- | --- | --- |
-| `MEETY_DATA_DIR` | folder of `meety.db` | `~/Library/Application Support/Meety` |
+| `MEETY_DATA_DIR` | folder of `meety.db`; if only this is set, Meety leaves the indicator setting of Hex alone | `~/Library/Application Support/Meety` |
 | `MEETY_HEX_DIR` | meetings from Hex; if set, Meety never controls the real Hex | `~/Library/Application Support/hex/meetings` |
 | `MEETY_HEX_CLI` | debug only, together with `MEETY_HEX_DIR`: script that stands in for the `hex` CLI | none |
 | `MEETY_APPEARANCE` | force `light` or `dark` | same as the system |
@@ -146,6 +148,8 @@ MEETY_DATA_DIR=/tmp/meety-test target/debug/meety --snap search.png --script inp
 
 `input.json` is a list such as `[{"t":0.6,"type":"key","name":"k","cmd":true},{"t":0.8,"type":"type","text":"plan"}]`. `--realtime` is needed as soon as the import or background queries are involved. Without `MEETY_TEST_ANSWER`, every run with `--realtime` really calls the AI for meetings that are due. Build with `--release --features rune/tooling` to measure. Native glass is not visible this way; an opaque color stands in for it.
 
+The recording overlay is a window of its own: `--window recording` instead of the home page, with a made-up recording in `MEETY_HEX_DIR` and a script for `MEETY_HEX_CLI`.
+
 Real meeting content does not belong in the repository, not even as a screenshot or test data.
 
 ## Structure
@@ -154,6 +158,7 @@ Real meeting content does not belong in the repository, not even as a screenshot
 - `src/hex.rs`: import from the Hex folder
 - `src/live.rs`: follows, starts and stops the recording in Hex, reads the transcript while it grows, keeps the user's notes. `live_notes` in `src/jobs.rs` checks a summary with notes with the real AI, only on request
 - `src/record.rs`: the recording in the interface: start, stop, notes without a meeting
+- `src/hud.rs`: the capsule above all windows during a recording, the microphone switch and Hex's own indicator
 - `src/spelling.rs`: teaches misheard names to Hex and corrects them in existing meetings; the database keeps what Hex wrote
 - `src/ai.rs`, `prompts/`: calling the `claude` CLI and taking its answer apart. Each purpose has a template (`*.md`) the user can replace and fixed rules (`*.rules.md`) that are always added; `about.rules.md` says what may become of the lines about the user
 - `src/summary.rs`: the summary as editor text, references and checkboxes
