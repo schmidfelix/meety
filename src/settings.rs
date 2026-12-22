@@ -11,6 +11,7 @@ use crate::calendar::Access;
 use crate::db;
 use crate::manage;
 use crate::ui::{BODY, State, TITLE, scroller};
+use crate::unsaved::{self, Place};
 
 /// Saves this long after the last keystroke.
 const SAVE_SECONDS: f64 = 0.6;
@@ -25,11 +26,15 @@ const PROMPTS: [(Prompt, &str, &str); 3] = [
 
 #[derive(Default)]
 pub struct Settings {
-    /// The user's own templates, as saved.
-    own: [Option<String>; PROMPTS.len()],
+    /// The user's own templates, as saved. `None`: not read yet; until then none can be edited, since the default
+    /// would take the place of the user's own.
+    own: Option<[Option<String>; PROMPTS.len()]>,
+    /// The template to open once they are read.
+    wanted: Option<usize>,
     /// The template being edited.
     editing: Option<(usize, TextEdit)>,
     save_at: Option<f64>,
+    /// The templates could not be read.
     error: Option<String>,
     /// `None`: still looking.
     account: Option<Account>,
@@ -48,13 +53,26 @@ impl State {
         let Some(back) = &self.back else { return };
         let app = back.app.clone();
         back.store.run(move |conn| {
-            let own = PROMPTS.map(|(prompt, ..)| db::setting(conn, prompt.key()).ok().flatten());
-            app.update(move |s: &mut State, _: &mut Tx| {
-                if let Some(settings) = &mut s.settings {
-                    settings.own = own;
-                }
-            });
+            let own: db::Result<Vec<_>> = PROMPTS.iter().map(|(prompt, ..)| db::setting(conn, prompt.key())).collect();
+            let own = own.map_err(|e| e.to_string());
+            app.update(move |s: &mut State, tx: &mut Tx| s.templates_loaded(own, tx));
         });
+    }
+
+    fn templates_loaded(&mut self, own: std::result::Result<Vec<Option<String>>, String>, tx: &mut Tx) {
+        let Some(settings) = &mut self.settings else { return };
+        let mut own = match own {
+            Ok(own) => own.into_iter(),
+            Err(e) => return settings.error = Some(e),
+        };
+        // What could not be written yet counts, not what the database has.
+        settings.own = Some(PROMPTS.map(|(prompt, ..)| {
+            let own = own.next().flatten();
+            self.unsaved.value(&Place::Setting(prompt.key())).cloned().unwrap_or(own)
+        }));
+        if let Some(i) = settings.wanted.take() {
+            self.edit_template(i, tx);
+        }
     }
 
     pub fn close_settings(&mut self, tx: &mut Tx) {
@@ -85,7 +103,8 @@ impl State {
         let Some(settings) = &mut self.settings else { return };
         let closes = settings.editing.take_if(|(open, _)| *open == i).is_some();
         if !closes {
-            let text = settings.own[i].as_deref().unwrap_or(PROMPTS[i].0.template()).trim();
+            let Some(own) = &settings.own else { return settings.wanted = Some(i) };
+            let text = own[i].as_deref().unwrap_or(PROMPTS[i].0.template()).trim();
             settings.editing = Some((i, TextEdit::new(text)));
             tx.focus_when_shown(FIELD, false);
         }
@@ -123,18 +142,12 @@ impl State {
     }
 
     fn store_template(&mut self, i: usize, own: Option<String>) {
-        let (Some(settings), Some(back)) = (&mut self.settings, &self.back) else { return };
+        let Some(settings) = &mut self.settings else { return };
         settings.save_at = None;
-        settings.own[i] = own.clone();
-        let app = back.app.clone();
-        back.store.run(move |conn| {
-            let error = db::set_setting(conn, PROMPTS[i].0.key(), own.as_deref()).err().map(|e| e.to_string());
-            app.update(move |s: &mut State, _: &mut Tx| {
-                if let Some(settings) = &mut s.settings {
-                    settings.error = error;
-                }
-            });
-        });
+        if let Some(all) = &mut settings.own {
+            all[i] = own.clone();
+        }
+        self.keep(Place::Setting(PROMPTS[i].0.key()), own);
     }
 
     /// Runs every frame, for saving after a pause.
@@ -213,7 +226,12 @@ pub fn page(s: &State, settings: &Settings, k: &Rc<Kit>) -> El {
         )
     };
     let failed = settings.error.as_ref().map(|e| {
-        Callout::danger().title("The template isn’t saved").description(e.clone()).build(k).key("error").mt(16.0)
+        Callout::danger()
+            .title("Your templates can’t be read right now")
+            .description(e.clone())
+            .build(k)
+            .key("error")
+            .mt(16.0)
     });
     let mono = TextStyle::new(12.0, 400.0).lh(18.0).family(Family::Mono);
     let access = s.manage.access;
@@ -234,6 +252,7 @@ pub fn page(s: &State, settings: &Settings, k: &Rc<Kit>) -> El {
     };
     let page = col()
         .child(text("Settings").font(TITLE).color(k.c.text_base).role("heading"))
+        .children(unsaved::notice(s, k).map(|n| n.mt(16.0)))
         .children(failed)
         .child(heading("Prompt templates"))
         .child(note(
@@ -255,7 +274,7 @@ pub fn page(s: &State, settings: &Settings, k: &Rc<Kit>) -> El {
 
 fn template(settings: &Settings, i: usize, k: &Kit) -> El {
     let (prompt, name, about) = PROMPTS[i];
-    let own = settings.own[i].is_some();
+    let own = settings.own.as_ref().is_some_and(|own| own[i].is_some());
     let editing = settings.editing.as_ref().filter(|(open, _)| *open == i).map(|(_, edit)| edit);
     let badge = own.then(|| {
         let label = text("Customized").font(k.ty.ui).color(k.c.text_accent);
@@ -366,12 +385,38 @@ mod tests {
         rt.state.back.as_ref().unwrap().store.flush();
         assert!(stored().unwrap().ends_with('!'));
         rt.update(|s, tx| s.open_settings(tx));
-        wait(&mut rt, |s| s.settings.as_ref().unwrap().own[0].is_some());
+        wait(&mut rt, |s| s.settings.as_ref().unwrap().own.as_ref().is_some_and(|own| own[0].is_some()));
         rt.update(|s, tx| s.edit_template(0, tx));
         rt.frame(1.0 / 60.0);
         press(&mut rt, Key::Command('a'));
         press(&mut rt, Key::Text(" ".into()));
         settle(&mut rt);
         assert_eq!(stored(), None);
+    }
+
+    #[test]
+    fn a_template_opened_before_it_is_read_is_the_users_own() {
+        let (mut rt, dir, _say) = with_ai("vorlage-langsam");
+        let conn = db::open(&dir).unwrap();
+        db::set_setting(&conn, Prompt::Summary.key(), Some("MY OWN TEMPLATE")).unwrap();
+        // The writer is busy, for example while something is imported.
+        rt.state.back.as_ref().unwrap().store.run(|_| std::thread::sleep(std::time::Duration::from_millis(300)));
+        rt.update(|s, tx| s.open_settings(tx));
+        rt.update(|s, tx| s.edit_template(0, tx));
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.settings.as_ref().unwrap().editing.is_none(), "nothing to edit yet");
+        wait(&mut rt, |s| s.settings.as_ref().unwrap().editing.is_some());
+        rt.key(KeyEvent { key: Key::Text("x".into()), mods: Mods::default() });
+        rt.frame(1.0 / 60.0);
+        rt.update(|s, _| s.quit());
+        assert_eq!(db::setting(&conn, Prompt::Summary.key()).unwrap().unwrap(), "MY OWN TEMPLATEx");
+
+        // What can’t be read is no missing template.
+        conn.execute_batch("ALTER TABLE settings RENAME TO gone").unwrap();
+        rt.update(|s, tx| s.close_settings(tx));
+        rt.update(|s, tx| s.open_settings(tx));
+        rt.update(|s, tx| s.edit_template(0, tx));
+        wait(&mut rt, |s| s.settings.as_ref().unwrap().error.is_some());
+        assert!(rt.state.settings.as_ref().unwrap().editing.is_none() && rt.find("error").is_some());
     }
 }

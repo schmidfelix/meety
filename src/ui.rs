@@ -27,6 +27,7 @@ use crate::filing::{self, Library};
 use crate::jobs::Store;
 use crate::manage::{self, Manage, Place};
 use crate::settings::{self, Settings};
+use crate::unsaved::{self, Unsaved};
 
 /// Shared read connection; the import writes through its own.
 pub type Reader = Arc<Mutex<Connection>>;
@@ -68,6 +69,7 @@ pub struct State {
     /// The first import pass is done.
     scanned: bool,
     pub problems: Vec<String>,
+    pub unsaved: Unsaved,
     query: TextEdit,
     pub open: Option<Open>,
     pub live: Option<Live>,
@@ -111,6 +113,7 @@ impl State {
             home: Vec::new(),
             scanned: false,
             problems: Vec::new(),
+            unsaved: Unsaved::default(),
             query: TextEdit::new(""),
             open: None,
             live: None,
@@ -226,11 +229,7 @@ impl State {
 
     /// When quitting: everything onto the disk before the process ends.
     pub fn quit(&mut self) {
-        self.save();
-        self.save_template();
-        if let Some(back) = &self.back {
-            back.store.flush();
-        }
+        self.settle();
     }
 
     pub fn query_changed(&mut self, tx: &mut Tx) {
@@ -307,6 +306,7 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         s.transcript_loaded(&id, transcript, tx);
     }
     s.settings_tick(now);
+    s.retry(now);
     s.tick(now) | s.note_faded(now) | changed
 }
 
@@ -587,7 +587,7 @@ fn home(s: &State, k: &Rc<Kit>, width: f32) -> El {
             };
             el().w_full().pt(12.0).child(chat::field(s, &hint, k))
         }))
-        .children(problems(s, k).map(|p| p.mt(16.0)))
+        .children([unsaved::notice(s, k), problems(s, k)].into_iter().flatten().map(|p| p.mt(16.0)))
         .child(list)
         .children(s.home.is_empty().then(|| {
             text("Nothing here yet. Drag meetings onto the folder, or select them and press ⌘O.")

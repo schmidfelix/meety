@@ -15,13 +15,14 @@ mod settings;
 mod suggest;
 mod summary;
 mod ui;
+mod unsaved;
 
 use std::env;
 use std::path::PathBuf;
 use std::sync::mpsc::channel;
 use std::sync::{Arc, Mutex};
 
-use rune::{App, Chrome, ColorScheme, MenuItem};
+use rune::{App, Chrome, CloseResponse, ColorScheme, MenuItem, QuitResponse};
 
 use crate::jobs::Store;
 
@@ -85,8 +86,13 @@ fn main() {
                 .key_equivalent("cmd+,".parse().expect("valid shortcut")),
         )
         .centered()
+        .on_quit_request(|s, tx| s.may_quit(tx))
+        // Closing the window quits the app.
+        .on_close_request(|s, tx| match s.may_quit(tx) {
+            QuitResponse::Quit => CloseResponse::Close,
+            QuitResponse::Defer => CloseResponse::Defer,
+        })
         .on_quit(|s, _| s.quit())
-        .on_close(|s, _| s.quit())
         .on_ready(move |_| {
             if !can_import {
                 return;

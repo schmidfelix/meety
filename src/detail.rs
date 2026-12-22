@@ -23,6 +23,7 @@ use crate::jobs::{Progress, Run};
 use crate::manage;
 use crate::summary::{self, Source};
 use crate::ui::{Answer, BODY, QUICK, State, TIME, TITLE, clock, fold, pressable, rows, scroller};
+use crate::unsaved::{self, Place};
 
 /// How long a transcript line stays highlighted after jumping to it.
 const MARK_SECONDS: f64 = 2.5;
@@ -89,7 +90,6 @@ pub struct Open {
     title_changed: bool,
     doc_changed: bool,
     save_at: Option<f64>,
-    save_error: Option<String>,
     /// Counts edits and saves. Anything loaded that was requested before is outdated.
     edits: u64,
     /// Position in the text under the pointer.
@@ -155,7 +155,6 @@ impl Open {
             title_changed: false,
             doc_changed: false,
             save_at: None,
-            save_error: None,
             edits: 0,
             hover: None,
             overlay: None,
@@ -256,8 +255,14 @@ impl State {
         });
     }
 
-    fn loaded(&mut self, id: &str, edits: u64, summary: Answer<db::Summary>) {
+    fn loaded(&mut self, id: &str, edits: u64, mut summary: Answer<db::Summary>) {
         let title = self.meetings.iter().find(|m| m.id == id).map(|m| m.title.clone());
+        // What could not be written yet counts, not what the database has.
+        let unsaved = |place| self.unsaved.value(&place).cloned().flatten();
+        let title = unsaved(Place::Title(id.to_owned())).filter(|t| !t.trim().is_empty()).or(title);
+        if let (Ok(summary), Some(html)) = (&mut summary, unsaved(Place::Summary(id.to_owned()))) {
+            (summary.html, summary.edited) = (Some(html), true);
+        }
         let Some(open) = self.open.as_mut().filter(|o| o.id == id) else { return };
         if open.edits != edits {
             return self.reload();
@@ -298,7 +303,7 @@ impl State {
 
     /// Sends unsaved changes to the writer.
     pub fn save(&mut self) {
-        let (Some(open), Some(back)) = (&mut self.open, &self.back) else { return };
+        let Some(open) = &mut self.open else { return };
         open.save_at = None;
         let title = std::mem::take(&mut open.title_changed).then(|| open.title.text.clone());
         let html = std::mem::take(&mut open.doc_changed).then(|| summary::to_html(&open.doc, &open.ai));
@@ -307,33 +312,16 @@ impl State {
         }
         // Whatever is still being loaded does not know this change.
         open.edits += 1;
-        if html.is_some()
-            && let Some(Ok(summary)) = &mut open.summary
-        {
-            summary.edited = true;
+        let id = open.id.clone();
+        if html.is_some() {
+            if let Some(Ok(summary)) = &mut open.summary {
+                summary.edited = true;
+            }
+            self.keep(Place::Summary(id.clone()), html);
         }
-        let (id, app, renamed) = (open.id.clone(), back.app.clone(), title.is_some());
-        back.store.run(move |conn| {
-            let result = title
-                .as_ref()
-                .map_or(Ok(()), |t| db::rename_meeting(conn, &id, t))
-                .and(html.as_ref().map_or(Ok(()), |h| db::save_summary(conn, &id, h)));
-            let error = result.err().map(|e| e.to_string());
-            app.update(move |s, _| s.saved(&id, title.is_some(), html.is_some(), error));
-        });
-        if renamed {
+        if title.is_some() {
+            self.keep(Place::Title(id), title);
             self.reload();
-        }
-    }
-
-    fn saved(&mut self, id: &str, title: bool, doc: bool, error: Option<String>) {
-        if let Some(open) = self.open.as_mut().filter(|o| o.id == id) {
-            // Not saved: stays marked and goes along with the next edit or when leaving.
-            open.title_changed |= title && error.is_some();
-            open.doc_changed |= doc && error.is_some();
-            open.save_error = error;
-        } else if let Some(error) = error {
-            self.problems.push(format!("A change could not be saved: {error}"));
         }
     }
 
@@ -382,21 +370,18 @@ impl State {
         if let Some(Ok(summary)) = &mut open.summary {
             (summary.pending, summary.error) = (true, None);
         }
-        let _ = back.wanted.send(open.id.clone());
+        // Not before the user's text is written, or the new version would not know that it replaces it.
+        let (id, wanted) = (open.id.clone(), back.wanted.clone());
+        self.write_then(Place::Summary(id.clone()), move |_| Ok(wanted.send(id)?));
     }
 
     /// Brings the other version to the front.
     pub fn swap(&mut self) {
         self.save();
-        let (Some(open), Some(back)) = (&mut self.open, &self.back) else { return };
+        let Some(open) = &mut self.open else { return };
         open.fresh_version = false;
-        let (id, app) = (open.id.clone(), back.app.clone());
-        back.store.run(move |conn| {
-            if let Err(e) = db::swap_summary(conn, &id) {
-                let e = e.to_string();
-                app.update(move |s, _| s.saved(&id, false, false, Some(e)));
-            }
-        });
+        let id = open.id.clone();
+        self.write_then(Place::Summary(id.clone()), move |conn| db::swap_summary(conn, &id));
         self.reload();
     }
 
@@ -441,8 +426,10 @@ impl State {
         let (id, name, app) = (open.id.clone(), name.text.clone(), back.app.clone());
         back.store.run(move |conn| {
             let error = db::rename_speaker(conn, &id, &key, &name).err().map(|e| e.to_string());
-            app.update(move |s, _| {
-                s.saved(&id, false, false, error);
+            app.update(move |s, tx| {
+                if let Some(e) = error {
+                    s.failed(e, tx);
+                }
                 s.load_transcript();
             });
         });
@@ -683,9 +670,8 @@ fn summary_page(s: &State, open: &Open, m: &Meeting, width: f32, k: &Rc<Kit>) ->
         .child(rune::auto_grow(title, 1, 2))
         .child(manage::meta(s, m, open, (width - 80.0).min(680.0), k))
         .child(el().h(10.0));
-    if let Some(error) = &open.save_error {
-        let note = Callout::danger().title("Your change isn’t saved yet").description(error.clone());
-        page = page.child(note.build(k).mb(16.0));
+    if let Some(notice) = unsaved::notice(s, k) {
+        page = page.child(notice.mb(16.0));
     }
     let live = s.live.as_ref().filter(|l| l.id == open.id);
     let summary = match &open.summary {

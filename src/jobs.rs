@@ -12,6 +12,9 @@ use rusqlite::Connection;
 use crate::db::{self, Result};
 use crate::{ai, filing, summary};
 
+/// How long quitting waits for the writer: two attempts at a database that is locked for its full time limit.
+pub const PATIENCE: Duration = Duration::from_secs(12);
+
 type Job = Box<dyn FnOnce(&mut Connection) + Send>;
 
 /// Runs jobs from the interface in order on a connection of its own. Loading runs here as well, so
@@ -30,13 +33,13 @@ impl Store {
         let _ = self.0.send(Box::new(job));
     }
 
-    /// Waits until everything requested so far is on disk, for example when quitting.
+    #[cfg(test)]
     pub fn flush(&self) {
         let (tx, rx) = channel();
         self.run(move |_| {
             let _ = tx.send(());
         });
-        let _ = rx.recv_timeout(Duration::from_secs(5));
+        let _ = rx.recv_timeout(PATIENCE);
     }
 }
 

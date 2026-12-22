@@ -246,10 +246,15 @@ impl State {
             let result = work(conn).map_err(|e| e.to_string());
             app.update(move |s: &mut State, tx: &mut Tx| match result {
                 Ok(value) => then(s, value, tx),
-                Err(e) => s.note(Note { text: e, undo: None, instead: None, until: 0.0 }, tx),
+                Err(e) => s.failed(e, tx),
             });
         });
         self.reload();
+    }
+
+    /// Something the user asked for did not work.
+    pub fn failed(&mut self, error: String, tx: &mut Tx) {
+        self.note(Note { text: error, undo: None, instead: None, until: 0.0 }, tx);
     }
 
     fn note(&mut self, mut note: Note, tx: &mut Tx) {
