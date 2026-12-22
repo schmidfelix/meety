@@ -47,6 +47,7 @@ use crate::settings::{self, Settings};
 use crate::steps;
 use crate::takeover::Changed;
 use crate::today::{self, Today};
+use crate::trouble::{self, Trouble};
 use crate::unsaved::{self, Unsaved};
 
 /// Shared read connection; the import writes through its own.
@@ -129,6 +130,7 @@ pub struct State {
     pub calls: Calls,
     pub changed: Changed,
     pub login: Login,
+    pub trouble: Option<Trouble>,
     pub chat: chat::Chats,
     /// Covers everything else while open.
     pub settings: Option<Settings>,
@@ -216,6 +218,7 @@ impl State {
             calls: Calls::default(),
             changed: Changed::default(),
             login: Login::default(),
+            trouble: None,
             chat: chat::Chats::default(),
             settings: None,
             list_offset: Rc::default(),
@@ -973,6 +976,7 @@ fn home(s: &State, k: &Rc<Kit>, (width, height): (f32, f32), glass: bool) -> El 
             row().w_full().gap(8.0).pt(10.0).center_y().child(line).children(hex_buttons(false, k)).key("no-hex")
         }))
         .children(first::question(s, k).filter(|_| s.at_all()).map(|q| q.mt(14.0)))
+        .children(trouble::notice(s, k).filter(|_| s.at_all()))
         // One question at a time.
         .children(login::offer(s, k).filter(|_| !empty && s.at_all() && s.unasked == 0))
         .children(block)

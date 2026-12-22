@@ -649,7 +649,9 @@ impl State {
                     live.text = Some(text);
                 }
             }
+            Progress::Trouble(outage) => self.trouble(id, outage),
             Progress::Done => {
+                self.tried();
                 self.asked.remove(id);
                 let touched = self.live.take().is_some_and(|l| l.run.touched.load(Ordering::SeqCst));
                 if let Some(open) = self.open.as_mut().filter(|o| o.id == id) {

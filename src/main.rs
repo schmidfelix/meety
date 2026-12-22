@@ -47,6 +47,7 @@ mod summary;
 mod takeover;
 mod today;
 mod trash;
+mod trouble;
 mod ui;
 mod unsaved;
 mod voices;
@@ -164,10 +165,13 @@ fn main() {
         });
         let (app, dir) = (handle.clone(), data_dir.clone());
         std::thread::spawn(move || match db::open(&dir) {
-            Ok(mut conn) => jobs::summarize(&mut conn, &requests, jobs::ask_claude, |id, progress| {
-                let id = id.to_owned();
-                app.update(move |s, _| s.progress(&id, progress));
-            }),
+            Ok(mut conn) => {
+                let notify = |id: &str, progress| {
+                    let id = id.to_owned();
+                    app.update(move |s: &mut ui::State, _| s.progress(&id, progress));
+                };
+                jobs::summarize_with(&mut conn, &requests, jobs::ask_claude, notify, ai::is_ready);
+            }
             Err(e) => eprintln!("Cannot summarize: {e}"),
         });
         let (app, dir) = (handle.clone(), data_dir.clone());

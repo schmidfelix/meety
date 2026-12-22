@@ -13,6 +13,7 @@ use rusqlite::Connection;
 
 use crate::db::{self, Result};
 use crate::gate::{self, About, Checked};
+use crate::trouble::Outlasting;
 use crate::{ai, filing, folder, language, live, moment, summary, trash};
 
 /// How long quitting waits for the writer: two attempts at a database that is locked for its full time limit.
@@ -109,6 +110,8 @@ pub enum Progress {
     Text(TextEdit),
     /// Saved, even if it is an error.
     Done,
+    /// Why no summary gets through, once that is worth telling; `None`: it is over.
+    Trouble(Option<ai::Outage>),
 }
 
 /// This many errors in a row suggest the individual meeting is not the cause (no network, limit).
@@ -119,12 +122,15 @@ const POLL: Duration = Duration::from_secs(3);
 
 /// Summarizes whatever is due, one after another; requests from `wanted` first. Returns once nobody
 /// can send requests anymore.
-pub fn summarize(
+/// `ready`: Claude Code is installed and signed in.
+pub fn summarize_with(
     conn: &mut Connection,
     wanted: &Receiver<Wanted>,
     ask: impl Fn(&Checked, &AtomicBool, &mut dyn FnMut(ai::Event)) -> std::result::Result<String, String>,
     notify: impl Fn(&str, Progress),
+    ready: impl Fn() -> bool,
 ) {
+    let mut trouble: Option<Outlasting> = None;
     let (mut failures, mut rest_until, mut wait) = (0, Instant::now(), Duration::ZERO);
     let (mut requests, mut last) = (VecDeque::new(), None);
     // Not in the database: a new start is a good time to try again.
@@ -144,18 +150,55 @@ pub fn summarize(
         };
         wait = if id.is_some() { Duration::ZERO } else { POLL };
         last = id.as_ref().map(|w| w.id.clone());
-        let Some(Wanted { id, confirmed }) = id else { continue };
+        let Some(Wanted { id, confirmed }) = id else {
+            let now = Instant::now();
+            let Some(lasting) = trouble.as_mut() else { continue };
+            if !lasting.may_look(now) {
+                continue;
+            }
+            let waiting = db::all_pending(conn).unwrap_or_default();
+            if lasting.is_solved(&ready) {
+                failed.clear();
+                rest_until = now;
+            } else if waiting.is_empty() {
+                trouble = None;
+                notify("", Progress::Trouble(None));
+            } else if !lasting.told && lasting.is_due(now) {
+                lasting.told = true;
+                notify(&waiting[0].0, Progress::Trouble(Some(lasting.outage)));
+            }
+            continue;
+        };
         let known = failed.iter().position(|(f, _)| *f == id).map(|at| failed.remove(at)).is_some();
         let done = generate(conn, &id, confirmed, &ask, &notify);
         if !matches!(done, Ok(true)) {
             failed.push((id.clone(), Instant::now()));
         }
         match done {
-            Ok(true) => failures = 0,
+            Ok(true) => {
+                failures = 0;
+                if trouble.take().is_some() {
+                    // What failed because of it need not wait any longer.
+                    failed.clear();
+                    notify(&id, Progress::Trouble(None));
+                }
+            }
             // Deleted in the meantime: nobody needs the result anymore, and nothing is wrong.
             _ if db::title(conn, &id).is_ok_and(|t| t.is_none()) => {}
             // The same meeting over and over says nothing about the others.
-            Ok(false) => failures += u32::from(!known),
+            Ok(false) => {
+                failures += u32::from(!known);
+                let error = db::summary(conn, &id).ok().and_then(|s| s.error);
+                if let Some(outage) = error.and_then(|e| ai::outage(&e)) {
+                    let now = Instant::now();
+                    let mut lasting = Outlasting::go_on(trouble.take(), outage, now, &ready);
+                    if lasting.is_due(now) {
+                        lasting.told = true;
+                        notify(&id, Progress::Trouble(Some(outage)));
+                    }
+                    trouble = Some(lasting);
+                }
+            }
             // Without the database there is no record that an attempt was made. So pause.
             Err(e) => {
                 eprintln!("Summary {id}: {e}");
@@ -169,6 +212,16 @@ pub fn summarize(
         rest_until = Instant::now() + if failures >= FAILURES { REST } else { Duration::ZERO };
         notify(&id, Progress::Done);
     }
+}
+
+#[cfg(test)]
+pub fn summarize(
+    conn: &mut Connection,
+    wanted: &Receiver<Wanted>,
+    ask: impl Fn(&Checked, &AtomicBool, &mut dyn FnMut(ai::Event)) -> std::result::Result<String, String>,
+    notify: impl Fn(&str, Progress),
+) {
+    summarize_with(conn, wanted, ask, notify, || false);
 }
 
 /// The newest meeting without a failed attempt, else the one whose attempt is the longest ago, so that none holds up

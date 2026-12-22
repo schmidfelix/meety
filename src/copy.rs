@@ -115,7 +115,7 @@ impl State {
         self.copy(PAGE.into(), content, tx);
     }
 
-    fn copy(&mut self, key: String, content: ClipboardContent, tx: &mut Tx) {
+    pub fn copy(&mut self, key: String, content: ClipboardContent, tx: &mut Tx) {
         let until = tx.clock() + SECONDS;
         self.copied = Some((key, until));
         tx.wake_at(until);

@@ -32,7 +32,32 @@ const OVERLOADED: &str = "Claude is overloaded right now.";
 /// Clearly the network, the account or its limits: nothing was answered, and the same request will work some day. Only
 /// this may be tried again without end. Any other error may well come from the text and cost a call each time.
 pub fn is_outage(error: &str) -> bool {
-    [NOT_FOUND, NO_START, SIGNED_OUT, LIMIT, ACCOUNT, OFFLINE, OVERLOADED].iter().any(|e| error.starts_with(e))
+    outage(error).is_some()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Outage {
+    /// There is no Claude Code, or it does not start.
+    Missing,
+    SignedOut,
+    Account,
+    Limit,
+    Offline,
+    Overloaded,
+}
+
+/// Which one it is, see `is_outage`.
+pub fn outage(error: &str) -> Option<Outage> {
+    let all = [
+        (NOT_FOUND, Outage::Missing),
+        (NO_START, Outage::Missing),
+        (SIGNED_OUT, Outage::SignedOut),
+        (ACCOUNT, Outage::Account),
+        (LIMIT, Outage::Limit),
+        (OFFLINE, Outage::Offline),
+        (OVERLOADED, Outage::Overloaded),
+    ];
+    all.into_iter().find(|(e, _)| error.starts_with(e)).map(|(_, outage)| outage)
 }
 
 /// The error certainly comes from what was asked, so asking the same again is no use.
@@ -230,6 +255,13 @@ pub enum Account {
     SignedOut,
     Missing,
     Unknown(String),
+}
+
+/// Claude Code is there and signed in, as far as it knows.
+pub fn is_ready() -> bool {
+    // Pictures and manual tests must not depend on the account of this Mac.
+    let invented = cfg!(debug_assertions) && env::var_os("MEETY_TEST_ANSWER").is_some();
+    !invented && matches!(account(), Account::Ready(_))
 }
 
 /// Asks the CLI who is signed in. Costs nothing, but takes a moment.
