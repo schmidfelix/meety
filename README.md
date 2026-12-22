@@ -1,10 +1,14 @@
 # Meety
 
-Turns the meeting transcripts from Hex into a searchable Mac app. Built in Rust with [Rune](https://github.com/anomalyco/rune). New recordings show up on their own once Hex has transcribed them. Meety only reads the Hex folder and never writes to it.
+Turns the meeting transcripts from Hex into a searchable Mac app. Built in Rust with [Rune](https://github.com/anomalyco/rune). New recordings show up on their own once Hex has transcribed them. Meety only reads the Hex folder and never writes to it; it starts and stops recordings through the `hex` CLI.
+
+Record (⌘N) starts a recording in Hex and opens a page for notes; from a folder, the meeting ends up in that folder. A recording started in Hex shows up by itself, as a red dot with the time that leads to it. During the meeting the transcript runs along in a column (⌘T), a few seconds behind, and ⌘J asks about what was said so far. Stop (⇧⌘S) ends the recording, and the summary then builds on the notes: your lines stay word for word, the AI adds to them in gray. The notes themselves remain (⇧⌘M) and can be changed to summarize again. If nothing comes of a recording, its notes stay in the list.
+
+Closing the window leaves Meety running, so imports, summaries and answers go on. The Dock icon brings the window back, ⌘Q quits.
 
 Meety summarizes every new meeting through the signed-in `claude` CLI, which sends the transcript to Anthropic, along with the event title and the names of the people invited if a calendar is connected. Summary, title and speaker names can be changed in the app; every bullet point carries its references from the transcript. Meetings are kept in folders and tags, and a series stays in its folder by itself.
 
-Ask questions about one meeting, a folder or all meetings, for example "What is still open from the last call with Nordwind, and how high was the offer?". Answers name the meetings and times they rest on, and a click opens them there. For meetings without a folder, the AI suggests one; nothing moves until you accept.
+Ask questions about one meeting, a folder or all meetings, for example "What is still open from the last call with Nordwind, and how high was the offer?". Answers name the meetings and times they rest on, and a click opens them there. The chat floats above the page; ⇧⌘J makes it large and small again, Esc hides it, ⌘J brings it back. For meetings without a folder, the AI suggests one; nothing moves until you accept.
 
 If you turn it on, the chat also looks things up in Missive, Gmail, Google Calendar, Google Drive, Notion and Asana, as far as they are connected to your Claude account: "What did the client write after the call?" It can only read there.
 
@@ -14,8 +18,8 @@ If you turn it on, the chat also looks things up in Missive, Gmail, Google Calen
 
 Everything goes through the `claude` CLI and its account. Guests are sent by name, never with their email address; if the calendar only knows the address, a name guessed from it and its web domain go instead.
 
-- **Summary**: transcript with speaker names, date, event title, people invited, your template.
-- **Question about one meeting**: its title, date, transcript and summary, the chat so far, your template.
+- **Summary**: transcript with speaker names, date, event title, people invited, your notes from the meeting, your template.
+- **Question about one meeting**: its title, date, transcript and summary, the chat so far, your template. While it is being recorded: the transcript up to that moment and your notes.
 - **Question about a folder or all meetings**: the question, the chat so far, your template, and whatever Claude looks up for it: titles, dates, guests, folders, tags, summaries and transcripts.
 - **Other services**, off by default and only for questions: what Claude finds in the services you turned on. Its search terms go to the service.
 - **Folder suggestion**, once per meeting without a folder: its title, event title, people invited and their web domains, tags, search terms and the start of the summary; besides that the names of your folders with up to five meeting titles each, the folder names already suggested and the web domain of your own company. No transcript.
@@ -132,6 +136,7 @@ Real meeting content does not belong in the repository, not even as a screenshot
 - `src/db.rs`: SQLite, migrations, full-text index
 - `src/hex.rs`: import from the Hex folder
 - `src/live.rs`: follows, starts and stops the recording in Hex, reads the transcript while it grows, keeps the user's notes. `live_notes` in `src/jobs.rs` checks a summary with notes with the real AI, only on request
+- `src/record.rs`: the recording in the interface: start, stop, notes without a meeting
 - `src/ai.rs`, `prompts/`: calling the `claude` CLI and taking its answer apart. Each purpose has a template (`*.md`) the user can replace and fixed rules (`*.rules.md`) that are always added
 - `src/summary.rs`: the summary as editor text, references and checkboxes
 - `src/mcp.rs`: MCP server `meety mcp`, search for the AI
