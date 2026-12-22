@@ -1,4 +1,7 @@
-//! Who said which line, from what the browser knows about a call in Google Meet.
+//! Who said which line, from what the browser knows about a call in Google Meet and the voices Hex tells apart. The
+//! limits in here come from measurements with made-up calls. Rather no name than a wrong one.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use rusqlite::{Connection, TransactionBehavior, params};
 
@@ -42,6 +45,108 @@ pub fn keep(conn: &mut Connection, recording: &str, heard: &[Heard], named: &[Na
     Ok(tx.commit()?)
 }
 
+/// A line of the transcript that is not from the user's microphone.
+#[derive(Clone, Copy, Debug)]
+pub struct Line<'a> {
+    pub start_ms: i64,
+    pub end_ms: i64,
+    /// The voice, if Hex can tell.
+    pub voice: Option<&'a str>,
+}
+
+/// Who said each line, as voice and name, `None` if that is not clear. All times count from the same moment, give or
+/// take a few seconds.
+pub fn assign(lines: &[Line], mut heard: Vec<Heard>, named: &[Named]) -> Vec<Option<(u32, String)>> {
+    let names: HashMap<u32, &str> = named.iter().map(|n| (n.voice, n.name.as_str())).collect();
+    one_voice_each(&mut heard, &names);
+    let late = delay(lines, &heard);
+    heard.iter_mut().for_each(|h| (h.start_ms, h.end_ms) = (h.start_ms - late, h.end_ms - late));
+    let voices = same_voices(lines, &heard);
+    let who = |l: &Line| {
+        let shares = shares(l, &heard);
+        // Where the browser heard somebody but is not sure who, the voice is no better.
+        if shares.is_empty() {
+            return voices.get(l.voice?).copied();
+        }
+        let (voice, ms) = leader(&shares, 80)?;
+        (ms >= 250 && ms * 100 >= 40 * (l.end_ms - l.start_ms)).then_some(voice)
+    };
+    lines.iter().map(|l| who(l).and_then(|voice| Some((voice, names.get(&voice)?.to_string())))).collect()
+}
+
+/// How long each voice was audible during a line.
+fn shares(line: &Line, heard: &[Heard]) -> BTreeMap<u32, i64> {
+    let mut shares = BTreeMap::new();
+    for h in heard {
+        let both = line.end_ms.min(h.end_ms) - line.start_ms.max(h.start_ms);
+        if both > 0 {
+            *shares.entry(h.voice).or_default() += both;
+        }
+    }
+    shares
+}
+
+/// Who has at least this part of the time, and how much that is.
+fn leader(shares: &BTreeMap<u32, i64>, percent: i64) -> Option<(u32, i64)> {
+    let (voice, ms) = shares.iter().max_by_key(|(_, ms)| **ms)?;
+    (ms * 100 >= percent * shares.values().sum::<i64>()).then_some((*voice, *ms))
+}
+
+/// Which voice from Hex is which one in the browser. Only counts while Hex hears no other one. A person can have several;
+/// one that Hex made of several people belongs to nobody.
+fn same_voices<'a>(lines: &[Line<'a>], heard: &[Heard]) -> HashMap<&'a str, u32> {
+    let mut common: HashMap<&str, BTreeMap<u32, i64>> = HashMap::new();
+    for l in lines {
+        let Some(voice) = l.voice else { continue };
+        let other = |o: &Line| o.voice.is_some_and(|v| v != voice) && o.start_ms < l.end_ms && o.end_ms > l.start_ms;
+        if !lines.iter().any(other) {
+            let all = common.entry(voice).or_default();
+            shares(l, heard).into_iter().for_each(|(v, ms)| *all.entry(v).or_default() += ms);
+        }
+    }
+    let sure = |all: &BTreeMap<u32, i64>| leader(all, 90).filter(|(_, ms)| *ms >= 5_000);
+    common.iter().filter_map(|(voice, all)| Some((*voice, sure(all)?.0))).collect()
+}
+
+/// Somebody who reloads the page comes back as another voice of the same name. Two people of the same name are there at
+/// the same time.
+fn one_voice_each(heard: &mut [Heard], names: &HashMap<u32, &str>) {
+    let mut times: BTreeMap<u32, (i64, i64)> = BTreeMap::new();
+    for h in heard.iter() {
+        let (from, to) = times.entry(h.voice).or_insert((h.start_ms, h.end_ms));
+        (*from, *to) = (h.start_ms.min(*from), h.end_ms.max(*to));
+    }
+    let mut order: Vec<_> = times.into_iter().collect();
+    order.sort_by_key(|(_, (from, _))| *from);
+    let mut people: Vec<(u32, i64)> = Vec::new();
+    let mut first: HashMap<u32, u32> = HashMap::new();
+    for (voice, (from, to)) in order {
+        let name = names.get(&voice);
+        match people.iter_mut().find(|(p, until)| name.is_some() && names.get(p) == name && *until <= from) {
+            Some((person, until)) => {
+                first.insert(voice, *person);
+                *until = to;
+            }
+            None => people.push((voice, to)),
+        }
+    }
+    heard.iter_mut().for_each(|h| h.voice = first.get(&h.voice).copied().unwrap_or(h.voice));
+}
+
+/// By how much the browser is late, up to five seconds: where most of what it heard falls into lines. With less than
+/// half a minute that could be chance.
+fn delay(lines: &[Line], heard: &[Heard]) -> i64 {
+    const STEP: i64 = 50;
+    let steps = |start: i64, end: i64| start.div_euclid(STEP)..end.div_euclid(STEP);
+    let said: HashSet<i64> = lines.iter().flat_map(|l| steps(l.start_ms, l.end_ms)).collect();
+    let heard: HashSet<i64> = heard.iter().flat_map(|h| steps(h.start_ms, h.end_ms)).collect();
+    if heard.len() < 600 {
+        return 0;
+    }
+    let fits = |late: i64| heard.iter().filter(|h| said.contains(&(*h - late))).count();
+    (-100..=100).max_by_key(|late| (fits(*late), -late.abs())).unwrap_or(0) * STEP
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -65,5 +170,84 @@ mod tests {
         trash::delete(&mut conn, &["m2".into()], 1).unwrap();
         keep(&mut conn, "m2", &[heard], &[named("Ben")]).unwrap();
         assert_eq!(count(&conn), (1, Some("Anna Berg".into())), "too late");
+    }
+
+    fn heard(all: &[(u32, i64, i64)]) -> Vec<Heard> {
+        all.iter()
+            .map(|(voice, start_ms, end_ms)| Heard { voice: *voice, start_ms: *start_ms, end_ms: *end_ms })
+            .collect()
+    }
+
+    /// The first letters of the names, `-` for nobody. Voices are named "Anna", "Ben" and so on, from 1.
+    fn who(lines: &[(i64, i64, &'static str)], heard: &[(u32, i64, i64)]) -> String {
+        let names = ["Anna", "Ben", "Cem", "Anna", "Anna"];
+        let named: Vec<_> = (1..).zip(names).map(|(voice, n)| Named { voice, name: n.into(), sure: 0.8 }).collect();
+        let line = |l: &(i64, i64, &'static str)| Line {
+            start_ms: l.0,
+            end_ms: l.1,
+            voice: Some(l.2).filter(|v| !v.is_empty()),
+        };
+        let lines: Vec<_> = lines.iter().map(line).collect();
+        let said = assign(&lines, self::heard(heard), &named);
+        said.iter().map(|s| s.as_ref().map_or('-', |(_, n)| n.chars().next().unwrap())).collect()
+    }
+
+    #[test]
+    fn a_line_needs_one_clear_speaker() {
+        let two = [(1, 0, 3_000), (2, 3_000, 6_000)];
+        assert_eq!(who(&[(0, 2_900, ""), (3_100, 6_000, ""), (2_000, 4_000, ""), (9_000, 9_900, "")], &two), "AB--");
+        // Somebody else says a word meanwhile, or half as much.
+        assert_eq!(who(&[(0, 10_000, "")], &[(1, 0, 9_000), (2, 4_000, 5_000)]), "A");
+        assert_eq!(who(&[(0, 10_000, "")], &[(1, 0, 9_000), (2, 4_000, 8_500)]), "-");
+        // Too little of the line, or of anything.
+        assert_eq!(who(&[(0, 10_000, "")], &[(1, 0, 3_900)]), "-");
+        assert_eq!(who(&[(0, 10_000, "")], &[(1, 0, 4_000)]), "A");
+        assert_eq!(who(&[(0, 400, "")], &[(1, 0, 200)]), "-");
+        // Somebody without a name, and nothing from the browser at all.
+        assert_eq!(who(&[(0, 3_000, "s1")], &[(9, 0, 3_000)]), "-");
+        assert_eq!(who(&[(0, 3_000, "s1"), (3_000, 6_000, "")], &[]), "--");
+    }
+
+    #[test]
+    fn a_voice_gets_its_name_only_with_enough_in_common() {
+        // The browser comes in late, or leaves early.
+        let lines = [(0, 6_000, "s1"), (6_000, 12_000, "s2"), (20_000, 23_000, "s1"), (24_000, 27_000, "s2")];
+        assert_eq!(who(&lines, &[(1, 0, 6_000), (2, 6_000, 10_900)]), "ABA-", "five seconds");
+        // One voice for two people is nobody's, but where the browser was there it is clear.
+        let merged = [(0, 6_000, "s1"), (6_000, 12_000, "s1"), (20_000, 23_000, "s1")];
+        assert_eq!(who(&merged, &[(1, 0, 6_000), (2, 6_000, 12_000)]), "AB-");
+        // Two voices for one person.
+        let split = [(0, 6_000, "s1"), (6_000, 12_000, "s2"), (20_000, 23_000, "s1"), (24_000, 27_000, "s2")];
+        assert_eq!(who(&split, &[(1, 0, 12_000)]), "AAAA");
+        // The browser was there but unsure: the voice does not help out.
+        let both = [(0, 6_000, "s1"), (20_000, 23_000, "s1")];
+        assert_eq!(who(&both, &[(1, 0, 6_000), (1, 20_000, 23_000), (2, 20_000, 23_000)]), "A-");
+        // While Hex hears two voices, nothing counts for either.
+        let over = [(0, 6_000, "s1"), (1_000, 5_000, "s2"), (20_000, 23_000, "s1")];
+        assert_eq!(who(&over, &[(1, 0, 6_000)]), "AA-");
+    }
+
+    #[test]
+    fn the_same_name_is_one_person_unless_both_are_there() {
+        let named: Vec<_> = [1, 2].map(|voice| Named { voice, name: "Anna".into(), sure: 0.8 }).into();
+        let line = |start_ms: i64| Line { start_ms, end_ms: start_ms + 3_000, voice: None };
+        let voices = |all: &[(u32, i64, i64)]| -> Vec<u32> {
+            let lines: Vec<_> = all.iter().map(|h| line(h.1)).collect();
+            assign(&lines, heard(all), &named).into_iter().map(|w| w.unwrap().0).collect()
+        };
+        assert_eq!(voices(&[(2, 0, 3_000), (2, 5_000, 8_000), (1, 60_000, 63_000)]), [2, 2, 2], "reloaded");
+        assert_eq!(voices(&[(1, 0, 3_000), (2, 5_000, 8_000), (1, 60_000, 63_000)]), [1, 2, 1], "two people");
+    }
+
+    #[test]
+    fn clocks_may_be_apart() {
+        let lines: Vec<_> =
+            (0..12).map(|i| (i * 7_000 + (i % 5) * 700, i * 7_000 + (i % 5) * 700 + 4_000, "")).collect();
+        for late in [-4_000, -300, 0, 2_600, 5_000] {
+            let heard: Vec<_> = (0..).zip(&lines).map(|(i, l)| (1 + i % 2, l.0 + late, l.1 + late)).collect();
+            assert_eq!(who(&lines, &heard), "ABABABABABAB", "{late}");
+        }
+        let line = Line { start_ms: 0, end_ms: 3_000, voice: None };
+        assert_eq!(delay(&[line], &heard(&[(1, 3_000, 6_000)])), 0, "too little to tell");
     }
 }
