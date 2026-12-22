@@ -83,7 +83,7 @@ pub struct Open {
     doc_changed: bool,
     save_at: Option<f64>,
     save_error: Option<String>,
-    /// Zählt Eingaben. Geladenes, das vor der letzten Eingabe angefordert wurde, ist überholt.
+    /// Zählt Eingaben und Speichern. Geladenes, das davor angefordert wurde, ist überholt.
     edits: u64,
     /// Textstelle unter dem Mauszeiger.
     hover: Option<usize>,
@@ -266,6 +266,8 @@ impl State {
         if title.is_none() && html.is_none() {
             return;
         }
+        // Was jetzt noch geladen wird, kennt diese Änderung nicht.
+        open.edits += 1;
         if html.is_some()
             && let Some(Ok(summary)) = &mut open.summary
         {
