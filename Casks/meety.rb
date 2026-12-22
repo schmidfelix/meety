@@ -29,8 +29,8 @@ end
 
 cask "meety" do
   # release.sh writes these two lines. 0.0.0 means: nothing released yet.
-  version "0.0.0"
-  sha256 "0000000000000000000000000000000000000000000000000000000000000000"
+  version "0.1.0"
+  sha256 "45113a48152a46d70e72fdd4022bd9fb1d011f8ffe88a110bf4d4cbde989716b"
 
   url "https://github.com/schmidfelix/meety/releases/download/v#{version}/Meety.zip",
       using: MeetyReleaseDownload
