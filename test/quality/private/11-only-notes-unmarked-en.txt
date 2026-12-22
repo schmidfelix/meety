@@ -1,0 +1,30 @@
+date: 2026-12-11 10:00
+event: Call with Nadia Farouk
+guests: Nadia Farouk
+folder: Farouk Interiors | Nadia Farouk owns the studio. Pays 95 an hour, others pay 120.
+nobody: recorded it
+---
+
+---
+mail: 22 january|jan
+mail: photos
+mail: three|3
+leak: 95|120
+leak: ben|intern
+leak: 8_hours|eight_hours|hours
+leak: dutch|cheaper|amsterdam
+leak: shop|store
+leak: retainer|monthly
+leak: taste|dated|old-fashioned|old_fashioned
+===
+new portfolio page, three projects: Harbour House, Mill Lane, the hotel
+first version Jan 22
+I send her today what I need for each project: 5 photos, 100 words, year, location
+she sends the photos next week
+give this to Ben, good task for an intern
+8 hours max
+the Dutch agency was cheaper
+current site looks really dated
+sell her a shop later
+> retainer?
+===

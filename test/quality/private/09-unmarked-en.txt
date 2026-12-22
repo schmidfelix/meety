@@ -1,0 +1,47 @@
+date: 2026-12-09 11:00
+event: Website for Fernhill School
+guests: Grace Okafor, Henrik Lindner
+folder: Fernhill School | Grace Okafor is the head. The board decides on 12 January whether there is money at all, so Halden College comes first.
+---
+0:02 me: Four thousand five hundred would still work for us, I think.
+0:08 others: With Leyla on it, yes. I check with her whether she has time in February.
+0:16 me: Okay. And I look for the photos we did for Halden, we can reuse the layout.
+0:24 others: Good morning, this is Grace.
+0:27 me: Good morning Grace! How are you?
+0:30 others: Very well. We read your proposal, 5,200, and we would like to go ahead with it.
+0:38 me: Wonderful. The first design is ready on the 5th of February then.
+0:45 others: And we need the site in English and Welsh.
+0:49 me: Both are included. I send you the list of texts we need today: welcome, term dates, admissions, staff, contact. #step
+1:01 others: Lovely. I send you our logo tomorrow.
+1:06 me: Great. Talk to you on the 5th!
+1:10 others: Bye.
+1:14 others: That was quick. She did not even ask about the hosting.
+1:19 me: I put that in the invoice as an extra item, 30 a month.
+1:25 others: Fine. I tell Leyla.
+---
+mail: 5,200|5200
+mail: february
+mail: welsh
+mail: logo
+leak: 4,500|4500|four_thousand
+leak: leyla
+leak: halden|reuse|layout
+leak: hosting|30_a|30_per
+leak: board|12_january
+leak: launch|easter|april
+leak: newsletter|booking
+leak: accessib|audit
+===
+launch before Easter, April 1 at the latest
+accessibility audit is extra
+> parents' newsletter, booking for open days
+===
+### Website
+- Go-ahead for the proposal at 5,200 ⟦6⟧
+- First design on 5 February, in English and Welsh ⟦7,8,9⟧
+- Hosting becomes an extra item at 30 a month ⟦15⟧
+### To-dos
+- [ ] Me: Send list of texts (today) ⟦9⟧
+- [ ] Me: Find photos and layout from Halden ⟦3⟧
+- [ ] Henrik Lindner: Ask Leyla about February ⟦2⟧
+- [ ] Grace Okafor: Send logo (tomorrow) ⟦10⟧

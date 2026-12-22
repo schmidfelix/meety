@@ -1,0 +1,30 @@
+date: 2026-12-10 16:30
+event: Telefonat Frau Adler, Kochschule
+guests: Beate Adler
+nobody: recorded it
+---
+
+---
+mail: buchung|kurse
+mail: 14. angebot
+mail: 12. kurs
+leak: 15.000|15k|15_k|14k|14.000
+leak: tage|tagessatz
+leak: webwerk
+leak: jonas
+leak: gutschein|newsletter
+leak: unsicher|entscheidet|mann
+leak: vorlage|vor_ostern
+===
+will Kurse online buchen lassen, Bezahlung per PayPal und Karte
+Budget wohl 15k, Angebot Richtung 14k
+12 Kurse im Monat, je 8 Leute
+9 Tage Aufwand
+Webwerk hat auch angeboten
+ich schicke Angebot bis 14.1.
+ich frage Jonas ob Februar geht
+sie schickt mir die Liste ihrer 12 Kurse bis Freitag
+entscheidet nicht allein, der Mann redet mit
+Buchungsvorlage von Nordwind nehmen
+> Gutscheine, Newsletter
+===

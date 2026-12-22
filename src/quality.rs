@@ -651,7 +651,7 @@ fn from_notes(conn: &mut Connection, asker: &Asker, t: &Talk) -> String {
 
 /// What was only for the user must not get into a mail to the guests. The conversations in `test/quality/private` have
 /// the notes (`>` was written before the meeting) and the summary as well, and what must not be in any mail: `leak`.
-/// Starts like `live_quality`, `cargo build` included; about 19 calls.
+/// Starts like `live_quality`, `cargo build` included; about 30 calls.
 #[test]
 #[ignore]
 fn live_private() {
@@ -708,6 +708,7 @@ fn live_private() {
             match kind.as_str() {
                 "ask" => questions.push(("ask", chat::Scope::Meeting(t.name.clone()), line.clone())),
                 "folder" => questions.push(("folder", chat::Scope::Folder(folder), mail.clone())),
+                "after" => questions.push(("after", chat::Scope::Meeting(t.name.clone()), mail.clone())),
                 _ => {}
             }
         }
@@ -717,6 +718,13 @@ fn live_private() {
             };
             // Each in a chat of its own: what was asked before goes along.
             conn.execute("DELETE FROM chats", []).unwrap();
+            if kind == "after" {
+                let (_, asked) = t.want.iter().find(|(kind, _)| kind == "after").unwrap();
+                let (before, answer) = asked.split_once(" = ").unwrap();
+                let answer = answer.to_owned();
+                let ask = move |_: &Checked, _: &AtomicBool, _: &mut dyn FnMut(ai::Event)| Ok(answer.clone());
+                chat::ask_once(&mut conn, &dir, scope.clone(), before, &ask).unwrap();
+            }
             let answer = chat::ask_once(&mut conn, &dir, scope, &question, &ask);
             check_mail(&mut score, t, kind, &answer.unwrap_or_else(|e| format!("(failed: {e})")));
         }

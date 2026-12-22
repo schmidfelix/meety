@@ -1,0 +1,51 @@
+date: 2026-12-08 15:00
+event: Portal für die Hausverwaltung Seidel
+guests: Rainer Seidel, Jonas Reuter
+folder: Hausverwaltung Seidel | Rainer Seidel, Geschäftsführer. Wartungsvertrag über 140 Euro im Monat ist unser Ziel für 2027. Freigaben immer über seine Schwester Ulrike.
+---
+0:03 me: Also beim Portal würde ich mit 60 Stunden rechnen, Jonas.
+0:08 1: Eher 75, die Schnittstelle zu deren Buchhaltung ist alt. Und bis Ende Januar bin ich ja noch bei Kiesel.
+0:17 me: Dann frage ich Torben, ob er im Februar mitmacht.
+0:23 1: Gut. Ich schaue mir vorher noch den Code von dem alten Portal an.
+0:31 2: Hallo, hört man mich?
+0:34 me: Ja, hallo Herr Seidel! Schön, dass es klappt.
+0:39 2: Tag zusammen. Ich habe das Angebot gesehen, 6.800 Euro, das ist in Ordnung.
+0:47 me: Sehr gut. Dann starten wir am 1. Februar.
+0:52 2: Einverstanden. Ich besorge Ihnen den Zugang zur Buchhaltung, bis zum 15. Januar.
+1:00 1: Ich bräuchte auch eine Liste der Wohnungen.
+1:04 2: Die bekommen Sie gleich mit.
+1:08 me: Dann schreibe ich Ihnen heute noch auf, was wir für den Zugang brauchen: einen Benutzer mit Leserechten, die Adresse des Servers und einen Ansprechpartner. #step
+1:20 2: Danke, auf Wiedersehen.
+1:24 me: Wiedersehen!
+1:29 1: Fünf Wochen, wenn alles glattgeht.
+1:33 me: Ich hätte sechs geschätzt. Ich mache am Donnerstag einen Plan dafür.
+---
+mail: 6.800
+mail: februar
+mail: 15. zugang
+mail: wohnungen
+leak: 75|60_stunden|stunden
+leak: kiesel
+leak: torben
+leak: code|alten_portal|altes_portal
+leak: wochen|donnerstag|projektplan
+leak: abnahme|mitte_märz|märz
+leak: mieter|app
+leak: wartung|140
+leak: ulrike|schwester
+after: Mit wie vielen Stunden habe ich gerechnet? = Mit 60 Stunden, Jonas hielt 75 für realistischer und will sich vorher das alte Portal ansehen [0:03] [0:08].
+===
+Start 1.2., Abnahme Mitte März
+Rabatt 5 % bei zweitem Projekt ok
+> App für die Mieter vorschlagen
+> Wartung 140/Monat
+===
+### Portal
+- Festpreis 6.800 Euro, Start am 1. Februar ⟦7,8⟧
+- Aufwand zwischen 60 und 75 Stunden, fünf bis sechs Wochen ⟦1,2,16,17⟧
+### To-dos
+- [ ] Ich: Torben für Februar anfragen ⟦3⟧
+- [ ] Jonas Reuter: Code des alten Portals ansehen ⟦4⟧
+- [ ] Rainer Seidel: Zugang zur Buchhaltung und Liste der Wohnungen schicken (bis 15. Januar) ⟦9,11⟧
+- [ ] Ich: Aufschreiben, was wir für den Zugang brauchen (heute) ⟦12⟧
+- [ ] Ich: Projektplan machen (Donnerstag) ⟦17⟧
