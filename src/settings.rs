@@ -579,13 +579,18 @@ pub fn page(s: &State, settings: &Settings, sidebar: bool, k: &Rc<Kit>, layer: &
             services(settings, k),
         ],
         Area::Claude => vec![
-            heading("Claude"),
+            heading("Account"),
             note("Writes the summaries and answers your questions. Transcripts are sent to Anthropic for that."),
             line(text(claude).font(BODY).color(k.c.text_base).wrap(), again.then_some(check)),
             heading("Meetings in Claude Code"),
             note("Run this once in Terminal so that Claude Code can read your meetings. It can’t change them."),
             line(
-                text(command).font(mono).color(k.c.text_base).wrap().selectable(true).selection_color(k.selection()),
+                text(command)
+                    .font(mono)
+                    .color(k.c.text_base)
+                    .wrap_anywhere()
+                    .selectable(true)
+                    .selection_color(k.selection()),
                 Some(copy),
             ),
         ],

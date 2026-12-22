@@ -1092,7 +1092,13 @@ fn summary_page(s: &State, open: &Open, m: Option<&Meeting>, width: f32, k: &Rc<
         });
     // A field can’t end in "…", so the text to read lies above it until someone writes.
     let shown = (!open.title.focused && !open.title.text.is_empty()).then(|| {
-        let shown = text(open.title.text.clone()).font(TITLE).color(k.c.text_base).max_lines(2).inert().a11y_hidden();
+        let shown = text(open.title.text.clone())
+            .font(TITLE)
+            .color(k.c.text_base)
+            .wrap_anywhere()
+            .max_lines(2)
+            .inert()
+            .a11y_hidden();
         shown.pin(Some(0.0), Some(0.0), Some(0.0), None)
     });
     let title = if shown.is_some() { title.color(Color::TRANSPARENT) } else { title };
@@ -1670,22 +1676,22 @@ fn line_row(s: &State, open: &Open, l: &Segment, first: bool, k: &Kit) -> El {
     let live = matches!(&open.transcript, Some(Ok(t)) if t.version == 0);
     let speaker = first.then(|| {
         let anchor = format!("speaker-{}", l.seq);
-        let name = text(l.speaker.clone()).font(k.ty.ui_medium).color(color_of(open, l, k));
-        let name = row().key(anchor.clone()).px(6.0).mx(-6.0).py(1.0).radius(7.0).child(name);
+        let name = text(l.speaker.clone()).font(k.ty.ui_medium).color(color_of(open, l, k)).truncate();
+        let name = row().key(anchor.clone()).min_w(0.0).shrink().px(6.0).mx(-6.0).py(1.0).radius(7.0).child(name);
         row()
             .gap(8.0)
             .pt(14.0)
             .pb(2.0)
             .center_y()
             .child(if live { name } else { renamable(name, anchor, &l.key, k) })
-            .child(text(clock(l.start_ms)).font(TIME).color(k.c.text_muted))
+            .child(text(clock(l.start_ms)).font(TIME).color(k.c.text_muted).nowrap())
     });
     let mut said = text(l.text.clone())
         .key(passage::text_key(l.seq))
         .font(BODY)
         .color(k.c.text_base)
         .py(1.0)
-        .wrap()
+        .wrap_anywhere()
         .selectable(true);
     // As in the fields.
     said = said.selection_color(k.selection());
