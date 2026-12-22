@@ -129,20 +129,31 @@ pub fn wording(p: &Point) -> &str {
 /// The text leads to where it was said; next to it is when that was.
 pub fn point(s: &State, u: &Upcoming, i: usize, p: &Point, width: f32, k: &Kit) -> El {
     let key = format!("point-{}-{i}", u.event.id);
-    let said = p.sources.iter().take(if width < ROOMY { 1 } else { 3 }).enumerate().map(|(n, source)| {
+    let sources = p.sources.iter().take(if width < ROOMY { 1 } else { 3 }).enumerate().map(|(n, source)| {
         let day = s.meetings.iter().find(|m| m.id == source.meeting).map(|m| manage::short_day(&m.day, false));
         let same = n > 0 && p.sources[n - 1].meeting == source.meeting;
-        let label = [day.filter(|_| !same), source.line.map(|(_, ms)| clock(ms))];
-        let label = label.into_iter().flatten().collect::<Vec<_>>().join(", ");
+        let small = |label: String| text(label).font(k.ty.small).color(k.c.text_muted).nowrap();
+        let day = day.filter(|_| !same);
         let link = source.link();
-        let label = row().child(text(label).font(k.ty.small).color(k.c.text_muted));
-        manage::pressed_chip(label, false, k)
-            .px(5.0)
-            .key(format!("{key}-{n}"))
-            .help("Show where this was said")
-            .on_press(move |s: &mut State, tx: &mut Tx| s.open_reference(&link, tx))
+        let chip = |label: El| {
+            manage::pressed_chip(label, false, k)
+                .gap(3.0)
+                .px(5.0)
+                .key(format!("{key}-{n}"))
+                .help("Show where this was said")
+                .on_press(move |s: &mut State, tx: &mut Tx| s.open_reference(&link, tx))
+        };
+        // The day once per meeting, then the places in it: marked, or they would read like a time of that day.
+        let (day, place) = match source.line {
+            Some((_, ms)) => {
+                let mark = icon(&crate::detail::QUOTE, 11.0).color(k.c.icon_muted);
+                (day.map(|day| small(day).px(5.0)), Some(chip(row().child(mark).child(small(clock(ms))))))
+            }
+            None => (None, day.map(|day| chip(row().child(small(day))))),
+        };
+        row().center_y().children(day).children(place)
     });
-    let said = row().children(said.collect::<Vec<_>>());
+    let said = row().center_y().children(sources.collect::<Vec<_>>());
     let link = p.sources.first().map(|source| source.link());
     let content = text(wording(p).to_owned()).font(BODY).color(k.c.text_base).wrap().max_lines(2);
     let line = col().grow(1.0).min_w(0.0).radius(8.0).child(content);

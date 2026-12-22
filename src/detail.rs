@@ -41,7 +41,7 @@ const AGAIN: &str = "again";
 pub const fn line_icon(name: &'static str, body: &'static str) -> Icon {
     Icon { name, view: 16.0, body }
 }
-static QUOTE: Icon = line_icon(
+pub static QUOTE: Icon = line_icon(
     "reference",
     r#"<path d="M3 4.5C3 3.67 3.67 3 4.5 3H11.5C12.33 3 13 3.67 13 4.5V9.5C13 10.33 12.33 11 11.5 11H7.5L4.75 13.25V11H4.5C3.67 11 3 10.33 3 9.5V4.5Z M5.75 6H10.25 M5.75 8.25H8.75" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/>"#,
 );
