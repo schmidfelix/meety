@@ -476,6 +476,12 @@ impl State {
         self.open_event(event, tx);
     }
 
+    /// The same as the answer to the reminder. The page has everything it offers.
+    pub fn go_to_event(&mut self, event: &Event, tx: &mut Tx) {
+        self.dismiss_call(event);
+        self.show_event(event, tx);
+    }
+
     fn set_reminder(&mut self, key: &'static str, value: Option<String>) {
         self.calls.who = None;
         self.keep(Place::Setting(key), value);
@@ -834,6 +840,12 @@ mod tests {
         rt.update(|s, tx| s.join_and_record(&next, tx));
         assert_eq!((asked(&hex).as_str(), rt.state.call_prompt().is_none()), ("", true), "only joins");
         assert!(rt.state.calls.waiting.is_none());
+
+        rt.update(|s, _| s.calls.answered.clear());
+        rt.update(|s, tx| s.show_event(&next, tx));
+        assert!(rt.state.call_prompt().is_some(), "only a look");
+        rt.update(|s, tx| s.go_to_event(&next, tx));
+        assert!(rt.state.call_prompt().is_none() && rt.state.open.as_ref().unwrap().id == "event-a");
 
         rt.update(|s, _| s.calls.answered.clear());
         rt.update(|s, tx| s.switch_to(&next, tx));

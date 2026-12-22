@@ -948,7 +948,7 @@ fn questions(h: &Hud, prompt: Option<&Prompt>) -> Option<(&'static str, Vec<El>)
                 }
                 (false, false) => {
                     rows.push(act(row("record", &RECORD, "Record", true), State::join_and_record));
-                    rows.push(act(row("event", open, "Open event", false), State::show_event));
+                    rows.push(act(row("event", open, "Open event", false), State::go_to_event));
                 }
                 (true, joinable) => {
                     if joinable {
