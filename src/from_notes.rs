@@ -12,7 +12,7 @@ use crate::calendar::{self, Assignment, Event};
 use crate::db::{self, Result, Segment};
 use crate::detail::Open;
 use crate::jobs::Wanted;
-use crate::manage::{Next, Note, Revert};
+use crate::manage::{Note, Revert};
 use crate::ui::State;
 use crate::unsaved::Place;
 use crate::{ai, chat, filing, gate, live, moment, summary, trash};
@@ -417,9 +417,8 @@ impl State {
                 if let Some(folder) = &joined.folder {
                     text += &format!(" It stays in its folder, the notes were in “{folder}”.");
                 }
-                let next = Some((Next::Again, joined.recording.clone()));
-                let next = next.filter(|(_, id)| !s.no_ai(id));
-                s.note(Note { text, undo: Some(Revert::Joined(joined)), instead: None, next, until: 0.0 }, tx);
+                // "Summarize again" is on the page that opens.
+                s.note(Note { text, undo: Some(Revert::Joined(joined)), instead: None, next: None, until: 0.0 }, tx);
             },
         );
         // Loads what is there after that.
