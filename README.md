@@ -28,6 +28,8 @@ If you turn it on, the chat also looks things up in Missive, Gmail, Google Calen
 - **Backups** from before an update (see below) can still contain deleted meetings until newer ones replace them.
 - **Answers** in chats about a folder or all meetings, without a link to the meeting.
 
+⌘F searches the transcript of the open meeting, also while it is recorded; Return and ⇧Return or ⌘G and ⇧⌘G step through the hits. Case and accents do not matter. The pencil next to the number of hits (⌥Return) corrects the spelling of the word everywhere in the meeting.
+
 To remove a passage, select it in the transcript and choose "Remove from transcript" (⌘⌫). That always takes whole lines and has an undo; a thin line with the time stays in the transcript. The text leaves the transcript, search, the chat, the MCP server and every later summary; only when it was said stays, so that the import leaves it out even if Hex cuts the transcript differently. To be safe, it then also leaves out what the same side said within two seconds of the passage. Besides Hex and backups, these can still contain it, and Meety does not change them on its own: the summary, its earlier versions, title and search keywords, your notes, and chat answers. "Clean up…" above the summary writes summary, title and keywords again and removes the earlier versions by the AI; versions with your own changes only if you tick them. Your notes, a title of your own and chats stay as they are.
 
 ### Correcting names
@@ -180,6 +182,7 @@ Real meeting content does not belong in the repository, not even as a screenshot
 - `src/briefing.rs`: what to know before an event, from its earlier meetings. `live_briefing` checks it with the real AI, only on request
 - `src/today.rs`: the next events above the list, with their briefing
 - `src/trash.rs`: deleting meetings and passages of a transcript, undo, and erasing them for good
+- `src/find.rs`: search in the transcript of the open meeting
 - `src/passage.rs`: what one can do with selected text in the transcript, and cleaning up after a removed passage
 - `src/actions.rs`: suggestions for what to do after a meeting. `live_actions` checks them with the real AI, only on request
 - `src/steps.rs`: these suggestions as cards below the summary

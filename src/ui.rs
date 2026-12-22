@@ -449,7 +449,7 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
 fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if shell::is_sidebar_toggle(ev) {
         s.sidebar.toggle();
-    } else if ev.is_command('k') || ev.is_command('f') {
+    } else if ev.is_command('k') || ev.is_command('f') && (s.open.is_none() || s.settings.is_some()) {
         if !s.sidebar.is_open() {
             s.sidebar.toggle();
         }

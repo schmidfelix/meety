@@ -10,6 +10,7 @@ mod copy;
 mod db;
 mod detail;
 mod filing;
+mod find;
 mod folder;
 mod hex;
 mod hud;

@@ -17,6 +17,8 @@ const BAR: (f32, f32) = (334.0, 38.0);
 /// In the transcript, by whole lines.
 pub struct Selected {
     pub seqs: Vec<i64>,
+    /// Line and bytes, if it is a single one.
+    pub part: Option<(i64, std::ops::Range<usize>)>,
     /// The whole words in it, if they are in one line and could be a name.
     word: Option<String>,
 }
@@ -32,7 +34,10 @@ pub enum Row {
 
 /// The word that is being corrected.
 pub struct Correcting {
-    rect: [f32; 4],
+    /// Its line, unless that is out of view.
+    rect: Option<[f32; 4]>,
+    /// How often it occurs in the transcript.
+    count: usize,
     heard: String,
     field: TextEdit,
     /// `None`: not touched; then Hex learns it unless there is a warning.
@@ -93,15 +98,16 @@ impl State {
                 }
                 _ => None,
             };
+            let part = if let [part] = &parts[..] { Some(part.clone()) } else { None };
             let seqs: Vec<i64> = parts.into_iter().map(|(seq, _)| seq).collect();
             // More than Rune hands over at once would leave lines behind that look selected.
-            (!seqs.is_empty() && !selection.truncated()).then_some(Selected { seqs, word })
+            (!seqs.is_empty() && !selection.truncated()).then_some(Selected { seqs, part, word })
         });
     }
 
-    fn correct(&mut self, rect: [f32; 4], tx: &mut Tx) {
-        let word = self.open.as_ref().and_then(|o| o.selected.as_ref()?.word.clone());
-        let (Some(heard), Some(back)) = (word, &self.back) else { return };
+    pub fn correct(&mut self, heard: String, rect: Option<[f32; 4]>, tx: &mut Tx) {
+        let (Some(open), Some(back)) = (&self.open, &self.back) else { return };
+        let count = open.lines().iter().map(|l| spelling::count(&l.text, &heard)).sum();
         let (app, about) = (back.app.clone(), heard.clone());
         // ponytail: reads all transcripts. With thousands of meetings, the search index could find the candidates.
         back.store.run(move |conn| {
@@ -117,7 +123,10 @@ impl State {
         let mut field = TextEdit::new(&heard);
         field.set_selection(0, field.text.len());
         tx.focus_when_shown(FIELD, false);
-        self.show(Overlay::Correct(Correcting { rect, heard, field, teach: None, warning: None, error: None }), tx);
+        self.show(
+            Overlay::Correct(Correcting { rect, count, heard, field, teach: None, warning: None, error: None }),
+            tx,
+        );
     }
 
     /// Corrects the meeting first. Whatever Hex says to it, that stays.
@@ -134,6 +143,7 @@ impl State {
         let (id, chosen) = (open.id.clone(), c.teach);
         open.overlay = None;
         tx.clear_text_selection();
+        self.focus_find(tx);
         let (hex, app) = (back.hex.clone(), back.app.clone());
         self.change(
             move |conn| {
@@ -269,8 +279,9 @@ pub fn bar(s: &State, rects: &[[f32; 4]], (width, height): (f32, f32), k: &Kit) 
         Button::new(label).variant(ButtonVariant::Ghost).control_size(ControlSize::Small).build(k).key(key.to_owned())
     };
     let at = [first[0], first[1], first[2], last[1] + last[3] - first[1]];
-    let correct = selected.word.is_some().then(|| {
-        button("Correct spelling…".into(), "correct").on_press(move |s: &mut State, tx: &mut Tx| s.correct(at, tx))
+    let correct = selected.word.clone().map(|word| {
+        button("Correct spelling…".into(), "correct")
+            .on_press(move |s: &mut State, tx: &mut Tx| s.correct(word.clone(), Some(at), tx))
     });
     let remove = match selected.seqs.len() {
         1 => "Remove line from transcript".into(),
@@ -340,17 +351,24 @@ pub fn correct_view(c: &Correcting, k: &Kit, glass: bool, layer: &mut Vec<El>) {
     );
     let warning = c.warning.as_ref().map(|w| Callout::warning().title(w.clone()).build(k).key("teach-warning"));
     let error = c.error.as_ref().map(|e| hint(e.clone(), k).color(k.c.danger.fg).key("correct-error"));
-    detail::popover("correct-spelling", "Correct spelling", k, glass)
-        .on_close_tx(detail::close_overlay)
-        .anchor_rect(c.rect)
-        .placement(Placement::BottomStart)
-        .width(340.0)
-        .child(hint(format!("Every “{}” in this meeting, except in the summary", c.heard), k))
-        .child(row().gap(8.0).px(4.0).pb(4.0).center_y().child(field).child(save))
-        .child(col().w_full().children(error))
-        .child(teach)
-        .child(col().w_full().children(warning))
-        .build_overlay(k, layer);
+    let view =
+        detail::popover("correct-spelling", "Correct spelling", k, glass).on_close_tx(|s: &mut State, tx: &mut Tx| {
+            detail::close_overlay(s, tx);
+            s.focus_find(tx);
+        });
+    let places = if c.count == 1 { "1 place".into() } else { format!("{} places", c.count) };
+    match c.rect {
+        Some(rect) => view.anchor_rect(rect),
+        None => view.anchor_key("find-correct"),
+    }
+    .placement(Placement::BottomStart)
+    .width(340.0)
+    .child(hint(format!("“{}” in {places} of this transcript. The summary stays as it is.", c.heard), k))
+    .child(row().gap(8.0).px(4.0).pb(4.0).center_y().child(field).child(save))
+    .child(col().w_full().children(error))
+    .child(teach)
+    .child(col().w_full().children(warning))
+    .build_overlay(k, layer);
 }
 
 /// Above the summary: something still has the removed passage.

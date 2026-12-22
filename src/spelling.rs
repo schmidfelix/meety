@@ -129,6 +129,11 @@ pub fn name_at(text: &str, range: Range<usize>) -> Option<String> {
     (chosen.split_whitespace().count() <= 4 && check(chosen, "Aa").is_ok()).then(|| clean(chosen))
 }
 
+/// How often `heard` occurs in `text`, as `correct` counts it.
+pub fn count(text: &str, heard: &str) -> usize {
+    find(text, &[heard]).len()
+}
+
 /// Misheard and correct, for one meeting.
 pub type Corrections = Vec<(String, String)>;
 

@@ -25,7 +25,7 @@ use crate::manage::{self, Tick};
 use crate::summary::{self, Source, TaskKey};
 use crate::ui::{Answer, BODY, QUICK, State, TIME, TITLE, clock, fold, pressable, rows, scroller};
 use crate::unsaved::{self, Place};
-use crate::{live, passage, record, steps, trash};
+use crate::{find, live, passage, record, steps, trash};
 
 /// How long a transcript line stays highlighted after jumping to it.
 const MARK_SECONDS: f64 = 2.5;
@@ -95,6 +95,8 @@ pub struct Open {
     pub leftovers: Option<trash::Leftovers>,
     /// Suggestions for what to do now.
     pub steps: steps::Steps,
+    /// Search in the transcript.
+    pub find: Option<find::Find>,
     /// Key and name of the speakers in the order they first speak.
     pub people: Vec<(String, String)>,
 
@@ -187,6 +189,7 @@ impl Open {
             selected: None,
             leftovers: None,
             steps: steps::Steps::default(),
+            find: None,
             people: Vec::new(),
             title: TextEdit::new(title),
             doc: summary::load(""),
@@ -211,7 +214,7 @@ impl Open {
         if person { format!("person-{}", line.key) } else { format!("speaker-{}", line.seq) }
     }
 
-    fn lines(&self) -> &[Segment] {
+    pub fn lines(&self) -> &[Segment] {
         self.transcript.as_ref().and_then(|t| t.as_ref().ok()).map_or(&[], |t| &t.lines)
     }
 
@@ -320,6 +323,7 @@ impl State {
         }
         open.rows = transcript.as_ref().map(passage::rows).unwrap_or_default();
         open.transcript = Some(transcript);
+        self.find_again();
         self.reveal(tx);
     }
 
@@ -623,6 +627,9 @@ impl State {
         if let Some(talk) = large {
             talk.full = false;
         }
+        if !self.transcript_open {
+            self.close_find(tx);
+        }
     }
 }
 
@@ -641,7 +648,8 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if (!meeting || s.full_talk().is_some()) && ['i', 'p', 'r', 'e'].into_iter().any(|c| ev.is_command(c)) {
         return true;
     }
-    if ev.is_command('a') && ev.mods.shift {
+    if find::on_key(s, ev, tx) {
+    } else if ev.is_command('a') && ev.mods.shift {
         s.go_to_steps(tx);
     } else if ev.is_command('i') && ev.mods.shift {
         s.show(Overlay::Info, tx);
@@ -727,16 +735,10 @@ pub fn view(s: &State, open: &Open, k: &Rc<Kit>, (width, height): (f32, f32), gl
         return above(main).key("page");
     }
     let column = |width: Option<f32>| {
-        let head = row()
-            .w_full()
-            .px(40.0)
-            .pt(8.0)
-            .pb(6.0)
-            .gap(4.0)
-            .center_y()
-            .child(text("Transcript").font(k.ty.ui_medium).color(k.c.text_muted).role("heading"));
+        let head = find::head(s, open, width.is_some(), k);
         // During the recording it moves along, as long as nobody has scrolled up or jumped to a passage.
-        let follow = s.record.is_open(&open.id) && open.marked.is_none();
+        let finding = open.find.as_ref().is_some_and(find::Find::has_hits);
+        let follow = s.record.is_open(&open.id) && open.marked.is_none() && !finding;
         let list =
             scroller(transcript_key(&open.page), transcript(s, open, k).pb(if split.is_none() { below } else { 64.0 }));
         let list = k.scroll_bar(list.scroll(rune::ScrollSpec { stick_bottom: follow }));
@@ -1411,6 +1413,9 @@ fn line_row(open: &Open, l: &Segment, first: bool, k: &Kit) -> El {
         .selectable(true);
     // As in the fields.
     said = said.selection_color(k.selection());
+    if let Some(find) = &open.find {
+        said = said.text_highlights(find.highlights(l.seq, k));
+    }
     if open.marked.is_some_and(|(seq, _)| seq == l.seq) {
         said = said.radius(8.0).px(8.0).mx(-8.0).fill(k.c.bg_accent.alpha(0.2));
     }
