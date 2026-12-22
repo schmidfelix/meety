@@ -590,6 +590,43 @@ mod tests {
         wait(&mut rt, |s| list(s).len() == 6);
     }
 
+    #[test]
+    fn the_list_never_points_at_results_that_are_gone() {
+        let (mut rt, dir, _say) = opened("inside-gone", "Pumpe");
+        let mut conn = db::open(&dir).unwrap();
+        for i in 10..13 {
+            meeting(&mut conn, &format!("m{i}"), "Regal", 1_767_000_000_000 + i, &["Leiter"]);
+        }
+        rt.update(|s, _| s.reload());
+        wait(&mut rt, |s| s.meetings.len() == 5);
+        let look = |rt: &mut Runtime<State>, query: &str| {
+            rt.update(|s, tx| {
+                s.query = rune::TextEdit::new(query);
+                s.query_changed(tx);
+            });
+        };
+        look(&mut rt, "leiter");
+        wait(&mut rt, |s| !s.inside.looking);
+        assert_eq!(rt.state.ids().count(), 3);
+
+        // The answer has fewer results than the list, and the last row is chosen.
+        rt.update(|s, _| {
+            let more = Found { id: "m1".into(), ..s.inside.found[0].clone() };
+            s.inside.found.push(more);
+            s.filter();
+            s.cursor = Some(3);
+            assert_eq!(s.chosen_id().as_deref(), Some("m1"));
+            s.look_inside();
+        });
+        wait(&mut rt, |s| !s.inside.looking);
+        assert_eq!((rt.state.ids().count(), rt.state.cursor), (3, Some(0)));
+
+        // One letter is too short to look for, although the results shown contain it.
+        look(&mut rt, "t");
+        rt.frame(1.0 / 60.0);
+        assert!(!rt.state.ids().any(|id| id == "m10"));
+    }
+
     /// Creates a database with 1000 made-up meetings of 300 lines each in MEETY_SEARCH_TEST and measures:
     /// `CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS=true MEETY_SEARCH_TEST=/tmp/x cargo test --release -- --ignored
     /// --nocapture search_times`
