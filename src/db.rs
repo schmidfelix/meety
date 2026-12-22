@@ -970,6 +970,7 @@ pub fn finish_summary(
     index_title(&tx, id)?;
     index_text(&tx, id, "keywords", keywords.into())?;
     index_summary(&tx, id)?;
+    trash::replaced(&tx, id)?;
     tx.commit()?;
     Ok(keep)
 }
@@ -1024,6 +1025,7 @@ pub fn save_summary(conn: &mut Connection, id: &str, html: &str) -> Result<()> {
         params![id, html, text],
     )?;
     index_summary(&tx, id)?;
+    trash::replaced(&tx, id)?;
     tx.commit()?;
     Ok(())
 }

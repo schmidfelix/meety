@@ -9,12 +9,12 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::Deserialize;
 use serde_json::Value;
 
 use crate::db::{self, Result, Segment, Transcript};
-use crate::{ai, hex, summary};
+use crate::{ai, hex, summary, trash};
 
 const POLL: Duration = Duration::from_secs(1);
 /// If a recording writes nothing for this long, ask Hex whether it still exists.
@@ -468,14 +468,16 @@ pub fn notes(conn: &Connection, id: &str) -> Result<Option<Notes>> {
 /// `id` is that of the recording, of the meeting or of a draft. On disk once this returns `Ok`; after an error, keep
 /// the text and try again.
 pub fn save_notes(conn: &Connection, id: &str, html: &str) -> Result<()> {
-    conn.execute(
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    trash::replaced(&tx, id)?;
+    tx.execute(
         "INSERT INTO notes (id, html) VALUES (?1, ?2)
          ON CONFLICT (id) DO UPDATE SET html = excluded.html, original = coalesce(original,
              CASE WHEN html <> '' AND EXISTS (SELECT 1 FROM meetings WHERE meetings.id = ?1) THEN html END)
          WHERE html <> excluded.html",
         [id, html],
     )?;
-    Ok(())
+    Ok(tx.commit()?)
 }
 
 /// Assigns a draft, along with its title, to the recording it was written for. `false`: there is no such draft, or

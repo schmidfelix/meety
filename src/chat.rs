@@ -224,8 +224,11 @@ pub fn set_deleted(conn: &Connection, chat: i64, deleted: bool) -> Result<()> {
 
 /// Removes for good what was deleted before the last start; until then there is undo.
 pub fn purge(conn: &Connection) -> Result<()> {
-    conn.execute("DELETE FROM chats WHERE deleted", [])?;
-    Ok(())
+    let tx = conn.unchecked_transaction()?;
+    if tx.execute("DELETE FROM chats WHERE deleted", [])? > 0 {
+        trash::untidy(&tx)?;
+    }
+    Ok(tx.commit()?)
 }
 
 // References

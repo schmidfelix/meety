@@ -11,10 +11,13 @@ use rune::TextEdit;
 use rusqlite::Connection;
 
 use crate::db::{self, Result};
-use crate::{ai, filing, folder, live, summary};
+use crate::{ai, filing, folder, live, summary, trash};
 
 /// How long quitting waits for the writer: two attempts at a database that is locked for its full time limit.
 pub const PATIENCE: Duration = Duration::from_secs(12);
+
+/// How often the `Store` catches up on erasing text that is gone. Rarely, as that writes the whole file anew.
+const TIDY: Duration = Duration::from_secs(60);
 
 type Job = Box<dyn FnOnce(&mut Connection) + Send>;
 
@@ -26,7 +29,21 @@ pub struct Store(Sender<Job>);
 impl Store {
     pub fn start(mut conn: Connection) -> Self {
         let (tx, rx) = channel::<Job>();
-        std::thread::spawn(move || rx.into_iter().for_each(|job| job(&mut conn)));
+        std::thread::spawn(move || {
+            let mut tidy_at = Instant::now() + TIDY;
+            loop {
+                match rx.recv_timeout(tidy_at.saturating_duration_since(Instant::now())) {
+                    Ok(job) => job(&mut conn),
+                    Err(RecvTimeoutError::Disconnected) => return,
+                    Err(RecvTimeoutError::Timeout) => {
+                        if let Err(e) = trash::tidy(&conn) {
+                            eprintln!("Cannot erase what was deleted yet: {e}");
+                        }
+                        tidy_at = Instant::now() + TIDY;
+                    }
+                }
+            }
+        });
         Store(tx)
     }
 

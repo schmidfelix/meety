@@ -239,27 +239,61 @@ pub fn clean(conn: &mut Connection, id: &str, own: bool, current: bool) -> Resul
     }
     // What is left now was kept on purpose.
     keep_leftovers(&tx, id)?;
+    untidy(&tx)?;
     tx.commit()?;
-    empty_log(conn)?;
+    if let Err(e) = tidy(conn) {
+        eprintln!("Cannot erase the old summaries yet: {e}");
+    }
     Ok(true)
 }
 
-/// The log still has the old pages. If somebody is reading right now, the next start empties it.
-fn empty_log(conn: &Connection) -> Result<()> {
-    Ok(conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?)
+/// Setting: `TIDY` once nothing that is gone can be read from the file anymore. Anything else is a random mark, so that
+/// `tidy` does not miss what went while it was at work.
+const FILE: &str = "file";
+const TIDY: &str = "tidy";
+
+/// To be called in the transaction that lets text go for good; `tidy` follows, if need be after the next start.
+pub fn untidy(conn: &Connection) -> Result<()> {
+    conn.execute("INSERT OR REPLACE INTO settings VALUES (?1, hex(randomblob(8)))", [FILE])?;
+    Ok(())
+}
+
+/// The same for a text that replaces another one: it only matters if the old one may have a removed passage.
+pub fn replaced(conn: &Connection, id: &str) -> Result<()> {
+    let removed = "SELECT EXISTS (SELECT 1 FROM removed WHERE meeting_id = ?1)";
+    if conn.query_row(removed, [id], |r| r.get(0))? { untidy(conn) } else { Ok(()) }
+}
+
+/// Erases what is gone from the file and its log. After an error, it is still to do; the `Store` calls this once a
+/// minute.
+// ponytail: writes the whole file anew, which other changes wait for. Too slow with hundreds of MB, then less often.
+pub fn tidy(conn: &Connection) -> Result<()> {
+    let mark = db::setting(conn, FILE)?;
+    if mark.as_deref() == Some(TIDY) {
+        return Ok(());
+    }
+    // `secure_delete` (see `db::open`) overwrites the rows, `VACUUM` drops what was freed before it was on.
+    conn.execute("INSERT INTO search (search) VALUES ('optimize')", [])?;
+    conn.execute_batch("VACUUM")?;
+    // The log still has the old pages, and the file as well as long as somebody is reading them.
+    if conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))? {
+        return Err("The database is being read right now.".into());
+    }
+    let sql = "INSERT OR REPLACE INTO settings
+               SELECT ?1, ?2 WHERE (SELECT value FROM settings WHERE key = ?1) IS ?3";
+    conn.execute(sql, params![FILE, TIDY, mark])?;
+    Ok(())
 }
 
 /// Removes what was deleted for good, `None`: all of it, so that it can’t be read from the file anymore either.
 /// Answers in other chats stay, and so do older backups.
 pub fn purge(conn: &mut Connection, batch: Option<i64>) -> Result<()> {
-    // `secure_delete` (see `db::open`) overwrites the rows, `VACUUM` drops what was freed before it was on.
-    if conn.execute("DELETE FROM trash WHERE batch = coalesce(?1, batch)", [batch])? > 0 {
-        conn.execute("INSERT INTO search (search) VALUES ('optimize')", [])?;
-        // ponytail: writes the whole file anew, which other changes wait for. Too slow with hundreds of MB, then only
-        // once per start.
-        conn.execute_batch("VACUUM")?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if tx.execute("DELETE FROM trash WHERE batch = coalesce(?1, batch)", [batch])? > 0 {
+        untidy(&tx)?;
     }
-    empty_log(conn)
+    tx.commit()?;
+    tidy(conn)
 }
 
 #[cfg(test)]
@@ -541,6 +575,57 @@ mod tests {
         } else {
             db::save_summary(conn, "m1", &html).unwrap();
         }
+    }
+
+    #[test]
+    fn text_replaced_after_a_removal_leaves_the_file_as_well() {
+        let dir = crate::hex::tests::temp_dir("trash-later");
+        let mut conn = db::open(&dir).unwrap();
+        passage(&mut conn);
+        live::save_notes(&conn, "m1", &format!("<p>{RARE}</p>")).unwrap();
+        summary_of(&mut conn, RARE, false);
+        purge(&mut conn, None).unwrap();
+        let mark = |c: &Connection| db::setting(c, FILE).unwrap().unwrap();
+        db::save_summary(&mut conn, "m1", &format!("<p>{RARE} mehr</p>")).unwrap();
+        assert_eq!(mark(&conn), TIDY, "nothing was removed, so there is nothing to erase");
+
+        remove_lines(&mut conn, "m1", 1, &[1, 2], 1).unwrap();
+        purge(&mut conn, None).unwrap();
+        // By hand, and by the AI: each new version drops the one before.
+        live::save_notes(&conn, "m1", "<p>von Hand</p>").unwrap();
+        conn.execute("UPDATE notes SET original = NULL", []).unwrap();
+        db::save_summary(&mut conn, "m1", "<p>von Hand</p>").unwrap();
+        assert!(in_files(&dir));
+        tidy(&conn).unwrap();
+        assert!(!in_files(&dir));
+        conn.execute("UPDATE summaries SET edited = 0, html = ?1", [RARE]).unwrap();
+        for text in ["neu", "noch neuer"] {
+            db::begin_summary(&conn, "m1", 1).unwrap();
+            db::finish_summary(&mut conn, "m1", text, None, "", false).unwrap();
+        }
+        assert!(in_files(&dir));
+        tidy(&conn).unwrap();
+        assert!(!in_files(&dir));
+    }
+
+    #[test]
+    fn erasing_is_caught_up_on_after_a_failure() {
+        let dir = crate::hex::tests::temp_dir("trash-busy");
+        let mut conn = full(&dir);
+        conn.busy_timeout(std::time::Duration::from_millis(20)).unwrap();
+        delete(&mut conn, &ids(), 7).unwrap();
+        let reader = db::open_read_only(&dir).unwrap();
+        reader.execute_batch("BEGIN").unwrap();
+        let _: i64 = reader.query_row("SELECT count(*) FROM segments", [], |r| r.get(0)).unwrap();
+        assert!(purge(&mut conn, None).is_err(), "somebody is still reading the old pages");
+        assert_eq!(conn.query_row("SELECT count(*) FROM trash", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+        assert!(in_files(&dir));
+        drop(reader);
+        // Also after a restart, with nothing in the trash anymore.
+        let mut conn = db::open(&dir).unwrap();
+        purge(&mut conn, None).unwrap();
+        assert!(!in_files(&dir));
+        assert_eq!(db::setting(&conn, FILE).unwrap().as_deref(), Some(TIDY));
     }
 
     #[test]
