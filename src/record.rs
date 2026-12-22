@@ -30,10 +30,12 @@ pub struct Recorder {
     lines: Vec<Segment>,
     /// Draft for which Hex is being asked to start.
     starting: Option<String>,
+    /// The last draft for which Hex was asked to start, and when.
+    tried: Option<(String, i64)>,
     /// Hex was asked to stop the current recording.
     pub stopping: bool,
     /// Finished in Hex, on its way through the import.
-    ended: Option<String>,
+    pub ended: Option<String>,
     /// Why there is no transcript for these notes.
     failed: HashMap<String, String>,
     /// Notes without a meeting, newest first.
@@ -81,6 +83,14 @@ impl Recorder {
         self.is_open(id) || self.ended.as_deref() == Some(id)
     }
 
+    /// Hex was asked to start for this draft shortly before the recording began or was noticed.
+    fn just_tried(&self, draft: &str, started_at_ms: i64) -> bool {
+        let tried = self.tried.as_ref().filter(|(id, _)| id == draft).map(|(_, at)| *at);
+        // From before the app was last quit.
+        let tried = tried.or_else(|| Some(self.loose.iter().find(|l| l.id == draft)?.at_ms));
+        tried.is_some_and(|at| (started_at_ms - at).abs().min((now() - at).abs()) < live::RECENT_MS)
+    }
+
     /// Words said now still reach the recording with this id.
     pub fn is_open(&self, id: &str) -> bool {
         self.is_current(id) || self.starting.as_deref() == Some(id)
@@ -123,6 +133,7 @@ impl State {
         let id = draft.clone();
         self.record.failed.remove(&draft);
         self.record.starting = Some(draft.clone());
+        self.record.tried = Some((draft.clone(), now()));
         back.store.run(move |conn| {
             // Only costs the folder and the way back after a crash.
             if let Err(e) = live::begin(conn, &id, folder, event.as_deref()) {
@@ -145,7 +156,7 @@ impl State {
                         let r = Recording { id, title: None, started_at_ms, status: Status::Recording };
                         s.recorded(Event::Changed(r), tx);
                     }
-                    // Whatever Hex reports next takes the open draft along.
+                    // If Hex reports a recording shortly, it takes the draft along.
                     Ok(None) => _ = s.record.failed.insert(draft, "Hex has not confirmed the recording yet.".into()),
                     Err(e) => {
                         tx.announce(e.clone(), rune::LiveRegion::Assertive);
@@ -230,6 +241,8 @@ impl State {
                 if !self.record.is_current(&r.id) {
                     (self.record.lines, self.record.stopping) = (Vec::new(), false);
                     let open = self.open.as_ref().map(|o| o.id.clone()).filter(|id| live::is_draft(id));
+                    // Older notes are about something else, even if they are open right now.
+                    let open = open.filter(|id| self.record.just_tried(id, r.started_at_ms));
                     let (id, started) = (r.id.clone(), r.started_at_ms);
                     if let Some(draft) = self.record.starting.take().or(open) {
                         self.adopt(&draft, id);
@@ -428,7 +441,8 @@ pub fn status(s: &State, open: &Open, k: &Kit) -> Option<El> {
     let why = r.failed.get(&open.id).cloned();
     let title = if draft { "The recording has not started" } else { "There is no transcript for these notes" };
     let callout = Callout::warning().title(title).description(why.unwrap_or_else(|| {
-        "Your notes are kept. If Hex finishes the recording later, they join it on their own.".into()
+        let later = if draft { "" } else { " If Hex finishes the recording later, they join it on their own." };
+        format!("Your notes are kept.{later}")
     }));
     let buttons = row().gap(8.0).children(again).children(delete);
     Some(col().w_full().gap(10.0).pb(16.0).items_start().child(callout.build(k)).child(buttons))
@@ -629,6 +643,66 @@ mod tests {
         assert_eq!(page(&rt.state).0, "m2");
         news(&mut rt, "r1", Status::Transcribing);
         assert!(!rt.state.record.in_menu);
+    }
+
+    #[test]
+    fn old_notes_do_not_join_another_recording() {
+        let (mut rt, dir, _say) = opened("alter-entwurf", "Text");
+        let conn = db::open(&dir).unwrap();
+        // A start that failed last week, with notes about client A.
+        let a = filing::create_folder(&conn, "Kunde A").unwrap();
+        live::begin(&conn, "draft-1", Some(a), None).unwrap();
+        live::save_notes(&conn, "draft-1", "<p>Kunde A: Budget 42</p>").unwrap();
+        db::rename_meeting(&mut db::open(&dir).unwrap(), "draft-1", "Kunde A").unwrap();
+        conn.execute("UPDATE notes SET created_at_ms = created_at_ms - 604800000", []).unwrap();
+        rt.update(|s, _| s.reload());
+        wait(&mut rt, |s| s.record.loose.len() == 1);
+        // Read again, while Hex begins to record a call with client B by itself.
+        rt.update(|s, tx| s.open("draft-1".into(), None, tx));
+        rt.frame(1.0 / 60.0);
+        news(&mut rt, "r1", Status::Recording);
+        assert_eq!(page(&rt.state).0, "draft-1");
+        news(&mut rt, "r1", Status::Finished);
+        import(&mut rt, &dir, "Text");
+        rt.state.back.as_ref().unwrap().store.flush();
+        let b = db::meetings(&conn).unwrap().into_iter().find(|m| m.id == "r1").unwrap();
+        assert_eq!((b.title.as_str(), b.folder), ("Meeting — 10:01", None));
+        assert_eq!(live::notes(&conn, "r1").unwrap(), None);
+        assert_eq!(live::notes(&conn, "draft-1").unwrap().unwrap().html, "<p>Kunde A: Budget 42</p>");
+    }
+
+    #[test]
+    fn old_notes_join_the_recording_started_for_them() {
+        let (mut rt, dir, _say) = opened("vorbereitet", "Text");
+        cli(&dir, r#"{"status":"error","code":"not-running"}"#);
+        let conn = db::open(&dir).unwrap();
+        live::begin(&conn, "draft-1", None, Some("e1")).unwrap();
+        live::save_notes(&conn, "draft-1", "<p>Vorbereitet</p>").unwrap();
+        conn.execute("UPDATE notes SET created_at_ms = created_at_ms - 604800000", []).unwrap();
+        rt.update(|s, tx| s.open("draft-1".into(), None, tx));
+        wait(&mut rt, |s| page(s).1 == "Vorbereitet");
+        // Whether or not Hex managed to start by itself.
+        rt.update(|s, _| s.start("draft-1".into(), None, Some("e1".into())));
+        wait(&mut rt, |s| !s.record.failed.is_empty());
+        news(&mut rt, "r1", Status::Recording);
+        assert_eq!(page(&rt.state), ("r1", "Vorbereitet", true));
+        rt.state.back.as_ref().unwrap().store.flush();
+        let event: Option<String> =
+            conn.query_row("SELECT event_id FROM notes WHERE id = 'r1'", [], |r| r.get(0)).unwrap();
+        assert_eq!(event.as_deref(), Some("e1"));
+    }
+
+    #[test]
+    fn the_meeting_recorded_last_can_be_deleted() {
+        let (mut rt, dir, _say) = opened("zuletzt", "Text");
+        news(&mut rt, "r1", Status::Recording);
+        news(&mut rt, "r1", Status::Finished);
+        assert!(rt.state.record.is_busy("r1"), "on its way");
+        import(&mut rt, &dir, "Text");
+        assert!(!rt.state.record.is_busy("r1"));
+        rt.update(|s, tx| s.delete(vec!["r1".into()], tx));
+        rt.state.back.as_ref().unwrap().store.flush();
+        assert!(!db::meetings(&db::open(&dir).unwrap()).unwrap().iter().any(|m| m.id == "r1"));
     }
 
     #[test]

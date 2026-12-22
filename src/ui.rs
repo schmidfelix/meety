@@ -201,6 +201,7 @@ impl State {
         // The choice belongs to the row, not to its number.
         let chosen = self.chosen().map(|m| m.id.clone());
         self.meetings = meetings;
+        self.record.ended.take_if(|id| self.meetings.iter().any(|m| m.id == *id));
         self.meetings.retain(|m| !self.manage.deleted.contains(&m.id));
         self.manage.folders = folders;
         if let Place::Folder(id) = self.manage.place

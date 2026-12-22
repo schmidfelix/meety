@@ -494,12 +494,15 @@ pub fn begin(conn: &Connection, draft: &str, folder: Option<i64>, event: Option<
     Ok(())
 }
 
+/// Notes belong to a recording that turns up this shortly after the attempt to start it, not to any later one.
+pub const RECENT_MS: i64 = 60_000;
+
 /// For a recording that turned up without Meety knowing whose it is, for example because it quit while Hex was still
 /// starting: takes the draft from right before, if there is one.
 pub fn adopt_recent(conn: &Connection, id: &str, started_at_ms: i64) -> Result<bool> {
-    let sql = "SELECT id FROM notes WHERE id LIKE 'draft-%' AND abs(created_at_ms - ?1) < 60000
+    let sql = "SELECT id FROM notes WHERE id LIKE 'draft-%' AND abs(created_at_ms - ?1) < ?2
                ORDER BY abs(created_at_ms - ?1) LIMIT 1";
-    let draft: Option<String> = conn.query_row(sql, [started_at_ms], |r| r.get(0)).optional()?;
+    let draft: Option<String> = conn.query_row(sql, [started_at_ms, RECENT_MS], |r| r.get(0)).optional()?;
     draft.map_or(Ok(false), |draft| adopt_draft(conn, &draft, id))
 }
 
