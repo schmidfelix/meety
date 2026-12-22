@@ -839,6 +839,23 @@ mod tests {
         let late = s.at("2026-05-08", "16:30");
         assert_eq!(free(&[], none, 60, late), Some(s.at("2026-05-11", "09:00")));
 
+        // Christmas on a Friday, then a day off up to the weekend after.
+        let day = |id: &str, calendar: &str, title: &str, from: &str, to: &str| {
+            let mut e = event(id, s.at(from, "00:00"), s.at(to, "23:59"), &[]);
+            (e["all_day"], e["calendar"], e["title"]) = (true.into(), calendar.into(), title.into());
+            e
+        };
+        let events = serde_json::json!([
+            day("x", "Feiertage in Deutschland", "1. Weihnachtstag", "2026-12-25", "2026-12-25"),
+            day("v", "Work", "Urlaub", "2026-12-28", "2026-12-30"),
+            day("n", "Work", "Rechnungen", "2026-12-31", "2026-12-31"),
+        ]);
+        std::fs::write(&s.calendar, events.to_string()).unwrap();
+        let now = s.at("2026-12-24", "16:30");
+        let busy = s.planner.busy(now, now + 60 * DAY).unwrap();
+        assert_eq!(free(&busy, none, 60, now), Some(s.at("2026-12-31", "09:00")));
+        assert_eq!(free(&busy, (None, Some("2026-12-30")), 60, now), None);
+
         let due = |from, until, now| due(&s.conn, from, until, now).unwrap();
         assert_eq!(due(None, None, late), s.at("2026-05-11", "09:00"));
         assert_eq!(due(None, Some("2026-05-08"), late), s.at("2026-05-08", "17:30"));

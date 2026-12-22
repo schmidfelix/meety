@@ -626,8 +626,9 @@ impl Planner {
             #[cfg(debug_assertions)]
             Planner::Invented(path) => {
                 let events = invented_events(path, from_ms, to_ms)?;
-                let mut busy: Vec<_> =
-                    events.iter().filter(|e| takes_time(e, true, None)).map(|e| (e.start_ms, e.end_ms)).collect();
+                let others = people(events.iter());
+                let taken = events.iter().filter(|e| takes_time(e, true, None, &others));
+                let mut busy: Vec<_> = taken.map(|e| (e.start_ms, e.end_ms)).collect();
                 busy.extend(file::load(path)?.iter().filter(|i| !i.reminder).map(|i| (i.start_ms, i.end_ms)));
                 Ok(busy)
             }
@@ -666,16 +667,81 @@ impl Planner {
 }
 
 /// Whether nothing else fits next to this event. `mine`: it is in a calendar I can write to; `busy`: as the event
-/// says itself, if it does.
-// ponytail: public holidays are all-day events in a calendar nobody can write to, like a colleague's holidays, and so
-// take no time. The user sees the day before adding a block.
-fn takes_time(e: &Event, mine: bool, busy: Option<bool>) -> bool {
+/// says itself, if it does; `others`: see [`people`].
+fn takes_time(e: &Event, mine: bool, busy: Option<bool>, others: &HashSet<String>) -> bool {
     let me = my_reply(e);
-    !e.canceled
-        && me != Some(Reply::Declined)
-        && busy != Some(false)
-        && (!e.all_day || busy == Some(true))
-        && if e.attendees.is_empty() { mine } else { me.is_some() }
+    if e.canceled || me == Some(Reply::Declined) {
+        return false;
+    }
+    if e.all_day && is_holiday_calendar(&e.calendar) {
+        return true;
+    }
+    if !(if e.attendees.is_empty() { mine } else { me.is_some() }) {
+        return false;
+    }
+    if !e.all_day {
+        return busy != Some(false);
+    }
+    let title = words(&e.title);
+    let about_others = others.contains(&words(&e.calendar)) || title.split(' ').any(|w| others.contains(w));
+    // Calendars tend to mark days off as free, so the title counts more.
+    !about_others
+        && !["geburtstag", "birthday"].iter().any(|w| title.contains(w))
+        && (busy == Some(true) || is_absence(&title))
+}
+
+/// Public holidays come from calendars such as "Feiertage in Deutschland" or "US Holidays".
+fn is_holiday_calendar(name: &str) -> bool {
+    /// Whose days off say nothing about mine.
+    const OTHERS: [&str; 7] = ["team", "kolleg", "mitarbeiter", "colleague", "staff", "school", "schul"];
+    let name = words(name);
+    ["feiertag", "holiday"].iter().any(|w| name.contains(w)) && !OTHERS.iter().any(|w| name.contains(w))
+}
+
+/// `title` as from `words`.
+// ponytail: a list of words in German and English. An all-day event with another one still counts if it is marked busy.
+fn is_absence(title: &str) -> bool {
+    const WORDS: [&str; 17] = [
+        "frei",
+        "krank",
+        "krankgeschrieben",
+        "abwesend",
+        "abwesenheit",
+        "elternzeit",
+        "feiertag",
+        "betriebsferien",
+        "urlaubstag",
+        "urlaubstage",
+        "vacation",
+        "holiday",
+        "holidays",
+        "ooo",
+        "pto",
+        "sick",
+        "absent",
+    ];
+    const PHRASES: [&str; 6] = ["out of office", "day off", "days off", "time off", "on leave", "parental leave"];
+    /// Something to do about it, not the time itself.
+    const NOTES: [&str; 9] =
+        ["planen", "beantragen", "buchen", "einreichen", "eintragen", "plan", "book", "request", "party"];
+    let mut each = title.split(' ');
+    let absent = each.clone().any(|w| WORDS.contains(&w) || w.ends_with("urlaub"))
+        || PHRASES.iter().any(|p| format!(" {title} ").contains(&format!(" {p} ")));
+    absent && !each.any(|w| NOTES.contains(&w))
+}
+
+/// Other people in these events, by address, full and first name as from `words`. Their shared calendars are named
+/// after them, and "Urlaub Anna" is not my own.
+// ponytail: EventKit does not say whose a calendar is. A colleague who is in none of the events is not recognized.
+fn people<'a>(events: impl Iterator<Item = &'a Event> + Clone) -> HashSet<String> {
+    let names = |a: &Attendee| {
+        let name = a.name.as_deref().map(words).unwrap_or_default();
+        let first = name.split(' ').next().unwrap_or_default().to_owned();
+        [a.email.as_deref().map(words).unwrap_or_default(), name, first]
+    };
+    let all = || events.clone().flat_map(|e| &e.attendees);
+    let me: HashSet<String> = all().filter(|a| a.is_me).flat_map(names).collect();
+    all().filter(|a| !a.is_me).flat_map(names).filter(|n| !n.is_empty() && !me.contains(n)).collect()
 }
 
 mod mac {
@@ -704,16 +770,19 @@ mod mac {
         autoreleasepool(|_| unsafe {
             let store = store(EKEntityType::Event)?;
             let range = store.predicateForEventsWithStartDate_endDate_calendars(&date(from_ms), &date(to_ms), None);
-            let taken = |e: Retained<EKEvent>| {
+            let read = |e: Retained<EKEvent>| {
                 let mine = e.calendar().is_some_and(|c| c.allowsContentModifications());
                 let busy = match e.availability() {
                     EKEventAvailability::Free => Some(false),
                     EKEventAvailability::Busy | EKEventAvailability::Unavailable => Some(true),
                     _ => None,
                 };
-                convert(&e).filter(|e| takes_time(e, mine, busy)).map(|e| (e.start_ms, e.end_ms))
+                Some((convert(&e)?, mine, busy))
             };
-            Ok(store.eventsMatchingPredicate(&range).iter().filter_map(taken).collect())
+            let events: Vec<_> = store.eventsMatchingPredicate(&range).iter().filter_map(read).collect();
+            let others = people(events.iter().map(|(e, ..)| e));
+            let taken = events.iter().filter(|(e, mine, busy)| takes_time(e, *mine, *busy, &others));
+            Ok(taken.map(|(e, ..)| (e.start_ms, e.end_ms)).collect())
         })
     }
 
@@ -963,6 +1032,70 @@ mod tests {
             Assignment::Sure(e) => format!("={}", e.id),
             Assignment::Open(list) => list.iter().map(|e| e.id.as_str()).collect::<Vec<_>>().join(" "),
         }
+    }
+
+    #[test]
+    fn days_off_take_the_day_but_notes_and_colleagues_do_not() {
+        let day = |calendar: &str, title: &str| Event {
+            all_day: true,
+            calendar: calendar.into(),
+            title: title.into(),
+            ..block("d", 0, 24 * 60 - 1)
+        };
+        let named = |name: &str, email: &str, is_me| Attendee {
+            name: Some(name.into()),
+            ..person(email, is_me, Reply::Accepted)
+        };
+        let team = Event {
+            attendees: vec![
+                named("Mia Berg", "mia@own.example", true),
+                named("Anna Hoffmann", "anna@own.example", false),
+            ],
+            ..block("t", 0, 60)
+        };
+        let others = people([&team].into_iter());
+        let takes = |e: &Event, mine, busy| takes_time(e, mine, busy, &others);
+
+        // Subscribed, so not mine, and marked as free.
+        for name in ["Feiertage in Deutschland", "Deutsche Feiertage", "US Holidays", "Holidays in Germany"] {
+            assert!(takes(&day(name, "1. Weihnachtstag"), false, Some(false)), "{name}");
+        }
+        for name in ["Team Holidays", "School Holidays", "Mondphasen"] {
+            assert!(!takes(&day(name, "Anything"), false, None), "{name}");
+        }
+        for title in [
+            "Urlaub",
+            "Weihnachtsurlaub",
+            "Urlaub Mallorca",
+            "Frei",
+            "krank",
+            "Vacation 🌴",
+            "OOO",
+            "Out of office",
+            "Day off",
+            "Urlaub Mia",
+        ] {
+            assert!(takes(&day("Work", title), true, Some(false)), "{title}");
+        }
+        for title in [
+            "Anna Geburtstag",
+            "Müll rausstellen",
+            "Urlaub beantragen",
+            "Urlaubsantrag",
+            "Freigabe",
+            "Kick-off",
+            "Urlaub Anna",
+        ] {
+            assert!(!takes(&day("Work", title), true, None), "{title}");
+        }
+        assert!(takes(&day("Work", "Messe"), true, Some(true)), "marked as busy");
+        assert!(!takes(&day("Work", "Bens Geburtstag"), true, Some(true)));
+        for calendar in ["Anna Hoffmann", "anna@own.example"] {
+            assert!(!takes(&day(calendar, "Urlaub"), true, Some(true)), "shared by a colleague, even to write");
+        }
+        assert!(!takes(&day("Ben", "Urlaub"), false, Some(true)), "shared to read");
+        assert!(takes(&day("Mia Berg", "Urlaub"), true, None), "my own");
+        assert!(!takes(&Event { canceled: true, ..day("Work", "Urlaub") }, true, None));
     }
 
     #[test]
