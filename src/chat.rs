@@ -1,7 +1,7 @@
 //! Chats with the AI: storage, references, the call and its views.
 
 use std::cell::Cell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -15,7 +15,7 @@ use rune_kit::{
     Button, ButtonVariant, Callout, ControlSize, IconButton, IconButtonVariant, Kit, Markdown, MarkdownStyle, Spinner,
     TextArea, glyphs,
 };
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, Transaction, TransactionBehavior, params};
 use serde_json::json;
 
 use crate::ai::{self, Prompt};
@@ -39,6 +39,10 @@ const OLD: &str = "old-";
 const AT: &str = "at-";
 /// In the place of a reference to a meeting that was deleted. Leads nowhere.
 pub const DELETED: &str = "*(deleted meeting)*";
+/// The AI may have read what was deleted while it was answering.
+// ponytail: counts for every running answer, also if it is about other meetings. Which ones the AI has read, only its
+// calls to the MCP server would tell.
+const GONE: &str = "A meeting or part of a transcript was deleted during this answer, so it was not kept. Ask again.";
 /// Offered with one click during a meeting.
 const QUICK: [&str; 3] = ["What did I miss?", "What is still open?", "What should I ask next?"];
 /// How much of the chat so far goes along with a follow-up question.
@@ -466,6 +470,7 @@ fn answer(
     let scope = conn.query_row(sql, [chat], scope)?;
     // Before anything is read: if a transcript is replaced from here on, its references count as outdated.
     let mut versions = db::transcript_versions(conn)?;
+    let (known, removed) = (versions.clone(), removed(conn)?);
     if let Scope::Meeting(id) = &scope {
         // Still being recorded.
         versions.entry(id.clone()).or_insert(0);
@@ -529,11 +534,32 @@ fn answer(
     links.known.clear();
     let resolved = links.resolve(&text, true);
     let used: HashMap<_, _> = versions.into_iter().filter(|(id, _)| links.known.contains_key(id)).collect();
-    conn.execute(
-        "UPDATE turns SET answer = ?2, error = NULL, versions = ?3 WHERE id = ?1",
-        params![turn, text, serde_json::to_string(&used)?],
-    )?;
-    Ok(Reply::Answer(resolved.into()))
+    // Together with the check, so that nothing can go in between.
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    let now = db::transcript_versions(&tx)?;
+    // The chat about one meeting has only read that one.
+    let read = |id: &String| !matches!(&scope, Scope::Meeting(only) if only != id);
+    let gone = known.keys().any(|id| read(id) && !now.contains_key(id))
+        || self::removed(&tx)?.iter().any(|r| read(&r.0) && !removed.contains(r));
+    let reply = if gone {
+        tx.execute("UPDATE turns SET answer = NULL, error = ?2 WHERE id = ?1", params![turn, GONE])?;
+        Reply::Failed(GONE.into())
+    } else {
+        tx.execute(
+            "UPDATE turns SET answer = ?2, error = NULL, versions = ?3 WHERE id = ?1",
+            params![turn, text, serde_json::to_string(&used)?],
+        )?;
+        Reply::Answer(resolved.into())
+    };
+    tx.commit()?;
+    Ok(reply)
+}
+
+/// Every passage removed from a transcript: meeting, source, start and end.
+fn removed(conn: &Connection) -> Result<HashSet<(String, String, i64, i64)>> {
+    let mut q = conn.prepare("SELECT meeting_id, source, start_ms, end_ms FROM removed")?;
+    let rows = q.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
 fn status(tool: &str) -> &'static str {
@@ -1504,6 +1530,40 @@ mod tests {
         let _ = run(&conn, 2, 2);
         let left: i64 = conn.query_row("SELECT count(*) FROM turns WHERE chat_id = 2", [], |r| r.get(0)).unwrap();
         assert_eq!(left, 0);
+    }
+
+    #[test]
+    fn answers_do_not_keep_what_was_deleted_meanwhile() {
+        let (dir, mut conn, folder) = setup("chat-meanwhile");
+        type Change = fn(&mut Connection);
+        let nothing: Change = |_| {};
+        let delete: Change = |c| trash::delete(c, &["m1".into()], 1).unwrap();
+        let undone: Change = |c| {
+            trash::delete(c, &["m1".into()], 1).unwrap();
+            trash::restore(c, 1).unwrap();
+        };
+        let remove: Change = |c| trash::remove_lines(c, "m1", 1, &[0], 2).unwrap();
+        let mut turn = 0;
+        for (change, kept) in [(nothing, true), (undone, true), (remove, false), (delete, false)] {
+            for scope in [Scope::All, Scope::Folder(Some(folder)), Scope::Meeting("m2".into())] {
+                let kept = kept || matches!(scope, Scope::Meeting(_));
+                turn += 1;
+                save_question(&mut conn, turn, &scope, &new_turn(turn, "What did they say?")).unwrap();
+                let path = dir.clone();
+                let ask = move |_: &ai::Request, _: &AtomicBool, _: &mut dyn FnMut(ai::Event)| {
+                    change(&mut db::open(&path).unwrap());
+                    Ok("The secret.".into())
+                };
+                let reply =
+                    answer(&conn, (&dir, NOWHERE.as_ref()), (turn, turn), &ask, &AtomicBool::new(false), |_, _| {});
+                let saved: Option<String> =
+                    conn.query_row("SELECT answer FROM turns WHERE id = ?1", [turn], |r| r.get(0)).unwrap();
+                assert_eq!((matches!(reply.unwrap(), Reply::Answer(_)), saved.is_some()), (kept, kept), "turn {turn}");
+                // For the next one.
+                trash::restore(&mut conn, 1).unwrap();
+                trash::restore_lines(&mut conn, 2).unwrap();
+            }
+        }
     }
 
     #[test]
