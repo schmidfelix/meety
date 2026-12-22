@@ -8,7 +8,7 @@ use std::env;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use rune::{App, Chrome};
+use rune::{App, Chrome, ColorScheme};
 
 fn main() {
     let data_dir = dir("MEETY_DATA_DIR", "Meety");
@@ -25,8 +25,19 @@ fn main() {
     let can_import = reader.is_ok();
     let app = App::new(ui::spec());
     let handle = app.handle();
-    app.init(move || ui::State::new(reader))
-        .chrome(Chrome { full_size_content: true, traffic_lights: Some((16.0, 18.0)), drag_regions: true })
+    // Für Bildschirmfotos und zum Ausprobieren, unabhängig von der Systemeinstellung.
+    let force_dark = match env::var("MEETY_APPEARANCE").as_deref() {
+        Ok("hell") => Some(false),
+        Ok("dunkel") => Some(true),
+        _ => None,
+    };
+    if let Some(dark) = force_dark {
+        handle.set_color_scheme(if dark { ColorScheme::Dark } else { ColorScheme::Light });
+    }
+    app.init(move || ui::State::new(reader, force_dark))
+        .chrome(Chrome { full_size_content: true, traffic_lights: Some((18.0, 25.0)), drag_regions: true })
+        .transparent(true)
+        .centered()
         .on_ready(move |_| {
             if !can_import {
                 return;
@@ -49,7 +60,7 @@ fn main() {
 
 /// Ordner aus der Umgebungsvariable, sonst unter `~/Library/Application Support`.
 fn dir(var: &str, default: &str) -> PathBuf {
-    env::var_os(var).map(PathBuf::from).unwrap_or_else(|| {
-        env::home_dir().expect("Home-Verzeichnis").join("Library/Application Support").join(default)
-    })
+    env::var_os(var)
+        .map(PathBuf::from)
+        .unwrap_or_else(|| env::home_dir().expect("Home-Verzeichnis").join("Library/Application Support").join(default))
 }

@@ -11,6 +11,8 @@
     {
       devShells.aarch64-darwin.default = pkgs.mkShell {
         packages = with pkgs; [ rustc cargo clippy rustfmt rust-analyzer ];
+        # macOS gibt Programmen, die gegen ein älteres SDK gelinkt sind, den alten Fensterrahmen.
+        buildInputs = [ pkgs.apple-sdk_27 ];
         RUST_SRC_PATH = "${pkgs.rustPlatform.rustLibSrc}";
       };
     };

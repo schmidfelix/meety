@@ -1,27 +1,36 @@
 //! Oberfläche: Zustand, Ansichten und Tasten. Abfragen laufen über `Latest` im Hintergrund.
 
 use std::borrow::Cow;
+use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use rune::tok::{Family, TextStyle};
 use rune::{
-    AppSpec, Color, Cx, El, GrowthSpec, Key, KeyEvent, Latest, ScrollSpec, Span, TextEdit, Tx, col, hex, icon, rich, row,
-    text,
+    AppSpec, Color, Cx, El, GrowthSpec, Key, KeyEvent, Latest, ScrollSpec, Spring, SystemMaterial, TextEdit, Tx, col,
+    el, hex, icon, row, text,
 };
-use rune_kit::shell::{self, PaneState, Sidebar, SidebarHeader, SidebarRow, SidebarToggle, SplitView, Toolbar};
-use rune_kit::{Callout, IconButton, IconButtonVariant, Kit, PaletteSeed, TextInput, glyphs};
+use rune_kit::shell::{
+    self, PaneMotion, PaneState, Sidebar, SidebarHeader, SidebarPeek, SidebarRow, SidebarToggle, SplitView, Toolbar,
+};
+use rune_kit::{Callout, ControlSize, IconButton, IconButtonVariant, Kit, PaletteSeed, Radius, TextInput, glyphs};
 use rusqlite::Connection;
 
-use crate::db::{self, Hit, Meeting, Segment, Snippet};
+use crate::db::{self, Meeting, Segment};
 
 /// Gemeinsame Leseverbindung; der Import schreibt über seine eigene.
 pub type Reader = Arc<Mutex<Connection>>;
 type Answer<T> = Result<T, String>;
 
 const SEARCH_FIELD: &str = "suchfeld";
-const TITLE: TextStyle = TextStyle::new(28.0, 500.0).family(Family::Named("New York, Charter, Georgia")).lh(36.0).tracking(-0.2);
+const TITLE: TextStyle = TextStyle::new(28.0, 500.0).family(Family::Named("ui-serif, Charter")).lh(36.0).tracking(-0.2);
+/// Schlüssel der Meetingliste auf der Startseite.
+const LIST: &str = "startseite";
+/// So lange bleibt eine angesprungene Transkriptstelle hervorgehoben.
+const MARK_SECONDS: f64 = 2.5;
+/// Punkte je Druck auf eine Pfeiltaste im Transkript.
+const LINE_STEP: f64 = 66.0;
 const BODY: TextStyle = TextStyle::new(14.0, 400.0).lh(22.0);
 const TIME: TextStyle = TextStyle::new(13.0, 400.0).lh(20.0).features("\"tnum\"");
 
@@ -30,17 +39,21 @@ pub struct State {
     /// Datenbank ließ sich nicht öffnen: nichts anderes kann funktionieren.
     fatal: Option<String>,
     meetings: Vec<Meeting>,
-    /// Zeilen der Startseite: Tagesüberschriften und Verweise in `meetings`.
+    /// Zeilen der Startseite, nach `query` gefiltert: Tagesüberschriften und Verweise in `meetings`.
     home: Vec<HomeRow>,
     /// Der erste Importdurchlauf ist gelaufen.
     scanned: bool,
     problems: Vec<String>,
     query: TextEdit,
-    hits: Option<Answer<Vec<Hit>>>,
     open: Option<Open>,
-    searches: Latest<Answer<Vec<Hit>>>,
+    /// Gewähltes Meeting, als wievieltes der Liste.
+    cursor: Option<usize>,
+    /// Scrollstand der Liste, für den Rückweg aus einem Meeting.
+    list_offset: Rc<Cell<f32>>,
     transcripts: Latest<(String, Answer<Vec<Segment>>)>,
     sidebar: PaneState,
+    /// Erzwungene Darstellung; `None` folgt dem System.
+    force_dark: Option<bool>,
     kits: [Rc<Kit>; 2],
 }
 
@@ -52,19 +65,24 @@ enum HomeRow {
 /// Das geöffnete Meeting.
 struct Open {
     id: String,
-    /// Zeile, zu der ein Suchtreffer springt; bleibt markiert.
+    /// Transkriptstelle (`Segment::seq`), zu der noch zu springen ist.
     target: Option<i64>,
-    scroll_pending: bool,
+    /// Hervorgehobene Stelle und wann ihre Markierung wieder verblasst.
+    marked: Option<(i64, f64)>,
+    /// Die Überschrift ist weggescrollt; dann steht der Titel in der Werkzeugleiste.
+    title_hidden: bool,
     lines: Option<Answer<Vec<Segment>>>,
     /// Sprecher in der Reihenfolge ihres ersten Beitrags.
     people: Vec<String>,
 }
 
 impl State {
-    pub fn new(reader: db::Result<Reader>) -> Self {
+    pub fn new(reader: db::Result<Reader>, force_dark: Option<bool>) -> Self {
         let kit = |bg, fg, accent| {
             let c = |s| hex(s).expect("gültige Farbe");
-            Rc::new(Kit::from_palette(PaletteSeed { bg: c(bg), fg: c(fg), accent: c(accent) }))
+            let mut kit = Kit::from_palette(PaletteSeed { bg: c(bg), fg: c(fg), accent: c(accent) });
+            kit.radius = Radius { xs: 6.0, sm: 8.0, md: 10.0, lg: 14.0, xl: 18.0 };
+            Rc::new(kit)
         };
         let mut s = State {
             reader: None,
@@ -74,12 +92,13 @@ impl State {
             scanned: false,
             problems: Vec::new(),
             query: TextEdit::new(""),
-            hits: None,
             open: None,
-            searches: Latest::default().debounce(Duration::from_millis(60)),
+            cursor: None,
+            list_offset: Rc::default(),
             transcripts: Latest::default(),
             sidebar: PaneState::new(248.0).range(200.0, 380.0),
-            kits: [kit("#fcfbf8", "#23221f", "#5d7031"), kit("#1b1b19", "#ecebe6", "#b3c57f")],
+            force_dark,
+            kits: [kit("#ffffff", "#1d1d1f", "#2a6ae0"), kit("#1c1c1e", "#ececee", "#7fb0ff")],
         };
         match reader {
             Ok(reader) => {
@@ -97,17 +116,30 @@ impl State {
     }
 
     fn set_meetings(&mut self, meetings: Vec<Meeting>) {
+        self.meetings = meetings;
+        self.filter();
+    }
+
+    /// Baut die Startseite aus den Meetings, deren Titel alle Suchwörter enthält.
+    fn filter(&mut self) {
+        let query = fold(&self.query.text);
+        let words: Vec<&str> = query.split_whitespace().collect();
         self.home.clear();
-        for (i, m) in meetings.iter().enumerate() {
-            if i == 0 || meetings[i - 1].day != m.day {
+        let mut day = None;
+        for (i, m) in self.meetings.iter().enumerate() {
+            let title = fold(&m.title);
+            if !words.iter().all(|w| title.contains(w)) {
+                continue;
+            }
+            if day != Some(&m.day) {
                 self.home.push(HomeRow::Day(m.day.clone()));
+                day = Some(&m.day);
             }
             self.home.push(HomeRow::Meeting(i));
         }
-        self.meetings = meetings;
     }
 
-    /// Ergebnis eines Importdurchlaufs; frischt auch offene Suche und offenes Meeting auf.
+    /// Ergebnis eines Importdurchlaufs; frischt auch das offene Meeting auf.
     pub fn imported(&mut self, meetings: Option<Vec<Meeting>>, changed: bool, problems: Vec<String>) {
         if let Some(meetings) = meetings {
             self.set_meetings(meetings);
@@ -115,28 +147,31 @@ impl State {
         self.scanned = true;
         self.problems = problems;
         if changed {
-            self.search();
             self.load_transcript();
         }
     }
 
-    fn search(&mut self) {
-        let query = self.query.text.trim().to_owned();
-        match &self.reader {
-            Some(reader) if !query.is_empty() => {
-                let reader = reader.clone();
-                self.searches.request(query, move |q| db::search(&reader.lock().unwrap(), &q).map_err(|e| e.to_string()));
-            }
-            _ => {
-                self.searches.cancel();
-                self.hits = None;
-            }
+    /// Öffnet ein Meeting, mit `target` direkt an einer Transkriptstelle.
+    fn open(&mut self, id: String, target: Option<i64>, tx: &mut Tx) {
+        if let Some(open) = self.open.as_mut().filter(|o| o.id == id) {
+            open.target = target;
+            return self.reveal(tx);
         }
+        self.open = Some(Open { id, target, marked: None, title_hidden: false, lines: None, people: Vec::new() });
+        self.load_transcript();
     }
 
-    fn open(&mut self, id: String, target: Option<i64>) {
-        self.open = Some(Open { id, target, scroll_pending: target.is_some(), lines: None, people: Vec::new() });
-        self.load_transcript();
+    /// Springt zur gewünschten Stelle, sobald das Transkript geladen ist.
+    fn reveal(&mut self, tx: &mut Tx) {
+        if let Some(open) = &mut self.open
+            && open.lines.is_some()
+            && let Some(seq) = open.target.take()
+        {
+            let until = tx.clock() + MARK_SECONDS;
+            open.marked = Some((seq, until));
+            tx.wake_at(until);
+            tx.scroll_center_in_instant(detail_key(&open.id), line_key(seq));
+        }
     }
 
     fn load_transcript(&mut self) {
@@ -149,19 +184,54 @@ impl State {
         }
     }
 
-    fn go_home(&mut self) {
+    fn go_home(&mut self, tx: &mut Tx) {
         self.open = None;
         self.query = TextEdit::new("");
-        self.search();
+        self.query_changed(tx);
+    }
+
+    fn query_changed(&mut self, tx: &mut Tx) {
+        self.open = None;
+        self.filter();
+        // Beim Suchen ist der erste Treffer gewählt, die Eingabetaste öffnet ihn.
+        self.cursor = (!self.query.text.trim().is_empty()).then_some(0);
+        tx.scroll_to_y(LIST, 0.0);
+    }
+
+    /// Die sichtbaren Meetings, von oben nach unten.
+    fn listed(&self) -> impl Iterator<Item = &Meeting> {
+        self.home.iter().filter_map(|row| match row {
+            HomeRow::Meeting(i) => Some(&self.meetings[*i]),
+            HomeRow::Day(_) => None,
+        })
+    }
+
+    fn chosen(&self) -> Option<&Meeting> {
+        self.listed().nth(self.cursor?)
+    }
+
+    /// Pfeiltasten: Auswahl versetzen und in Sicht halten, ohne Animation.
+    fn step(&mut self, by: isize, tx: &mut Tx) {
+        let Some(last) = self.listed().count().checked_sub(1) else { return };
+        let next = self.cursor.map_or(if by > 0 { 0 } else { last }, |i| i.saturating_add_signed(by).min(last));
+        self.cursor = Some(next);
+        tx.instant();
+        if next == 0 {
+            tx.scroll_to_y(LIST, 0.0);
+        } else if let Some(m) = self.chosen() {
+            tx.scroll_into_view_in(LIST, m.id.clone());
+        }
+    }
+
+    /// Zurück zur Liste, an dieselbe Stelle.
+    fn back(&mut self, tx: &mut Tx) {
+        self.open = None;
+        tx.scroll_to_y(LIST, self.list_offset.get());
     }
 }
 
-fn poll(s: &mut State, _: f64, tx: &mut Tx) -> bool {
+fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     let mut changed = false;
-    if let Some(hits) = s.searches.take() {
-        s.hits = Some(hits);
-        changed = true;
-    }
     if let Some((id, lines)) = s.transcripts.take()
         && let Some(open) = s.open.as_mut().filter(|o| o.id == id)
     {
@@ -172,11 +242,13 @@ fn poll(s: &mut State, _: f64, tx: &mut Tx) -> bool {
             }
         }
         open.lines = Some(lines);
-        if std::mem::take(&mut open.scroll_pending)
-            && let Some(seq) = open.target
-        {
-            tx.scroll_center_in_instant(detail_key(&id), line_key(seq));
-        }
+        s.reveal(tx);
+        changed = true;
+    }
+    if let Some(open) = &mut s.open
+        && open.marked.is_some_and(|(_, until)| now >= until)
+    {
+        open.marked = None;
         changed = true;
     }
     changed
@@ -189,72 +261,124 @@ fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         if !s.sidebar.is_open() {
             s.sidebar.toggle();
         }
-        tx.focus(SEARCH_FIELD, true);
-    } else if s.open.is_some() && (ev.key == Key::Escape || ev.is_command('[')) {
-        s.open = None;
+        tx.focus_when_shown(SEARCH_FIELD, false);
+    } else if let Some(open) = &s.open {
+        match ev.key {
+            Key::Escape => s.back(tx),
+            _ if ev.is_command('[') => s.back(tx),
+            Key::Down => tx.scroll_by_f64(detail_key(&open.id), None, Some(LINE_STEP)),
+            Key::Up => tx.scroll_by_f64(detail_key(&open.id), None, Some(-LINE_STEP)),
+            _ => return false,
+        }
     } else {
-        return false;
+        return list_key(s, ev, tx);
+    }
+    true
+}
+
+/// Tasten der Liste; das Suchfeld reicht sie durch, damit Tippen und Blättern zusammengehen.
+fn list_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    match ev.key {
+        Key::Down => s.step(1, tx),
+        Key::Up => s.step(-1, tx),
+        Key::Enter => {
+            let Some(id) = s.chosen().map(|m| m.id.clone()) else { return false };
+            s.open(id, None, tx);
+            tx.blur();
+        }
+        Key::Escape if !s.query.text.is_empty() => {
+            tx.instant();
+            s.go_home(tx);
+        }
+        _ => return false,
     }
     true
 }
 
 fn view(s: &State, cx: &mut Cx<State>) -> El {
-    let k = &s.kits[cx.system_dark() as usize];
+    let k = &s.kits[s.force_dark.unwrap_or(cx.system_dark()) as usize];
     let main = if let Some(error) = &s.fatal {
         message(k, "Meety kann seine Datenbank nicht öffnen", error)
     } else if let Some(open) = &s.open {
         detail(s, open, k)
-    } else if s.query.text.trim().is_empty() {
-        home(s, k)
     } else {
-        results(s, k)
+        home(s, k)
     };
     let mut toolbar = Toolbar::new();
-    if s.open.is_some() {
+    if let Some(open) = &s.open {
+        if open.title_hidden
+            && let Some(m) = s.meetings.iter().find(|m| m.id == open.id)
+        {
+            toolbar = toolbar.title(m.title.clone());
+        }
         toolbar = toolbar.leading(
             IconButton::new(&glyphs::CHEVRON_LEFT)
                 .variant(IconButtonVariant::GhostMuted)
+                .control_size(ControlSize::Large)
                 .help("Zurück")
-                .shortcut("⌘[")
-                .on_press(|s: &mut State| s.open = None)
+                .shortcut("esc")
                 .build(k)
+                .on_press(|s: &mut State, tx: &mut Tx| s.back(tx))
                 .key("zurueck"),
         );
     }
-    SplitView::new(main)
+    let ms = Duration::from_millis;
+    let shell = SplitView::new(main)
         .sidebar(&s.sidebar, |s: &mut State| &mut s.sidebar, sidebar(s, k))
+        .main_min_width(420.0)
         .toolbar(toolbar)
-        .titlebar_inset(cx.titlebar_inset())
         .toolbar_in_panel()
-        .background(Some(k.c.layer_01))
-        .sidebar_toggle(SidebarToggle::new().labels("Seitenleiste einblenden", "Seitenleiste ausblenden"))
+        .no_background()
+        .titlebar_inset(cx.titlebar_inset())
+        .sidebar_toggle(
+            SidebarToggle::new()
+                .size(ControlSize::Large)
+                .past_lights(12.0)
+                .labels("Seitenleiste einblenden", "Seitenleiste ausblenden"),
+        )
+        .sidebar_peek(SidebarPeek::new().edge(12.0, ms(60)).hold(12.0, ms(120)).spring(Spring::new(0.2, 0.0)))
+        .pane_motion(PaneMotion::new().spring(Spring::new(0.3, 0.0)))
         .grip_labels("Breite der Seitenleiste", "")
         .region_labels("Seitenleiste", "")
         .reduced_motion(cx.is_reduced_motion())
-        .build(k)
+        .build(k);
+    // Das Fenster selbst ist die Glasfläche, die Inhaltskarte liegt deckend darauf. Das native
+    // Glas ersetzt die Füllung seines Elements; der Schleier darüber hält Text lesbar.
+    let window = el().w_full().h_full();
+    if cx.system_reduced_transparency() {
+        return window.fill(k.c.layer_01).child(shell);
+    }
+    let veil = k.c.layer_01.alpha(if k.dark { 0.75 } else { 0.7 });
+    window
+        .fill(k.c.layer_01)
+        .system_material(SystemMaterial::Glass)
+        .child(el().w_full().h_full().fill(veil).child(shell))
 }
 
 fn sidebar(s: &State, k: &Rc<Kit>) -> El {
     let mut search = TextInput::new(&s.query)
-        .label("Meetings durchsuchen")
-        .placeholder("Suchen")
+        .label("Meeting nach Titel suchen")
+        .placeholder("Meeting suchen")
         .leading_icon(&glyphs::SEARCH)
         .width(None)
         .on_edit(|s: &mut State| &mut s.query)
-        .on_change(|s: &mut State, _: &mut Tx| {
-            s.open = None;
-            s.search();
-        });
+        .on_change(|s: &mut State, tx: &mut Tx| s.query_changed(tx))
+        .on_key(|s: &mut State, ev, tx: &mut Tx| list_key(s, ev, tx));
     if !s.query.text.is_empty() {
-        search = search.clear_button().clear_button_label("Suche leeren").on_action(|s: &mut State, _| s.go_home());
+        search = search
+            .clear_button()
+            .clear_button_label("Suche leeren")
+            .on_action(|s: &mut State, tx: &mut Tx| s.go_home(tx));
     }
     let search = search.build(k).key(SEARCH_FIELD);
     let at_home = s.open.is_none() && s.query.text.trim().is_empty();
     let start = SidebarRow::new("Alle Meetings")
         .icon(&glyphs::CALENDAR)
         .selected(at_home)
-        .on_select(|s: &mut State, _| s.go_home())
+        .height(32.0)
+        .on_select(|s: &mut State, tx: &mut Tx| s.go_home(tx))
         .build(k)
+        .radius(16.0)
         .key("start");
     let mut bar = Sidebar::new().label("Navigation").header_gap(8.0).header(search).header(start);
     if !s.meetings.is_empty() {
@@ -266,9 +390,11 @@ fn sidebar(s: &State, k: &Rc<Kit>) -> El {
             SidebarRow::new(m.title.clone())
                 .icon(&glyphs::FILE_TEXT)
                 .selected(s.open.as_ref().is_some_and(|o| o.id == m.id))
-                .on_select(move |s: &mut State, _| s.open(id.clone(), None))
+                .on_select(move |s: &mut State, tx: &mut Tx| s.open(id.clone(), None, tx))
+                .height(32.0)
                 .build(k)
-                .key(format!("zuletzt/{}", m.id)),
+                .radius(16.0)
+                .key(format!("zuletzt-{}", m.id)),
         );
     }
     bar.build(k)
@@ -276,18 +402,26 @@ fn sidebar(s: &State, k: &Rc<Kit>) -> El {
 
 /// Scrollende Seite mit einer zentrierten Lesespalte.
 fn page(k: &Kit, key: String, content: El) -> El {
-    k.scroll_bar(
-        col()
-            .key(key)
-            .w_full()
-            .h_full()
-            .items_center()
-            .scroll(ScrollSpec { stick_bottom: false })
-            .child(content.w_full().max_w(760.0).px(40.0).pt(8.0).pb(64.0)),
-    )
+    k.scroll_bar(scroller(key, content))
 }
 
-fn rows(count: usize, height: f32, key: impl for<'a> Fn(&'a State, usize) -> Cow<'a, str> + 'static, build: impl Fn(&State, usize) -> El + 'static) -> El {
+fn scroller(key: String, content: El) -> El {
+    col()
+        .key(key)
+        .w_full()
+        .h_full()
+        .items_center()
+        .scroll(ScrollSpec { stick_bottom: false })
+        .scroll_edge_fade(20.0)
+        .child(content.w_full().max_w(760.0).px(40.0).pt(8.0).pb(64.0))
+}
+
+fn rows(
+    count: usize,
+    height: f32,
+    key: impl for<'a> Fn(&'a State, usize) -> Cow<'a, str> + 'static,
+    build: impl Fn(&State, usize) -> El + 'static,
+) -> El {
     col().key("zeilen").w_full().growth(GrowthSpec::default()).virtual_rows(count, height, key, build)
 }
 
@@ -318,12 +452,20 @@ fn problems(s: &State, k: &Kit) -> Option<El> {
 fn home(s: &State, k: &Rc<Kit>) -> El {
     if s.meetings.is_empty() && s.problems.is_empty() {
         return if s.scanned {
-            message(k, "Noch keine Meetings", "Sobald Hex eine Aufnahme fertig transkribiert hat, erscheint sie hier von selbst.")
+            message(
+                k,
+                "Noch keine Meetings",
+                "Sobald Hex eine Aufnahme fertig transkribiert hat, erscheint sie hier von selbst.",
+            )
         } else {
             message(k, "Meetings werden importiert", "Das dauert nur einen Moment.")
         };
     }
+    if s.home.is_empty() && !s.query.text.trim().is_empty() {
+        return message(k, "Kein Meeting gefunden", &format!("Kein Titel passt zu „{}“.", s.query.text.trim()));
+    }
     let kit = k.clone();
+    let chosen = s.chosen().map(|m| m.id.clone());
     let list = rows(
         s.home.len(),
         58.0,
@@ -332,107 +474,51 @@ fn home(s: &State, k: &Rc<Kit>) -> El {
             HomeRow::Meeting(m) => Cow::Borrowed(&s.meetings[*m].id),
         },
         move |s, i| match &s.home[i] {
-            HomeRow::Day(day) => text(day.clone()).font(kit.ty.ui_medium).color(kit.c.text_muted).pt(22.0).pb(6.0).role("heading"),
-            HomeRow::Meeting(m) => meeting_row(&s.meetings[*m], &kit),
+            HomeRow::Day(day) => {
+                text(day.clone()).font(kit.ty.ui_medium).color(kit.c.text_muted).pt(22.0).pb(6.0).role("heading")
+            }
+            HomeRow::Meeting(m) => meeting_row(&s.meetings[*m], chosen.as_deref() == Some(&s.meetings[*m].id), &kit),
         },
     );
     let content = col()
         .child(text("Meetings").font(TITLE).color(k.c.text_base).role("heading"))
         .children(problems(s, k).map(|p| p.mt(16.0)))
         .child(list);
-    page(k, "startseite".into(), content)
+    let offset = s.list_offset.clone();
+    k.scroll_bar(scroller(LIST.into(), content).on_scroll_offset(move |p| offset.set(p.offset[1])))
 }
 
 /// Anklickbare Zeile. Ihre Fläche ragt seitlich über die Lesespalte, der Inhalt fluchtet mit ihr.
-fn pressable(line: El, k: &Kit) -> El {
-    k.focus_ring(k.interactive(line.role("button").focusable(true)), 2.0, 0.0).radius(8.0).px(10.0).mx(-10.0)
+fn pressable(line: El, chosen: bool, k: &Kit) -> El {
+    let line =
+        k.focus_ring(k.interactive(line.role("button").focusable(true)), 2.0, 0.0).radius(12.0).px(10.0).mx(-10.0);
+    if chosen { line.fill(k.c.pressed) } else { line }
 }
 
-fn meeting_row(m: &Meeting, k: &Kit) -> El {
+fn meeting_row(m: &Meeting, chosen: bool, k: &Kit) -> El {
     let id = m.id.clone();
     let facts = [m.app.clone(), m.duration_ms.map(duration)].into_iter().flatten().collect::<Vec<_>>().join(" · ");
-    let tile = row().size(36.0, 36.0).radius(8.0).center().fill(k.c.layer_02).child(icon(&glyphs::FILE_TEXT, 16.0).color(k.c.icon_muted));
+    let tile = row()
+        .size(36.0, 36.0)
+        .radius(10.0)
+        .center()
+        .fill(if chosen { k.c.bg_base } else { k.c.layer_02 })
+        .child(icon(&glyphs::FILE_TEXT, 16.0).color(k.c.icon_muted));
     let names = col()
         .grow(1.0)
         .min_w(0.0)
         .gap(1.0)
         .child(text(m.title.clone()).font(TextStyle::new(14.0, 500.0).lh(20.0)).color(k.c.text_base).truncate())
         .children((!facts.is_empty()).then(|| text(facts).font(k.ty.ui).color(k.c.text_muted).truncate()));
-    let line = pressable(row(), k)
+    let line = pressable(row(), chosen, k)
         .py(9.0)
         .gap(12.0)
         .center_y()
         .child(tile)
         .child(names)
         .child(text(m.time.clone()).font(k.ty.ui).color(k.c.text_muted))
-        .on_press(move |s: &mut State| s.open(id.clone(), None));
+        .on_press(move |s: &mut State, tx: &mut Tx| s.open(id.clone(), None, tx));
     col().w_full().child(line)
-}
-
-fn results(s: &State, k: &Rc<Kit>) -> El {
-    let hits = match &s.hits {
-        None => return col(),
-        Some(Err(e)) => return message(k, "Die Suche ist fehlgeschlagen", e),
-        Some(Ok(hits)) if hits.is_empty() => {
-            return message(k, "Nichts gefunden", &format!("Kein Titel und kein Transkript passt zu „{}“.", s.query.text.trim()));
-        }
-        Some(Ok(hits)) => hits,
-    };
-    let count = if hits.len() == 1 { "1 Meeting".to_owned() } else { format!("{} Meetings", hits.len()) };
-    let kit = k.clone();
-    let list = rows(
-        hits.len(),
-        150.0,
-        |s, i| Cow::Borrowed(hit(s, i).map_or("", |h| &h.meeting.id)),
-        move |s, i| hit(s, i).map_or_else(col, |h| hit_row(h, &kit)),
-    );
-    let content = col()
-        .child(text(format!("Suche nach „{}“", s.query.text.trim())).font(TITLE).color(k.c.text_base).truncate().role("heading"))
-        .child(text(count).font(k.ty.ui).color(k.c.text_muted).pt(4.0).pb(12.0).role("status"))
-        .child(list);
-    page(k, "suchergebnisse".into(), content)
-}
-
-fn hit(s: &State, i: usize) -> Option<&Hit> {
-    s.hits.as_ref()?.as_ref().ok()?.get(i)
-}
-
-fn hit_row(h: &Hit, k: &Kit) -> El {
-    let m = &h.meeting;
-    let id = m.id.clone();
-    let head = pressable(row().key("kopf"), k)
-        .py(6.0)
-        .gap(12.0)
-        .center_y()
-        .child(text(m.title.clone()).font(TextStyle::new(14.0, 500.0).lh(20.0)).color(k.c.text_base).grow(1.0).truncate())
-        .child(text(format!("{}, {}", m.day, m.time)).font(k.ty.ui).color(k.c.text_muted))
-        .on_press(move |s: &mut State| s.open(id.clone(), None));
-    let more = h.count - h.snippets.len();
-    col()
-        .w_full()
-        .py(10.0)
-        .child(head)
-        .children(h.snippets.iter().map(|x| snippet_row(&m.id, x, k)))
-        .children((more > 0).then(|| {
-            let label = if more == 1 { "1 weitere Stelle".into() } else { format!("{more} weitere Stellen") };
-            text(label).font(k.ty.ui).color(k.c.text_faint).pl(60.0).pt(4.0)
-        }))
-}
-
-fn snippet_row(id: &str, x: &Snippet, k: &Kit) -> El {
-    let (id, seq) = (id.to_owned(), x.seq);
-    let mark = |r: &std::ops::Range<usize>| Span {
-        weight: Some(600.0),
-        color: Some(k.c.text_base),
-        bg: Some(k.c.bg_accent.alpha(0.22)),
-        ..Span::new(r.start, r.end)
-    };
-    pressable(row().key(line_key(seq)), k)
-        .py(5.0)
-        .gap(12.0)
-        .child(text(clock(x.start_ms)).font(TIME.lh(22.0)).color(k.c.text_faint).w(48.0))
-        .child(rich(x.text.clone(), x.marks.iter().map(mark).collect()).font(BODY).color(k.c.text_muted).wrap().grow(1.0).min_w(0.0))
-        .on_press(move |s: &mut State| s.open(id.clone(), Some(seq)))
 }
 
 fn detail_key(id: &str) -> String {
@@ -448,11 +534,12 @@ fn detail(s: &State, open: &Open, k: &Rc<Kit>) -> El {
         return message(k, "Meeting nicht gefunden", "Es ist nicht mehr in der Meety-Datenbank.");
     };
     let facts = [Some(m.day.clone()), Some(format!("{} Uhr", m.time)), m.duration_ms.map(duration), m.app.clone()];
-    let mut people = row().w_full().flex_wrap().gap(16.0).pt(14.0);
+    let mut people = row().w_full().flex_wrap().gap(6.0).pt(14.0);
     for (i, name) in open.people.iter().enumerate() {
         people = people.child(
             row()
                 .gap(6.0)
+                .pr(10.0)
                 .center_y()
                 .child(row().size(8.0, 8.0).radius(4.0).fill(speaker_color(i, name, k)))
                 .child(text(name.clone()).font(k.ty.ui).color(k.c.text_base)),
@@ -460,7 +547,9 @@ fn detail(s: &State, open: &Open, k: &Rc<Kit>) -> El {
     }
     let body = match &open.lines {
         None => col(),
-        Some(Err(e)) => Callout::danger().title("Das Transkript lässt sich nicht laden").description(e.clone()).build(k),
+        Some(Err(e)) => {
+            Callout::danger().title("Das Transkript lässt sich nicht laden").description(e.clone()).build(k)
+        }
         Some(Ok(lines)) if lines.is_empty() => {
             text("Hex hat in diesem Meeting nichts Gesprochenes erkannt.").font(BODY).color(k.c.text_muted)
         }
@@ -475,9 +564,26 @@ fn detail(s: &State, open: &Open, k: &Rc<Kit>) -> El {
         }
     };
     let content = col()
-        .child(text(m.title.clone()).font(TITLE).color(k.c.text_base).wrap().selectable(true).role("heading"))
         .child(
-            text(facts.into_iter().flatten().collect::<Vec<_>>().join(" · ")).font(k.ty.ui).color(k.c.text_muted).wrap().pt(6.0),
+            text(m.title.clone())
+                .key("titel")
+                .font(TITLE)
+                .color(k.c.text_base)
+                .wrap()
+                .selectable(true)
+                .role("heading")
+                .on_visible(|s: &mut State, visible, _: &mut Tx| {
+                    if let Some(open) = &mut s.open {
+                        open.title_hidden = !visible;
+                    }
+                }),
+        )
+        .child(
+            text(facts.into_iter().flatten().collect::<Vec<_>>().join(" · "))
+                .font(k.ty.ui)
+                .color(k.c.text_muted)
+                .wrap()
+                .pt(6.0),
         )
         .children((!open.people.is_empty()).then_some(people))
         .child(row().w_full().h(1.0).fill(k.c.border_muted).mt(20.0).mb(18.0))
@@ -504,9 +610,9 @@ fn line_row(open: &Open, l: &Segment, first: bool, k: &Kit) -> El {
             .child(text(l.speaker.clone()).font(k.ty.ui_medium).color(speaker_color(i, &l.speaker, k)))
             .child(text(clock(l.start_ms)).font(TIME).color(k.c.text_faint))
     });
-    let mut said = text(l.text.clone()).font(BODY).color(k.c.text_base).w_full().py(1.0).wrap().selectable(true);
-    if open.target == Some(l.seq) {
-        said = said.radius(4.0).fill(k.c.bg_accent.alpha(0.2));
+    let mut said = text(l.text.clone()).font(BODY).color(k.c.text_base).py(1.0).wrap().selectable(true);
+    if open.marked.is_some_and(|(seq, _)| seq == l.seq) {
+        said = said.radius(8.0).px(8.0).mx(-8.0).fill(k.c.bg_accent.alpha(0.2));
     }
     col().w_full().children(speaker).child(said)
 }
@@ -520,6 +626,11 @@ fn speaker_color(i: usize, name: &str, k: &Kit) -> Color {
     const HUES: [f32; 5] = [250.0, 40.0, 320.0, 190.0, 85.0];
     let (lightness, chroma) = if k.dark { (0.78, 0.09) } else { (0.5, 0.11) };
     rune::oklch(lightness, chroma, HUES[i % HUES.len()])
+}
+
+/// Für die Titelsuche: Groß-/Kleinschreibung und Umlaute zählen nicht.
+fn fold(s: &str) -> String {
+    s.to_lowercase().replace('ä', "a").replace('ö', "o").replace('ü', "u").replace('ß', "ss")
 }
 
 /// `4:05` oder `1:02:03`.
@@ -541,9 +652,9 @@ fn duration(ms: i64) -> String {
 /// Fensterbeschreibung ohne Zustand; den setzt `App::init`.
 pub fn spec() -> AppSpec<State> {
     AppSpec {
-        min_size: Some((720.0, 480.0)),
+        min_size: Some((480.0, 400.0)),
+        families: ("system-ui", "ui-monospace"),
         setup: Some(|s, waker| {
-            s.searches.set_waker(waker.clone());
             s.transcripts.set_waker(waker);
         }),
         poll: Some(poll),
@@ -571,7 +682,7 @@ mod tests {
     }
 
     #[test]
-    fn a_hit_opens_the_meeting_at_its_line() {
+    fn a_reference_opens_the_transcript_at_its_line() {
         let dir = crate::hex::tests::temp_dir("ui");
         let mut conn = db::open(&dir).unwrap();
         let segments = (0..900).map(|i| db::NewSegment {
@@ -579,7 +690,7 @@ mod tests {
             speaker: None,
             start_ms: i * 1000,
             end_ms: i * 1000 + 900,
-            text: if i == 700 { "Die Gießkanne steht im Schuppen.".into() } else { format!("Satz Nummer {i}.") },
+            text: format!("Satz Nummer {i}."),
         });
         let meeting = db::NewMeeting {
             id: "m1".into(),
@@ -594,19 +705,12 @@ mod tests {
         };
         db::save(&mut conn, &meeting).unwrap();
 
-        let app = App::new(spec()).init(move || State::new(Ok(Arc::new(Mutex::new(conn)))));
+        let app = App::new(spec()).init(move || State::new(Ok(Arc::new(Mutex::new(conn))), None));
         let mut rt = app.headless_runtime((1080.0, 720.0), Env { system_dark: false, scale: 1.0 });
         rt.frame(0.0);
         assert!(rt.find("startseite").is_some());
 
-        rt.update(|s, _| {
-            s.query = TextEdit::new("gießk");
-            s.search();
-        });
-        wait(&mut rt, |s| s.hits.is_some());
-        let (x, y) = rt.find(&line_key(700)).expect("Trefferzeile");
-        rt.pointer_down(x, y);
-        rt.pointer_up(x, y);
+        rt.update(|s, tx| s.open("m1".into(), Some(700), tx));
         wait(&mut rt, |s| s.open.as_ref().is_some_and(|o| o.lines.is_some()));
         for _ in 0..30 {
             rt.frame(1.0 / 60.0);
@@ -614,6 +718,66 @@ mod tests {
         let (_, y) = rt.find(&line_key(700)).expect("Zeile 700 ist aufgebaut");
         assert!((100.0..620.0).contains(&y), "und liegt im Fenster: {y}");
         assert!(rt.find(&line_key(0)).is_none(), "entfernte Zeilen sind nicht aufgebaut");
+        let marked = |rt: &Runtime<State>| rt.state.open.as_ref().unwrap().marked.map(|(seq, _)| seq);
+        assert_eq!(marked(&rt), Some(700));
+        for _ in 0..180 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert_eq!(marked(&rt), None, "die Markierung verblasst");
+
+        // Zweiter Verweis ins schon offene Meeting.
+        rt.update(|s, tx| s.open("m1".into(), Some(20), tx));
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find(&line_key(20)).is_some());
+    }
+
+    #[test]
+    fn keyboard_browses_and_returns_to_the_same_place() {
+        let dir = crate::hex::tests::temp_dir("tastatur");
+        let mut conn = db::open(&dir).unwrap();
+        for i in 0..40 {
+            let meeting = db::NewMeeting {
+                id: format!("m{i}"),
+                title: format!("Runde {i}"),
+                app: None,
+                started_at_ms: 1_767_260_000_000 - i * 60_000,
+                ended_at_ms: None,
+                duration_ms: None,
+                source_stamp: String::new(),
+                speakers: vec![],
+                segments: vec![],
+            };
+            db::save(&mut conn, &meeting).unwrap();
+        }
+        let app = App::new(spec()).init(move || State::new(Ok(Arc::new(Mutex::new(conn))), None));
+        let mut rt = app.headless_runtime((1080.0, 720.0), Env { system_dark: false, scale: 1.0 });
+        let press = |rt: &mut Runtime<State>, key| {
+            rt.key(KeyEvent { key, mods: Default::default() });
+            for _ in 0..60 {
+                rt.frame(1.0 / 60.0);
+            }
+        };
+        rt.frame(0.0);
+        rt.update(|s, tx| {
+            s.query = TextEdit::new("RÜNDE 31");
+            s.query_changed(tx);
+        });
+        assert_eq!(rt.state.listed().map(|m| m.id.as_str()).collect::<Vec<_>>(), ["m31"]);
+        assert_eq!(rt.state.chosen().unwrap().id, "m31");
+        press(&mut rt, Key::Escape);
+        assert_eq!(rt.state.listed().count(), 40);
+        for _ in 0..25 {
+            press(&mut rt, Key::Down);
+        }
+        let (_, before) = rt.find("m24").expect("gewählte Zeile ist aufgebaut");
+        assert!((0.0..720.0).contains(&before), "und in Sicht: {before}");
+        press(&mut rt, Key::Enter);
+        assert_eq!(rt.state.open.as_ref().unwrap().id, "m24");
+        press(&mut rt, Key::Escape);
+        assert!(rt.state.open.is_none());
+        let (_, after) = rt.find("m24").expect("Zeile ist nach dem Zurück wieder da");
+        assert!((before - after).abs() < 2.0, "an derselben Stelle: {before} und {after}");
     }
 
     /// Grundlage für Etappe 2: Übersteht eine Zusammenfassung den Editor?
@@ -628,8 +792,10 @@ mod tests {
         assert_eq!(TextEdit::from_html(&out).to_html(), out, "der zweite Rundweg ändert nichts mehr");
         // Bekannte Abweichungen: andere Tagnamen, und Unterlisten stehen neben ihrem `<li>` statt darin.
         let expected = html
-            .replace("<b>", "<strong>").replace("</b>", "</strong>")
-            .replace("<i>", "<em>").replace("</i>", "</em>")
+            .replace("<b>", "<strong>")
+            .replace("</b>", "</strong>")
+            .replace("<i>", "<em>")
+            .replace("</i>", "</em>")
             .replace("<li>Öl<ul><li>Rapsöl</li></ul></li>", "<li>Öl</li><ul><li>Rapsöl</li></ul>");
         assert_eq!(out, expected);
     }
