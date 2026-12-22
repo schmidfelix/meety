@@ -118,13 +118,14 @@ fn generate(
         // Flüssig genug zum Mitlesen, ohne den Text für jedes Wortstück neu zu setzen.
         if shown.elapsed() > Duration::from_millis(60) {
             shown = Instant::now();
-            notify(id, Progress::Text(document(&so_far, false)));
+            notify(id, Progress::Text(document(&so_far, false).0));
         }
     });
     match answer {
         Ok(text) => {
             let ai::Summary { title, keywords, .. } = ai::split_summary(&text);
-            let html = document(&text, true).to_html();
+            let (edit, from_ai) = document(&text, true);
+            let html = summary::to_html(&edit, &from_ai);
             db::finish_summary(conn, id, &html, title, keywords, run.touched.load(Ordering::SeqCst))?;
             Ok(true)
         }

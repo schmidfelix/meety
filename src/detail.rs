@@ -2,7 +2,7 @@
 
 use std::borrow::Cow;
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::atomic::Ordering;
 
@@ -78,6 +78,8 @@ pub struct Open {
 
     title: TextEdit,
     pub doc: TextEdit,
+    /// Wortlaut der Zeilen, die von der KI stammen.
+    ai: HashSet<u32>,
     pub summary: Option<Answer<db::Summary>>,
     title_changed: bool,
     doc_changed: bool,
@@ -99,6 +101,7 @@ pub enum Overlay {
         rect: [f32; 4],
         id: String,
         source: Source,
+        /// Die Zeile hat nicht mehr den Wortlaut der KI.
         changed: bool,
         writing: bool,
     },
@@ -128,6 +131,7 @@ impl Open {
             people: Vec::new(),
             title: TextEdit::new(title),
             doc: summary::load(""),
+            ai: HashSet::new(),
             summary: None,
             title_changed: false,
             doc_changed: false,
@@ -231,8 +235,8 @@ impl State {
         {
             let html = new.html.as_deref().unwrap_or_default();
             // Unverändertes stehen lassen: sonst wären Cursor und Rückgängig-Schritte weg.
-            if html != open.doc.to_html() {
-                open.doc = summary::load(html);
+            if summary::text_of(html) != open.doc.to_html() {
+                (open.doc, open.ai) = (summary::load(html), summary::ai_lines(html));
                 open.overlay = None;
             }
         }
@@ -262,7 +266,7 @@ impl State {
         let (Some(open), Some(back)) = (&mut self.open, &self.back) else { return };
         open.save_at = None;
         let title = std::mem::take(&mut open.title_changed).then(|| open.title.text.clone());
-        let html = std::mem::take(&mut open.doc_changed).then(|| open.doc.to_html());
+        let html = std::mem::take(&mut open.doc_changed).then(|| summary::to_html(&open.doc, &open.ai));
         if title.is_none() && html.is_none() {
             return;
         }
@@ -367,8 +371,8 @@ impl State {
         let mut found = summary::sources_at(&open.doc, byte);
         // Mehrere Symbole hat nur eine zusammengelegte Zeile; dann zählt das nächstliegende.
         found.sort_by_key(|(range, _)| range.start.abs_diff(byte));
-        if let Some(((range, id), source)) = found.iter().find_map(|(r, id)| Some(((r, id), Source::parse(id)?))) {
-            let changed = summary::is_changed(&open.doc, range, &source);
+        if let Some((id, source)) = found.iter().find_map(|(_, id)| Some((id, Source::parse(id)?))) {
+            let changed = !summary::is_ai(&open.doc, byte, &open.ai);
             tx.instant();
             let (id, writing) = (id.clone(), open.doc.focused);
             open.overlay = Some(Overlay::Sources { rect, id, source, changed, writing });
@@ -441,7 +445,7 @@ fn doc_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         tx.blur();
         return true;
     }
-    if summary::before_key(&mut open.doc, ev) {
+    if summary::before_key(&mut open.doc, &mut open.ai, ev) {
         s.doc_edited(tx);
         return true;
     }
@@ -471,7 +475,9 @@ pub fn view(s: &State, open: &Open, k: &Rc<Kit>, width: f32, glass: bool, layer:
     if let Some(overlay) = &open.overlay {
         overlay_view(open, overlay, k, glass, layer);
     }
-    let main = k.scroll_bar(scroller(page_key(&open.id), summary_page(s, open, m, k)));
+    let split = (s.transcript_open && width >= SPLIT_MIN).then(|| (width * 0.42).clamp(300.0, 440.0));
+    let page_width = width - split.unwrap_or(0.0);
+    let main = k.scroll_bar(scroller(page_key(&open.id), summary_page(s, open, m, page_width, k)));
     if !s.transcript_open {
         return main.key("seite");
     }
@@ -495,11 +501,9 @@ pub fn view(s: &State, open: &Open, k: &Rc<Kit>, width: f32, glass: bool, layer:
             None => column.w_full(),
         }
     };
-    if width < SPLIT_MIN {
-        return column(None).key("seite");
-    }
+    let Some(split) = split else { return column(None).key("seite") };
     row().key("seite").w_full().h_full().child(col().grow(1.0).min_w(0.0).h_full().child(main)).child(enter(
-        column(Some((width * 0.42).clamp(300.0, 440.0))),
+        column(Some(split)),
         10.0,
         0.0,
     ))
@@ -590,7 +594,7 @@ fn is_live(s: &State, open: &Open) -> bool {
     s.live.as_ref().is_some_and(|l| l.id == open.id)
 }
 
-fn summary_page(s: &State, open: &Open, m: &Meeting, k: &Rc<Kit>) -> El {
+fn summary_page(s: &State, open: &Open, m: &Meeting, width: f32, k: &Rc<Kit>) -> El {
     let facts = [Some(m.day.clone()), Some(format!("{} Uhr", m.time)), m.duration_ms.map(duration), m.app.clone()];
     let planned = m.planned.clone().filter(|p| *p != open.title.text);
     let title = text_input(&open.title, TITLE)
@@ -664,7 +668,7 @@ fn summary_page(s: &State, open: &Open, m: &Meeting, k: &Rc<Kit>) -> El {
             page.child(doc_input(text, open, true, k).key("entwurf")).child(el().h(12.0)).children(status)
         }
         _ if blank && (live.is_some() || summary.pending) => page.children(status),
-        _ => page.children(status).child(editor(open, k)),
+        _ => page.children(status).child(editor(open, width, k)),
     }
 }
 
@@ -735,8 +739,9 @@ fn status(open: &Open, summary: &db::Summary, live: bool, blank: bool, k: &Kit) 
     }
 }
 
-fn editor(open: &Open, k: &Kit) -> El {
-    doc_input(&open.doc, open, false, k)
+/// `width`: Breite der Karte, in der die Lesespalte mittig steht.
+fn editor(open: &Open, width: f32, k: &Kit) -> El {
+    let input = doc_input(&open.doc, open, false, k)
         .key(DOC)
         .placeholder("Eigene Notizen", k.c.text_faint)
         .return_inserts_newline(true)
@@ -744,18 +749,6 @@ fn editor(open: &Open, k: &Kit) -> El {
         .on_edit_opt(|s: &mut State| s.open.as_mut().map(|o| &mut o.doc))
         .on_input_change(|s: &mut State, tx: &mut Tx| s.doc_edited(tx))
         .on_key_preview(doc_key)
-        .on_pointer_move_local(|_: &mut State, at, tx: &mut Tx| {
-            tx.text_offset_at(DOC, at.window_x, at.window_y, |s: &mut State, byte, _| {
-                if let Some(open) = &mut s.open {
-                    open.hover = byte;
-                }
-            });
-        })
-        .on_hover_change(|s: &mut State, inside, _: &mut Tx| {
-            if let Some(open) = s.open.as_mut().filter(|_| !inside) {
-                open.hover = None;
-            }
-        })
         .on_pill_press(|_: &mut State, id, at, tx| {
             let is_todo = !id.starts_with('q');
             tx.text_offset_at(DOC, at.x, at.y, move |s: &mut State, byte, tx| {
@@ -769,7 +762,31 @@ fn editor(open: &Open, k: &Kit) -> El {
                 s.doc_edited(tx);
             });
             true
+        });
+    // Bis an die Ränder der Karte, damit das Symbol auf ganzer Breite der Zeile erscheint.
+    let margin = 40.0 + ((width - 760.0) / 2.0).max(0.0);
+    col()
+        .key("textflaeche")
+        .mx(-margin)
+        .px(margin)
+        .child(input)
+        .on_pointer_move_local(|_: &mut State, at, tx: &mut Tx| {
+            tx.text_offset_at(DOC, at.window_x, at.window_y, |s: &mut State, byte, _| {
+                if let Some(open) = &mut s.open {
+                    open.hover = byte;
+                }
+            });
         })
+        .on_hover_change(|s: &mut State, inside, _: &mut Tx| {
+            if let Some(open) = s.open.as_mut().filter(|_| !inside) {
+                open.hover = None;
+            }
+        })
+}
+
+/// Text der KI: zurückgenommen, aber gut lesbar, denn er ist das meiste, was man hier liest.
+fn ai_text(k: &Kit) -> Color {
+    rune::hex(if k.dark { "#a3a3aa" } else { "#66666c" }).expect("gültige Farbe")
 }
 
 /// Ein Symbol als Bild, 22 mal 16 Punkte: nur Bilder nehmen im Text Klicks an.
@@ -793,33 +810,43 @@ fn symbol(icon: &'static Icon, color: Color) -> Pixels {
     DRAWN.with_borrow_mut(|drawn| drawn.entry((icon.name, color)).or_insert_with(draw).clone())
 }
 
-/// Der gesetzte Text. Symbole der Zeile unter Zeiger oder Cursor treten hervor, die übrigen zurück.
+/// Der gesetzte Text: Zeilen der KI in Grau, eigene in Textfarbe. Das Belegsymbol ist nur an der Zeile
+/// unter dem Mauszeiger zu sehen; seinen Platz behält es immer, damit nichts springt.
 fn doc_input(doc: &TextEdit, open: &Open, read_only: bool, k: &Kit) -> El {
-    let caret = doc.focused.then(|| doc.range().1);
     let shown = open.overlay.as_ref().and_then(|o| match o {
         Overlay::Sources { id, .. } => Some(id.clone()),
         _ => None,
     });
-    let near: Vec<String> = [open.hover, caret]
+    let near: Vec<String> = open
+        .hover
         .into_iter()
-        .flatten()
         .filter(|_| !read_only)
         .flat_map(|byte| summary::sources_at(doc, byte))
         .map(|(_, id)| id)
         .chain(shown)
         .collect();
-    let (rest, strong, accent) = (k.c.text_faint.alpha(0.45), k.c.text_muted, k.c.text_accent);
+    let (strong, accent) = (k.c.text_muted, k.c.text_accent);
     let paragraphs = doc.paragraphs();
+    let from_ai = |start| read_only || summary::is_ai(doc, start, &open.ai);
+    let mut spans = Vec::new();
+    for p in paragraphs.iter().filter(|p| !matches!(p.block, Block::Heading(_)) && from_ai(p.range.start)) {
+        spans.push(Span::new(p.range.start, p.range.end).color(ai_text(k)));
+    }
     // Aufgaben: der Umbruch rückt hinter das Kästchen, Erledigtes tritt zurück.
-    let (mut done, mut layouts) = (Vec::new(), vec![LineLayout::default(); paragraphs.len()]);
+    let mut layouts = vec![LineLayout::default(); paragraphs.len()];
     for (range, id) in doc.pills().filter(|(_, id)| [summary::TODO, summary::DONE].contains(id)) {
         let Some(p) = paragraphs.iter().find(|p| p.range.contains(&range.start)) else { continue };
         layouts[p.index].wrap_x = SYMBOL_WIDTH;
         if id == summary::DONE {
-            done.push(Span::new(p.range.start, p.range.end).color(k.c.text_faint));
+            spans.push(Span::new(p.range.start, p.range.end).color(k.c.text_faint));
         }
     }
+    // Ein Beleg bricht nur zusammen mit dem Wort davor um: Allein ergäbe er eine scheinbar leere Zeile.
+    let with_word = |start: usize| doc.text[..start].rfind(char::is_whitespace).map_or(0, |i| i + 1);
+    let glued: Vec<_> =
+        doc.pills().filter(|(_, id)| id.starts_with('q')).map(|(r, _)| with_word(r.start)..r.end).collect();
     let mut input = text_input(doc, BODY)
+        .no_wrap_ranges(glued)
         .label("Zusammenfassung")
         .w_full()
         .read_only(read_only)
@@ -827,13 +854,13 @@ fn doc_input(doc: &TextEdit, open: &Open, read_only: bool, k: &Kit) -> El {
         .caret_color(k.c.text_accent)
         .line_layouts(layouts)
         .rich_style(RichStyle { marker: Some(k.c.text_faint), link: k.c.text_accent, ..RichStyle::default() })
-        .spans(done)
+        .spans(spans)
         .pill_inline_image(move |id| {
             let (icon, color, label) = match id {
                 summary::TODO => (&BOX, strong, "Offen"),
                 summary::DONE => (&BOX_DONE, accent, "Erledigt"),
                 _ if near.iter().any(|n| n == id) => (&QUOTE, strong, "Belege"),
-                _ => (&QUOTE, rest, "Belege"),
+                _ => (&QUOTE, Color::TRANSPARENT, "Belege"),
             };
             let image = InlineImage::new(symbol(icon, color), SYMBOL_WIDTH, 13.0, 3.0).label(label);
             Some(if label == "Belege" { image.help("Belege  ⌘E") } else { image })

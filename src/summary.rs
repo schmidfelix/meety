@@ -1,6 +1,11 @@
 //! Zusammenfassung als bearbeitbarer Text. Belege und Kontrollkästchen sind Pills, also unteilbare
 //! Zeichen mit eigener Kennung: Sie wandern im Editor mit ihrer Zeile und überstehen das Speichern.
+//!
+//! Welche Zeilen von der KI stammen, sagt eine Menge von Prüfsummen ihres Wortlauts, gespeichert als
+//! Kommentar hinter dem HTML. Jede andere Zeile hat der Nutzer geschrieben oder geändert. So überlebt die
+//! Herkunft Verschieben und Rückgängig von selbst, und Haken oder Fettdruck ändern sie nicht.
 
+use std::collections::HashSet;
 use std::ops::Range;
 
 use rune::{Block, Key, KeyEvent, Mark, MarkRange, TextEdit};
@@ -41,9 +46,10 @@ fn hash(s: &str) -> u32 {
     s.bytes().fold(0x811c_9dc5, |h, b| (h ^ b as u32).wrapping_mul(0x0100_0193))
 }
 
-/// Baut den Editortext aus den Zeilen der KI. `seqs[i]` ist die Zeilennummer der i-ten übergebenen
-/// Transkriptzeile.
-pub fn document(lines: &[ai::Line], version: i64, seqs: &[i64]) -> TextEdit {
+/// Baut Editortext und Herkunft aus den Zeilen der KI. `seqs[i]` ist die Zeilennummer der i-ten
+/// übergebenen Transkriptzeile.
+pub fn document(lines: &[ai::Line], version: i64, seqs: &[i64]) -> (TextEdit, HashSet<u32>) {
+    let mut from_ai = HashSet::new();
     let (mut text, mut marks, mut blocks) = (String::new(), Vec::new(), Vec::new());
     let mut people: Vec<&str> = Vec::new();
     let pill = |text: &mut String, marks: &mut Vec<MarkRange>, id: String| {
@@ -88,17 +94,59 @@ pub fn document(lines: &[ai::Line], version: i64, seqs: &[i64]) -> TextEdit {
                 marks.push(MarkRange { start, end: text.len(), mark: Mark::Bold });
             }
         }
+        let hash = line_hash(&text[start..]);
+        if !line.own {
+            from_ai.insert(hash);
+        }
         if !line.sources.is_empty() {
             let seqs = line.sources.iter().map(|i| seqs[*i]).collect();
-            let source = Source { version, hash: hash(text[start..].trim()), seqs };
+            let source = Source { version, hash, seqs };
             pill(&mut text, &mut marks, source.id());
         }
     }
-    TextEdit::from_parts(text, marks, blocks)
+    (TextEdit::from_parts(text, marks, blocks), from_ai)
+}
+
+/// Prüfsumme des Wortlauts, ohne Symbole und Leerraum am Rand.
+fn line_hash(line: &str) -> u32 {
+    hash(line.replace(LABEL, "").trim())
+}
+
+const ORIGIN: &str = "<!--ki:";
+
+/// Das gespeicherte HTML ohne die Angabe zur Herkunft.
+pub fn text_of(html: &str) -> &str {
+    html.split_once(ORIGIN).map_or(html, |(text, _)| text)
+}
+
+pub fn to_html(edit: &TextEdit, ai: &HashSet<u32>) -> String {
+    let mut ai: Vec<_> = ai.iter().map(|h| format!("{h:x}")).collect();
+    ai.sort_unstable();
+    format!("{}{ORIGIN}{}-->", edit.to_html(), ai.join(","))
+}
+
+/// Die Prüfsummen der KI-Zeilen. Ältere Fassungen tragen sie nur in ihren Belegen; dort gilt eine Zeile
+/// ohne Beleg als von der KI.
+pub fn ai_lines(html: &str) -> HashSet<u32> {
+    if let Some((_, list)) = html.split_once(ORIGIN) {
+        return list.trim_end_matches("-->").split(',').filter_map(|h| u32::from_str_radix(h, 16).ok()).collect();
+    }
+    let edit = load(html);
+    let of_line = |line: Range<usize>| {
+        let sources: Vec<_> =
+            sources_at(&edit, line.start).iter().filter_map(|(_, id)| Some(Source::parse(id)?.hash)).collect();
+        if sources.is_empty() { vec![line_hash(&edit.text[line])] } else { sources }
+    };
+    edit.paragraphs().into_iter().flat_map(|p| of_line(p.range)).collect()
+}
+
+/// Ob die Zeile an `byte` noch den Wortlaut der KI hat.
+pub fn is_ai(edit: &TextEdit, byte: usize, ai: &HashSet<u32>) -> bool {
+    ai.contains(&line_hash(&edit.text[paragraph(edit, byte)]))
 }
 
 pub fn load(html: &str) -> TextEdit {
-    let edit = TextEdit::from_html(html);
+    let edit = TextEdit::from_html(text_of(html));
     if edit.text.is_empty() { TextEdit::new("").rich() } else { edit }
 }
 
@@ -125,11 +173,6 @@ pub fn sources_at(edit: &TextEdit, byte: usize) -> Vec<(Range<usize>, String)> {
     edit.pills().filter(|(r, id)| inside(r) && id.starts_with('q')).map(|(r, id)| (r, id.to_owned())).collect()
 }
 
-/// Ob der Nutzer den Wortlaut der Zeile seit der KI-Fassung geändert hat.
-pub fn is_changed(edit: &TextEdit, pill: &Range<usize>, source: &Source) -> bool {
-    hash(edit.text[paragraph(edit, pill.start)].replace(LABEL, "").trim()) != source.hash
-}
-
 /// Hakt die Aufgabe mit dem Kästchen an `byte` ab oder wieder an.
 pub fn toggle_todo(edit: &mut TextEdit, byte: usize) {
     let line = paragraph(edit, byte.min(edit.text.len()));
@@ -142,10 +185,15 @@ pub fn toggle_todo(edit: &mut TextEdit, byte: usize) {
 }
 
 /// Läuft vor jeder Taste des Editors und hält Belege am Ende ihrer Zeile. `true`: erledigt.
-pub fn before_key(edit: &mut TextEdit, ev: &KeyEvent) -> bool {
+pub fn before_key(edit: &mut TextEdit, ai: &mut HashSet<u32>, ev: &KeyEvent) -> bool {
     let (a, b) = edit.range();
     if a != b || ev.mods.cmd || ev.mods.ctrl {
         return false;
+    }
+    // Teilen ändert keine Wörter: beide Hälften einer KI-Zeile bleiben von der KI.
+    if ev.key == Key::Enter && is_ai(edit, a, ai) {
+        let line = paragraph(edit, a);
+        ai.extend([&edit.text[line.start..a], &edit.text[a..line.end]].map(line_hash));
     }
     let sources = sources_at(edit, a);
     let (Some(first), Some(last)) = (sources.first(), sources.last()) else { return false };
@@ -183,13 +231,13 @@ mod tests {
         "### Beete\n- Möhren säen ⟦1,3⟧\n  - bis März ⟦2⟧\n- **Wichtig**: gießen\n### To-dos\n- [ ] Ich: Saatgut ⟦2-3⟧";
 
     fn sample() -> TextEdit {
-        document(&ai::lines(MD, "", 3, true), 4, &[10, 11, 12])
+        document(&ai::lines(MD, "", 3, true), 4, &[10, 11, 12]).0
     }
 
     fn press(e: &mut TextEdit, key: Key) {
         let ev = KeyEvent { key, mods: Mods::default() };
         e.set_return_inserts_newline(true);
-        if !before_key(e, &ev) {
+        if !before_key(e, &mut HashSet::new(), &ev) {
             e.key(&ev, None);
         }
     }
@@ -232,7 +280,7 @@ mod tests {
     fn todo_lists_stay_short() {
         let md: String =
             (0..5).flat_map(|i| ["Ich", "Anna", "Ben"].map(|p| format!("- [ ] {p}: Aufgabe {i}\n"))).collect();
-        let e = document(&ai::lines(&md, "", 0, true), 1, &[]);
+        let (e, _) = document(&ai::lines(&md, "", 0, true), 1, &[]);
         assert_eq!(e.pills().count(), 8);
         assert_eq!(e.text.matches("Ich:").count(), 3);
         assert!(e.text.contains("Ich: Aufgabe 0") && !e.text.contains("Aufgabe 3"));
@@ -288,19 +336,52 @@ mod tests {
     }
 
     #[test]
-    fn a_source_knows_whether_its_line_was_changed() {
-        let mut e = sample();
-        let changed = |e: &TextEdit| {
-            let (range, id) = sources_at(e, e.text.find("Ich").unwrap()).remove(0);
-            is_changed(e, &range, &Source::parse(&id).unwrap())
+    fn a_line_stays_with_the_ai_until_its_words_change() {
+        let (mut e, mut ai) = document(&ai::lines(MD, "", 3, true), 4, &[10, 11, 12]);
+        // Zeilen des Nutzers, auch nach dem Speichern.
+        let own = |e: &TextEdit, ai: &HashSet<u32>| {
+            let html = to_html(e, ai);
+            let (e, ai) = (load(&html), ai_lines(&html));
+            let own = e.paragraphs().into_iter().filter(|p| !is_ai(&e, p.range.start, &ai));
+            own.map(|p| e.text[p.range].replace(LABEL, "")).collect::<Vec<_>>()
         };
-        assert!(!changed(&e) && !changed(&load(&e.to_html())));
+        let mut press = |e: &mut TextEdit, key: Key| {
+            let ev = KeyEvent { key, mods: Mods::default() };
+            e.set_return_inserts_newline(true);
+            if !before_key(e, &mut ai, &ev) {
+                e.key(&ev, None);
+            }
+            own(e, &ai)
+        };
+        // Abhaken und Fettdruck sind keine Bearbeitung.
         let at = e.text.find("Ich").unwrap();
         toggle_todo(&mut e, at);
         assert_eq!(e.pills().filter(|(_, id)| *id == DONE).count(), 1);
-        assert!(!changed(&e), "Abhaken ändert den Wortlaut nicht");
-        caret(&mut e, "Ich");
-        press(&mut e, Key::Text("Nur ".into()));
-        assert!(changed(&e));
+        e.set_selection(at, at + 3);
+        e.toggle_mark(Mark::Bold);
+        // Teilen auch nicht, mit und ohne Beleg.
+        caret(&mut e, " säen");
+        assert!(press(&mut e, Key::Enter).is_empty());
+        caret(&mut e, " gießen");
+        assert!(press(&mut e, Key::Enter).is_empty());
+        // Das erste Zeichen macht die Zeile zur eigenen, Rückgängig wieder zu der der KI.
+        caret(&mut e, "bis März");
+        assert_eq!(press(&mut e, Key::Text("x".into())), ["xbis März"]);
+        e.undo();
+        assert!(press(&mut e, Key::Left).is_empty());
+        caret(&mut e, "\nTo-dos");
+        press(&mut e, Key::Enter);
+        assert_eq!(press(&mut e, Key::Text("Neu".into())), ["Neu"]);
+    }
+
+    #[test]
+    fn older_versions_know_their_lines_from_the_sources() {
+        let mut e = sample();
+        caret(&mut e, "säen");
+        press(&mut e, Key::Text("jetzt ".into()));
+        let html = e.to_html();
+        let ai = ai_lines(&html);
+        let own: Vec<_> = e.paragraphs().into_iter().map(|p| !is_ai(&e, p.range.start, &ai)).collect();
+        assert_eq!(own, [false, true, false, false, false, false]);
     }
 }
