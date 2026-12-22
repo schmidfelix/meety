@@ -4,6 +4,10 @@ Turns the meeting transcripts from Hex into a searchable Mac app. Built in Rust 
 
 Meety summarizes every new meeting through the signed-in `claude` CLI, which sends the transcript to Anthropic, along with the event title and the names of the people invited if a calendar is connected. Summary, title and speaker names can be changed in the app; every bullet point carries its references from the transcript. Meetings are kept in folders and tags, and a series stays in its folder by itself.
 
+Ask questions about one meeting, a folder or all meetings, for example "What is still open from the last call with Nordwind, and how high was the offer?". Answers name the meetings and times they rest on, and a click opens them there. For meetings without a folder, the AI suggests one; nothing moves until you accept. It gets titles, names and web domains of the people invited and the start of the summary for that, not the transcript.
+
+⌘, opens the settings: prompt templates, calendar, the Claude account and the command that connects Claude Code. Templates are only saved locally.
+
 ## Install with Homebrew
 
 For your own Apple silicon Macs with macOS 14 or later. This repository is private and doubles as the tap, so it takes SSH access to GitHub and a logged-in `gh`:
@@ -19,6 +23,8 @@ Meety is not notarized, so macOS blocks the first start. Allow it once under Sys
 brew update && brew upgrade --cask meety              # update
 brew uninstall --cask meety                           # remove the app
 ```
+
+Before an update changes the database, Meety saves a copy in `~/Library/Application Support/Meety/backups` and keeps the last three. To go back, quit Meety, install the older version, delete `meety.db-wal` and `meety.db-shm`, and put the copy in the place of `meety.db`.
 
 Homebrew never touches your meetings, not even with `--zap`. To delete them, move `~/Library/Application Support/Meety` to the Trash yourself.
 
@@ -69,7 +75,7 @@ open -W --stdout /tmp/calendar.txt target/bundle/Meety.app --args calendar reque
 
 ## Meetings in Claude Code (MCP)
 
-`meety mcp` is an MCP server over stdin and stdout. It only reads, opens no window and runs next to the app. See [Install with Homebrew](#install-with-homebrew) for how to register it.
+`meety mcp` is an MCP server over stdin and stdout. It only reads, opens no window and runs next to the app. The settings show the command that registers it. `--folder <id>` limits it to one folder, which is how questions about a folder work.
 
 | Tool | Parameters |
 | --- | --- |
@@ -101,9 +107,12 @@ Real meeting content does not belong in the repository, not even as a screenshot
 - `src/summary.rs`: the summary as editor text, references and checkboxes
 - `src/mcp.rs`: MCP server `meety mcp`, search for the AI
 - `src/filing.rs`: folders, tags, assignment to events and series
+- `src/suggest.rs`: folder suggestions by the AI. `live_suggestions` checks them with the real AI, only on request
+- `src/chat.rs`: questions and answers, references to meetings
 - `src/jobs.rs`: writer and summarizing in the background
 - `src/ui.rs`: state, list, search, keys
 - `src/detail.rs`: page of a meeting
 - `src/manage.rs`: sidebar folders, pickers, menus and notices for filing
+- `src/settings.rs`: settings
 - `src/calendar.rs`: read events from macOS and match meetings
 - `DESIGN.md`: design rules

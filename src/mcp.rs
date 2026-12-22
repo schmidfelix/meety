@@ -866,12 +866,15 @@ mod tests {
     #[ignore]
     fn live_question() {
         let exe = concat!(env!("CARGO_MANIFEST_DIR"), "/target/release/meety");
-        let env = json!({ "MEETY_DATA_DIR": std::env::var("MEETY_MCP_TEST").unwrap() });
+        let dir = std::env::var("MEETY_MCP_TEST").unwrap();
+        let prompt = crate::ai::Prompt::AllMeetingsChat;
+        let own = db::setting(&db::open_read_only(Path::new(&dir)).unwrap(), prompt.key()).unwrap();
+        let env = json!({ "MEETY_DATA_DIR": dir });
         let config = json!({ "mcpServers": { "meety": { "command": exe, "args": ["mcp"], "env": env } } }).to_string();
         let tools = ["search_meetings", "list_meetings", "get_transcript", "get_summary"];
         let tools = tools.map(|t| format!("mcp__meety__{t}"));
         let request = crate::ai::Request {
-            system: &crate::ai::system(&[(crate::ai::Prompt::AllMeetingsChat, None)]),
+            system: &crate::ai::system(&[(prompt, own.as_deref())]),
             input: &crate::ai::block("question", &std::env::var("MEETY_QUESTION").unwrap()),
             model: "sonnet",
             effort: "low",

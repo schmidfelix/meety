@@ -340,11 +340,11 @@ mod tests {
         press(&mut rt, Key::Command('a'));
         // Long and with empty lines and umlauts, as when pasting.
         let text = "- Schreib knapp.\n\n## Überschrift\n- Größe zählt\n".repeat(80);
-        press(&mut rt, Key::Text(text.clone().into()));
+        press(&mut rt, Key::Text(text.clone()));
         settle(&mut rt);
         assert_eq!(stored().as_deref(), Some(text.trim()));
 
-        press(&mut rt, Key::Text("x".repeat(ai::MAX_TEMPLATE_CHARS).into()));
+        press(&mut rt, Key::Text("x".repeat(ai::MAX_TEMPLATE_CHARS)));
         settle(&mut rt);
         assert_eq!(stored().as_deref(), Some(text.trim()), "too long is not saved at all, least of all in part");
 
