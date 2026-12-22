@@ -829,10 +829,11 @@ pub fn set_not_for(conn: &Connection, notes: &str, recording: &str) -> Result<()
 }
 
 /// Prepares the notes for a recording about to start, or tried again; it is to land in `folder` and belong to `event`.
+/// The folder may be gone by now.
 pub fn begin(conn: &Connection, draft: &str, folder: Option<i64>, event: Option<&str>) -> Result<()> {
     conn.execute(
         "INSERT INTO notes (id, folder_id, event_id, tried_at_ms)
-             VALUES (?1, ?2, ?3, CAST(unixepoch('subsec') * 1000 AS INTEGER))
+             VALUES (?1, (SELECT id FROM folders WHERE id = ?2), ?3, CAST(unixepoch('subsec') * 1000 AS INTEGER))
          ON CONFLICT (id) DO UPDATE SET created_at_ms = excluded.tried_at_ms, tried_at_ms = excluded.tried_at_ms,
              event_id = coalesce(event_id, excluded.event_id)",
         params![draft, folder, event],

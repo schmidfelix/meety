@@ -1095,4 +1095,39 @@ mod tests {
             recorded(&mut rt, id, title, Status::Finished);
         }
     }
+
+    #[test]
+    fn a_recording_or_notes_can_do_without_their_folder() {
+        let (mut rt, dir, _ai) = opened("ordner-weg", "Beet");
+        let hex = fake("ordner-weg-hex");
+        rt.state.back.as_mut().unwrap().hex = hex.clone();
+        let conn = db::open(&dir).unwrap();
+        conn.execute("INSERT INTO folders (id, name) VALUES (7, 'Beete')", []).unwrap();
+        let row = |id: &str| {
+            let sql = "SELECT folder_id, tried_at_ms IS NOT NULL FROM notes WHERE id = ?1";
+            conn.query_row(sql, [id], |r| Ok((r.get::<_, Option<i64>>(0)?, r.get::<_, bool>(1)?))).unwrap()
+        };
+        let page = |rt: &Runtime<State>| rt.state.open.as_ref().unwrap().id.clone();
+        recorded(&mut rt, "7-1", "x", Status::Transcribing);
+        rt.update(|s, tx| {
+            s.back(tx);
+            s.manage.place = manage::Place::Folder(7);
+            s.record(tx);
+        });
+        conn.execute("DELETE FROM folders WHERE id = 7", []).unwrap();
+        answer(&hex, 1, r#"{"status":"error","code":"timeout","message":"late"}"#);
+        recorded(&mut rt, "7-1", "x", Status::Finished);
+        let draft = page(&rt);
+        wait(&mut rt, |s| s.record.starting.is_none());
+        rt.state.back.as_ref().unwrap().store.flush();
+        assert_eq!(row(&draft), (None, true), "a recording that turns up late still finds them");
+
+        rt.update(|s, tx| {
+            s.back(tx);
+            s.manage.place = manage::Place::Folder(7);
+            s.take_notes(tx);
+        });
+        rt.state.back.as_ref().unwrap().store.flush();
+        assert_eq!(row(&page(&rt)), (None, false));
+    }
 }

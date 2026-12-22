@@ -338,7 +338,8 @@ impl State {
         self.open_recording(draft.clone(), tx);
         if let (Some(back), manage::Place::Folder(folder)) = (&self.back, folder) {
             back.store.run(move |conn| {
-                let sql = "INSERT INTO notes (id, folder_id) VALUES (?1, ?2)
+                // The folder may be gone by now.
+                let sql = "INSERT INTO notes (id, folder_id) VALUES (?1, (SELECT id FROM folders WHERE id = ?2))
                            ON CONFLICT (id) DO UPDATE SET folder_id = excluded.folder_id";
                 let noted = conn.execute(sql, rusqlite::params![draft, folder]).map_err(Into::into);
                 if let Err(e) = noted.and_then(|_| gate::follow(conn)) {
