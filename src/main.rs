@@ -34,6 +34,7 @@ mod prep;
 #[cfg(test)]
 mod quality;
 mod questions;
+mod ready;
 mod record;
 mod reply_mail;
 mod search;
@@ -179,7 +180,10 @@ fn main() {
         std::thread::spawn(move || match db::open(&dir) {
             Ok(mut conn) => actions::watch(&mut conn, &jobs::ask_claude, |id| {
                 let id = id.to_owned();
-                app.update(move |s: &mut ui::State, _| s.steps_changed(&id));
+                app.update(move |s: &mut ui::State, tx| {
+                    s.steps_changed(&id);
+                    s.notes_ready(&id, tx);
+                });
             }),
             Err(e) => eprintln!("Cannot suggest actions: {e}"),
         });

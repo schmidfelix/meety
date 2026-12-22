@@ -94,6 +94,8 @@ pub struct State {
     pub meetings: Vec<Meeting>,
     /// Rows of the home page after filtering: day headings and indices into `meetings`.
     home: Vec<HomeRow>,
+    /// The window has the focus. While it is hidden, this is how it was before.
+    pub front: Cell<bool>,
     /// The first import pass is done.
     scanned: bool,
     /// There is no Hex on this Mac.
@@ -185,6 +187,7 @@ impl State {
             fatal: None,
             meetings: Vec::new(),
             home: Vec::new(),
+            front: Cell::default(),
             scanned: false,
             no_hex: false,
             problems: Vec::new(),
@@ -266,6 +269,7 @@ impl State {
         let listed: HashSet<String> = self.listed().map(|m| m.id.clone()).collect();
         self.manage.marked.retain(|id| listed.contains(id));
         self.steps_follow_event();
+        self.refresh_hud();
         if self.searching() {
             self.look_inside();
         }
@@ -662,6 +666,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     let k = &s.kits[s.force_dark.unwrap_or(cx.system_dark()) as usize];
     let glass = !cx.system_reduced_transparency();
     s.height.set(cx.window_height());
+    s.front.set(cx.window_focused());
     let mut layer = Vec::new();
     // Without the room for both, Rune hides it by itself.
     // ponytail: opened again in spite of that, it does not count here, and Rune does not tell.

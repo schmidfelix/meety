@@ -413,7 +413,9 @@ impl State {
             return Some(Prompt::Waiting { starting: self.record.starting.is_some() });
         }
         let open = |e: &&Event| !self.calls.answered.iter().any(|(id, start)| e.is(id) && *start == e.start_ms);
-        let event = self.calls.due.iter().filter(open).find(|e| !self.records(e))?;
+        let Some(event) = self.calls.due.iter().filter(open).find(|e| !self.records(e)) else {
+            return self.ready_prompt();
+        };
         let trouble = self.calls.trouble.filter(|_| recording.is_none());
         Some(Prompt::Call { event: event.clone(), recording: recording.is_some(), trouble })
     }

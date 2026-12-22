@@ -16,6 +16,7 @@ use crate::hud;
 use crate::live::{self, Event, Loose, Recording, Status};
 use crate::manage::{self, MenuFor};
 use crate::moment;
+use crate::ready::Ready;
 use crate::ui::{BODY, State, TIME, clock, list_row};
 use crate::unsaved::Place;
 
@@ -40,6 +41,8 @@ pub struct Recorder {
     pub stopping: bool,
     /// Finished in Hex, on its way through the import.
     pub ended: Option<String>,
+    /// Its notes are awaited, or have just come.
+    pub ready: Option<Ready>,
     /// Why there is no transcript for these notes.
     failed: HashMap<String, String>,
     /// Notes without a meeting, newest first.
@@ -334,13 +337,16 @@ impl State {
                     }
                 }
                 self.record.failed.remove(&r.id);
-                self.record.ended = None;
+                (self.record.ended, self.record.ready) = (None, None);
                 self.record.current = Some(r);
                 self.join_event(tx);
                 self.reload();
             }
             Event::Changed(r) => {
                 if self.record.is_current(&r.id) {
+                    if !matches!(r.status, Status::Failed(_)) {
+                        self.await_notes(&r);
+                    }
                     self.save();
                     (self.record.current, self.record.stopping) = (None, false);
                     if let Some(open) = &mut self.open {

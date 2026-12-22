@@ -70,6 +70,8 @@ const TICK: WakeKey = WakeKey::new(1);
 const LOOK: i64 = 3;
 /// "Stop now?" takes no click right away, as it may be the second one of a double click, and gives up after a while.
 const ARMED: std::ops::Range<f64> = 0.5..4.0;
+/// How long the notes are announced.
+const READY: f64 = 8.0;
 /// A question takes no click right away, as it may have been meant for what was there before.
 const SETTLED: f64 = 0.5;
 const NOTE_SECONDS: f64 = 12.0;
@@ -79,7 +81,7 @@ const MARKED_SECONDS: f64 = 2.5;
 #[derive(Default)]
 pub struct Overlay {
     handle: Option<OverlayHandle<Hud>>,
-    off: bool,
+    pub off: bool,
     /// A recording only ends by hand.
     by_hand: bool,
     /// What it was last told.
@@ -109,6 +111,8 @@ pub enum Prompt {
     Waiting { starting: bool },
     /// The call seems to be over, and the recording ends at this time.
     Ending { at: i64 },
+    /// Nothing to decide: the notes of the last recording are there, for some seconds.
+    Ready { steps: usize },
 }
 
 impl Prompt {
@@ -119,6 +123,9 @@ impl Prompt {
                 let seconds = ((at - now()).max(0) + 999) / 1000;
                 ("Call seems over".into(), format!("Stopping in {seconds} s"))
             }
+            Prompt::Ready { steps: 0 } => ("Notes ready".into(), String::new()),
+            Prompt::Ready { steps: 1 } => ("Notes ready".into(), "1 next step".into()),
+            Prompt::Ready { steps } => ("Notes ready".into(), format!("{steps} next steps")),
             Prompt::Waiting { .. } => ("Not recording yet".into(), "Starts when Hex is done with the last one".into()),
             Prompt::Call { event, recording: true, .. } => {
                 let next = format!("Next call {}", call::when(event.start_ms, now()));
@@ -442,6 +449,9 @@ impl Hud {
             self.ask(None);
         }
         self.look_for_end(ms, tx);
+        if matches!(self.prompt, Some(Prompt::Ready { .. })) && !self.hovered && clock - self.asks > READY {
+            self.app.update(|s: &mut State, _| s.forget_ready());
+        }
         let moved = self.put.is_some_and(|p| (p[0] - self.seen[0]).abs() + (p[1] - self.seen[1]).abs() > 1.0);
         if self.touched && moved {
             self.place = Some(self.seen);
@@ -683,6 +693,8 @@ impl Hud {
             self.app.update(move |s: &mut State, tx| s.show_recording(id, tx));
         } else if let Some(Prompt::Call { event, recording: false, .. }) = self.prompt.clone() {
             self.app.update(move |s: &mut State, tx| s.show_event(&event, tx));
+        } else if let Some(Prompt::Ready { .. }) = self.prompt {
+            self.app.update(|s: &mut State, tx| s.show_ready(tx));
         }
     }
 }
@@ -719,7 +731,12 @@ fn view(h: &Hud, _: &mut Cx<Hud>) -> El {
         let base = e.radius(RADIUS).fill(Color::srgb_u8(22, 22, 22)).border(0.5, Color::srgb_u8(58, 58, 58));
         base.shadow(8.0, 16.0, Color::BLACK.alpha(0.25)).shadow(1.0, 3.0, Color::BLACK.alpha(0.2))
     };
-    let label = if h.shown.is_some() { "Show the recording in Meety" } else { "Show the event in Meety" };
+    let ready = h.prompt.as_ref().filter(|p| h.shown.is_none() && matches!(p, Prompt::Ready { .. }));
+    let label = match h.shown {
+        _ if ready.is_some() => "Show the notes in Meety",
+        Some(_) => "Show the recording in Meety",
+        None => "Show the event in Meety",
+    };
     // The time and what stood there before the recording fade into each other.
     let inside = |key: &'static str| {
         let inside = row().key(key).absolute(0.0, 0.0).size(LEAD, HEIGHT).pl(12.0).pr(16.0).gap(6.0).center_y();
@@ -738,13 +755,15 @@ fn view(h: &Hud, _: &mut Cx<Hud>) -> El {
             let label = match &h.prompt {
                 Some(Prompt::Call { event, .. }) => call::when(event.start_ms, now()),
                 Some(Prompt::Waiting { starting: true }) => "Starting…".into(),
+                Some(Prompt::Ready { .. }) => "Notes ready".into(),
                 _ => "Waiting for Hex".into(),
             };
+            let glyph = if ready.is_some() { &glyphs::CHECK } else { &glyphs::CALENDAR };
             let label = text(label).font(k.ty.ui_medium.features("'tnum' 1")).color(k.c.text_muted);
             let line = inside("soon").pl(16.0).gap(8.0);
             // At the edge that stays, like the time.
             let line = if h.left { line.child(el().grow(1.0)) } else { line };
-            line.child(icon(&glyphs::CALENDAR, 16.0).color(k.c.text_muted)).child(label)
+            line.child(icon(glyph, 16.0).color(k.c.text_muted)).child(label)
         }
     };
     let lead = el()
@@ -772,10 +791,10 @@ fn view(h: &Hud, _: &mut Cx<Hud>) -> El {
         let e = e.opacity(if on { 1.0 } else { 0.0 }).opacity_motion(if on { ENTER } else { EXIT });
         if on { e } else { e.inert().a11y_hidden() }
     };
-    let beside = |words: &'static str, on: bool| {
-        let line = text(words).font(k.ty.small).color(k.c.text_muted);
+    let beside = |words: &str, on: bool| {
+        let line = text(words.to_owned()).font(k.ty.small).color(k.c.text_muted);
         let from = if h.left { 16.0 } else { -6.0 };
-        fade(row().key(words).absolute(from, 0.0).h(HEIGHT).center_y().child(line), on)
+        fade(row().key(words.to_owned()).absolute(from, 0.0).h(HEIGHT).center_y().child(line), on)
     };
     // Without the pointer it must not go unnoticed that something is missing from the recording. With it, there is a
     // row for that, and here is what a click on the time does.
@@ -785,9 +804,18 @@ fn view(h: &Hud, _: &mut Cx<Hud>) -> El {
         Some(Prompt::Waiting { .. }) => false,
         _ => true,
     };
-    let beside = el().key("beside").size(PANEL - LEAD, HEIGHT).child(beside("Not recording you", out && !open)).child(
-        beside("Open in Meety", open && leads).role("button").label("Open in Meety").on_press(|h: &mut Hud| h.open()),
-    );
+    // What follows from the call, and with the pointer what a click does.
+    let steps = ready.map(|r| r.wording().1).filter(|s| !s.is_empty());
+    let to_notes = ready.is_some() && h.hovered;
+    let wide = to_notes || steps.is_some() || out && h.shown.is_some();
+    let steps = steps.map(|s| beside(&s, !to_notes));
+    let link = beside("Open in Meety", open && leads || to_notes).role("button").label("Open in Meety");
+    let beside = el()
+        .key("beside")
+        .size(PANEL - LEAD, HEIGHT)
+        .child(beside("Not recording you", out && !open))
+        .children(steps)
+        .child(link.on_press(|h: &mut Hud| h.open()));
     let known = h.mic.known;
     let (above, below) = if h.above { (PAD, 0.0) } else { (0.0, PAD) };
     let rows = |key: &'static str| {
@@ -809,8 +837,7 @@ fn view(h: &Hud, _: &mut Cx<Hud>) -> El {
         }
         (None, None) => (rows("nothing"), HEIGHT),
     };
-    let (width, height) =
-        (if open || out && h.shown.is_some() { PANEL } else { LEAD }, if open { full } else { HEIGHT });
+    let (width, height) = (if open || wide { PANEL } else { LEAD }, if open { full } else { HEIGHT });
 
     // What is inside keeps its place on the screen, only the edge moves over it.
     let pin = |e: El, x: f32, y: f32| {
@@ -878,7 +905,7 @@ fn questions(h: &Hud, prompt: Option<&Prompt>) -> Option<(&'static str, Vec<El>)
             });
             Some(("ending", vec![title, keep, stop]))
         }
-        Prompt::Waiting { starting: true } => None,
+        Prompt::Waiting { starting: true } | Prompt::Ready { .. } => None,
         Prompt::Waiting { .. } => {
             let drop = row("drop", &glyphs::CLOSE, "Don’t record", false)
                 .on_press(|h: &mut Hud, tx: &mut Tx| h.answer(tx, |s, _| s.drop_waiting()));
