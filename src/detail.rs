@@ -777,7 +777,9 @@ impl State {
 
     fn toggle_transcript(&mut self, tx: &mut Tx) {
         tx.instant();
-        let Some(open) = self.open.as_mut().filter(|o| !live::is_event(&o.id)) else { return };
+        let Some(open) = self.open.as_mut().filter(|o| !live::is_event(&o.id)) else {
+            return self.hint("Available once it is recorded", tx);
+        };
         // The chat gives its place to the transcript.
         // Next to a large chat there is no transcript, next to a floating one there is.
         let large = open.talk.as_mut().filter(|t| t.shown && t.full);
@@ -804,10 +806,16 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     // A large chat covers them.
     let meeting = s.open.as_ref().is_some_and(|o| s.meetings.iter().any(|m| m.id == o.id));
     if (!meeting || s.full_talk().is_some()) && ['i', 'p', 'r', 'e'].into_iter().any(|c| ev.is_command(c)) {
+        if s.full_talk().is_none() {
+            s.hint(manage::AFTERWARDS, tx);
+        }
         return true;
     }
     if find::on_key(s, ev, tx) {
     } else if ev.is_command('a') && ev.mods.shift {
+        if s.open_steps() == 0 {
+            s.hint("There are no next steps here", tx);
+        }
         s.go_to_steps(tx);
     } else if ev.is_command('i') && ev.mods.shift {
         s.show(Overlay::Info, tx);

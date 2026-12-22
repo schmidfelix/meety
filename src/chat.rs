@@ -848,7 +848,13 @@ impl State {
     pub fn ask_for(&mut self, question: String, tx: &mut Tx) -> bool {
         // Before Hex has given the recording an id, there is nothing to ask about.
         let draft = self.open.as_ref().is_some_and(|o| live::is_draft(&o.id));
-        if question.is_empty() || self.waiting().is_some() || self.back.is_none() || draft {
+        if question.is_empty() || self.back.is_none() {
+            return false;
+        }
+        if draft || self.waiting().is_some() {
+            let why =
+                if draft { "Available once the recording has started" } else { "Wait for the answer, or stop it" };
+            self.hint(why, tx);
             return false;
         }
         // Counts up even if the clock is set back.

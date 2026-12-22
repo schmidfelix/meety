@@ -31,6 +31,9 @@ const ADD_CONTEXT: &str = "add-context";
 const CALENDAR_ROW: &str = "calendar";
 /// How long a notice with "Undo" stays.
 const NOTE_SECONDS: f64 = 8.0;
+const HINT_SECONDS: f64 = 3.0;
+/// Said of whatever needs a finished meeting.
+pub const AFTERWARDS: &str = "Available after the recording";
 
 static TAG: Icon = line_icon(
     "tag",
@@ -352,6 +355,28 @@ impl State {
         }
         tx.wake_at(note.until);
         self.manage.note = Some(note);
+    }
+
+    /// Why a key does nothing right now.
+    pub fn hint(&mut self, text: &str, tx: &mut Tx) {
+        // The way back stays in view while it is offered.
+        if self.manage.note.as_ref().is_some_and(|n| n.undo.is_some()) {
+            return tx.announce(text.to_owned(), LiveRegion::Polite);
+        }
+        self.note(Note { text: text.into(), undo: None, instead: None, next: None, until: 0.0 }, tx);
+        let until = tx.clock() + HINT_SECONDS;
+        self.manage.note.as_mut().unwrap().until = until;
+        tx.wake_at(until);
+    }
+
+    /// The meetings a key is about, or why there are none.
+    fn aimed_at(&mut self, tx: &mut Tx) -> Vec<String> {
+        let ids = self.targets();
+        if ids.is_empty() && self.full_talk().is_none() {
+            let why = if self.open.is_some() { AFTERWARDS } else { "Select a meeting first" };
+            self.hint(why, tx);
+        }
+        ids
     }
 
     /// The way back for something the page itself says. ⌘Z takes it back like the rest.
@@ -1093,9 +1118,11 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         }
     };
     if ev.is_command('o') {
-        s.pick(Pick::Folder, s.targets(), None, tx);
+        let ids = s.aimed_at(tx);
+        s.pick(Pick::Folder, ids, None, tx);
     } else if ev.is_command('t') && ev.mods.shift {
-        s.pick(Pick::Tags, s.targets(), None, tx);
+        let ids = s.aimed_at(tx);
+        s.pick(Pick::Tags, ids, None, tx);
     } else if ev.is_command('n') && ev.mods.shift {
         s.start_rename(None, tx);
     } else if ev.mods.cmd && ev.mods.alt && ev.key == Key::Left && s.open.is_some() {
@@ -1125,7 +1152,11 @@ pub fn on_free_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     {
         s.remove_passage(tx);
     } else if ev.key == Key::Backspace && ev.mods.cmd && !tx.key_repeat() && !tx.text_focused() && !s.floating() {
-        s.delete(s.deletable(), tx);
+        let ids = s.deletable();
+        if ids.is_empty() && s.open.is_none() {
+            s.hint("Select a meeting first", tx);
+        }
+        s.delete(ids, tx);
     } else if ev.is_command('a') && s.open.is_none() {
         s.manage.marked = s.listed().map(|m| m.id.clone()).collect();
     } else if ev.key == Key::Escape && s.open.is_none() && !s.manage.marked.is_empty() {
@@ -2072,6 +2103,31 @@ mod tests {
     use crate::ui::tests::{opened, wait, write};
     use rune::{Mods, Runtime};
     use std::path::Path;
+
+    #[test]
+    fn keys_without_effect_say_why() {
+        let (mut rt, _dir, _say) = opened("hints", "Text");
+        let press = |rt: &mut Runtime<State>, c: char, shift: bool| {
+            rt.update(|s, _| s.manage.note = None);
+            rt.key(KeyEvent { key: Key::Command(c), mods: Mods { cmd: true, shift, ..Default::default() } });
+            rt.frame(1.0 / 60.0);
+            rt.state.manage.note.as_ref().map(|n| n.text.clone()).unwrap_or_default()
+        };
+        assert_eq!(press(&mut rt, 'a', true), "There are no next steps here");
+        // A question that has to wait stays in the field and says so.
+        rt.update(|s, tx| {
+            s.ask_for("First".into(), tx);
+            s.ask_saved("Second", tx);
+        });
+        assert!(rt.state.manage.note.as_ref().unwrap().text.starts_with("Wait"));
+        rt.update(|s, tx| s.go(Place::All, tx));
+        assert_eq!(press(&mut rt, 'o', false), "Select a meeting first");
+        assert!(rt.state.manage.picker.is_none());
+        rt.update(|s, tx| s.open("draft-1".into(), None, tx));
+        for (key, shift) in [('o', false), ('r', false), ('p', true)] {
+            assert_eq!(press(&mut rt, key, shift), AFTERWARDS);
+        }
+    }
 
     #[test]
     fn deleting_meetings_and_undo() {
