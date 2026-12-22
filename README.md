@@ -4,6 +4,42 @@ Macht aus den Meeting-Transkripten von Hex eine durchsuchbare Mac-App. Gebaut in
 
 Jedes neue Meeting fasst Meety über die angemeldete `claude`-CLI zusammen. Dabei geht das Transkript an Anthropic. Zusammenfassung, Titel und Sprechernamen lassen sich in der App ändern; jeder Stichpunkt trägt seine Belege aus dem Transkript.
 
+## Install with Homebrew
+
+For your own Apple silicon Macs with macOS 14 or later. This repository is private and doubles as the tap, so it takes SSH access to GitHub and a logged-in `gh`:
+
+```sh
+brew tap schmidfelix/meety git@github.com:schmidfelix/meety.git
+brew install --cask schmidfelix/meety/meety
+```
+
+Meety is not notarized, so macOS blocks the first start. Allow it once under System Settings > Privacy & Security > Open Anyway. Homebrew carries that approval over to updates as long as the signing certificate stays the same, and so does macOS with the calendar permission.
+
+```sh
+brew update && brew upgrade --cask meety              # update
+brew uninstall --cask meety                           # remove the app
+```
+
+Homebrew never touches your meetings, not even with `--zap`. To delete them, move `~/Library/Application Support/Meety` to the Trash yourself.
+
+With nix-darwin and `homebrew.onActivation.cleanup = "zap"`, declare the tap and the cask, or the next `darwin-rebuild` removes the app again.
+
+To let Claude Code read the meetings, register the installed app:
+
+```sh
+claude mcp remove --scope user meety                  # only if an older path is registered
+claude mcp add --scope user meety -- /Applications/Meety.app/Contents/MacOS/meety mcp
+```
+
+### Release a new version
+
+Raise `version` in `Cargo.toml`, run `nix develop -c cargo check` to update `Cargo.lock`, commit on `main`, then:
+
+```sh
+./release.sh --dry-run    # test, build and check, publish nothing
+./release.sh              # tag, GitHub release, cask update, push; safe to run again after an interruption
+```
+
 ## Bauen, starten, testen
 
 Nötig ist nur Nix, alles Weitere bringt `flake.nix` mit. Der erste Bau dauert einige Minuten.
