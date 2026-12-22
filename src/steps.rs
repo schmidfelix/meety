@@ -456,6 +456,11 @@ impl State {
         self.change(move |conn| actions::request(conn, &id), |s, (), _| s.load_steps());
     }
 
+    /// Open suggestions of this page.
+    pub fn open_steps(&self) -> usize {
+        self.open.as_ref().filter(|o| !o.notes).map_or(0, |o| o.steps.cards.len())
+    }
+
     /// Moves the focus to the first suggestion.
     pub fn go_to_steps(&self, tx: &mut Tx) {
         if let Some(card) = self.open.as_ref().filter(|o| !o.notes).and_then(|o| o.steps.cards.first()) {
@@ -1182,6 +1187,24 @@ pub mod tests {
         wait(&mut rt, |s| cards(s).len() == 2 && s.manage.note.is_some());
         press(&mut rt, Key::Command('z'), true);
         wait(&mut rt, |s| cards(s).len() == 3);
+    }
+
+    #[test]
+    fn the_line_below_the_title_leads_to_the_cards_while_there_are_any() {
+        let (mut rt, _dir, _say) = setup("steps-hint");
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.open_steps(), 3);
+        rt.click("go-to-steps");
+        (0..40).for_each(|_| _ = rt.frame(1.0 / 60.0));
+        let first = cards(&rt.state)[0].id;
+        assert!(rt.find(&format!("step-{first}-title")).is_some(), "scrolled to");
+        for left in [2, 1, 0] {
+            let id = cards(&rt.state)[0].id;
+            click(&mut rt, &format!("step-{id}-dismiss"));
+            wait(&mut rt, |s| s.open_steps() == left);
+            rt.frame(1.0 / 60.0);
+            assert_eq!(rt.find("go-to-steps").is_some(), left > 0);
+        }
     }
 
     #[test]

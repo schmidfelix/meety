@@ -38,6 +38,10 @@ static MORE: Icon = line_icon(
     r#"<path d="M3.5 8H3.51 M8 8H8.01 M12.5 8H12.51" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>"#,
 );
 
+static DOWN: Icon = line_icon(
+    "down",
+    r#"<path d="M8 3.25V12.75 M4 8.75L8 12.75L12 8.75" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/>"#,
+);
 static PEOPLE: Icon = line_icon(
     "people",
     r#"<path d="M6 7.5A2.25 2.25 0 1 0 6 3A2.25 2.25 0 1 0 6 7.5Z M2 13C2 10.8 3.8 9.5 6 9.5C8.2 9.5 10 10.8 10 13 M10.5 7.4A2.1 2.1 0 0 0 10.5 3.2 M11.5 9.7C13 10.1 14 11.3 14 13" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/>"#,
@@ -1320,6 +1324,20 @@ pub fn meta(s: &State, m: &Meeting, open: &Open, width: f32, k: &Kit) -> El {
     if !m.tags.is_empty() && width >= 560.0 {
         let chip = chip(None, hashed(&m.tags), "pick-tags").max_w(130.0).min_w(0.0).shrink().help("Tags  ⇧⌘T");
         line = line.child(pick(chip, "pick-tags", Pick::Tags));
+    }
+    if s.open_steps() > 0 {
+        let full = match s.open_steps() {
+            1 => "1 next step".to_owned(),
+            n => format!("{n} next steps"),
+        };
+        let label = match width {
+            _ if wide => full.clone(),
+            380.0.. => full.replace("next ", ""),
+            // The name of the folder needs the room.
+            _ => s.open_steps().to_string(),
+        };
+        let chip = chip(Some(&DOWN), label, "go-to-steps").label(full).help("Next steps  ⇧⌘A");
+        line = line.child(chip.on_press(|s: &mut State, tx: &mut Tx| s.go_to_steps(tx)));
     }
     line
 }
