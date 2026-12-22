@@ -257,10 +257,14 @@ impl State {
         self.refresh_hud();
     }
 
-    fn open_call(&mut self, event: &Event, tx: &mut Tx) {
-        let Some(link) = calendar::join_link(event) else { return };
-        // Whoever joins one call has no use for the reminder of another one at the same time.
+    /// Whoever chooses one call has no use for the reminder of another one at the same time.
+    fn answer_all(&mut self) {
         self.calls.answered.extend(self.calls.due.iter().map(|e| (e.id.clone(), e.start_ms)));
+    }
+
+    fn open_call(&mut self, event: &Event, tx: &mut Tx) {
+        self.answer_all();
+        let Some(link) = calendar::join_link(event) else { return };
         if let Err(e) = steps::open_outside(link) {
             let e = format!("The call could not be opened: {e}");
             self.record.hud.failed(&e);
@@ -281,6 +285,7 @@ impl State {
     /// Ends the recording that is going on and then records this event.
     pub fn switch_to(&mut self, event: &Event, tx: &mut Tx) {
         self.stop(tx);
+        self.answer_all();
         self.record_soon(event, tx);
         self.refresh_hud();
     }
@@ -848,6 +853,8 @@ mod tests {
         assert!(rt.state.call_prompt().is_none() && rt.state.open.as_ref().unwrap().id == "event-a");
 
         rt.update(|s, _| s.calls.answered.clear());
+        // Two at the same time: choosing one answers both.
+        rt.update(|s, _| s.remind(vec![next.clone(), Event { link: None, ..event("b", 1) }], None));
         rt.update(|s, tx| s.switch_to(&next, tx));
         wait(&mut rt, |_| asked(&hex).contains("meetings|stop|--json|--id=7-1|"));
         assert!(rt.state.calls.waiting.is_some() && !asked(&hex).contains("record|"));
