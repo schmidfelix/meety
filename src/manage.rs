@@ -1143,7 +1143,9 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
 
 /// Keys that only work while no text field needs them.
 pub fn on_free_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
-    if ev.is_command('z') && s.undoable() {
+    if ev.key == Key::Escape && s.listening.as_ref().is_some_and(|l| l.playing()) {
+        s.stop_listening();
+    } else if ev.is_command('z') && s.undoable() {
         tx.instant();
         s.undo(tx);
     } else if ev.key == Key::Escape && s.open.as_ref().is_some_and(|o| o.selected.is_some()) {

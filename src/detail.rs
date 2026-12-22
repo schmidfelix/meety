@@ -28,7 +28,7 @@ use crate::manage::{self, Tick};
 use crate::summary::{self, Source, TaskKey};
 use crate::ui::{Answer, BODY, QUICK, State, TIME, TITLE, clock, fold, pressable, rows, scroller};
 use crate::unsaved::{self, Place};
-use crate::{find, gate, live, moment, names, passage, prep, record, search, steps, trash};
+use crate::{find, gate, listen, live, moment, names, passage, prep, record, search, steps, trash};
 
 /// How long a transcript line stays highlighted after jumping to it.
 const MARK_SECONDS: f64 = 2.5;
@@ -1411,7 +1411,12 @@ fn overlay_view(s: &State, open: &Open, m: &Meeting, overlay: &Overlay, k: &Rc<K
                     body = body.child(note("You changed this line. The references are for the original wording."));
                 }
                 for l in source.seqs.iter().filter_map(|seq| open.lines().iter().find(|l| l.seq == *seq)) {
-                    body = body.child(quote(open, l, k));
+                    let quote = quote(open, l, k);
+                    body = body.child(match listen::button(s, l.seq, k) {
+                        Some(button) => col().w_full().hover_group().child(quote).child(button.absolute(330.0, 6.0)),
+                        None => quote,
+                    });
+                    body = body.children(listen::below(s, l.seq, k).map(|b| b.px(10.0)));
                 }
             }
             popover("references", "References")
@@ -1606,7 +1611,7 @@ fn transcript(s: &State, open: &Open, k: &Rc<Kit>) -> El {
                 },
                 move |s, i| match s.open.as_ref().and_then(|o| o.rows.get(i)) {
                     Some(passage::Row::Gap(from, to)) => passage::gap(*from, *to, &kit),
-                    _ => line(s, i).map_or_else(col, |(open, l, first)| line_row(open, l, first, &kit)),
+                    _ => line(s, i).map_or_else(col, |(open, l, first)| line_row(s, open, l, first, &kit)),
                 },
             )
             .selection_group(true)
@@ -1626,7 +1631,7 @@ fn line(s: &State, i: usize) -> Option<(&Open, &Segment, bool)> {
     Some((open, l, i.checked_sub(1).and_then(at).is_none_or(|before| before.speaker != l.speaker)))
 }
 
-fn line_row(open: &Open, l: &Segment, first: bool, k: &Kit) -> El {
+fn line_row(s: &State, open: &Open, l: &Segment, first: bool, k: &Kit) -> El {
     let live = matches!(&open.transcript, Some(Ok(t)) if t.version == 0);
     let speaker = first.then(|| {
         let anchor = format!("speaker-{}", l.seq);
@@ -1655,7 +1660,8 @@ fn line_row(open: &Open, l: &Segment, first: bool, k: &Kit) -> El {
     if open.marked.is_some_and(|(seq, _)| seq == l.seq) {
         said = said.radius(8.0).px(8.0).mx(-8.0).fill(k.c.bg_accent.alpha(0.2));
     }
-    let line = col().w_full().children(speaker).child(said);
+    let said = listen::beside(s, l.seq, said, k);
+    let line = col().w_full().children(speaker).child(said).children(listen::below(s, l.seq, k));
     if live {
         // What is new comes in calmly; scrolling back never shows it again.
         let fade = rune::Curve::tween(0.12, rune::Easing::EASE_OUT);

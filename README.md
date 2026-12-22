@@ -99,6 +99,7 @@ Every meeting with more than a few sentences gets a summary, a title and a list 
 
 - **References**: the symbol at the end of a line shows who said what it rests on, and when (⌘E for the line with the cursor).
 - **Tasks** can be ticked, and a tick stays when the summary is written again.
+- **Listen**: with the pointer on a line of the transcript or on a reference, a small triangle plays what was said there, with two seconds before and after. "Keep playing" goes on from there, Esc or the square stops. It plays the recording Hex keeps, a week by default, so older meetings have no triangle; nor does anything play while Hex records, or what you removed from the transcript.
 - **Copy** (⇧⌘C) takes the summary along, formatted for mail and documents and as Markdown for the rest, without references. A selection and the answers in a chat can be copied the same way.
 - **Templates**: the settings have the prompts for summaries and answers, and a folder can have its own for summaries. Whatever a template says, a meeting gets at most three tasks per person and eight in total.
 

@@ -11,13 +11,16 @@ use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use rune::{AudioOutput, AudioOutputSpec, AudioOutputState, SampleFormat, Tx, WakeKey};
+use rune::{AudioOutput, AudioOutputSpec, AudioOutputState, El, Icon, SampleFormat, Tx, WakeKey, col, icon, row, text};
+use rune_kit::Kit;
 use rusqlite::{Connection, OptionalExtension};
 use serde::Deserialize;
 
 use crate::db::{self, Removed, Result};
+use crate::detail::{Overlay, line_icon};
 use crate::live::{self, Status};
-use crate::ui::State;
+use crate::manage;
+use crate::ui::{State, TIME, clock};
 
 /// Before and after a line.
 const AROUND: i64 = 2000;
@@ -28,6 +31,10 @@ const PER_MS: i64 = 16;
 /// So that a cut makes no click, in samples.
 const FADE: i64 = 160;
 const TICK: WakeKey = WakeKey::new(2);
+
+const MARGIN_LEFT: f32 = 30.0;
+static PLAY: Icon = line_icon("play", r#"<path d="M5.5 3.75V12.25L12.25 8Z" fill="currentColor"/>"#);
+static STOP: Icon = line_icon("stop", r#"<rect x="4.5" y="4.5" width="7" height="7" rx="1.5" fill="currentColor"/>"#);
 
 /// What sounds for a line, in the time of the transcript.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -169,7 +176,6 @@ pub fn available(hex_dir: &Path, meeting: &str) -> bool {
 
 /// The line that is being played or was last.
 pub struct Listening {
-    pub meeting: String,
     pub seq: i64,
     number: i64,
     /// `None` for a moment, until the files are open.
@@ -235,8 +241,9 @@ fn prepare(
         }
         n
     });
-    // A test must not be heard.
-    let output = if cfg!(test) { AudioOutput::open_silent(spec) } else { AudioOutput::open(spec) };
+    // Trying things out must not be heard.
+    let trial = cfg!(test) || cfg!(debug_assertions) && std::env::var_os("MEETY_HEX_DIR").is_some();
+    let output = if trial { AudioOutput::open_silent(spec) } else { AudioOutput::open(spec) };
     Ok(Player {
         clip,
         output: output.map_err(|e| format!("The sound can’t be played: {e}"))?,
@@ -265,7 +272,7 @@ impl State {
             return;
         };
         let (meeting, number) = (open.id.clone(), live::micros());
-        self.listening = Some(Listening { meeting: meeting.clone(), seq, number, sound: None });
+        self.listening = Some(Listening { seq, number, sound: None });
         let (app, hex_dir, reader) = (back.app.clone(), back.hex.dir.clone(), reader.clone());
         std::thread::spawn(move || {
             let handle = app.clone();
@@ -330,6 +337,11 @@ impl State {
         if self.listening.take_if(lost).is_some() {
             return true;
         }
+        // Never without a way to stop it in view.
+        let quoted = matches!(self.open.as_ref().and_then(|o| o.overlay.as_ref()), Some(Overlay::Sources { .. }));
+        if !quoted && !self.shows_transcript() && self.listening.take().is_some() {
+            return true;
+        }
         let playing = self.listening.as_ref().is_some_and(|l| l.sound.is_some() && l.playing());
         if playing && tx.window_visible() {
             tx.wake_after_key(TICK, Duration::from_millis(200));
@@ -338,11 +350,56 @@ impl State {
     }
 }
 
+// Views
+
+/// In front of a line, on demand. Stops while it plays, then it is always there.
+pub fn button(s: &State, seq: i64, k: &Kit) -> Option<El> {
+    if !s.can_listen() {
+        return None;
+    }
+    let playing = s.listening.as_ref().is_some_and(|l| l.seq == seq && l.playing());
+    let (glyph, label) = if playing { (&STOP, "Stop  Esc") } else { (&PLAY, "Listen to this") };
+    let button = manage::small(glyph, label, &format!("listen-{seq}"), k)
+        .preserve_focus_on_press(true)
+        .on_press(move |s: &mut State, tx: &mut Tx| if playing { s.stop_listening() } else { s.listen(seq, tx) });
+    Some(if playing { button } else { button.group_opacity(0.0, 1.0) })
+}
+
+/// Below the line that plays or was the last one: where it is, and a way to go on.
+pub fn below(s: &State, seq: i64, k: &Kit) -> Option<El> {
+    let l = s.listening.as_ref().filter(|l| l.seq == seq && s.can_listen())?;
+    let more = l.has_more();
+    if !l.playing() && !more {
+        return None;
+    }
+    let at = l.at_ms().map(|ms| text(clock(ms)).font(TIME).color(k.c.text_accent));
+    let on = more.then(|| {
+        let label = text("Keep playing").font(k.ty.ui).color(k.c.text_muted);
+        manage::pressed_chip(row().child(icon(&PLAY, 12.0).color(k.c.icon_muted)).child(label), false, k)
+            .key("listen-on")
+            .preserve_focus_on_press(true)
+            .help("Go on after this line")
+            .on_press(|s: &mut State, tx: &mut Tx| s.listen_on(tx))
+    });
+    Some(row().key("listening").min_h(28.0).gap(8.0).center_y().children(at).children(on))
+}
+
+/// A line with its button in the margin on the left, which is part of the line for the pointer.
+pub fn beside(s: &State, seq: i64, line: El, k: &Kit) -> El {
+    match button(s, seq, k) {
+        Some(button) => {
+            col().hover_group().ml(-MARGIN_LEFT).pl(MARGIN_LEFT).child(line).child(button.absolute(0.0, 0.0))
+        }
+        None => line,
+    }
+}
+
 #[cfg(test)]
 pub mod tests {
     use super::*;
     use crate::hex::tests::temp_dir;
     use crate::live::{Event, Recording};
+    use crate::steps::tests::click;
     use crate::ui::tests::{opened, wait};
     use std::path::PathBuf;
 
@@ -451,12 +508,21 @@ pub mod tests {
         let before = all(&files);
         rt.update(|s, tx| s.load_transcript(tx));
         wait(&mut rt, |s| s.can_listen());
-        rt.update(|s, tx| s.listen(0, tx));
+        rt.state.transcript_open = true;
+        rt.frame(1.0 / 60.0);
+        click(&mut rt, "listen-0");
+        rt.frame(1.0 / 60.0);
+        // The same button stops it.
+        click(&mut rt, "listen-0");
+        assert!(rt.state.listening.is_none());
+        rt.frame(1.0 / 60.0);
+        click(&mut rt, "listen-0");
         wait(&mut rt, |s| s.listening.as_ref().unwrap().at_ms().is_some_and(|at| at > 100));
         wait(&mut rt, |s| !s.listening.as_ref().unwrap().playing());
         let l = rt.state.listening.as_ref().unwrap();
-        assert!(l.has_more() && l.seq == 0 && l.meeting == "m1" && l.at_ms().unwrap() > 1_800, "{:?}", l.at_ms());
-        rt.update(|s, tx| s.listen_on(tx));
+        assert!(l.has_more() && l.seq == 0 && l.at_ms().unwrap() > 1_800, "{:?}", l.at_ms());
+        rt.frame(1.0 / 60.0);
+        click(&mut rt, "listen-on");
         assert!(rt.state.listening.as_ref().unwrap().playing());
         wait(&mut rt, |s| !s.listening.as_ref().unwrap().playing());
         assert!(!rt.state.listening.as_ref().unwrap().has_more());
@@ -474,6 +540,12 @@ pub mod tests {
         rt.update(|s, tx| s.recorded(hex(Status::Transcribing), tx));
         rt.update(|s, tx| s.listen(0, tx));
         assert!(rt.state.listening.is_some());
+        // Neither the transcript nor a reference is there to stop it.
+        rt.state.transcript_open = false;
+        rt.update(|s, tx| _ = s.listen_tick(tx));
+        assert!(rt.state.listening.is_none());
+        rt.state.transcript_open = true;
+        rt.update(|s, tx| s.listen(0, tx));
         // The page closes.
         rt.update(|s, tx| s.back(tx));
         assert!(rt.state.listening.is_none());

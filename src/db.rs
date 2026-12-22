@@ -440,7 +440,6 @@ pub struct Transcript {
     /// By time.
     pub removed: Vec<Removed>,
     /// Hex still has the recording, see `listen`. Only looked at for the open page.
-    #[cfg_attr(not(test), expect(dead_code, reason = "nothing in the interface calls `listen` yet"))]
     pub has_sound: bool,
 }
 

@@ -21,7 +21,6 @@ mod hex;
 mod hud;
 mod jobs;
 mod language;
-#[cfg_attr(not(test), expect(dead_code, reason = "nothing in the interface calls it yet"))]
 mod listen;
 mod live;
 mod manage;
