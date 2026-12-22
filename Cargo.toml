@@ -1,6 +1,7 @@
 [package]
 name = "meety"
 version = "0.1.0"
+description = "Searchable meeting notes from Hex transcripts"
 edition = "2024"
 rust-version = "1.99"
 
