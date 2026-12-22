@@ -701,6 +701,8 @@ mod tests {
         rt.update(|s, tx| s.record(tx));
         let page = rt.state.open.as_ref().unwrap().id.clone();
         assert!(is_waiting(&rt) && live::is_draft(&page) && rt.state.is_next(rt.state.open.as_ref()));
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("drop-next").is_some() && rt.find("next").is_none(), "says it once");
         rt.update(|s, _| s.drop_waiting());
         assert!(!is_waiting(&rt));
         rt.update(|s, tx| s.record(tx));

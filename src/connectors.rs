@@ -206,7 +206,7 @@ pub fn check() -> Result<Vec<Status>, String> {
 fn statuses(output: &str) -> Result<Vec<Status>, String> {
     let mut lines = output.lines().filter_map(|l| serde_json::from_str::<Value>(l).ok());
     let answer = lines.find_map(|v| v.pointer("/response/response/mcpServers").and_then(Value::as_array).cloned());
-    let answer = answer.ok_or("Claude Code gave no clear answer. An update may help.")?;
+    let answer = answer.ok_or("Claude Code gave no clear answer. An update of Claude Code may help.")?;
     let status = |s: &Service| {
         let same = |v: &&Value| {
             let url = v.pointer("/config/url").and_then(Value::as_str).unwrap_or_default();

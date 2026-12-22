@@ -286,7 +286,7 @@ fn account_from(status: &[u8]) -> Account {
     match serde_json::from_slice::<Value>(status) {
         Ok(v) if v["loggedIn"] == true => Account::Ready(v["email"].as_str().map(str::to_owned)),
         Ok(v) if v["loggedIn"] == false => Account::SignedOut,
-        _ => Account::Unknown("Claude Code gave no clear answer. An update may help.".into()),
+        _ => Account::Unknown("Claude Code gave no clear answer. An update of Claude Code may help.".into()),
     }
 }
 

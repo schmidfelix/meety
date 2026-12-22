@@ -483,7 +483,11 @@ pub fn toolbar(s: &State, k: &Kit) -> Option<El> {
         let chip = chip(k, vec![words]).key("recording").label("Show the last recording");
         chip.on_press(move |s: &mut State, tx: &mut Tx| s.open_recording(id.clone(), tx))
     };
-    if last.is_some() && s.is_next(None) {
+    if let Some(last) = last.filter(|_| s.is_next(None)) {
+        // Its page says so itself, see `status`. This is why.
+        if s.settings.is_none() && s.open.as_ref().is_some_and(|o| s.is_next(Some(o))) {
+            return Some(beside(transcribing(last)));
+        }
         let words = text("Not recording yet").font(k.ty.ui_medium).color(k.c.text_base);
         let chip = chip(k, vec![words]).key("next").label("Not recording yet. Show the next recording");
         let chip = chip.help("Starts when Hex is done with the last recording");
