@@ -4,6 +4,7 @@
 mod ai;
 mod db;
 mod hex;
+mod jobs;
 mod summary;
 mod ui;
 

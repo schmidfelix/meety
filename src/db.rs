@@ -578,7 +578,7 @@ fn is_combining(c: char) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
 
     #[test]
@@ -603,7 +603,7 @@ mod tests {
         conn
     }
 
-    fn meeting(id: &str, started_at_ms: i64) -> NewMeeting {
+    pub fn meeting(id: &str, started_at_ms: i64) -> NewMeeting {
         NewMeeting {
             id: id.into(),
             title: "Meeting — 10:01".into(),
