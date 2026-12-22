@@ -515,7 +515,7 @@ pub fn toolbar(s: &State, k: &Kit) -> El {
             .build(k)
             .key(key.to_owned())
     };
-    let mut bar = row().gap(2.0).center_y().motion(QUICK);
+    let mut bar = row().gap(2.0).center_y().motion(QUICK).preserve_focus_on_press(true);
     if open.doc.focused {
         let block = open.doc.current_block();
         let format = |icon, help, key, on: bool, act: fn(&mut TextEdit)| {
@@ -529,13 +529,14 @@ pub fn toolbar(s: &State, k: &Kit) -> El {
                 .label(help)
                 .checked(on)
                 .child(rune::icon(icon, 16.0).color(color))
-                .keyboard_focus_only()
+                // Nähme die Leiste dem Text den Fokus, verschwände sie noch vor dem Loslassen.
+                .focusable(false)
+                .preserve_focus_on_press(true)
                 .on_press(move |s: &mut State, tx: &mut Tx| {
                     if let Some(open) = &mut s.open {
                         act(&mut open.doc);
                     }
                     s.doc_edited(tx);
-                    tx.focus(DOC, false);
                 })
         };
         bar = bar

@@ -636,6 +636,35 @@ mod tests {
     }
 
     #[test]
+    fn the_format_bar_leaves_focus_and_selection_alone() {
+        let (mut rt, _, say) = with_ai("format");
+        rt.update(|s, tx| s.open("m1".into(), None, tx));
+        say.send("TITEL: Beratung\n\n- Nachlass steht ⟦1⟧").unwrap();
+        wait(&mut rt, |s| doc(s).starts_with("Nachlass steht"));
+        rt.update(|_, tx| tx.focus("zusammenfassung", false));
+        rt.frame(1.0 / 60.0);
+        rt.update(|s, _| s.open.as_mut().unwrap().doc.set_selection(0, 8));
+        rt.frame(1.0 / 60.0);
+        for button in ["format-h", "format-liste", "format-fett"] {
+            let (x, y) = rt.find(button).expect("die Leiste ist da");
+            rt.pointer_down(x, y);
+            for _ in 0..12 {
+                rt.frame(1.0 / 60.0);
+                assert!(rt.find(button).is_some(), "{button} bleibt beim Drücken stehen");
+            }
+            rt.pointer_up(x, y);
+            rt.frame(1.0 / 60.0);
+            let doc = &rt.state.open.as_ref().unwrap().doc;
+            assert!(doc.focused, "{button} nimmt den Fokus nicht");
+            assert_eq!(doc.range(), (0, 8), "{button} lässt die Auswahl stehen");
+        }
+        assert!(rt.state.open.as_ref().unwrap().doc.has_mark(&rune::Mark::Bold));
+        rt.key(KeyEvent { key: Key::Text("Rabatt".into()), mods: Default::default() });
+        rt.frame(1.0 / 60.0);
+        assert!(doc(&rt.state).starts_with("Rabatt steht"), "{}", doc(&rt.state));
+    }
+
+    #[test]
     fn edits_survive_leaving_and_quitting() {
         let (mut rt, dir, say) = with_ai("speichern");
         rt.update(|s, tx| s.open("m1".into(), None, tx));
