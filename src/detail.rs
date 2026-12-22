@@ -5,7 +5,7 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::rc::Rc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use rune::{
     Block, Color, El, Icon, InlineImage, KeyEvent, LineLayout, Mark, Pixels, RichStyle, Span, TextEdit, TextHighlight,
@@ -134,7 +134,7 @@ pub struct Open {
     title_changed: bool,
     doc_changed: bool,
     save_at: Option<f64>,
-    /// Counts edits and saves. Anything loaded that was requested before is outdated.
+    /// Counts edits and saves. Anything loaded that was requested before is outdated, also by an earlier visit.
     pub edits: u64,
     /// Position in the text under the pointer.
     hover: Option<usize>,
@@ -196,6 +196,7 @@ pub struct Live {
 
 impl Open {
     pub fn new(id: String, target: Option<i64>, title: &str) -> Self {
+        static VISITS: AtomicU64 = AtomicU64::new(0);
         Open {
             page: id.clone(),
             id,
@@ -225,7 +226,7 @@ impl Open {
             title_changed: false,
             doc_changed: false,
             save_at: None,
-            edits: 0,
+            edits: VISITS.fetch_add(1, Ordering::Relaxed) << 32,
             hover: None,
             overlay: None,
             choices: Vec::new(),
@@ -544,15 +545,16 @@ impl State {
 
     /// Puts the notes for the event above those of the recording on the open page already, as `live::adopt_draft` does
     /// on disk: whatever is written next replaces the text there. Returns it if one of the two is not on disk yet.
+    /// A page still being loaded does not know what else there is, so it gets all of it from the disk.
     pub fn join_notes(&mut self, notes: &str, recording: &str) -> Option<String> {
-        if let Some(open) = self.open.as_mut().filter(|o| o.notes && (o.id == notes || o.id == recording)) {
-            let loose = self.record.loose.iter().find(|l| l.id == open.id).map(|l| l.html.clone());
-            let known = self.unsaved.value(&Place::Notes(open.id.clone())).cloned().flatten().or(loose);
-            open.take_in(&known.unwrap_or_default());
+        let of = |o: &Open| o.notes && (o.id == notes || o.id == recording);
+        if let Some(open) = self.open.as_mut().filter(|o| of(o)) {
+            // What is being loaded is from before.
+            open.edits += 1;
         }
         let unsaved = |id: &str| self.unsaved.value(&Place::Notes(id.to_owned())).cloned().flatten();
         let text = |id: &str| {
-            let open = self.open.as_ref().filter(|o| o.id == id && o.notes);
+            let open = self.open.as_ref().filter(|o| o.id == id && o.notes && o.loaded);
             let loose = || Some(self.record.loose.iter().find(|l| l.id == id)?.html.clone());
             open.filter(|o| !o.is_blank())
                 .map(|o| summary::to_html(&o.doc, &o.ai))
@@ -564,9 +566,7 @@ impl State {
         let pending = unsaved(notes).or(unsaved(recording)).is_some();
         let (above, below) = (text(notes)?, text(recording));
         let html = below.map_or(above.clone(), |below| summary::text_of(&above).to_owned() + &below);
-        if let Some(open) = self.open.as_mut().filter(|o| o.notes && (o.id == notes || o.id == recording)) {
-            // What is being loaded is from before.
-            open.edits += 1;
+        if let Some(open) = self.open.as_mut().filter(|o| o.loaded && of(o)) {
             open.ai.extend(summary::ai_lines(&above));
             open.rewrite(&html, open.id == recording);
         }

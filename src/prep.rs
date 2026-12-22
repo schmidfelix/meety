@@ -621,7 +621,64 @@ pub mod tests {
         assert_eq!(rows(&dir)[0].0, "event-a");
         tap(&mut rt, "use-notes");
         wait(&mut rt, |s| page(s) == ("x2", "Ask for the price"));
+        // The page may be ahead of the disk.
+        rt.state.back.as_ref().unwrap().store.flush();
         assert_eq!(rows(&dir)[0].0, "x2");
+    }
+
+    /// The writer stops before the recording has notes of its own, before its page opens or right before the answer.
+    #[test]
+    fn notes_join_while_the_writer_is_behind() {
+        for (stop, own) in [(0, true), (1, true), (2, true), (1, false), (2, false)] {
+            let case = format!("prep-behind-{stop}-{own}");
+            let (mut rt, dir) = start(&case);
+            prepared(&mut rt);
+            hex(&mut rt, "x2", Some("Kiesel offer"), Status::Recording);
+            // What was loaded can turn out to be outdated and be asked for again, so more than once.
+            let settle = |rt: &mut Runtime<State>| {
+                for _ in 0..4 {
+                    rt.frame(1.0 / 60.0);
+                    rt.state.back.as_ref().unwrap().store.flush();
+                }
+                rt.frame(1.0 / 60.0);
+            };
+            let (go, held) = std::sync::mpsc::channel::<()>();
+            let mut held = Some(held);
+            let mut reached = |rt: &mut Runtime<State>, now| {
+                if stop == now {
+                    let held = held.take().unwrap();
+                    rt.state.back.as_ref().unwrap().store.run(move |_| _ = held.recv());
+                } else if stop > now {
+                    settle(rt);
+                }
+            };
+            reached(&mut rt, 0);
+            if own {
+                rt.update(|s, tx| s.open("x2".into(), None, tx));
+                write(&mut rt, "Own");
+                rt.update(|s, tx| s.back(tx));
+            }
+            reached(&mut rt, 1);
+            rt.update(|s, tx| s.open("x2".into(), None, tx));
+            rt.frame(1.0 / 60.0);
+            if stop == 2 {
+                settle(&mut rt);
+            }
+            reached(&mut rt, 2);
+            tap(&mut rt, "use-notes");
+            assert_eq!(page(&rt.state).1.starts_with("Ask for the price"), stop == 2, "{case}: at once if loaded");
+            assert_eq!(rows(&dir)[0].0, "event-a", "{case}: not on disk yet");
+            write(&mut rt, " Late");
+            go.send(()).unwrap();
+            settle(&mut rt);
+            rt.update(|s, _| s.save());
+            settle(&mut rt);
+            let rows = rows(&dir);
+            assert_eq!((rows.len(), &*rows[0].0), (1, "x2"), "{case}");
+            for part in ["Ask for the price", "Late"].into_iter().chain(own.then_some("Own")) {
+                assert_eq!(rows[0].1.matches(part).count(), 1, "{case}: {} | {:?}", rows[0].1, page(&rt.state));
+            }
+        }
     }
 
     #[test]
