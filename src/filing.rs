@@ -50,6 +50,36 @@ fn clean(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// A readable name for an invited person and, if it is only derived from an email address, that address's domain.
+/// `anna.hoffmann@nordwind.example` becomes "Anna Hoffmann" and "nordwind.example".
+pub fn guest(raw: &str) -> (String, Option<&str>) {
+    let Some((local, domain)) =
+        raw.split_once('@').filter(|(l, d)| !l.is_empty() && !d.is_empty() && !raw.contains(' '))
+    else {
+        return (raw.to_owned(), None);
+    };
+    let local = local.split('+').next().unwrap_or(local);
+    let word = |w: &str| {
+        let mut chars = w.chars();
+        let first: String = chars.next().into_iter().flat_map(char::to_uppercase).collect();
+        // A single letter stands for a first name.
+        if w.chars().count() == 1 { first + "." } else { first + chars.as_str() }
+    };
+    let part = |p: &str| p.split('-').filter(|w| !w.is_empty()).map(word).collect::<Vec<_>>().join("-");
+    let parts = local.split(['.', '_']).map(|p| p.trim_end_matches(|c: char| c.is_ascii_digit()));
+    let name = parts.filter(|p| !p.is_empty()).map(part).collect::<Vec<_>>().join(" ");
+    // Nothing but digits, for example.
+    if name.is_empty() { (raw.to_owned(), None) } else { (name, Some(domain)) }
+}
+
+/// For the AI, which must not take a guessed name for a certain one.
+pub fn guest_for_ai(raw: &str) -> String {
+    match guest(raw) {
+        (name, Some(domain)) => format!("{name} (name guessed from an address at {domain})"),
+        (name, None) => name,
+    }
+}
+
 fn begin(conn: &mut Connection) -> Result<Transaction<'_>> {
     Ok(conn.transaction_with_behavior(TransactionBehavior::Immediate)?)
 }
@@ -488,6 +518,22 @@ mod tests {
 
     fn ids(list: &[&str]) -> Vec<String> {
         list.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn addresses_become_readable_names() {
+        let names = [
+            ("hoffmann@nordwind.example", "Hoffmann"),
+            ("anna.beispiel2@nordwind.example", "Anna Beispiel"),
+            ("b.muster+termine@nordwind.example", "B. Muster"),
+            ("clara_müller-lang@nordwind.example", "Clara Müller-Lang"),
+        ];
+        for (raw, name) in names {
+            assert_eq!(guest(raw), (name.to_owned(), Some("nordwind.example")));
+        }
+        for whole in ["Anna Beispiel", "4711@nordwind.example", "@anna", "Anna (anna@nordwind.example)"] {
+            assert_eq!(guest(whole), (whole.to_owned(), None));
+        }
     }
 
     #[test]

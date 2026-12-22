@@ -34,7 +34,7 @@ pub type Answer<T> = Result<T, String>;
 
 const SEARCH_FIELD: &str = "search-field";
 pub const TITLE: TextStyle =
-    TextStyle::new(28.0, 500.0).family(Family::Named("ui-serif, Charter")).lh(36.0).tracking(-0.2);
+    TextStyle::new(22.0, 500.0).family(Family::Named("ui-serif, Charter")).lh(28.0).tracking(-0.2);
 /// Key of the meeting list on the home page.
 const LIST: &str = "home";
 /// Points per arrow key press in the transcript.
@@ -502,7 +502,7 @@ pub fn scroller(key: String, content: El) -> El {
         .items_center()
         .scroll(ScrollSpec { stick_bottom: false })
         .scroll_edge_fade(20.0)
-        .child(content.w_full().max_w(760.0).px(40.0).pt(8.0).pb(64.0))
+        .child(content.w_full().max_w(760.0).px(40.0).pb(64.0))
 }
 
 pub fn rows(
@@ -585,7 +585,7 @@ fn home(s: &State, k: &Rc<Kit>, width: f32) -> El {
                 Place::Folder(_) => format!("Ask about the meetings in “{title}”…"),
                 Place::All => "Ask about all your meetings…".into(),
             };
-            el().w_full().pt(16.0).child(chat::field(s, &hint, k))
+            el().w_full().pt(12.0).child(chat::field(s, &hint, k))
         }))
         .children(problems(s, k).map(|p| p.mt(16.0)))
         .child(list)
@@ -1048,11 +1048,18 @@ pub mod tests {
             ("event", &|rt| rt.update(|s, tx| s.pick(manage::Pick::Event, vec!["m1".into()], None, tx))),
             ("series", &|rt| rt.update(|s, tx| s.pick(manage::Pick::Series, vec!["m1".into()], None, tx))),
             ("speaker", &|rt| {
-                let line = rt.state.open.as_ref().unwrap().speaker_anchor();
+                let line = rt.state.open.as_ref().unwrap().speaker_anchor(false);
                 if !rt.state.transcript_open {
                     press(rt, Key::Command('t'), false);
                 }
                 click(rt, &line, false);
+            }),
+            ("details", &|rt| click(rt, "meeting-info", false)),
+            ("people", &|rt| press(rt, Key::Command('p'), true)),
+            ("speaker, from people", &|rt| {
+                click(rt, "meeting-people", false);
+                let other = rt.state.open.as_ref().unwrap().speaker_anchor(true);
+                click(rt, &other, false);
             }),
             ("again", &|rt| press(rt, Key::Command('r'), false)),
             ("again, while writing", &|rt| {
@@ -1102,40 +1109,5 @@ pub mod tests {
         assert_eq!((rt.state.floating(), rt.state.manage.marked.len()), (false, 2));
         press(&mut rt, Key::Escape, false);
         assert!(rt.state.manage.marked.is_empty());
-    }
-
-    #[test]
-    fn zz_probe() {
-        let mode: u32 = std::env::var("PROBE").unwrap().parse().unwrap();
-        let (mut rt, dir, _say) = with_ai("probe");
-        let mut conn = db::open(&dir).unwrap();
-        db::begin_summary(&conn, "m1", 1).unwrap();
-        db::finish_summary(&mut conn, "m1", "<p>One</p>", None, "", false).unwrap();
-        rt.update(|s, _| s.reload());
-        for round in 0..30 {
-            for f in 0..20 {
-                eprintln!("LIST {round} {f}");
-                rt.frame(1.0 / 60.0);
-            }
-            if mode & 1 == 0 {
-                let (x, y) = rt.find("m1").unwrap();
-                rt.pointer_down(x, y);
-                rt.pointer_up(x, y);
-            } else {
-                rt.update(|s, tx| s.open("m1".into(), None, tx));
-            }
-            for f in 0..(if mode & 2 == 0 { 1 } else { 3 + round }) {
-                eprintln!("OPEN {round} {f}");
-                rt.frame(1.0 / 60.0);
-            }
-            if mode & 4 == 0 {
-                wait(&mut rt, |s| s.open.as_ref().is_some_and(|o| o.summary.is_some() && o.transcript.is_some()));
-            }
-            if mode & 8 == 0 {
-                rt.key(KeyEvent { key: Key::Escape, mods: Default::default() });
-            } else {
-                rt.update(|s, tx| s.back(tx));
-            }
-        }
     }
 }

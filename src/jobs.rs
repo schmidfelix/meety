@@ -10,7 +10,7 @@ use rune::TextEdit;
 use rusqlite::Connection;
 
 use crate::db::{self, Result};
-use crate::{ai, summary};
+use crate::{ai, filing, summary};
 
 type Job = Box<dyn FnOnce(&mut Connection) + Send>;
 
@@ -163,7 +163,8 @@ fn prompt(m: &db::Meeting, lines: &[db::Segment]) -> String {
     let transcript = ai::numbered_transcript(spoken(lines).iter().map(String::as_str));
     let planned = m.planned.as_ref().map_or(String::new(), |p| format!("Calendar title: {}\n", clean(p)));
     // Invitations are written by others: names only, and neither too many nor too long.
-    let names: Vec<String> = m.attendees.iter().take(30).map(|n| clean(n).chars().take(60).collect()).collect();
+    let names: Vec<String> =
+        m.attendees.iter().take(30).map(|n| clean(&filing::guest_for_ai(n)).chars().take(90).collect()).collect();
     let invited = if names.is_empty() { String::new() } else { format!("Invited: {}\n", names.join(", ")) };
     format!("{planned}{invited}Date: {}\n{}", clean(&m.day), ai::block("transcript", &transcript))
 }

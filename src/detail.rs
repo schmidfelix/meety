@@ -22,7 +22,7 @@ use crate::filing::{self, Choice};
 use crate::jobs::{Progress, Run};
 use crate::manage;
 use crate::summary::{self, Source};
-use crate::ui::{Answer, BODY, QUICK, State, TIME, TITLE, clock, duration, fold, pressable, rows, scroller};
+use crate::ui::{Answer, BODY, QUICK, State, TIME, TITLE, clock, fold, pressable, rows, scroller};
 
 /// How long a transcript line stays highlighted after jumping to it.
 const MARK_SECONDS: f64 = 2.5;
@@ -79,7 +79,7 @@ pub struct Open {
     title_hidden: bool,
     pub transcript: Option<Answer<Transcript>>,
     /// Key and name of the speakers in the order they first speak.
-    people: Vec<(String, String)>,
+    pub people: Vec<(String, String)>,
 
     title: TextEdit,
     pub doc: TextEdit,
@@ -126,6 +126,9 @@ pub enum Overlay {
         name: TextEdit,
     },
     Regenerate,
+    /// Details behind the date.
+    Info,
+    People,
 }
 
 /// The summary the AI is writing right now.
@@ -166,8 +169,9 @@ impl Open {
     }
 
     #[cfg(test)]
-    pub fn speaker_anchor(&self) -> String {
-        format!("speaker-{}", self.lines().iter().find(|l| l.key != db::ME).unwrap().seq)
+    pub fn speaker_anchor(&self, person: bool) -> String {
+        let line = self.lines().iter().find(|l| l.key != db::ME).unwrap();
+        if person { format!("person-{}", line.key) } else { format!("speaker-{}", line.seq) }
     }
 
     fn lines(&self) -> &[Segment] {
@@ -420,9 +424,19 @@ impl State {
         open.overlay = Some(Overlay::Rename { anchor, key, name });
     }
 
+    pub fn show(&mut self, overlay: Overlay, tx: &mut Tx) {
+        tx.instant();
+        self.dismiss();
+        if let Some(open) = &mut self.open {
+            open.overlay = Some(overlay);
+        }
+    }
+
     fn renamed(&mut self, tx: &mut Tx) {
         let (Some(open), Some(back)) = (&mut self.open, &self.back) else { return };
-        let Some(Overlay::Rename { key, name, .. }) = open.overlay.take() else { return };
+        let Some(Overlay::Rename { key, name, anchor }) = open.overlay.take() else { return };
+        // Often another name follows.
+        open.overlay = (anchor == manage::PEOPLE_KEY).then_some(Overlay::People);
         tx.instant();
         let (id, name, app) = (open.id.clone(), name.text.clone(), back.app.clone());
         back.store.run(move |conn| {
@@ -452,7 +466,11 @@ fn close_overlay(s: &mut State, tx: &mut Tx) {
 
 /// Keys of the page, also while writing in the text.
 pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
-    if ev.is_command('t') {
+    if ev.is_command('i') && ev.mods.shift {
+        s.show(Overlay::Info, tx);
+    } else if ev.is_command('p') && ev.mods.shift {
+        s.show(Overlay::People, tx);
+    } else if ev.is_command('t') {
         s.toggle_transcript(tx);
     } else if ev.is_command('r') {
         s.regenerate(false, tx);
@@ -503,7 +521,7 @@ pub fn view(s: &State, open: &Open, k: &Rc<Kit>, width: f32, glass: bool, layer:
         return crate::ui::message(k, "Meeting not found", "It is no longer in the Meety database.");
     };
     if let Some(overlay) = &open.overlay {
-        overlay_view(open, m, overlay, k, glass, layer);
+        overlay_view(s, open, m, overlay, k, glass, layer);
     }
     let talk = open.talk.as_ref().filter(|_| open.talk_shown);
     let ask = || chat::docked(chat::field(s, "Ask about this meeting…", k), 40.0);
@@ -637,9 +655,6 @@ fn is_live(s: &State, open: &Open) -> bool {
 }
 
 fn summary_page(s: &State, open: &Open, m: &Meeting, width: f32, k: &Rc<Kit>) -> El {
-    let facts = [Some(m.day.clone()), Some(m.time.clone()), m.duration_ms.map(duration), m.app.clone()];
-    // An assigned event has its own button below.
-    let planned = m.planned.clone().filter(|p| *p != open.title.text && m.event.is_none());
     let title = text_input(&open.title, TITLE)
         .key(TITLE_FIELD)
         .label("Title")
@@ -664,32 +679,10 @@ fn summary_page(s: &State, open: &Open, m: &Meeting, width: f32, k: &Rc<Kit>) ->
                 open.title_hidden = !visible;
             }
         });
-    let mut people = row().key("people").w_full().flex_wrap().gap(6.0).pt(12.0).ml(-8.0);
-    for (i, (key, name)) in open.people.iter().enumerate() {
-        let dot = row().size(8.0, 8.0).radius(4.0).fill(speaker_color(i, key, k));
-        let chip = row()
-            .key(format!("person-{key}"))
-            .gap(6.0)
-            .px(8.0)
-            .py(3.0)
-            .radius(10.0)
-            .center_y()
-            .child(dot)
-            .child(text(name.clone()).font(k.ty.ui).color(k.c.text_base));
-        people = people.child(renamable(chip, format!("person-{key}"), key, k));
-    }
     let mut page = col()
-        .child(title)
-        .child(
-            text(facts.into_iter().chain([planned]).flatten().collect::<Vec<_>>().join(" · "))
-                .font(k.ty.ui)
-                .color(k.c.text_muted)
-                .wrap()
-                .pt(4.0),
-        )
-        .child(manage::chips(s, m, open, k))
-        .children((!open.people.is_empty()).then_some(people))
-        .child(el().h(22.0));
+        .child(rune::auto_grow(title, 1, 2))
+        .child(manage::meta(s, m, open, (width - 80.0).min(680.0), k))
+        .child(el().h(10.0));
     if let Some(error) = &open.save_error {
         let note = Callout::danger().title("Your change isn’t saved yet").description(error.clone());
         page = page.child(note.build(k).mb(16.0));
@@ -920,7 +913,7 @@ pub fn popover(key: &str, label: &str, k: &Kit, glass: bool) -> Popover {
     if glass { p.backdrop_blur(28.0).surface_fill(k.c.layer_01.alpha(if k.dark { 0.72 } else { 0.78 })) } else { p }
 }
 
-fn overlay_view(open: &Open, m: &Meeting, overlay: &Overlay, k: &Rc<Kit>, glass: bool, layer: &mut Vec<El>) {
+fn overlay_view(s: &State, open: &Open, m: &Meeting, overlay: &Overlay, k: &Rc<Kit>, glass: bool, layer: &mut Vec<El>) {
     let popover = |key: &str, label: &str| popover(key, label, k, glass).on_close_tx(close_overlay);
     let note = |s: &str| text(s.to_owned()).font(k.ty.ui).color(k.c.text_muted).wrap().px(10.0).py(6.0);
     match overlay {
@@ -967,24 +960,33 @@ fn overlay_view(open: &Open, m: &Meeting, overlay: &Overlay, k: &Rc<Kit>, glass:
             // Guests who do not belong to a speaker yet; after typing starts, only matching ones.
             let typed = name.text.trim();
             let typed = if open.people.iter().any(|(_, n)| n == typed) { "" } else { typed };
-            let free = m.attendees.iter().filter(|a| !open.people.iter().any(|(_, n)| n == *a));
-            let free: Vec<_> = free.filter(|a| fold(a).contains(&fold(typed)) && *a != typed).take(6).collect();
+            let free = m.attendees.iter().map(|raw| (filing::guest(raw), raw));
+            let free = free.filter(|((a, _), _)| !open.people.iter().any(|(_, n)| n == a));
+            let free: Vec<_> =
+                free.filter(|((a, _), _)| fold(a).contains(&fold(typed)) && a != typed).take(6).collect();
             let guests = (!free.is_empty()).then(|| {
-                free.into_iter().fold(row().key("guests").flex_wrap().gap(4.0).pt(8.0), |line, guest| {
-                    let name = guest.clone();
-                    let pick = move |s: &mut State, tx: &mut Tx| {
-                        if let Some(Overlay::Rename { name: field, .. }) =
-                            s.open.as_mut().and_then(|o| o.overlay.as_mut())
-                        {
-                            *field = TextEdit::new(&name);
-                        }
-                        s.renamed(tx);
-                    };
-                    let button = Button::new(guest.clone()).variant(ButtonVariant::Neutral);
-                    line.child(
-                        button.control_size(ControlSize::Small).on_press(pick).build(k).key(format!("guest-{guest}")),
-                    )
-                })
+                free.into_iter().fold(
+                    row().key("guests").flex_wrap().gap(4.0).pt(8.0),
+                    |line, ((guest, derived), raw)| {
+                        let name = guest.clone();
+                        let pick = move |s: &mut State, tx: &mut Tx| {
+                            if let Some(Overlay::Rename { name: field, .. }) =
+                                s.open.as_mut().and_then(|o| o.overlay.as_mut())
+                            {
+                                *field = TextEdit::new(&name);
+                            }
+                            s.renamed(tx);
+                        };
+                        let button = Button::new(guest.clone()).variant(ButtonVariant::Neutral);
+                        let button = button.control_size(ControlSize::Small).on_press(pick).build(k);
+                        let button = button.key(format!("guest-{raw}"));
+                        line.child(if derived.is_some() {
+                            button.help(format!("From the address {raw}"))
+                        } else {
+                            button
+                        })
+                    },
+                )
             });
             popover("rename", "Rename speaker")
                 .anchor_key(anchor.clone())
@@ -993,6 +995,24 @@ fn overlay_view(open: &Open, m: &Meeting, overlay: &Overlay, k: &Rc<Kit>, glass:
                 .child(row().gap(8.0).center_y().child(field).child(save))
                 .child(col().children(guests))
                 .child(note("Applies to this meeting and its future summaries."))
+                .build_overlay(k, layer);
+        }
+        Overlay::Info => {
+            popover("info", "Details")
+                .anchor_key(manage::INFO)
+                .placement(Placement::BottomStart)
+                .focus_return_key(manage::INFO)
+                .width(320.0)
+                .child(manage::info(s, m, k))
+                .build_overlay(k, layer);
+        }
+        Overlay::People => {
+            popover("people", "People")
+                .anchor_key(manage::PEOPLE_KEY)
+                .placement(Placement::BottomStart)
+                .focus_return_key(manage::PEOPLE_KEY)
+                .width(320.0)
+                .child(manage::people(m, open, k))
                 .build_overlay(k, layer);
         }
         Overlay::Regenerate => {
@@ -1038,7 +1058,7 @@ fn quote(open: &Open, l: &Segment, k: &Kit) -> El {
 }
 
 /// A click opens renaming. "Me" stays "Me": that is how the AI knows who it is writing for.
-fn renamable(name: El, anchor: String, key: &str, k: &Kit) -> El {
+pub fn renamable(name: El, anchor: String, key: &str, k: &Kit) -> El {
     if key == db::ME {
         return name;
     }
@@ -1099,7 +1119,7 @@ fn color_of(open: &Open, l: &Segment, k: &Kit) -> Color {
     speaker_color(open.people.iter().position(|(key, _)| *key == l.key).unwrap_or(0), &l.key, k)
 }
 
-fn speaker_color(i: usize, key: &str, k: &Kit) -> Color {
+pub fn speaker_color(i: usize, key: &str, k: &Kit) -> Color {
     match key {
         db::ME => return k.c.text_accent,
         db::OTHERS => return k.c.text_muted,

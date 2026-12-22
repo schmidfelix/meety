@@ -2,8 +2,8 @@ Write the notes an attentive participant would want afterwards: someone who was 
 
 ## Title
 
-- Three to six words saying what was discussed, so the meeting is easy to recognize in a list. Put what sets it apart first.
-- No filler such as "call", "meeting", "status update" or "sync".
+- Two to five words, about 45 characters at most, saying what was discussed, so the meeting is easy to recognize in a list. Name the one topic that sets it apart, two at most, and leave out the rest.
+- No filler anywhere, not in compounds either: "call", "meeting", "status update", "sync", "weekly".
 - If a customer, project or series name from the calendar title helps to place the meeting, put it briefly in front ("Northwind: Move to new server"); otherwise leave it out. Do not repeat the calendar title as the title.
 
 ## Structure

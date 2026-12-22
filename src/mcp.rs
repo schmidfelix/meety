@@ -223,7 +223,8 @@ fn brief(m: &Brief) -> Value {
             v[key] = value.as_str().into();
         }
     }
-    for (key, list) in [("tags", &m.tags), ("invited", &m.attendees)] {
+    let invited = m.attendees.iter().map(|raw| filing::guest_for_ai(raw)).collect();
+    for (key, list) in [("tags", &m.tags), ("invited", &invited)] {
         if !list.is_empty() {
             v[key] = json!(list);
         }

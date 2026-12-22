@@ -13,9 +13,9 @@ use rune_kit::{
 use crate::calendar::{self, Access};
 use crate::chat;
 use crate::db::{self, Meeting};
-use crate::detail::{self, Open, line_icon};
+use crate::detail::{self, Open, Overlay, line_icon};
 use crate::filing::{self, Folder, Placed, Scope, Undo};
-use crate::ui::{QUICK, State, fold};
+use crate::ui::{QUICK, State, duration, fold};
 
 const FOLDER_FIELD: &str = "folder-name";
 const PICKER_FIELD: &str = "picker-field";
@@ -32,6 +32,14 @@ static MORE: Icon = line_icon(
     "more",
     r#"<path d="M3.5 8H3.51 M8 8H8.01 M12.5 8H12.51" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>"#,
 );
+
+static PEOPLE: Icon = line_icon(
+    "people",
+    r#"<path d="M6 7.5A2.25 2.25 0 1 0 6 3A2.25 2.25 0 1 0 6 7.5Z M2 13C2 10.8 3.8 9.5 6 9.5C8.2 9.5 10 10.8 10 13 M10.5 7.4A2.1 2.1 0 0 0 10.5 3.2 M11.5 9.7C13 10.1 14 11.3 14 13" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/>"#,
+);
+/// Keys of the entries in the line below the title that open a popover.
+pub const INFO: &str = "meeting-info";
+pub const PEOPLE_KEY: &str = "meeting-people";
 
 /// What the home page shows while not searching.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -358,8 +366,8 @@ impl State {
                 _ if self.open.is_none() && !self.manage.marked.is_empty() => "selection-bar".into(),
                 _ if self.open.is_none() => first.clone(),
                 Pick::Folder => "pick-folder".into(),
-                Pick::Tags => "pick-tags".into(),
-                Pick::Series | Pick::Event => "pick-event".into(),
+                // Always there, unlike the entries for tags and events.
+                Pick::Tags | Pick::Series | Pick::Event => INFO.into(),
             };
             Anchor::Key(key)
         });
@@ -567,6 +575,12 @@ impl State {
         self.meetings.iter().filter(|o| o.series.is_some() && o.series == m.series)
     }
 
+    /// "3 of 8", counted from the oldest.
+    fn place_in_series(&self, m: &Meeting) -> Option<(usize, usize)> {
+        let all: Vec<_> = self.series(m).collect();
+        Some((all.len() - all.iter().position(|o| o.id == m.id)?, all.len()))
+    }
+
     /// The previous (`-1`) or next (`1`) event of the series.
     fn neighbour(&self, by: isize) -> Option<String> {
         let m = self.meeting(&self.open.as_ref()?.id)?;
@@ -770,14 +784,14 @@ pub fn home_head(s: &State, title: El, k: &Kit) -> El {
             s.manage.menu = Some((MenuFor::Folder(id), x, y));
         })
     });
-    let mut head = col().w_full().child(row().w_full().gap(8.0).center_y().child(title.shrink()).children(more));
+    let mut head = row().w_full().gap(8.0).center_y().child(title.shrink()).children(more);
     let here = s.meetings.iter().filter(|m| folder.is_none() || m.folder == folder);
     let mut all: Vec<String> = tags(here).into_iter().map(|(t, _)| t).take(10).collect();
     if let Some(tag) = s.manage.tag.as_ref().filter(|t| !all.contains(t)) {
         all.push(tag.clone());
     }
     if !s.searching() && !all.is_empty() {
-        let mut line = row().key("filters").w_full().flex_wrap().gap(6.0).pt(10.0).ml(-8.0);
+        let mut line = row().key("filters").grow(1.0).min_w(200.0).flex_wrap().justify_end().gap(2.0).mr(-8.0);
         for tag in all {
             let on = s.manage.tag.as_ref() == Some(&tag);
             let color = if on { k.c.text_accent } else { k.c.text_muted };
@@ -800,90 +814,165 @@ fn pressed_chip(chip: El, on: bool, k: &Kit) -> El {
     if on { chip.fill(k.c.pressed) } else { chip }
 }
 
-/// Line on the meeting page with folder, event and tags.
-pub fn chips(s: &State, m: &Meeting, open: &Open, k: &Kit) -> El {
-    let chip = |glyph: &'static Icon, label: String, set: bool, key: &str, pick: Pick| {
-        let color = if set { k.c.text_base } else { k.c.text_muted };
-        let content = row()
-            .child(icon(glyph, 14.0).color(k.c.icon_muted))
-            .child(text(label).font(k.ty.ui).color(color).truncate().shrink());
-        pressed_chip(content, false, k)
-            .key(key.to_owned())
-            .on_press(move |s: &mut State, tx: &mut Tx| s.pick(pick, s.targets(), None, tx))
+/// The one line below the title: date, folder, event and people. It never wraps; if there is little space, parts
+/// go or get shorter. Everything else is one click away behind the date and the people.
+pub fn meta(s: &State, m: &Meeting, open: &Open, width: f32, k: &Kit) -> El {
+    let wide = width >= 420.0;
+    let chip = |glyph: Option<&'static Icon>, label: String, key: &str| {
+        let label = (!label.is_empty()).then(|| text(label).font(k.ty.ui).color(k.c.text_muted).truncate().shrink());
+        let glyph = glyph.map(|g| icon(g, 14.0).color(k.c.icon_muted));
+        pressed_chip(row().children(glyph).children(label), false, k).key(key.to_owned())
     };
+    let pick = |chip: El, key: &'static str, pick: Pick| {
+        chip.on_press(move |s: &mut State, tx: &mut Tx| {
+            s.pick(pick, s.targets(), Some(Anchor::Key(key.into())), tx);
+        })
+    };
+    let show =
+        |chip: El, overlay: fn() -> Overlay| chip.on_press(move |s: &mut State, tx: &mut Tx| s.show(overlay(), tx));
+    let date = chip(None, format!("{}, {}", short_day(&m.day, wide), m.time), INFO).help("Details  ⇧⌘I");
     let folder = s.folder(m.folder).map(|f| f.name.clone());
-    let set = folder.is_some();
-    let label = folder.unwrap_or_else(|| "Folder".into());
-    let mut line = row().w_full().flex_wrap().gap(6.0).pt(10.0).ml(-8.0);
-    line = line.child(chip(&glyphs::FOLDER, label, set, "pick-folder", Pick::Folder).help("Move to folder  ⌘O"));
+    let glyph = if folder.is_some() { &glyphs::FOLDER } else { &glyphs::PLUS };
+    let folder = chip(Some(glyph), folder.unwrap_or_else(|| "Add folder".into()), "pick-folder");
+    let folder = folder.max_w(if wide { 230.0 } else { 120.0 }).min_w(0.0).shrink().help("Move to folder  ⌘O");
+    let mut line = row().key("meta").w_full().gap(2.0).pt(2.0).ml(-8.0).center_y();
+    line = line.child(show(date, || Overlay::Info)).child(pick(folder, "pick-folder", Pick::Folder));
 
-    let name = m.planned.clone().unwrap_or_else(|| "Event".into());
-    let all: Vec<_> = s.series(m).collect();
-    if let Some(at) = all.iter().position(|o| o.id == m.id) {
-        let label = format!("{name} · {} of {}", all.len() - at, all.len());
+    if let Some((at, count)) = s.place_in_series(m) {
         let step = |icon, help: &str, key: &str, by: isize| {
             let id = s.neighbour(by);
             let button = small(icon, help, key, k);
             match id {
-                Some(id) => button.on_press(move |s: &mut State, tx: &mut Tx| {
-                    tx.instant();
-                    s.open(id.clone(), None, tx);
-                }),
+                Some(id) => button.on_press(move |s: &mut State, tx: &mut Tx| s.open(id.clone(), None, tx)),
                 None => button.opacity(0.35).focusable(false),
             }
         };
-        line = line.child(
-            row()
-                .center_y()
-                .child(step(&glyphs::CHEVRON_LEFT, "Previous event  ⌥⌘←", "series-previous", -1))
-                .child(
-                    chip(&glyphs::CALENDAR, label, true, "pick-event", Pick::Series).help("All events in this series"),
-                )
-                .child(step(&glyphs::CHEVRON_RIGHT, "Next event  ⌥⌘→", "series-next", 1)),
-        );
-    } else if s.manage.access == Some(Access::Granted) || m.event.is_some() {
-        let set = m.event.is_some();
-        let label = if set { name } else { "Event".into() };
-        line = line.child(chip(&glyphs::CALENDAR, label, set, "pick-event", Pick::Event).help("Assign event"));
+        let place = wide.then(|| {
+            let chip = chip(None, format!("{at} of {count}"), "pick-event").px(4.0).help("All events in this series");
+            pick(chip, "pick-event", Pick::Series)
+        });
+        let steps = row()
+            .center_y()
+            .child(step(&glyphs::CHEVRON_LEFT, "Previous event  ⌥⌘←", "series-previous", -1))
+            .children(place)
+            .child(step(&glyphs::CHEVRON_RIGHT, "Next event  ⌥⌘→", "series-next", 1));
+        line = line.child(steps);
+    } else if m.event.is_none() && !m.event_by_user && open.choices.iter().any(|c| c.likely) {
+        let label = if wide { "Which event?" } else { "Event?" };
+        let ask = chip(Some(&glyphs::CALENDAR), label.into(), "pick-event").fill(k.c.text_accent.alpha(0.1));
+        line = line.child(pick(ask.help("Several events fit this recording"), "pick-event", Pick::Event));
     }
-    let tags = if m.tags.is_empty() {
-        "Tags".into()
-    } else {
-        m.tags.iter().map(|t| format!("#{t}")).collect::<Vec<_>>().join("  ")
-    };
-    line = line.child(chip(&TAG, tags, !m.tags.is_empty(), "pick-tags", Pick::Tags).help("Tags  ⇧⌘T"));
-
-    let mut block = col().w_full().child(line);
-    let likely: Vec<_> = open.choices.iter().enumerate().filter(|(_, c)| c.likely).take(3).collect();
-    if m.event.is_none() && !m.event_by_user && !likely.is_empty() {
-        let ask = text("Which event was this?").font(k.ty.ui).color(k.c.text_muted).mr(2.0);
-        let mut line = row().key("event-question").w_full().flex_wrap().gap(6.0).pt(10.0).center_y().child(ask);
-        let button = |label: String, when: String, key: String, choice: Option<usize>| {
-            let content = row()
-                .child(text(label).font(k.ty.ui).color(k.c.text_base).truncate().shrink())
-                .children((!when.is_empty()).then(|| text(when).font(k.ty.ui).color(k.c.text_muted)));
-            pressed_chip(content, false, k).border(1.0, k.c.border_base).key(key).on_press(
-                move |s: &mut State, tx: &mut Tx| {
-                    tx.instant();
-                    s.link(choice);
-                },
-            )
+    let people = (m.attendees.len() + 1).max(open.people.len());
+    if !m.attendees.is_empty() || !open.people.is_empty() {
+        let label = match people {
+            n if !wide => n.to_string(),
+            1 => "1 person".into(),
+            n => format!("{n} people"),
         };
-        for (i, c) in likely {
-            line = line.child(button(c.event.title.clone(), c.when.clone(), format!("suggestion-{i}"), Some(i)));
-        }
-        block = block.child(line.child(button("No event".into(), String::new(), "no-event".into(), None)));
+        line = line.child(show(chip(Some(&PEOPLE), label, PEOPLE_KEY).help("People  ⇧⌘P"), || Overlay::People));
+    }
+    if !m.tags.is_empty() && width >= 560.0 {
+        let chip = chip(None, hashed(&m.tags), "pick-tags").max_w(130.0).min_w(0.0).shrink().help("Tags  ⇧⌘T");
+        line = line.child(pick(chip, "pick-tags", Pick::Tags));
+    }
+    line
+}
+
+/// "Thursday, March 5" as "Thu, Mar 5" or, without the weekday, "Mar 5".
+fn short_day(day: &str, weekday: bool) -> String {
+    let short = |s: &str| s.chars().take(3).collect::<String>();
+    let Some((name, date)) = day.split_once(", ") else { return day.into() };
+    let date = date.split_once(' ').map_or(date.to_owned(), |(month, rest)| format!("{} {rest}", short(month)));
+    if weekday { format!("{}, {date}", short(name)) } else { date }
+}
+
+fn hashed(tags: &[String]) -> String {
+    tags.iter().map(|t| format!("#{t}")).collect::<Vec<_>>().join("  ")
+}
+
+/// Behind the date: everything about the recording and its event.
+pub fn info(s: &State, m: &Meeting, k: &Kit) -> El {
+    let facts = [m.duration_ms.map(duration), m.app.clone()].into_iter().flatten().collect::<Vec<_>>().join(" · ");
+    let mut list = col()
+        .w_full()
+        .child(text(format!("{}, {}", m.day, m.time)).font(k.ty.ui_medium).color(k.c.text_base).px(10.0).pt(4.0))
+        .child(text(facts).font(k.ty.ui).color(k.c.text_muted).wrap().px(10.0).pb(6.0));
+    let entry = |glyph: &'static Icon, label: String, detail: String, key: &str, pick: Pick| {
+        let line = row()
+            .key(key.to_owned())
+            .w_full()
+            .min_h(32.0)
+            .px(10.0)
+            .py(5.0)
+            .gap(8.0)
+            .radius(8.0)
+            .center_y()
+            .role("button")
+            .label(label.clone())
+            .focusable(true)
+            .child(icon(glyph, 14.0).color(k.c.icon_muted))
+            .child(text(label).font(k.ty.ui).color(k.c.text_base).wrap().grow(1.0).min_w(0.0))
+            .child(text(detail).font(k.ty.ui).color(k.c.text_muted));
+        k.focus_ring(k.interactive(line), 2.0, 0.0).on_press(move |s: &mut State, tx: &mut Tx| {
+            s.dismiss();
+            s.pick(pick, s.targets(), Some(Anchor::Key(INFO.into())), tx);
+        })
+    };
+    if m.event.is_some() || s.manage.access == Some(Access::Granted) {
+        let (label, detail) = match &m.event {
+            Some(_) => (m.planned.clone().unwrap_or_else(|| "Untitled event".into()), "Change"),
+            None => ("Assign event".into(), ""),
+        };
+        list = list.child(entry(&glyphs::CALENDAR, label, detail.into(), "info-event", Pick::Event));
+    }
+    if let Some((at, count)) = s.place_in_series(m) {
+        let place = format!("{at} of {count}");
+        list = list.child(entry(&glyphs::CLOCK, "Events in this series".into(), place, "info-series", Pick::Series));
+    }
+    let tags = if m.tags.is_empty() { "Add tags".into() } else { hashed(&m.tags) };
+    list.child(entry(&TAG, tags, String::new(), "info-tags", Pick::Tags))
+}
+
+/// Behind the people: who spoke, with names to correct, and who was invited.
+pub fn people(m: &Meeting, open: &Open, k: &Kit) -> El {
+    let heading = |s: &str| text(s.to_owned()).font(k.ty.ui).color(k.c.text_muted).px(10.0).pt(6.0).pb(2.0);
+    let mut list = col().w_full().max_h(380.0).scroll(Default::default());
+    if !open.people.is_empty() {
+        list = list.child(heading("Speakers"));
+    }
+    for (i, (key, name)) in open.people.iter().enumerate() {
+        let line = row()
+            .key(format!("person-{key}"))
+            .w_full()
+            .min_h(30.0)
+            .px(10.0)
+            .gap(8.0)
+            .radius(8.0)
+            .center_y()
+            .child(row().size(8.0, 8.0).radius(4.0).fill(detail::speaker_color(i, key, k)))
+            .child(text(name.clone()).font(k.ty.ui).color(k.c.text_base).truncate());
+        list = list.child(detail::renamable(line, PEOPLE_KEY.into(), key, k));
     }
     if !m.attendees.is_empty() {
-        const SHOWN: usize = 8;
-        let mut names = m.attendees.iter().take(SHOWN).cloned().collect::<Vec<_>>().join(", ");
-        if m.attendees.len() > SHOWN {
-            names += &format!(" and {} more", m.attendees.len() - SHOWN);
-        }
-        let line = text(format!("Invited: {names}")).font(k.ty.ui).color(k.c.text_muted).wrap();
-        block = block.child(line.key("invited").pt(8.0));
+        list = list.child(heading("Invited"));
     }
-    block
+    for raw in &m.attendees {
+        let (name, domain) = filing::guest(raw);
+        let mut line = row()
+            .key(format!("invited-{raw}"))
+            .w_full()
+            .min_h(28.0)
+            .px(10.0)
+            .gap(8.0)
+            .center_y()
+            .child(text(name).font(k.ty.ui).color(k.c.text_base).truncate().shrink());
+        if let Some(domain) = domain {
+            let from = text(domain.to_owned()).font(k.ty.ui).color(k.c.text_faint).truncate().shrink();
+            line = line.child(from).help(format!("{raw}\nThe name is guessed from the address."));
+        }
+        list = list.child(line);
+    }
+    list
 }
 
 /// The folder of a meeting in the list, always at the same place so that one can skim it. Without a folder, an
