@@ -1278,7 +1278,7 @@ pub mod tests {
         let now = files();
         assert!(foreign.iter().chain(&own[1..]).all(|f| now.contains(&f.to_string())), "{now:?}");
         assert!(now.len() == 6 && !now.contains(&own[0].to_string()), "{now:?}");
-        let new = backups.join(now.iter().find(|f| f.ends_with("-v1.db") && !f.contains("2020")).unwrap());
+        let new = backups.join(now.iter().find(|f| f.ends_with("-v1.db")).unwrap());
         assert_eq!(version(&new), 1);
         let count: i64 =
             Connection::open(&new).unwrap().query_row("SELECT count(*) FROM meetings", [], |r| r.get(0)).unwrap();
