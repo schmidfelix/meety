@@ -1,4 +1,4 @@
-#![deny(unsafe_code)] // calendar.rs and audio.rs are the only exceptions
+#![deny(unsafe_code)] // audio.rs, calendar.rs and language.rs are the only exceptions
 
 mod actions;
 mod ai;
@@ -20,6 +20,7 @@ mod gate;
 mod hex;
 mod hud;
 mod jobs;
+mod language;
 #[cfg_attr(not(test), expect(dead_code, reason = "nothing in the interface calls it yet"))]
 mod listen;
 mod live;

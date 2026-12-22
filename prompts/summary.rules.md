@@ -24,7 +24,7 @@ SEARCH: <8 to 12 terms, separated by commas>
 - The title is one line of at most 45 characters. It never contains app, date or time. `Calendar title` in the input is only a hint.
 - Nobody sees the `SEARCH` line, it only helps to find the meeting again. List words someone would use months later to ask about the most important points but which were not said that way in the conversation: umbrella terms, synonyms, the technical term instead of a description and vice versa, equivalents in English and in the language of the meeting. If an employee leaves, these would be for example "resignation, employee leaving, staff change, succession".
 - Use only headings with `###`, bullet points with `- ` and tasks with `- [ ] `. No tables, no numbered lists, no other markers.
-- Write everything, from the title on, in the language mostly spoken in the transcript. The language of `<about>`, of the template, of these rules and of the details about the meeting does not matter. Translate headings the template names: for a German meeting "Entscheidungen", for an English one "Decisions". "To-dos" stays as it is.
+- Write everything, from the title on, in the language mostly spoken in the transcript; `Language` at the end of the input names it by its code ("en", "de"). An English meeting gets an English title. The language of `<about>`, of the template, of these rules and of the details about the meeting does not matter. Translate headings the template names: for a German meeting "Entscheidungen", for an English one "Decisions". "To-dos" stays as it is.
 
 ## Tasks
 

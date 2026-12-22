@@ -12,7 +12,7 @@ use rusqlite::Connection;
 
 use crate::db::{self, Result};
 use crate::gate::{self, About, Checked};
-use crate::{ai, filing, folder, live, moment, summary, trash};
+use crate::{ai, filing, folder, language, live, moment, summary, trash};
 
 /// How long quitting waits for the writer: two attempts at a database that is locked for its full time limit.
 pub const PATIENCE: Duration = Duration::from_secs(12);
@@ -186,6 +186,10 @@ fn generate(
         system += include_str!("../prompts/marked.rules.md");
         input += &marked;
     }
+    // Last, as a template and details in another language otherwise win over the rules now and then.
+    if let Some(code) = language::of(transcript.lines.iter().map(|l| l.text.as_str())) {
+        input += &format!("Language: {code}. Title and notes are in this language, whatever the template is in.\n");
+    }
     let request = ai::Request { system: &system, input: &input, model: "sonnet", effort: "low", mcp: None };
     let about = About { meetings: &[id.to_owned()], folder: meeting.folder, others: false, confirmed };
     let answer = gate::ask(ask, conn, &about, request, &run.cancel, &mut |event| {
@@ -327,6 +331,8 @@ mod tests {
     }
 
     /// The summary's lines, those in the user's own words with "* " in front.
+    const LANGUAGE: &str = "Language: de. Title and notes are in this language, whatever the template is in.\n";
+
     fn marked(conn: &Connection, id: &str) -> Vec<String> {
         let html = db::summary(conn, id).unwrap().html.unwrap();
         let (edit, ai) = (summary::load(&html), summary::ai_lines(&html));
@@ -353,7 +359,7 @@ mod tests {
         assert!(generate(&mut conn, "m1", false, &ask, &|_, _| {}).unwrap());
         let want =
             "<notes>\n{{N1}} Heading: Preis\n{{N2}} #1: 2**3 k!!\n{{N3}} -5 % ok?\n{{N4}} Anna fragen\n</notes>\n";
-        assert!(asked.borrow().ends_with(want), "{}", asked.borrow());
+        assert!(asked.borrow().ends_with(&(want.to_owned() + LANGUAGE)), "{}", asked.borrow());
         // Forgotten notes follow at the end; repeated by the AI word for word, a note is still the user's.
         let lines = ["* Preis", "* #1: 2**3 k!!", "Nachlass steht", "* Anna fragen", "* -5 % ok?", "* Anna fragen"];
         assert_eq!(marked(&conn, "m1"), lines);
@@ -380,7 +386,7 @@ mod tests {
             let own = notes.contains("Beet");
             let ask = |r: &Checked, _: &AtomicBool, _: &mut dyn FnMut(ai::Event)| {
                 assert!(r.system.contains("## Marked moments"));
-                assert!(r.input.ends_with("<marked>\n0:09: lines 1-1\n</marked>\n"), "{}", r.input);
+                assert!(r.input.ends_with(&format!("<marked>\n0:09: lines 1-1\n</marked>\n{LANGUAGE}")), "{}", r.input);
                 assert_eq!(r.input.contains("<notes>\n{{N1}} Beet\n</notes>"), own, "{}", r.input);
                 Ok("TITLE: Rabatt\n\n- Nachlass steht ⟦1⟧".to_owned())
             };
@@ -424,7 +430,11 @@ mod tests {
         })));
         generate(&mut conn, "m1", false, &ask, &|_, _| {}).unwrap();
         assert!(asked.borrow().0.contains("already done"));
-        assert!(asked.borrow().1.ends_with("<done>\nMe: send the offer by Friday\n</done>\n"), "{}", asked.borrow().1);
+        assert!(
+            asked.borrow().1.ends_with(&format!("<done>\nMe: send the offer by Friday\n</done>\n{LANGUAGE}")),
+            "{}",
+            asked.borrow().1
+        );
         assert_eq!(done(&conn), [true, true, false]);
         // What was ticked last holds in the other version, too.
         db::tick(&mut conn, "m1", pictures, false).unwrap();
