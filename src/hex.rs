@@ -30,6 +30,7 @@ struct Manifest {
     duration_ms: Option<i64>,
     speakers: Option<Vec<Speaker>>,
     notes: Option<Notes>,
+    error: Option<serde_json::Value>,
 }
 
 #[derive(Deserialize)]
@@ -128,7 +129,11 @@ fn import(dir: &Path, id: &str, known: &HashMap<String, String>, conn: &mut Conn
     }
     let manifest: Manifest = serde_json::from_slice(&fs::read(dir.join("manifest.json"))?)
         .map_err(|e| format!("manifest.json is unreadable ({e})"))?;
-    if manifest.status.as_deref() != Some("complete") {
+    let status = manifest.status.as_deref().unwrap_or("missing");
+    if status != "complete" {
+        if is_lost(dir, status, &manifest) {
+            return Err(format!("its state “{status}” in Hex is new to this version of Meety, so it is missing").into());
+        }
         return Ok(false);
     }
     let transcript = fs::read_to_string(dir.join("transcript.ndjson"))
@@ -142,6 +147,17 @@ fn import(dir: &Path, id: &str, known: &HashMap<String, String>, conn: &mut Conn
     }
     db::save(conn, &meeting(id, before, manifest, segments))?;
     Ok(true)
+}
+
+/// States in which there is nothing to import, or not yet.
+const UNFINISHED: [&str; 7] =
+    ["starting", "recording", "transcribing", "interrupted", "failed", "discarded", "canceled"];
+
+/// Hex does not say what states there are, and a new one must not make meetings go missing without a word. Without a
+/// finished transcript, or with an error, there is nothing to miss.
+fn is_lost(dir: &Path, status: &str, manifest: &Manifest) -> bool {
+    let has_transcript = || fs::metadata(dir.join("transcript.ndjson")).is_ok_and(|m| m.len() > 0);
+    !UNFINISHED.contains(&status) && manifest.error.as_ref().is_none_or(|e| e.is_null()) && has_transcript()
 }
 
 fn meeting(id: &str, source_stamp: String, m: Manifest, segments: Vec<NewSegment>) -> NewMeeting {
@@ -336,6 +352,25 @@ pub mod tests {
         write(&hex, "m1", manifest, "");
         assert!(scan(&hex, &mut conn).changed, "an empty transcript is fine on the first import");
         assert_eq!(db::meetings(&conn).unwrap()[0].title, "Saatgut bestellen");
+    }
+
+    #[test]
+    fn a_new_state_in_hex_is_reported_and_an_unfinished_recording_is_not() {
+        let (hex, mut conn) = setup("zustand");
+        let mut problems = |status: &str, lines: &str, error: &str| {
+            let state = format!("\"status\":\"{status}\",\"error\":{error}");
+            write(&hex, "m1", &MANIFEST.replace("\"status\":\"complete\"", &state), lines);
+            scan(&hex, &mut conn).problems
+        };
+        for status in UNFINISHED {
+            assert!(problems(status, LINES, "null").is_empty(), "{status}");
+        }
+        assert!(problems("gone-wrong", LINES, "\"No microphone\"").is_empty(), "failed, whatever it is called");
+        assert!(problems("dropped", "", "null").is_empty(), "nothing to miss");
+        let found = problems("done", LINES, "null");
+        assert!(found.len() == 1 && found[0].contains("m1") && found[0].contains("“done”"), "{found:?}");
+        assert!(problems("complete", LINES, "null").is_empty());
+        assert_eq!(db::meetings(&conn).unwrap().len(), 1);
     }
 
     #[test]
