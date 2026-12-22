@@ -317,6 +317,16 @@ const MIGRATIONS: &[&str] = &[
     );
     CREATE INDEX actions_meeting ON actions(meeting_id);
 ",
+    "
+    -- Notes for a coming event have the id event-<event_id> until its recording takes them along; see prep.rs.
+    ALTER TABLE notes ADD COLUMN event_title TEXT;
+    ALTER TABLE notes ADD COLUMN event_start_ms INTEGER;
+    ALTER TABLE notes ADD COLUMN event_end_ms INTEGER;
+    -- The recording they do not belong to, as the user said.
+    ALTER TABLE notes ADD COLUMN not_for TEXT;
+    -- What was there before the recording: planned, not said.
+    ALTER TABLE notes ADD COLUMN prep TEXT;
+",
 ];
 
 /// A meeting as it comes from the source.
