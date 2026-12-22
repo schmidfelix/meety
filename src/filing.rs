@@ -535,7 +535,6 @@ fn unlinked(conn: &Connection, only: Option<&str>) -> Result<Vec<Candidate>> {
 fn link_sure(conn: &mut Connection, events: impl Fn(i64, i64) -> Result<Vec<Event>>) -> Result<bool> {
     /// EventKit returns at most four years at once; older recordings stay without an event.
     const SPAN: i64 = 4 * 364 * DAY;
-    let open = unlinked(conn, None)?;
     let (first, last): (Option<i64>, Option<i64>) = conn.query_row(
         "SELECT min(started_at_ms), max(started_at_ms) FROM meetings WHERE event_id IS NOT NULL OR NOT event_by_user",
         [],
@@ -554,7 +553,19 @@ fn link_sure(conn: &mut Connection, events: impl Fn(i64, i64) -> Result<Vec<Even
     }
     // Before assigning, so that a new meeting does not pick up the folder of a series about to be joined.
     let mut changed = join_series(conn, &events)?;
-    for m in open {
+    // Recorded from an event on the home page: that is the user's choice.
+    let chosen: Vec<(String, String)> = conn
+        .prepare("SELECT id, event_id FROM notes WHERE event_id IS NOT NULL AND id IN (SELECT id FROM meetings)")?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    for (id, event) in chosen {
+        if let Some(event) = events.iter().find(|e| e.is(&event)) {
+            link(conn, &id, Some(event), true)?;
+            changed = true;
+        }
+        conn.execute("UPDATE notes SET event_id = NULL WHERE id = ?1", [&id])?;
+    }
+    for m in unlinked(conn, None)? {
         let near = |e: &&Event| e.end_ms > m.start_ms - DAY && e.start_ms < m.start_ms + DAY;
         let near: Vec<Event> = events.iter().filter(near).cloned().collect();
         if let Assignment::Sure(event) = calendar::assign(&m.recording(), &near) {

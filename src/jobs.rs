@@ -139,8 +139,10 @@ fn generate(
     let mut system = vec![(ai::Prompt::Summary, own.as_deref())];
     let mut input = prompt(&meeting, &transcript.lines);
     let current = summary::load(&db::summary(conn, id)?.html.unwrap_or_default());
-    let done: Vec<_> =
-        summary::tasks(&current, &Default::default()).into_iter().filter(|t| t.done).map(|t| t.text).collect();
+    let rest = db::rest(conn, id)?;
+    let gone = |t: &summary::Task| rest.as_ref().is_some_and(|r| summary::rests_on_removed(&current, t.range.start, r));
+    let done = summary::tasks(&current, &Default::default()).into_iter().filter(|t| t.done && !gone(t));
+    let done: Vec<_> = done.map(|t| t.text).collect();
     let numbered = ai::numbered(&notes);
     if !numbered.is_empty() {
         system.push((ai::Prompt::Notes, own_notes.as_deref()));

@@ -60,7 +60,7 @@ impl Recorder {
 
     /// The transcript of the current recording.
     pub fn transcript(&self, id: &str) -> Option<Transcript> {
-        self.is_current(id).then(|| Transcript { version: 0, lines: self.lines.clone() })
+        self.is_current(id).then(|| Transcript { lines: self.lines.clone(), ..Transcript::default() })
     }
 
     /// It is being recorded, or still on its way from Hex.

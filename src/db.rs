@@ -348,10 +348,13 @@ pub const ME: &str = "microphone";
 /// Speaker key for voices Hex could not tell apart.
 pub const OTHERS: &str = "system";
 
+#[derive(Default)]
 pub struct Transcript {
     /// Together with `Segment::seq` a verifiable location.
     pub version: i64,
     pub lines: Vec<Segment>,
+    /// By time.
+    pub removed: Vec<Removed>,
 }
 
 #[derive(Clone, Debug)]
@@ -610,6 +613,14 @@ pub fn removed(conn: &Connection, id: &str) -> Result<Vec<Removed>> {
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
+/// `None`: nothing was removed from this transcript.
+pub fn rest(conn: &Connection, id: &str) -> Result<Option<summary::Rest>> {
+    let sql = "SELECT transcript_version, (SELECT json_group_array(seq) FROM segments WHERE meeting_id = m.id)
+               FROM meetings m WHERE id = ?1 AND EXISTS (SELECT 1 FROM removed WHERE meeting_id = m.id)";
+    let row: Option<(i64, String)> = conn.query_row(sql, [id], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+    row.map(|(version, seqs)| Ok(summary::Rest { version, seqs: serde_json::from_str(&seqs)? })).transpose()
+}
+
 /// If Hex cuts or times its lines anew, everything this close to a removed passage stays out as well.
 const REMOVED_MARGIN_MS: i64 = 2000;
 
@@ -677,7 +688,7 @@ pub fn index_title(tx: &Transaction, id: &str) -> Result<()> {
 }
 
 /// Replaces the index text of a kind that exists once per meeting.
-fn index_text(tx: &Transaction, id: &str, kind: &str, text: String) -> Result<()> {
+pub fn index_text(tx: &Transaction, id: &str, kind: &str, text: String) -> Result<()> {
     tx.execute("DELETE FROM search WHERE meeting_id = ?1 AND kind = ?2", [id, kind])?;
     tx.execute("INSERT INTO search (text, meeting_id, kind) VALUES (?1, ?2, ?3)", [&text, id, kind])?;
     Ok(())
@@ -820,7 +831,7 @@ pub fn transcript_in(conn: &Transaction, id: &str) -> Result<Transcript> {
     if !corrections.is_empty() {
         lines.iter_mut().for_each(|l| l.text = spelling::corrected(&l.text, &corrections));
     }
-    Ok(Transcript { version, lines })
+    Ok(Transcript { version, lines, removed: removed(conn, id)? })
 }
 
 /// Sets the name of a speaker for this meeting; empty restores the one from Hex.
@@ -940,19 +951,19 @@ pub fn finish_summary(
     keep_current: bool,
 ) -> Result<bool> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let (current, edited, touched): (Option<String>, bool, bool) =
-        tx.query_row("SELECT html, edited, touched FROM summaries WHERE meeting_id = ?1", [id], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+    let (current, edited, touched, stale): (Option<String>, bool, bool, bool) =
+        tx.query_row("SELECT html, edited, touched, stale FROM summaries WHERE meeting_id = ?1", [id], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
         })?;
     let keep = keep_current || touched;
     tx.execute("DELETE FROM versions WHERE meeting_id = ?1 AND NOT by_user", [id])?;
     if keep {
-        add_version(&tx, id, html, false, Next::First)?;
+        add_version(&tx, id, html, (false, false), Next::First)?;
     } else {
         let current = current.unwrap_or_default();
         let html = summary::carry_ticks(&current, html.to_owned());
-        add_version(&tx, id, &current, edited, Next::First)?;
-        tx.execute("UPDATE summaries SET html = ?2, edited = 0 WHERE meeting_id = ?1", [id, &html])?;
+        add_version(&tx, id, &current, (edited, stale), Next::First)?;
+        tx.execute("UPDATE summaries SET html = ?2, edited = 0, stale = 0 WHERE meeting_id = ?1", [id, &html])?;
     }
     tx.execute("UPDATE summaries SET keywords = ?2, attempts = 0, error = NULL WHERE meeting_id = ?1", [id, keywords])?;
     tx.execute("UPDATE meetings SET ai_title = coalesce(nullif(?2, ''), ai_title) WHERE id = ?1", params![id, title])?;
@@ -969,7 +980,7 @@ enum Next {
     Last,
 }
 
-fn add_version(tx: &Transaction, meeting: &str, html: &str, by_user: bool, next: Next) -> Result<()> {
+fn add_version(tx: &Transaction, meeting: &str, html: &str, (by_user, stale): (bool, bool), next: Next) -> Result<()> {
     if summary::plain(html).trim().is_empty() {
         return Ok(());
     }
@@ -979,10 +990,10 @@ fn add_version(tx: &Transaction, meeting: &str, html: &str, by_user: bool, next:
     };
     tx.execute(
         &format!(
-            "INSERT INTO versions (id, meeting_id, html, by_user)
-             SELECT coalesce({id}, 0), ?1, ?2, ?3 FROM versions"
+            "INSERT INTO versions (id, meeting_id, html, by_user, stale)
+             SELECT coalesce({id}, 0), ?1, ?2, ?3, ?4 FROM versions"
         ),
-        params![meeting, html, by_user],
+        params![meeting, html, by_user, stale],
     )?;
     Ok(())
 }
@@ -1026,27 +1037,28 @@ pub fn save_summary(conn: &mut Connection, id: &str, html: &str) -> Result<()> {
 pub fn swap_summary(conn: &mut Connection, id: &str) -> Result<()> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let next = tx
-        .query_row("SELECT id, html, by_user FROM versions WHERE meeting_id = ?1 ORDER BY id LIMIT 1", [id], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        .query_row("SELECT id, html, by_user, stale FROM versions WHERE meeting_id = ?1 ORDER BY id LIMIT 1", [id], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
         })
         .optional()?;
-    let Some((version, html, by_user)): Option<(i64, String, bool)> = next else { return Ok(()) };
-    let (current, edited): (Option<String>, bool) =
-        tx.query_row("SELECT html, edited FROM summaries WHERE meeting_id = ?1", [id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    let Some((version, html, by_user, old)): Option<(i64, String, bool, bool)> = next else { return Ok(()) };
+    let sql = "SELECT html, edited, stale FROM summaries WHERE meeting_id = ?1";
+    let (current, edited, stale): (Option<String>, bool, bool) =
+        tx.query_row(sql, [id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
     let current = current.unwrap_or_default();
     let html = summary::carry_ticks(&current, html);
-    add_version(&tx, id, &current, edited, Next::Last)?;
+    add_version(&tx, id, &current, (edited, stale), Next::Last)?;
     tx.execute("DELETE FROM versions WHERE id = ?1", [version])?;
     tx.execute(
-        "UPDATE summaries SET html = ?2, edited = ?3, touched = 1 WHERE meeting_id = ?1",
-        params![id, html, by_user],
+        "UPDATE summaries SET html = ?2, edited = ?3, stale = ?4, touched = 1 WHERE meeting_id = ?1",
+        params![id, html, by_user, old],
     )?;
     index_summary(&tx, id)?;
     tx.commit()?;
     Ok(())
 }
 
-fn index_summary(tx: &Transaction, id: &str) -> Result<()> {
+pub fn index_summary(tx: &Transaction, id: &str) -> Result<()> {
     let html: Option<String> = tx.query_row("SELECT html FROM summaries WHERE meeting_id = ?1", [id], |r| r.get(0))?;
     index_text(tx, id, "summary", summary::plain(&html.unwrap_or_default()))
 }

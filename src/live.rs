@@ -378,7 +378,7 @@ fn parse(ndjson: &[u8]) -> Vec<Segment> {
 pub fn transcript(hex_dir: &Path, id: &str) -> Transcript {
     let mut tail = Tail::new(hex_dir, id);
     tail.poll();
-    Transcript { version: 0, lines: tail.lines }
+    Transcript { lines: tail.lines, ..Transcript::default() }
 }
 
 // Notes

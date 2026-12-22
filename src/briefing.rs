@@ -13,7 +13,7 @@ use crate::calendar::{self, Access, Event, Reply, words};
 use crate::chat::Ask;
 use crate::db::{self, Meeting, Result, split_lines};
 use crate::ui::fold;
-use crate::{ai, filing, jobs, suggest, summary};
+use crate::{ai, filing, jobs, spelling, suggest, summary};
 
 /// Points, and to-dos as long as there are none.
 const MAX_POINTS: usize = 3;
@@ -148,7 +148,12 @@ fn gather(conn: &Connection, events: &[Event], now: i64) -> Result<Vec<(Upcoming
         let calls = stored.as_ref().map_or(0, |(_, calls, _)| *calls);
         // What rests on an older state may be wrong by now: a task is done, a reference leads elsewhere.
         let points = stored.filter(|(state, ..)| *state == history.state).and_then(|(.., points)| points);
-        let points: Option<Vec<Point>> = points.map(|p| serde_json::from_str(&p)).transpose()?;
+        let mut points: Option<Vec<Point>> = points.map(|p| serde_json::from_str(&p)).transpose()?;
+        for point in points.iter_mut().flatten() {
+            for source in &point.sources {
+                point.text = spelling::corrected(&point.text, &spelling::corrections(conn, &source.meeting)?);
+            }
+        }
         let soon = event.start_ms > now && event.start_ms - now <= AHEAD;
         let when = "SELECT strftime('%H:%M', ?1 / 1000, 'unixepoch', 'localtime')
                     || '–' || strftime('%H:%M', ?2 / 1000, 'unixepoch', 'localtime')";
@@ -261,13 +266,20 @@ fn history(conn: &Connection, found: &[&Meeting]) -> Result<History> {
     for m in found {
         let stored = db::summary(conn, &m.id)?;
         h.waiting |= stored.pending;
-        let lines = summary::cited(stored.html.as_deref().unwrap_or_default());
+        let rest = db::rest(conn, &m.id)?;
+        let mut lines = summary::cited(stored.html.as_deref().unwrap_or_default());
+        lines.retain(|(_, cited)| !rest.as_ref().is_some_and(|r| cited.iter().any(|s| r.lacks(s))));
         if lines.is_empty() {
             continue;
         }
         let transcript = db::transcript(conn, &m.id)?;
         let html = summary::text_of(stored.html.as_deref().unwrap_or_default());
-        h.state += &format!("{} {} {:x}\n", m.id, transcript.version, summary::hash(html));
+        // What the AI wrote before a passage was removed may have it, even without a reference.
+        let removed = transcript.removed.len();
+        h.state += &format!("{} {} {:x} {removed}\n", m.id, transcript.version, summary::hash(html));
+        // The summary may be from before a name was corrected.
+        let corrections = spelling::corrections(conn, &m.id)?;
+        lines.iter_mut().for_each(|(text, _)| *text = spelling::corrected(text, &corrections));
         let source = |line| Source { meeting: m.id.clone(), version: transcript.version, line };
         let one_line = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
         let (mut notes, mut excerpts) = (String::new(), String::new());

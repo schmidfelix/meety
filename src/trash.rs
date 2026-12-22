@@ -1,14 +1,11 @@
-//! Deleting meetings, notes and passages of a transcript. What is deleted leaves its tables at once, so nothing in the app, in a chat or on the
-//! MCP server can still come across it, and waits as JSON in `trash` until undo is no longer possible. Then it is
-//! gone for good. If the app quits before that, the next start finishes it.
-
-use std::collections::HashSet;
+//! Deleting meetings, notes and passages of a transcript. What is deleted leaves its tables at once, so nothing in the
+//! app, in a chat or on the MCP server can still come across it, and waits as JSON in `trash` until undo is no longer
+//! possible. Then it is gone for good. If the app quits before that, the next start finishes it.
 
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde_json::json;
 
 use crate::db::{self, Result};
-use crate::summary;
 
 /// Every table with something about a meeting, and which rows; `?1` is a JSON list of meetings. In the order for
 /// bringing them back, because later ones refer to earlier ones. A new table belongs in here, a test reminds of it.
@@ -121,7 +118,6 @@ pub fn restore(conn: &mut Connection, batch: i64) -> Result<Vec<String>> {
 
 /// Removes lines from the transcript the user sees as `version`. Only their times stay, so that the import leaves
 /// them out from now on, and the other lines keep their numbers. For good with `purge`, like everything else.
-#[allow(dead_code)] // The interface follows.
 pub fn remove_lines(conn: &mut Connection, id: &str, version: i64, seqs: &[i64], batch: i64) -> Result<()> {
     const LINES: &str = "meeting_id = json_extract(?1, '$.id') AND seq IN (SELECT value FROM json_each(?1, '$.seqs'))";
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -130,10 +126,18 @@ pub fn remove_lines(conn: &mut Connection, id: &str, version: i64, seqs: &[i64],
     }
     let which = json!({ "id": id, "seqs": seqs }).to_string();
     keep(&tx, "segments", LINES, &which, batch)?;
+    let sql = "SELECT EXISTS (SELECT 1 FROM summaries WHERE meeting_id = ?1 AND stale)
+                   OR EXISTS (SELECT 1 FROM versions WHERE meeting_id = ?1 AND stale)";
+    let stale: bool = tx.query_row(sql, [id], |r| r.get(0))?;
     tx.execute(
-        "INSERT INTO trash VALUES (?1, 'passage', json_object('id', ?2, 'version', ?3))",
-        params![batch, id, version],
+        "INSERT INTO trash VALUES (?1, 'passage', json_object('id', ?2, 'version', ?3, 'stale', ?4))",
+        params![batch, id, version, stale],
     )?;
+    tx.execute("UPDATE summaries SET stale = 1 WHERE meeting_id = ?1 AND html <> ''", [id])?;
+    tx.execute("UPDATE versions SET stale = 1 WHERE meeting_id = ?1", [id])?;
+    // They are written again, without the passage.
+    let sql = "DELETE FROM briefings WHERE EXISTS (SELECT 1 FROM json_each(meetings) WHERE value = ?1)";
+    tx.execute(sql, [id])?;
     let sql = format!(
         "INSERT OR IGNORE INTO removed SELECT meeting_id, source, start_ms, end_ms FROM segments WHERE {LINES}"
     );
@@ -145,13 +149,15 @@ pub fn remove_lines(conn: &mut Connection, id: &str, version: i64, seqs: &[i64],
 }
 
 /// Brings removed lines back. Returns the meeting, `None` if there is nothing left to bring back.
-#[allow(dead_code)] // The interface follows.
 pub fn restore_lines(conn: &mut Connection, batch: i64) -> Result<Option<String>> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let sql = "SELECT json_extract(row, '$.id'), json_extract(row, '$.version') FROM trash
-               WHERE batch = ?1 AND tbl = 'passage'";
-    let passage = tx.query_row(sql, [batch], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
-    let Some((id, version)): Option<(String, i64)> = passage else { return Ok(None) };
+    let sql = "SELECT json_extract(row, '$.id'), json_extract(row, '$.version'), json_extract(row, '$.stale')
+               FROM trash WHERE batch = ?1 AND tbl = 'passage'";
+    let passage = tx.query_row(sql, [batch], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional()?;
+    let Some((id, version, stale)): Option<(String, i64, bool)> = passage else { return Ok(None) };
+    if !stale {
+        keep_leftovers(&tx, &id)?;
+    }
     tx.execute(
         "DELETE FROM removed WHERE meeting_id = ?2 AND (source, start_ms, end_ms) IN
              (SELECT json_extract(row, '$.source'), json_extract(row, '$.start_ms'), json_extract(row, '$.end_ms')
@@ -171,39 +177,70 @@ pub fn restore_lines(conn: &mut Connection, batch: i64) -> Result<Option<String>
     Ok(Some(id))
 }
 
-/// Where the content of removed passages may still be. Nothing of it is changed without asking.
-#[allow(dead_code)] // The interface follows.
-#[derive(Debug, Default, PartialEq)]
+/// Where a removed passage may still be. Nothing of it is changed without asking.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Leftovers {
-    /// Lines of the stored summary, counted from 0, with a reference to a removed passage.
-    pub lines: Vec<usize>,
-    /// The summary also refers to an earlier transcript, where this can’t be told.
-    pub outdated: bool,
-    /// How many other versions of the summary there are.
+    /// The summary with its title and search keywords is from before. `Some(true)`: it has text of the user.
+    pub summary: Option<bool>,
+    /// Earlier versions of the summary from before, by the AI and with text of the user.
     pub versions: usize,
+    pub own_versions: usize,
     pub notes: bool,
     /// Chats about the meeting, and others with an answer that names it.
     pub chats: usize,
 }
 
-/// `None`: nothing was removed from this meeting.
-#[allow(dead_code)] // The interface follows.
+/// `None`: nothing was removed from this meeting, or the summary and its versions are settled.
 pub fn leftovers(conn: &Connection, id: &str) -> Result<Option<Leftovers>> {
-    let tx = conn.unchecked_transaction()?;
-    if db::removed(&tx, id)?.is_empty() {
-        return Ok(None);
-    }
-    let transcript = db::transcript_in(&tx, id)?;
-    let there: HashSet<i64> = transcript.lines.iter().map(|l| l.seq).collect();
-    let html = db::summary(&tx, id)?.html.unwrap_or_default();
-    let (lines, outdated) = summary::without_source(&summary::load(&html), transcript.version, &there);
-    let sql = "SELECT (SELECT count(*) FROM versions WHERE meeting_id = ?1),
+    let sql = "SELECT (SELECT edited FROM summaries WHERE meeting_id = ?1 AND stale),
+                   (SELECT count(*) FROM versions WHERE meeting_id = ?1 AND stale AND NOT by_user),
+                   (SELECT count(*) FROM versions WHERE meeting_id = ?1 AND stale AND by_user),
                    EXISTS (SELECT 1 FROM notes WHERE id = ?1 AND html <> ''),
                    (SELECT count(*) FROM chats c WHERE NOT deleted AND EXISTS (SELECT 1 FROM turns WHERE chat_id = c.id
                         AND (c.meeting_id IS ?1 OR instr(answer, ?1))))";
-    let rest =
-        |r: &rusqlite::Row| Ok(Leftovers { lines, outdated, versions: r.get(0)?, notes: r.get(1)?, chats: r.get(2)? });
-    Ok(Some(tx.query_row(sql, [id], rest)?))
+    let found = conn.query_row(sql, [id], |r| {
+        let (summary, versions, own_versions) = (r.get(0)?, r.get(1)?, r.get(2)?);
+        Ok(Leftovers { summary, versions, own_versions, notes: r.get(3)?, chats: r.get(4)? })
+    })?;
+    Ok(Some(found).filter(|l| l.summary.is_some() || l.versions + l.own_versions > 0))
+}
+
+/// The summary and its versions from before a passage was removed stay as they are.
+pub fn keep_leftovers(conn: &Connection, id: &str) -> Result<()> {
+    conn.execute("UPDATE summaries SET stale = 0 WHERE meeting_id = ?1", [id])?;
+    conn.execute("UPDATE versions SET stale = 0 WHERE meeting_id = ?1", [id])?;
+    Ok(())
+}
+
+/// Removes the versions of the summary from before a passage was removed, for good; those with text of the user only
+/// with `own`. The current one has to be new by then, or it goes as well (`current`), with title and search keywords.
+/// `false`: it is not new, so nothing was changed.
+pub fn clean(conn: &mut Connection, id: &str, own: bool, current: bool) -> Result<bool> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let sql = "SELECT edited FROM summaries WHERE meeting_id = ?1 AND stale";
+    let old: Option<bool> = tx.query_row(sql, [id], |r| r.get(0)).optional()?;
+    if old.is_some() && !current {
+        return Ok(false);
+    }
+    tx.execute("DELETE FROM versions WHERE meeting_id = ?1 AND stale AND (?2 OR NOT by_user)", params![id, own])?;
+    if old.is_some_and(|edited| own || !edited) {
+        let sql = "UPDATE summaries SET html = NULL, edited = 0, keywords = '' WHERE meeting_id = ?1";
+        tx.execute(sql, [id])?;
+        tx.execute("UPDATE meetings SET ai_title = NULL WHERE id = ?1", [id])?;
+        db::index_title(&tx, id)?;
+        db::index_summary(&tx, id)?;
+        db::index_text(&tx, id, "keywords", String::new())?;
+    }
+    // What is left now was kept on purpose.
+    keep_leftovers(&tx, id)?;
+    tx.commit()?;
+    empty_log(conn)?;
+    Ok(true)
+}
+
+/// The log still has the old pages. If somebody is reading right now, the next start empties it.
+fn empty_log(conn: &Connection) -> Result<()> {
+    Ok(conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?)
 }
 
 /// Removes what was deleted for good, `None`: all of it, so that it can’t be read from the file anymore either.
@@ -216,9 +253,7 @@ pub fn purge(conn: &mut Connection, batch: Option<i64>) -> Result<()> {
         // once per start.
         conn.execute_batch("VACUUM")?;
     }
-    // Empties the log, which still has the old pages. If somebody is reading right now, the next start does it.
-    conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
-    Ok(())
+    empty_log(conn)
 }
 
 #[cfg(test)]
@@ -458,33 +493,69 @@ mod tests {
         assert_eq!(db::transcript(&conn, "m1").unwrap().version, version + 1);
     }
 
-    #[test]
-    fn tells_where_a_removed_passage_may_still_be() {
-        let mut conn = full(&crate::hex::tests::temp_dir("trash-leftovers"));
-        conn.execute("DELETE FROM removed", []).unwrap();
-        passage(&mut conn);
-        let version = db::transcript(&conn, "m1").unwrap().version;
-        let answer = "### Kopf\n- eins ⟦1⟧\n- zwei ⟦2,4⟧\n- drei ⟦4⟧";
-        let write = |version| {
-            let (edit, ai) = summary::document(&crate::ai::lines(answer, "", 5, true), version, &[0, 1, 2, 3, 4]);
-            summary::to_html(&edit, &ai)
-        };
-        db::save_summary(&mut conn, "m1", &write(version)).unwrap();
-        let sql = "INSERT INTO chats (id, scope) VALUES (3, 'all'), (4, 'all')";
-        conn.execute(sql, []).unwrap();
-        let sql = "INSERT INTO turns (chat_id, question, answer) VALUES (3, '?', 'So [m1@00:12].'), (4, '?', 'Nein.')";
-        conn.execute(sql, []).unwrap();
-        assert_eq!(leftovers(&conn, "m1").unwrap(), None);
+    /// Summary of `m1` by the AI: one line rests on the rare words, one on the first line.
+    fn summary_of(conn: &mut Connection, text: &str, ask: bool) {
+        let version = db::transcript(conn, "m1").unwrap().version;
+        let answer = format!("### To-dos\n- [ ] {text} ⟦2⟧\n- [ ] Bleibt ⟦1⟧");
+        let (edit, ai) = crate::summary::document(&crate::ai::lines(&answer, "", 5, true), version, &[0, 1, 2, 3, 4]);
+        let html = crate::summary::to_html(&edit, &ai);
+        if ask {
+            db::begin_summary(conn, "m1", version).unwrap();
+            db::finish_summary(conn, "m1", &html, Some(text), text, false).unwrap();
+        } else {
+            db::save_summary(conn, "m1", &html).unwrap();
+        }
+    }
 
-        remove_lines(&mut conn, "m1", version, &[1, 2], 7).unwrap();
-        let html = db::summary(&conn, "m1").unwrap().html.unwrap();
-        assert_eq!(html, write(version), "not changed without asking");
-        let versions: usize =
-            conn.query_row("SELECT count(*) FROM versions WHERE meeting_id = 'm1'", [], |r| r.get(0)).unwrap();
-        let expected = Leftovers { lines: vec![2], outdated: false, versions, notes: true, chats: 2 };
-        assert_eq!(leftovers(&conn, "m1").unwrap(), Some(expected));
-        db::save_summary(&mut conn, "m1", &write(version - 1)).unwrap();
-        let found = leftovers(&conn, "m1").unwrap().unwrap();
-        assert_eq!((found.lines, found.outdated), (vec![], true));
+    #[test]
+    fn a_removed_passage_can_leave_the_summaries_too() {
+        let dir = crate::hex::tests::temp_dir("trash-leftovers");
+        let mut conn = db::open(&dir).unwrap();
+        passage(&mut conn);
+        summary_of(&mut conn, &format!("meins {RARE}"), false);
+        summary_of(&mut conn, RARE, true);
+        let chats = "INSERT INTO chats (id, scope) VALUES (3, 'all'), (4, 'all');
+                     INSERT INTO turns (chat_id, question, answer) VALUES (3, '?', 'So [m1@00:12].'), (4, '?', '-');
+                     INSERT INTO briefings VALUES ('e', 9, '[\"m1\"]', '', 1, 'ǂ')";
+        conn.execute_batch(chats).unwrap();
+        assert_eq!(leftovers(&conn, "m1").unwrap(), None);
+        let tasks = |conn: &Connection| crate::todos::read(conn).unwrap().0["m1"].len();
+        assert_eq!(tasks(&conn), 2);
+
+        remove_lines(&mut conn, "m1", 1, &[1, 2], 7).unwrap();
+        let old = Leftovers { summary: Some(false), own_versions: 1, chats: 1, ..Default::default() };
+        assert_eq!(leftovers(&conn, "m1").unwrap(), Some(old));
+        assert_eq!(tasks(&conn), 1, "not among the to-dos anymore");
+        assert!(!dump(&conn).iter().any(|r| r.starts_with("briefings: ")));
+        restore_lines(&mut conn, 7).unwrap();
+        assert_eq!((leftovers(&conn, "m1").unwrap(), tasks(&conn)), (None, 2));
+
+        remove_lines(&mut conn, "m1", 1, &[1, 2], 8).unwrap();
+        purge(&mut conn, None).unwrap();
+        assert!(!clean(&mut conn, "m1", true, false).unwrap(), "not before there is a new one");
+        assert_eq!(leftovers(&conn, "m1").unwrap(), Some(old));
+        summary_of(&mut conn, "Neu", true);
+        let new = Leftovers { summary: None, versions: 1, own_versions: 1, chats: 1, notes: false };
+        assert_eq!(leftovers(&conn, "m1").unwrap(), Some(new));
+        db::swap_summary(&mut conn, "m1").unwrap();
+        assert_eq!(leftovers(&conn, "m1").unwrap().unwrap().summary, Some(false), "each version knows its age");
+        db::swap_summary(&mut conn, "m1").unwrap();
+        db::swap_summary(&mut conn, "m1").unwrap();
+
+        assert!(clean(&mut conn, "m1", false, false).unwrap());
+        assert_eq!(leftovers(&conn, "m1").unwrap(), None, "what is left was kept on purpose");
+        let left = |conn: &Connection| dump(conn).into_iter().filter(|r| r.contains("ǂ")).count();
+        assert_eq!(left(&conn), 1, "text of the user");
+        conn.execute("UPDATE versions SET stale = 1", []).unwrap();
+        assert!(clean(&mut conn, "m1", true, false).unwrap());
+        assert_eq!(left(&conn), 0);
+        assert!(!in_files(&dir));
+
+        // Too little is left for a new one, so the old one just goes.
+        summary_of(&mut conn, RARE, true);
+        conn.execute("UPDATE summaries SET stale = 1", []).unwrap();
+        assert!(clean(&mut conn, "m1", false, true).unwrap());
+        assert_eq!((left(&conn), db::summary(&conn, "m1").unwrap().html), (0, None));
+        assert!(!in_files(&dir));
     }
 }

@@ -13,7 +13,7 @@ use crate::detail::{BOX, BOX_DONE};
 use crate::folder;
 use crate::manage::{MenuFor, Place, Tick, pressed_chip, short_day};
 use crate::record::now;
-use crate::summary::{self, Task, TaskKey};
+use crate::summary::{self, Rest, Task, TaskKey};
 use crate::ui::{ASK_ALL, BODY, LIST, State, TITLE, list_page, pressable, rows};
 use crate::unsaved;
 
@@ -23,7 +23,7 @@ const RECENT_MS: i64 = 14 * 24 * 60 * 60 * 1000;
 #[derive(Default)]
 pub struct Todos {
     /// By meeting. `None`: not read yet.
-    tasks: Option<HashMap<String, Vec<Task>>>,
+    tasks: Option<Tasks>,
     rows: Vec<Row>,
     /// Only those of this folder.
     pub folder: Option<i64>,
@@ -45,14 +45,28 @@ enum Row {
     Older(usize),
 }
 
-/// The tasks in all summaries.
-pub fn read(conn: &Connection) -> std::result::Result<HashMap<String, Vec<Task>>, String> {
-    let read = || -> Result<_> { Ok(db::with_tasks(conn)?.into_iter().map(|(id, html)| (id, parse(&html))).collect()) };
+type Tasks = HashMap<String, Vec<Task>>;
+
+/// The tasks in all summaries, and what is left of the transcripts with a removed passage. Tasks that rest on such a
+/// passage stay out.
+pub fn read(conn: &Connection) -> std::result::Result<(Tasks, HashMap<String, Rest>), String> {
+    let read = || -> Result<_> {
+        let (mut tasks, mut rests) = (Tasks::new(), HashMap::new());
+        for (id, html) in db::with_tasks(conn)? {
+            let rest = db::rest(conn, &id)?;
+            tasks.insert(id.clone(), parse(&html, rest.as_ref()));
+            rests.extend(rest.map(|rest| (id, rest)));
+        }
+        Ok((tasks, rests))
+    };
     read().map_err(|e| e.to_string())
 }
 
-fn parse(html: &str) -> Vec<Task> {
-    summary::tasks(&summary::load(html), &summary::ai_lines(html))
+fn parse(html: &str, rest: Option<&Rest>) -> Vec<Task> {
+    let edit = summary::load(html);
+    let mut tasks = summary::tasks(&edit, &summary::ai_lines(html));
+    tasks.retain(|t| !rest.is_some_and(|rest| summary::rests_on_removed(&edit, t.range.start, rest)));
+    tasks
 }
 
 fn row_key(id: &str, key: TaskKey) -> String {
@@ -78,11 +92,11 @@ impl State {
         }
     }
 
-    pub fn set_todos(&mut self, mut tasks: HashMap<String, Vec<Task>>) {
+    pub fn set_todos(&mut self, (mut tasks, rests): (Tasks, HashMap<String, Rest>)) {
         // What could not be written yet counts, not what the database has.
         for m in &self.meetings {
             if let Some(Some(html)) = self.unsaved.value(&unsaved::Place::Summary(m.id.clone())) {
-                tasks.insert(m.id.clone(), parse(html));
+                tasks.insert(m.id.clone(), parse(html, rests.get(&m.id)));
             }
         }
         self.todos.tasks = Some(tasks);
@@ -383,7 +397,7 @@ mod tests {
     }
 
     fn done(dir: &Path, id: &str) -> Vec<bool> {
-        parse(&html(dir, id)).iter().map(|t| t.done).collect()
+        parse(&html(dir, id), None).iter().map(|t| t.done).collect()
     }
 
     const TWO: &str = "<h3>To-dos</h3>\
@@ -418,7 +432,7 @@ mod tests {
         wait(&mut rt, |_| done(&dir, "m1") == [true, true]);
         assert_eq!(shown(&rt.state)[1], "x Me: write the offer", "stays in its place");
         let state = db::summary(&db::open(&dir).unwrap(), "m1").unwrap();
-        assert!(!state.edited && parse(&state.html.unwrap()).len() == 2);
+        assert!(!state.edited && parse(&state.html.unwrap(), None).len() == 2);
         // One by one.
         press(&mut rt, Key::Command('z'), true);
         wait(&mut rt, |_| done(&dir, "m1") == [true, false]);
@@ -460,7 +474,7 @@ mod tests {
     #[test]
     fn a_tick_and_unsaved_text_do_not_get_in_each_others_way() {
         let (mut rt, dir, _say) = setup("todos-unsaved");
-        let key = parse(TWO)[0].key;
+        let key = parse(TWO, None)[0].key;
         // Written a moment ago, not saved yet.
         rt.update(|s, _| s.open.as_mut().unwrap().doc.set_caret(0));
         write(&mut rt, "My ");
@@ -495,7 +509,7 @@ mod tests {
     fn reading_a_thousand_summaries() {
         let html = format!("{}{TWO}<!--ki:-->", "<ul><li>One line with a bit of text in it</li></ul>".repeat(40));
         let start = std::time::Instant::now();
-        assert_eq!((0..1000).map(|_| parse(&html).len()).sum::<usize>(), 2000);
+        assert_eq!((0..1000).map(|_| parse(&html, None).len()).sum::<usize>(), 2000);
         println!("{:?}", start.elapsed());
     }
 }
