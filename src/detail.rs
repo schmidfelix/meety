@@ -51,6 +51,8 @@ pub static BOX_DONE: Icon = line_icon(
     "done",
     r#"<rect x="2.5" y="2.5" width="11" height="11" rx="3.25" stroke="currentColor"/><path d="M5.25 8.25L7.25 10.25L10.75 6" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/>"#,
 );
+/// Room in the toolbar for the buttons that format, next to all others and the recording.
+const FORMAT_MIN: f32 = 600.0;
 static HEADING: Icon =
     line_icon("heading", r#"<path d="M4 3V13 M12 3V13 M4 8H12" stroke="currentColor" stroke-linecap="round"/>"#);
 static LIST: Icon = line_icon(
@@ -804,7 +806,7 @@ pub fn view(s: &State, open: &Open, k: &Rc<Kit>, (width, height): (f32, f32), gl
         .child(column(Some(split)))
 }
 
-pub fn toolbar(s: &State, k: &Kit) -> El {
+pub fn toolbar(s: &State, width: f32, k: &Kit) -> El {
     let Some(open) = &s.open else { return row() };
     let button = |icon: &'static Icon, help: &str, key: &str| {
         IconButton::new(icon)
@@ -815,7 +817,8 @@ pub fn toolbar(s: &State, k: &Kit) -> El {
             .key(key.to_owned())
     };
     let mut bar = row().gap(2.0).center_y().motion(QUICK).preserve_focus_on_press(true);
-    if open.doc.focused {
+    // Without the room they go together, rather than being cut off.
+    if open.doc.focused && width >= FORMAT_MIN {
         let block = open.doc.current_block();
         let format = |icon, help, key, on: bool, act: fn(&mut TextEdit)| {
             let color = if on { k.c.text_accent } else { k.c.icon_muted };

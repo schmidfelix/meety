@@ -555,7 +555,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         if let Some(title) = detail::toolbar_title(s) {
             toolbar = toolbar.title(title);
         }
-        toolbar = toolbar.trailing(trailing(Some(detail::toolbar(s, k))));
+        toolbar = toolbar.trailing(trailing(Some(detail::toolbar(s, cx.window_width() - sidebar_width, k))));
     } else {
         toolbar = toolbar.trailing(trailing(None));
     }
