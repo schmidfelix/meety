@@ -21,7 +21,21 @@ const CUT_OFF: &str = "The answer got too long and was cut off.";
 const TOO_LONG: &str = "The text is too long for Claude.";
 pub const NO_NOTES: &str = "There is nothing in your notes to summarize.";
 
-/// The error comes from what was asked, not from the network, the account or the service.
+const NOT_FOUND: &str = "The program “claude” was not found.";
+const NO_START: &str = "Claude could not be started";
+const SIGNED_OUT: &str = "Claude is not signed in.";
+const LIMIT: &str = "You have reached your Claude limit, or too many requests are running right now.";
+const ACCOUNT: &str = "Your Claude account does not allow requests right now.";
+const OFFLINE: &str = "No connection to Claude.";
+const OVERLOADED: &str = "Claude is overloaded right now.";
+
+/// Clearly the network, the account or its limits: nothing was answered, and the same request will work some day. Only
+/// this may be tried again without end. Any other error may well come from the text and cost a call each time.
+pub fn is_outage(error: &str) -> bool {
+    [NOT_FOUND, NO_START, SIGNED_OUT, LIMIT, ACCOUNT, OFFLINE, OVERLOADED].iter().any(|e| error.starts_with(e))
+}
+
+/// The error certainly comes from what was asked, so asking the same again is no use.
 pub fn is_about_the_text(error: &str) -> bool {
     [DECLINED, EMPTY, CUT_OFF, TOO_LONG, NO_NOTES].iter().any(|e| error.starts_with(e))
 }
@@ -87,7 +101,7 @@ fn talk(
     let mut child = {
         let mut running = RUNNING.lock().unwrap();
         let Some(running) = running.as_mut() else { return Err(CANCELLED.into()) };
-        let child = command.spawn().map_err(|e| format!("Claude could not be started: {e}"))?;
+        let child = command.spawn().map_err(|e| format!("{NO_START}: {e}"))?;
         running.push(child.id());
         child
     };
@@ -142,9 +156,9 @@ fn talk(
 /// The CLI without anything of its own: no settings, tools, hooks or files. Reaches the connectors of the Claude
 /// account unless `--strict-mcp-config` or `allowedMcpServers` is added.
 pub fn bare() -> Result<Command, String> {
-    let exe = find_cli("claude").ok_or(
-        "The program “claude” was not found. Install Claude Code (https://claude.com/claude-code) and sign in there once.",
-    )?;
+    let exe = find_cli("claude").ok_or_else(|| {
+        format!("{NOT_FOUND} Install Claude Code (https://claude.com/claude-code) and sign in there once.")
+    })?;
     // Empty working directory: no CLAUDE.md, no project files.
     let cwd = env::temp_dir().join("meety-ai");
     fs::create_dir_all(&cwd).map_err(|e| format!("The working folder for Claude is missing: {e}"))?;
@@ -340,16 +354,18 @@ impl Parser {
 }
 
 fn message(kind: &str, detail: &str) -> String {
+    let offline = |d: &str| ["connect", "econn", "enotfound", "network"].iter().any(|w| d.contains(w));
     let hint = match kind {
         "authentication_failed" | "oauth_org_not_allowed" => {
-            "Claude is not signed in. Run “claude auth login” in Terminal and try again."
+            &format!("{SIGNED_OUT} Run “claude auth login” in Terminal and try again.")
         }
-        "rate_limit" => "You have reached your Claude limit, or too many requests are running right now.",
-        "billing_error" | "account_on_hold" => "Your Claude account does not allow requests right now.",
-        "server_error" | "unknown" if detail.to_lowercase().contains("connect") => {
-            "No connection to Claude. Check your internet connection."
+        "rate_limit" => LIMIT,
+        "billing_error" | "account_on_hold" => ACCOUNT,
+        "server_error" | "unknown" if offline(&detail.to_lowercase()) => {
+            &format!("{OFFLINE} Check your internet connection.")
         }
-        "overloaded" | "server_error" => "Claude is overloaded or unavailable right now. Try again later.",
+        "overloaded" => &format!("{OVERLOADED} Try again later."),
+        "server_error" => "Claude is unavailable right now. Try again later.",
         "model_not_found" => "The selected Claude model is not available.",
         "max_output_tokens" => CUT_OFF,
         _ if detail.contains("too long") => TOO_LONG,

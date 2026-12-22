@@ -84,14 +84,20 @@ pub fn suggest(conn: &mut Connection, ask: &Ask) -> Result<bool> {
         effort: "low",
         mcp: None,
     };
-    // The network or the account say nothing about these meetings, so such an error does not count.
+    // The network or the account say nothing about these meetings, so such an error does not count. After any other,
+    // a pause is due as well.
+    let mut error = None;
     let ids: Vec<String> = batch.iter().map(|d| d.id.clone()).collect();
     let about = About { meetings: &ids, folder: None, others: Some(&before), confirmed: false };
     let names = match gate::ask(ask, conn, &about, request, &AtomicBool::new(false), &mut |_| {}) {
         Ok(answer) => parse(&answer, batch.len()),
         Err(e) if ai::is_about_the_text(&e) => None,
         Err(e) if gate::is_refusal(&e) => return Ok(inherited),
-        Err(e) => return Err(e.into()),
+        Err(e) if ai::is_outage(&e) => return Err(e.into()),
+        Err(e) => {
+            error = Some(e);
+            None
+        }
     };
     let same = |d: &Due| {
         let same = due.iter().filter(|o| o.id == d.id || o.series.is_some() && o.series == d.series);
@@ -104,7 +110,7 @@ pub fn suggest(conn: &mut Connection, ask: &Ask) -> Result<bool> {
         }
         tx.commit()?;
         eprintln!("Suggesting folders: no usable answer about {} meetings, attempt {}", batch.len(), attempts + 1);
-        return Ok(inherited);
+        return error.map_or(Ok(inherited), |e| Err(e.into()));
     };
     let mut known = suggested;
     for (d, name) in batch.iter().zip(names) {
@@ -449,7 +455,8 @@ mod tests {
     fn broken_answers_change_nothing() {
         let mut conn = setup("vorschlag-kaputt", 2);
         // No network: that is not the meetings' fault, and they are asked about again later.
-        let offline = |_: &Checked, _: &AtomicBool, _: &mut dyn FnMut(ai::Event)| Err("No connection".into());
+        let offline =
+            |_: &Checked, _: &AtomicBool, _: &mut dyn FnMut(ai::Event)| Err("No connection to Claude.".into());
         for _ in 0..5 {
             assert!(suggest(&mut conn, &offline).is_err());
         }

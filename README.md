@@ -214,7 +214,7 @@ Everything goes through the `claude` CLI and its account. Without a signed-in CL
 - **Briefing**, for events of today within the next three hours that have earlier meetings, and for one of another day only when you open its page: title, date and guests of the event, and the summaries of its last three meetings with their titles, dates and the transcript lines they refer to. Once per event, at most three times if those meetings change.
 - **Suggested actions** (next steps), once per transcript after the summary of a meeting of the last 24 hours and otherwise on request: title, date, transcript and summary, names of the people invited, the folder's context, and the titles of suggestions already dealt with. Free time, calendars and addresses are looked up on this Mac and never sent.
 
-If a request was interrupted or its answer cannot be used, Meety may repeat it by itself, at most three times in all. A summary that failed without network or without a signed-in account is tried again after 15 minutes or with the next start, until it works.
+If a request was interrupted or its answer cannot be used, Meety may repeat it by itself, at most three times in all. Without network, without a signed-in account or at its limit, it goes on trying every 15 minutes or, for folders, every hour.
 
 **Only when you ask a question:**
 

@@ -373,6 +373,8 @@ const MIGRATIONS: &[&str] = &[
     ALTER TABLE meetings ADD COLUMN from_notes INTEGER NOT NULL DEFAULT 0;
     -- For one from notes: ids of the meetings around it when it was made.
     ALTER TABLE meetings ADD COLUMN known TEXT;
+    -- Errors from before are final until the user tries again, now that attempts count across errors.
+    UPDATE summaries SET attempts = 3 WHERE error IS NOT NULL;
 ",
 ];
 
@@ -1138,7 +1140,7 @@ pub fn turned_key(id: &str) -> String {
 
 /// Below this (about 20 seconds of talking) there is nothing to summarize.
 const MIN_CHARS: i64 = 250;
-/// Interrupted attempts, for example by quitting the app, are repeated automatically this many times.
+/// So often Meety asks by itself about the same transcript, whether the app quit meanwhile or Claude gave no answer.
 const MAX_ATTEMPTS: i64 = 3;
 
 fn worthwhile() -> String {
@@ -1148,12 +1150,12 @@ fn worthwhile() -> String {
     )
 }
 
-/// One attempt per transcript version, see `fail_summary` for those that do not count. The length of the transcript
+/// One answer per transcript version, see `fail_summary` for attempts without one. The length of the transcript
 /// comes last, as it takes the longest and this is asked for all meetings every few seconds.
 fn pending() -> String {
     format!(
         "iif(m.id NOT IN (SELECT id FROM no_ai) AND coalesce(s.edited, 0) = 0 AND (s.tried_version IS NULL OR s.tried_version < m.transcript_version
-             OR (s.error IS NULL AND s.attempts > 0 AND s.attempts < {MAX_ATTEMPTS})), {}, 0)",
+             OR (s.attempts > 0 OR s.error IS NOT NULL) AND s.attempts < {MAX_ATTEMPTS}), {}, 0)",
         worthwhile()
     )
 }
@@ -1202,8 +1204,8 @@ pub fn begin_summary(conn: &Connection, id: &str, version: i64) -> Result<()> {
     conn.execute(
         "INSERT INTO summaries (meeting_id, tried_version, attempts) VALUES (?1, ?2, 1)
          ON CONFLICT (meeting_id) DO UPDATE SET error = NULL, touched = 0, tried_version = ?2,
-             attempts = CASE WHEN tried_version IS ?2 AND error IS NULL THEN attempts + 1 ELSE 1 END",
-        params![id, version],
+             attempts = CASE WHEN tried_version IS ?2 AND attempts < ?3 THEN attempts + 1 ELSE 1 END",
+        params![id, version, MAX_ATTEMPTS],
     )?;
     Ok(())
 }
@@ -1219,12 +1221,12 @@ pub fn drop_summary(conn: &Connection, id: &str) -> Result<()> {
 }
 
 /// After an error about the text or a cancellation, that is it until the user starts another attempt. Without
-/// network or account the attempt does not count, so the meeting stays pending.
+/// network or account the attempt does not count, and any other error leaves those of `MAX_ATTEMPTS` still to come.
 pub fn fail_summary(conn: &Connection, id: &str, error: &str) -> Result<()> {
-    let counts = error == ai::CANCELLED || ai::is_about_the_text(error);
+    let is_final = error == ai::CANCELLED || ai::is_about_the_text(error);
     conn.execute(
-        "UPDATE summaries SET error = ?2, tried_version = CASE WHEN ?3 THEN tried_version END WHERE meeting_id = ?1",
-        params![id, error, counts],
+        "UPDATE summaries SET error = ?2, attempts = CASE WHEN ?3 THEN ?4 ELSE attempts - ?5 END WHERE meeting_id = ?1",
+        params![id, error, is_final, MAX_ATTEMPTS, ai::is_outage(error)],
     )?;
     Ok(())
 }
@@ -1781,7 +1783,7 @@ pub mod tests {
         let next = |c: &Connection| next_pending(c).unwrap();
         assert_eq!(next(&conn).as_deref(), Some("m2"), "newest first, empty ones never");
         begin_summary(&conn, "m2", 1).unwrap();
-        fail_summary(&conn, "m2", "Kein Netz").unwrap();
+        fail_summary(&conn, "m2", "No connection to Claude.").unwrap();
         let all = |c: &Connection| all_pending(c).unwrap();
         assert_eq!(all(&conn), [("m2".into(), true), ("m1".into(), false)], "not the fault of the meeting");
         assert_eq!(next(&conn).as_deref(), Some("m1"));

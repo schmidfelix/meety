@@ -24,7 +24,7 @@ const FRESH: i64 = DAY;
 /// Per state of the transcript, including failures.
 const MAX_CALLS: i64 = 3;
 const POLL: Duration = Duration::from_secs(3);
-/// After an error of the network or the account, which does not count as a call.
+/// After an error. One of the network or the account does not count as a call.
 const REST: Duration = Duration::from_secs(15 * 60);
 /// Blocks without a deadline are looked for in this many days.
 const AHEAD: i64 = 14;
@@ -295,7 +295,7 @@ pub fn next(conn: &Connection, now: i64, auto: bool) -> Result<Option<String>> {
     Ok(None)
 }
 
-/// Asks about one meeting. An error is one of the network or the account.
+/// Asks about one meeting. After an error, a pause is due.
 pub fn suggest(conn: &mut Connection, ask: &Ask, id: &str, now: i64) -> Result<()> {
     let Some(meeting) = db::meetings(conn)?.into_iter().find(|m| m.id == id) else { return Ok(()) };
     let state: String =
@@ -326,7 +326,7 @@ pub fn suggest(conn: &mut Connection, ask: &Ask, id: &str, now: i64) -> Result<(
         Ok(answer) => parse(conn, &answer, &meeting, &lines, now)?,
         Err(e) if ai::is_about_the_text(&e) => None,
         Err(e) => {
-            fail(conn, 1, &e)?;
+            fail(conn, i64::from(ai::is_outage(&e) || gate::is_refusal(&e)), &e)?;
             return if gate::is_refusal(&e) { Ok(()) } else { Err(e.into()) };
         }
     };
@@ -1736,7 +1736,8 @@ mod tests {
     #[test]
     fn failures_are_limited_and_only_shown_if_asked_for() {
         let mut s = setup("actions-failures");
-        let offline = |_: &Checked, _: &AtomicBool, _: &mut dyn FnMut(ai::Event)| Err("No connection".into());
+        let offline =
+            |_: &Checked, _: &AtomicBool, _: &mut dyn FnMut(ai::Event)| Err("No connection to Claude.".into());
         assert!(suggest(&mut s.conn, &offline, "m", s.now).is_err());
         assert_eq!(s.list().state, State::Waiting);
         static CALLS: AtomicI64 = AtomicI64::new(0);
@@ -1748,7 +1749,17 @@ mod tests {
         assert_eq!((CALLS.load(Ordering::Relaxed), s.list().state), (MAX_CALLS, State::NotAsked));
         request(&s.conn, "m").unwrap();
         assert!(suggest(&mut s.conn, &offline, "m", s.now).is_err());
-        assert_eq!(s.list().state, State::Failed("No connection".into()));
+        assert_eq!(s.list().state, State::Failed("No connection to Claude.".into()));
+
+        // One that may come from the text counts, whatever it says.
+        s.conn.execute("DELETE FROM action_runs", []).unwrap();
+        let silent =
+            |_: &Checked, _: &AtomicBool, _: &mut dyn FnMut(ai::Event)| Err("Claude stopped responding.".into());
+        for _ in 0..MAX_CALLS {
+            assert_eq!(next(&s.conn, s.now, true).unwrap().as_deref(), Some("m"));
+            assert!(suggest(&mut s.conn, &silent, "m", s.now).is_err(), "and a pause is due");
+        }
+        assert_eq!(next(&s.conn, s.now, true).unwrap(), None);
     }
 
     #[test]

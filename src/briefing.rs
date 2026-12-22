@@ -32,7 +32,7 @@ const DAYS: i64 = 7;
 /// Per event, including failures and the calls after its meetings have changed.
 const MAX_CALLS: i64 = 3;
 const POLL: Duration = Duration::from_secs(60);
-/// After an error of the network or the account, which does not count as a call.
+/// After an error. One of the network or the account does not count as a call.
 const REST: Duration = Duration::from_secs(15 * 60);
 /// Of a summary the user has written a lot into.
 const MAX_LINES: usize = 80;
@@ -480,7 +480,8 @@ impl Writer {
                 let done = write(conn, ask, &u.event, h);
                 if done.is_err() {
                     self.resume = Instant::now() + REST;
-                } else {
+                }
+                if done.as_ref().err().is_none_or(|e| !ai::is_outage(&e.to_string())) {
                     self.wanted.remove(&u.event.id);
                 }
                 done
@@ -490,7 +491,7 @@ impl Writer {
     }
 }
 
-/// `false`: no usable answer. An error is one of the network or the account.
+/// `false`: no usable answer. After an error, a pause is due.
 pub fn write(conn: &mut Connection, ask: &Ask, event: &Event, h: &History) -> Result<bool> {
     let ids = json!(h.meetings).to_string();
     // Counted before, so that a crash costs a call as well. Only while all the meetings are still there: deleting one
@@ -515,7 +516,9 @@ pub fn write(conn: &mut Connection, ask: &Ask, event: &Event, h: &History) -> Re
         Ok(answer) => parse(&answer, &h.sources),
         Err(e) if ai::is_about_the_text(&e) => None,
         Err(e) => {
-            conn.execute("UPDATE briefings SET calls = calls - 1 WHERE event_id = ?1", [&event.id])?;
+            if ai::is_outage(&e) || gate::is_refusal(&e) {
+                conn.execute("UPDATE briefings SET calls = calls - 1 WHERE event_id = ?1", [&event.id])?;
+            }
             return if gate::is_refusal(&e) { Ok(true) } else { Err(e.into()) };
         }
     };
@@ -867,7 +870,8 @@ mod tests {
         let e = event("e", Some("s"), "Weekly", &[]);
         simple(&mut conn, "m1", 7, Some(&e));
         let events = [e.clone()];
-        let offline = |_: &Checked, _: &AtomicBool, _: &mut dyn FnMut(ai::Event)| Err("No connection".into());
+        let offline =
+            |_: &Checked, _: &AtomicBool, _: &mut dyn FnMut(ai::Event)| Err("No connection to Claude.".into());
         let mut writer = Writer::new();
         writer.round(&mut conn, &offline, &events, NOW).unwrap();
         assert!(writer.round(&mut conn, &offline, &events, NOW).is_err());
@@ -884,6 +888,20 @@ mod tests {
         }
         assert_eq!(CALLS.load(std::sync::atomic::Ordering::Relaxed), MAX_CALLS);
         assert!(!only(&conn, &e).pending);
+
+        // One that may come from the text counts, also for a page the user has opened.
+        conn.execute("DELETE FROM briefings", []).unwrap();
+        CALLS.store(0, std::sync::atomic::Ordering::Relaxed);
+        let silent = |_: &Checked, _: &AtomicBool, _: &mut dyn FnMut(ai::Event)| {
+            CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Err("Claude stopped responding.".into())
+        };
+        writer.wanted.insert("e".into());
+        for _ in 0..10 {
+            writer.resume = Instant::now();
+            let _ = writer.round(&mut conn, &silent, &events, NOW);
+        }
+        assert_eq!(CALLS.load(std::sync::atomic::Ordering::Relaxed), MAX_CALLS);
     }
 
     #[test]

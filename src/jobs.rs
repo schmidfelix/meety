@@ -749,9 +749,9 @@ mod tests {
 
     #[test]
     fn repeated_failures_pause_the_queue() {
-        let (mut conn, asked) = run("stoerung", Err("Kein Netz".into()));
+        let (mut conn, asked) = run("stoerung", Err("No connection to Claude.".into()));
         assert_eq!(asked.len(), 2, "then a pause instead of further calls");
-        assert_eq!(db::summary(&conn, "m3").unwrap().error.as_deref(), Some("Kein Netz"));
+        assert_eq!(db::summary(&conn, "m3").unwrap().error.as_deref(), Some("No connection to Claude."));
         let ids = |all: Vec<(String, bool)>| all.into_iter().map(|(id, _)| id).collect::<Vec<_>>();
         assert_eq!(ids(db::all_pending(&conn).unwrap()), ["m3", "m2", "m1"], "none is given up");
         // As after a new start, now with network.
@@ -767,7 +767,7 @@ mod tests {
 
     #[test]
     fn a_failed_meeting_waits_and_lets_the_others_go_first() {
-        let (conn, _) = run("vortritt", Err("Kein Netz".into()));
+        let (conn, _) = run("vortritt", Err("No connection to Claude.".into()));
         let ago = |id: &str, minutes: u64| (id.to_owned(), Instant::now() - Duration::from_secs(minutes * 60));
         let next = |failed: &[(String, Instant)]| next_due(&conn, failed);
         assert_eq!(next(&[]).as_deref(), Some("m3"));
@@ -870,5 +870,40 @@ mod tests {
         assert!(generate(&mut conn, "m1", false, &ask, &notify).unwrap());
         assert!(html(&conn).contains("MINE"));
         assert!(told.take().unwrap().touched.load(Ordering::SeqCst), "and the interface learns of it");
+    }
+
+    /// Every quarter of an hour, for a day, with a new start in between.
+    #[test]
+    fn catching_up_without_end_is_only_for_outages() {
+        let attempts = |error: &str, name: &str| {
+            let dir = crate::hex::tests::temp_dir(name);
+            let mut conn = db::open(&dir).unwrap();
+            db::save(&mut conn, &db::tests::meeting("m1", 1)).unwrap();
+            let ask = |_: &Checked, _: &AtomicBool, _: &mut dyn FnMut(ai::Event)| Err(error.to_owned());
+            let mut calls = 0;
+            while calls < 96 && !db::all_pending(&conn).unwrap().is_empty() {
+                generate(&mut conn, "m1", false, &ask, &|_, _| {}).unwrap();
+                calls += 1;
+                conn = db::open(&dir).unwrap();
+            }
+            (calls, conn)
+        };
+        for (i, error) in [
+            "Claude stopped responding. Please try again.",
+            "Claude quit unexpectedly.",
+            "Claude reported an error. (API Error: 400)",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let (calls, conn) = attempts(error, &format!("attempts-{i}"));
+            assert_eq!(calls, 3, "{error}");
+            let summary = db::summary(&conn, "m1").unwrap();
+            assert!(!summary.pending && summary.error.is_some(), "shown with a button to try again");
+            db::begin_summary(&conn, "m1", 1).unwrap();
+            db::fail_summary(&conn, "m1", "No connection to Claude.").unwrap();
+            assert!(db::summary(&conn, "m1").unwrap().pending, "the user tried again, without network");
+        }
+        assert_eq!(attempts("No connection to Claude. Check your internet connection.", "attempts-offline").0, 96);
     }
 }
