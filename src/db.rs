@@ -544,8 +544,10 @@ fn back_up(conn: &Connection, data_dir: &Path, version: usize) -> Result<()> {
         Ok(std::fs::rename(&partial, dir.join(format!("meety-{now}-v{version}.db")))?)
     };
     if let Err(e) = copy() {
-        // Most likely the disk is full, and half a copy only takes up space.
-        let _ = std::fs::remove_file(&partial);
+        // Most likely the disk is full, and half a copy only takes up space. SQLite can leave its journal as well.
+        for leftover in ["meety-partial.tmp", "meety-partial.tmp-journal"] {
+            let _ = std::fs::remove_file(dir.join(leftover));
+        }
         return Err(e);
     }
 
