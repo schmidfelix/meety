@@ -21,8 +21,8 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use rusqlite::Connection;
 
 use crate::calendar::{Attendee, Event, Reply};
-use crate::gate::Checked;
-use crate::{actions, ai, briefing, chat, db, filing, jobs, live, moment, summary};
+use crate::gate::{self, Checked};
+use crate::{actions, ai, briefing, chat, db, filing, jobs, live, moment, questions, summary};
 
 const HOUR: i64 = 60 * 60 * 1000;
 const ABOUT: &str = "Ich bin Mia Berg, Geschäftsführerin der Digitalagentur Hellblau. Im Team: Henrik Lindner (zweiter \
@@ -505,4 +505,99 @@ fn live_quality() {
     println!("{} calls", asker.calls.load(Ordering::Relaxed));
     let stopped = asker.stop.lock().unwrap().clone();
     assert!(stopped.is_none(), "{stopped:?}");
+}
+
+/// The meetings in `test/quality/stock`, over a month and for several clients, some of them without AI. Their summaries
+/// are written there, so that only the questions cost a call.
+fn stock(name: &str) -> (PathBuf, Connection) {
+    let dir = crate::hex::tests::temp_dir(&format!("quality-stock-{name}"));
+    let mut conn = db::open(&dir).unwrap();
+    db::set_setting(&conn, ai::ABOUT, Some(ABOUT)).unwrap();
+    let mut folders = BTreeMap::<String, i64>::new();
+    for (i, text) in include_str!("../test/quality/stock/meetings").split("@ ").skip(1).enumerate() {
+        let (head, text) = text.split_once('\n').unwrap();
+        let (spoken, notes) = text.split_once("\n=\n").unwrap();
+        let [date, folder, title, locked @ ..] = &head.split(" | ").collect::<Vec<_>>()[..] else { panic!("{head}") };
+        let start = conn.query_row("SELECT unixepoch(?1, 'utc') * 1000", [date], |r| r.get(0)).unwrap();
+        let others: Vec<&str> =
+            spoken.lines().map(|l| l.split_once(": ").unwrap().0).filter(|w| !["me", "others"].contains(w)).collect();
+        let segment = |(n, line): (i64, &str)| {
+            let (who, said) = line.split_once(": ").unwrap();
+            db::NewSegment {
+                source: if who == "me" { db::ME } else { db::OTHERS },
+                speaker: others.contains(&who).then(|| who.to_owned()),
+                start_ms: n * 10_000,
+                end_ms: n * 10_000 + 9_000,
+                text: said.to_owned(),
+            }
+        };
+        let mut speakers: Vec<_> = others.iter().map(|w| (w.to_string(), w.to_string())).collect();
+        speakers.sort();
+        speakers.dedup();
+        let id = format!("m{:02}", i + 1);
+        let segments = (0..).zip(spoken.lines()).map(segment).collect();
+        db::save(&mut conn, &db::NewMeeting { speakers, segments, ..db::tests::meeting(&id, start) }).unwrap();
+        let answer = format!("TITLE: {title}\nSEARCH: a\n\n{}", notes.replace("- [x]", "- [ ]"));
+        let (tx, wanted) = std::sync::mpsc::channel();
+        tx.send(jobs::Wanted { id: id.clone(), confirmed: false }).unwrap();
+        drop(tx);
+        jobs::summarize(&mut conn, &wanted, |_, _, _| Ok(answer.clone()), |_, _| {});
+        for done in notes.lines().filter_map(|l| l.strip_prefix("- [x] ")) {
+            let done = done.split(" \u{27e6}").next().unwrap();
+            let html = db::summary(&conn, &id).unwrap().html.unwrap();
+            let tasks = summary::tasks(&summary::load(&html));
+            let task = tasks.iter().find(|t| t.text.contains(done)).unwrap_or_else(|| panic!("{done}: {tasks:?}"));
+            db::tick(&mut conn, &id, task.key, true).unwrap();
+        }
+        if *folder != "-" {
+            let folder =
+                *folders.entry(folder.to_string()).or_insert_with(|| filing::create_folder(&conn, folder).unwrap());
+            filing::place(&mut conn, &[id.clone()], Some(folder), filing::Scope::Auto).unwrap();
+        }
+        if !locked.is_empty() {
+            gate::set_meeting(&conn, &id, true).unwrap();
+        }
+    }
+    gate::set_folder(&conn, folders["Projekt Zobel"], true).unwrap();
+    (dir, conn)
+}
+
+/// The saved questions about several meetings, asked at different times. Starts like `live_quality`; about 8 calls.
+#[test]
+#[ignore]
+fn live_stock() {
+    let dir = PathBuf::from(std::env::var_os("MEETY_QUALITY").expect("a folder for the answers"));
+    std::fs::create_dir_all(&dir).unwrap();
+    let run = std::env::var("MEETY_QUALITY_RUN").unwrap_or("1".into());
+    let asker: &'static Asker =
+        Box::leak(Box::new(Asker { dir, run, calls: AtomicUsize::new(0), stop: Mutex::new(None) }));
+    let all = summary::hash(include_str!("../test/quality/stock/meetings"));
+    let lines = include_str!("../test/quality/stock/questions").lines().filter(|l| !l.starts_with('#'));
+    let lines: Vec<&str> = lines.collect();
+    three(&lines, |line| {
+        let [now, about, question, want] = line.split(" | ").collect::<Vec<_>>()[..] else { panic!("{line}") };
+        let (dir, mut conn) = stock(&summary::hash(line).to_string());
+        let folders = filing::folders(&conn).unwrap();
+        let utc = conn.query_row("SELECT datetime(?1, 'utc')", [now], |r| r.get(0)).unwrap();
+        chat::NOW.set(Some(utc));
+        let question = questions::saved(None).into_iter().find(|q| q.name.contains(question)).unwrap().text;
+        let folder = folders.iter().find(|f| f.name == about).map(|f| f.id);
+        let scope = folder.map_or(chat::Scope::All, |id| chat::Scope::Folder(Some(id)));
+        let salt = format!("{now} {about} {all}");
+        let ask = move |r: &Checked, _: &AtomicBool, _: &mut dyn FnMut(ai::Event)| asker.ask("stock", &salt, r);
+        let answer =
+            chat::ask_once(&mut conn, &dir, scope, &question, &ask).unwrap_or_else(|e| format!("(failed: {e})"));
+        let (want, not) = want.split_once(" ! ").unwrap();
+        let mut score = Score::default();
+        for any in want.split_whitespace() {
+            score.check("missing", has(&answer, any), any);
+        }
+        for bad in not.split('|') {
+            score.check("wrong", !has(&answer, bad), bad);
+        }
+        let words = answer.split_whitespace().filter(|w| !w.contains('@')).count();
+        println!("\n=== {now}, {about}: {words} words\n{answer}\n{}", score.report);
+    });
+    println!("{} calls", asker.calls.load(Ordering::Relaxed));
+    assert!(asker.stop.lock().unwrap().is_none());
 }

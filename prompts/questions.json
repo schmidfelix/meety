@@ -1,5 +1,15 @@
 [
   {
+    "name": "What did I promise today?",
+    "text": "What did I promise today? Look only at the meetings of today, and only at what I took on myself, not at what others promised. Leave out what is ticked off or was settled since, even in the same meeting, and mere ideas. One line for each promise, the nearest deadline first: what, to whom, by when with the date, and the passage. If there was no meeting today or I promised nothing, say so in one short sentence, in the language of my other meetings, and add nothing from other days.",
+    "only": ["folder", "all"]
+  },
+  {
+    "name": "Where did I leave off?",
+    "text": "Where did I leave off? Look at the last two weeks in which I had meetings; weeks without any, such as holidays, do not count. One short sentence for every client or folder, or for the person if there is neither, the most recent first: the latest state, and what is still open, from whom and by when. What a later meeting settled or changed is no longer open. Nothing from before these two weeks, no headings and no checkboxes.",
+    "only": ["folder", "all"]
+  },
+  {
     "name": "Follow-up email",
     "text": "Write a short follow-up email to the others: one sentence of thanks, what we agreed on, who does what by when, and what happens next. Friendly, ready to send, with a subject line. If this chat is about several meetings, take the most recent one and say which it is.",
     "mail": true
@@ -9,15 +19,8 @@
     "text": "What is still open? List the tasks that were promised but are not done, each with who owes it, and the questions nobody has answered yet. The most important first."
   },
   {
-    "name": "Prepare the next call",
-    "text": "Prepare me for the next call with these people: where things stand, what they and I promised, what is unresolved, and what I should bring up or ask. If it is unclear who is meant, take the most recent meeting with people from outside and say so. Keep it short enough to read in a minute."
-  },
-  {
-    "name": "Decisions",
-    "text": "Which decisions were made, and what was the reason for each? Leave out what was only considered."
-  },
-  {
     "name": "Numbers and dates",
-    "text": "Which prices, amounts, deadlines and dates were mentioned? Say what each refers to and whether it is agreed."
+    "text": "Which prices, amounts, deadlines and dates were mentioned? Say what each refers to and whether it is agreed.",
+    "only": ["meeting", "folder"]
   }
 ]

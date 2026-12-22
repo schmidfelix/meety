@@ -644,6 +644,12 @@ fn tools(dir: &Path, turn: i64, scope: &Scope, event: Option<&Upcoming>) -> Resu
 /// Meetings that something may be from; `None` if that is not known.
 type Read = Option<HashSet<String>>;
 
+#[cfg(test)]
+thread_local! {
+    /// Another time than now, in UTC, for questions about "today".
+    pub static NOW: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
 /// Everything the AI gets to see besides the rules, and what is in the earlier answers among it.
 fn input(
     conn: &Connection,
@@ -655,14 +661,17 @@ fn input(
     off: &HashSet<String>,
 ) -> Result<(Prompt, String, Read)> {
     let clean = |s: &str| s.replace(['\n', '\r', '<'], " ");
+    let now = "now";
+    #[cfg(test)]
+    let now = &NOW.with_borrow(|n| n.clone().unwrap_or(now.into()));
     let (today, question, as_of): (String, String, Option<i64>) = conn.query_row(
-        "SELECT strftime('%Y-%m-%d %H:%M', 'now', 'localtime'), question, as_of_ms FROM turns WHERE id = ?1",
-        [turn],
+        "SELECT strftime('%Y-%m-%d %H:%M', ?2, 'localtime'), question, as_of_ms FROM turns WHERE id = ?1",
+        params![turn, now],
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
     )?;
-    let weekday = "SELECT CAST(strftime('%w', 'now', 'localtime') AS INTEGER)";
+    let weekday = "SELECT CAST(strftime('%w', ?1, 'localtime') AS INTEGER)";
     let weekday = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"]
-        [conn.query_row(weekday, [], |r| r.get::<_, usize>(0))?];
+        [conn.query_row(weekday, [now], |r| r.get::<_, usize>(0))?];
     let mut input = format!("Now: {weekday}, {today}\n");
     let prompt = match scope {
         Scope::Meeting(id) if live::is_event(id) => {
@@ -863,7 +872,19 @@ impl State {
         }
     }
 
-    fn pick_question(&mut self, tx: &mut Tx) {
+    /// What the next question is about.
+    pub fn scope(&self) -> Scope {
+        if let Some(talk) = self.any_talk() {
+            return talk.scope.clone();
+        }
+        let place = match self.manage.place {
+            Place::All => Scope::All,
+            Place::Folder(id) => Scope::Folder(Some(id)),
+        };
+        self.open.as_ref().map_or(place, |o| Scope::Meeting(o.id.clone()))
+    }
+
+    pub fn pick_question(&mut self, tx: &mut Tx) {
         let ids = vec![self.open.as_ref().map_or_else(String::new, |o| o.id.clone())];
         self.pick(Pick::Questions, ids, None, tx);
     }
@@ -895,11 +916,7 @@ impl State {
         let id = now.max(self.chat.last_id + 1).max(known + 1);
         self.chat.last_id = id;
         if self.any_talk().is_none() {
-            let place = match self.manage.place {
-                Place::All => Scope::All,
-                Place::Folder(id) => Scope::Folder(Some(id)),
-            };
-            let scope = self.open.as_ref().map_or(place, |o| Scope::Meeting(o.id.clone()));
+            let scope = self.scope();
             self.show_talk(Talk::new(id, scope, Vec::new()), tx);
         }
         let roomy = self.roomy();

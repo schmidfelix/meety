@@ -4,6 +4,7 @@ use rune::{El, Tx, col, el, icon, row, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, Kit, TextArea, TextInput, glyphs};
 use serde::{Deserialize, Serialize};
 
+use crate::chat::Scope;
 use crate::ui::{BODY, State, card, card_row};
 use crate::unsaved::Place;
 
@@ -18,11 +19,23 @@ pub struct Question {
     /// The answer is an email, which can become a draft; see reply_mail.rs.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub mail: bool,
+    /// The chats it is offered in: "meeting", "folder", "all". Empty: every one.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub only: Vec<String>,
 }
 
 impl Question {
     pub fn label(&self) -> &str {
         if self.name.trim().is_empty() { &self.text } else { &self.name }
+    }
+
+    pub fn fits(&self, scope: &Scope) -> bool {
+        let scope = match scope {
+            Scope::Meeting(_) => "meeting",
+            Scope::Folder(_) => "folder",
+            Scope::All => "all",
+        };
+        self.only.is_empty() || self.only.iter().any(|o| o == scope)
     }
 
     pub fn is_blank(&self) -> bool {
@@ -73,7 +86,12 @@ impl State {
     fn question_changed(&mut self, tx: &mut Tx) {
         let Some((i, name, text)) = self.settings.as_ref().and_then(|s| s.question.as_ref()) else { return };
         let Some(q) = self.questions.get_mut(*i) else { return };
-        *q = Question { name: name.text.trim().to_owned(), text: text.text.trim().to_owned(), mail: q.mail };
+        q.name = name.text.trim().to_owned();
+        if q.text != text.text.trim() {
+            q.text = text.text.trim().to_owned();
+            // Now it is the user's own, which may be about anything.
+            q.only.clear();
+        }
         self.settings_changed(KEY, tx);
     }
 
@@ -193,6 +211,45 @@ mod tests {
     }
 
     #[test]
+    fn questions_are_offered_where_they_fit_and_changed_ones_everywhere() {
+        let (mut rt, _dir, _say) = with_ai("fragen-wo");
+        let offered = |rt: &mut Runtime<State>| {
+            rt.update(|s, tx| s.pick_question(tx));
+            let items = rt.state.items(rt.state.manage.picker.as_ref().unwrap());
+            rt.update(|s, _| s.manage.picker = None);
+            items.into_iter().map(|i| i.label).collect::<Vec<_>>()
+        };
+        let has = |list: &[String], name: &str| list.iter().any(|l| l == name);
+        let all = offered(&mut rt);
+        assert!(has(&all, "Where did I leave off?") && !has(&all, "Numbers and dates"), "{all:?}");
+        let id = rt.state.meetings[0].id.clone();
+        rt.update(|s, tx| s.open(id, None, tx));
+        rt.frame(1.0 / 60.0);
+        let one = offered(&mut rt);
+        assert!(!has(&one, "Where did I leave off?") && has(&one, "Numbers and dates"), "{one:?}");
+
+        rt.update(|s, tx| s.open_settings_at(crate::settings::Area::Chat, tx));
+        wait(&mut rt, |s| s.settings.as_ref().unwrap().is_loaded());
+        let at = rt.state.questions.iter().position(|q| q.name == "Where did I leave off?").unwrap();
+        rt.update(|s, tx| s.edit_question(Some(at), tx));
+        rt.update(|s, tx| s.question_changed(tx));
+        assert!(!rt.state.questions[at].only.is_empty(), "nothing has changed");
+        rt.update(|s, tx| {
+            s.settings.as_mut().unwrap().question.as_mut().unwrap().2 = rune::TextEdit::new("Where are we?");
+            s.question_changed(tx);
+        });
+        assert!(rt.state.questions[at].fits(&Scope::Meeting(String::new())));
+    }
+
+    #[test]
+    fn whoever_changed_the_questions_keeps_exactly_those() {
+        let own = r#"[{"name":"Decisions","text":"Which decisions were made?"},{"name":"","text":"Mine"}]"#;
+        let kept = saved(Some(own));
+        assert_eq!(serde_json::to_string(&kept).unwrap(), own);
+        assert!(kept.iter().all(|q| q.fits(&Scope::All) && q.fits(&Scope::Meeting(String::new()))));
+    }
+
+    #[test]
     fn a_slash_finds_and_asks_a_question_edited_in_the_settings() {
         let (mut rt, dir, _say) = with_ai("fragen");
         let press = |rt: &mut Runtime<State>, key: Key| {
@@ -218,7 +275,7 @@ mod tests {
         press(&mut rt, Key::Text("Welche Risiken gibt es?".into()));
         rt.update(|s, tx| s.close_settings(tx));
         rt.frame(1.0 / 60.0);
-        let own = Question { name: "Risiken".into(), text: "Welche Risiken gibt es?".into(), mail: false };
+        let own = Question { name: "Risiken".into(), text: "Welche Risiken gibt es?".into(), ..Question::default() };
         assert_eq!(stored(&rt).last(), Some(&own));
 
         press(&mut rt, Key::Command('j'));

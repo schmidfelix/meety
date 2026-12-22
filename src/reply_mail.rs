@@ -181,8 +181,8 @@ mod tests {
         let says = answer.clone();
         let ask = move |_: &Checked, _: &AtomicBool, _: &mut dyn FnMut(ai::Event)| Ok(says.lock().unwrap().clone());
         rt.state.back.as_mut().unwrap().ask = Arc::new(ask);
-        let mail = rt.state.questions[0].text.clone();
-        assert!(rt.state.questions[0].mail && !rt.state.questions[1].mail);
+        let at = rt.state.questions.iter().position(|q| q.mail).unwrap();
+        let mail = rt.state.questions[at].text.clone();
         let say = |rt: &mut Runtime<State>, question: &str, text: &str| -> i64 {
             *answer.lock().unwrap() = text.into();
             rt.update(|s, tx| s.ask_saved(question, tx));
@@ -231,9 +231,9 @@ mod tests {
         assert_eq!((&**subject, &**body), ("Angebot", "Hallo zusammen,\n\nich schicke es bis Freitag.\n\nGruß"));
 
         // Without the mark, or without AI, it stays an answer.
-        rt.update(|s, tx| s.set_question_mail(0, false, tx));
+        rt.update(|s, tx| s.set_question_mail(at, false, tx));
         assert!(!rt.state.offers_mail(turn));
-        rt.update(|s, tx| s.set_question_mail(0, true, tx));
+        rt.update(|s, tx| s.set_question_mail(at, true, tx));
         assert!(rt.state.offers_mail(turn));
         crate::gate::set_meeting(&conn, "m1", true).unwrap();
         assert_eq!(actions::add_mail(&conn, "m1", "A", "B").unwrap_err().to_string(), gate::OFF);

@@ -208,10 +208,10 @@ impl Note {
 /// Meetings being dragged.
 struct Dragged(Vec<String>);
 
-struct Item {
+pub struct Item {
     key: String,
     icon: &'static Icon,
-    label: String,
+    pub label: String,
     detail: String,
     checked: bool,
     act: Act,
@@ -821,7 +821,7 @@ impl State {
         self.manage.menu = None;
     }
 
-    fn items(&self, p: &Picker) -> Vec<Item> {
+    pub fn items(&self, p: &Picker) -> Vec<Item> {
         let query = p.query.text.split_whitespace().collect::<Vec<_>>().join(" ");
         let fits = |s: &str| fold(s).contains(&fold(&query));
         let of = |id: &String| self.meeting(id);
@@ -985,7 +985,9 @@ impl State {
                 }
             }
             Pick::Questions => {
-                let ready = self.questions.iter().enumerate().filter(|(_, q)| !q.text.trim().is_empty());
+                let scope = self.scope();
+                let ready = self.questions.iter().enumerate();
+                let ready = ready.filter(|(_, q)| !q.text.trim().is_empty() && q.fits(&scope));
                 let mut found: Vec<_> = ready.filter(|(_, q)| fits(&q.name) || fits(&q.text)).collect();
                 found.sort_by_key(|(_, q)| !fits(q.label()));
                 for (i, q) in found {

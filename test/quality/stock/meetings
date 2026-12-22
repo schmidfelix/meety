@@ -1,0 +1,252 @@
+@ 2027-02-01 09:00 | Hellblau | Wochenplanung Anfang Februar
+me: Guten Morgen, was liegt an diese Woche?
+Jonas: Ich bin an der Schnittstelle für Nordwind, bis Mittwoch.
+me: Gut. Ich rechne bis Freitag das Budget für die Konferenz durch.
+=
+- Jonas arbeitet an der Schnittstelle für Nordwind ⟦2⟧
+### To-dos
+- [x] Ich: Budget für die Konferenz durchrechnen (bis Freitag) ⟦3⟧
+@ 2027-02-02 10:00 | Museum Altmark | Audioguide: Anfrage
+others: Wir suchen jemanden für einen Audioguide, etwa vierzig Stationen.
+me: Das klingt gut, ich schicke dir bis nächste Woche eine grobe Schätzung.
+others: Danke, wir entscheiden dann im Sommer.
+=
+- Audioguide mit etwa 40 Stationen, Entscheidung im Sommer ⟦1,3⟧
+### To-dos
+- [x] Ich: Grobe Schätzung schicken (bis nächste Woche) ⟦2⟧
+@ 2027-02-02 14:00 | Gartenmarkt Kiesel | Wartung: Zahlen vom Januar
+others: Der Server war im Januar zweimal weg, das ärgert mich.
+me: Einmal war es das Update, einmal der Anbieter. Ich schreibe dir das bis Donnerstag auf.
+=
+- Zwei Ausfälle im Januar: Update und Anbieter ⟦1-2⟧
+### To-dos
+- [x] Ich: Bericht zu den Ausfällen schreiben (bis Donnerstag) ⟦2⟧
+@ 2027-02-03 11:00 | Nordwind | Starttermin und Schulung
+others: Wann gehen wir jetzt online?
+me: Am ersten April, wenn die Preise bis dahin geprüft sind.
+others: Gut, erster April. Und die Schulung danach.
+=
+- Schulung nach dem Start ⟦3⟧
+### Entscheidungen
+- Start am 1. April ⟦2-3⟧
+@ 2027-02-04 09:30 | Museum Altmark | Audioguide: Schätzung besprochen
+me: Ich komme auf ungefähr achtundzwanzigtausend für alle Stationen.
+others: Das nehme ich so mit in den Vorstand. Vor Juli hört ihr nichts von uns.
+=
+- Schätzung: etwa 28.000 für alle Stationen, Rückmeldung nicht vor Juli ⟦1-2⟧
+@ 2027-02-04 15:00 | Pebble | Portal: search and rooms
+Priya: The search is too slow when people type a surname.
+me: I know why. We will fix that this week.
+Oliver: And rooms can wait until March.
+=
+- Search by surname is slow ⟦1⟧
+- Room booking waits until March ⟦3⟧
+### To-dos
+- [x] Me: Fix the slow search (this week) ⟦2⟧
+@ 2027-02-05 10:00 | Speichenwerk | Terminkalender: Entwürfe
+Katrin: Der Kalender ist schön, aber die Farben sind zu blass.
+me: Leyla macht sie kräftiger. Du bekommst sie am Dienstag.
+=
+- Farben des Kalenders sind zu blass ⟦1⟧
+### To-dos
+- [x] Ich: Kräftigere Entwürfe schicken (Dienstag) ⟦2⟧
+@ 2027-02-08 09:00 | Hellblau | Wochenplanung: Urlaub und Technik
+Leyla: Ich bin ab dem ersten März eine Woche weg.
+me: Eingetragen.
+Torben: Der alte Server läuft Ende März aus.
+=
+- Leyla ist ab 1. März eine Woche im Urlaub ⟦1⟧
+- Alter Server läuft Ende März aus ⟦3⟧
+@ 2027-02-08 13:00 | Praxis Lohmann | Neue Webseite: Umfang
+others: Wir brauchen eigentlich nur vier Seiten und eine Terminbuchung.
+me: Dann mache ich dir ein kleines Angebot, bis Mittwoch.
+=
+- Umfang: vier Seiten und eine Terminbuchung ⟦1⟧
+### To-dos
+- [x] Ich: Kleines Angebot schicken (bis Mittwoch) ⟦2⟧
+@ 2027-02-09 10:00 | Hofladen Brandt | Abokisten: Idee
+Imke: Ich würde gern Kisten im Abo verkaufen, jede Woche eine.
+me: Das geht mit dem Shop, den du hast. Ich zeige dir ein Beispiel.
+=
+- Idee: Gemüsekisten im Wochenabo über den vorhandenen Shop ⟦1-2⟧
+@ 2027-02-09 16:00 | Nordwind | Preise prüfen
+others: Bei den Zelten stimmt der Händlerpreis nicht.
+me: Schick mir eine Liste, dann korrigieren wir das.
+others: Kommt morgen.
+=
+- Händlerpreise bei den Zelten sind falsch ⟦1⟧
+### To-dos
+- [x] Andere: Liste der falschen Preise schicken (morgen) ⟦2-3⟧
+@ 2027-02-10 11:00 | Projekt Zobel | Zobel: erstes Gespräch
+others: Zobel würde den Laden für vierhunderttausend abgeben.
+me: Das überlege ich mir. Ich melde mich bei Zobel bis Montag.
+=
+- Zobel verlangt 400.000 ⟦1⟧
+### To-dos
+- [ ] Ich: Bei Zobel melden (bis Montag) ⟦2⟧
+@ 2027-02-10 15:00 | Pebble | Portal: login tested
+Oliver: The auditors are happy with the login link.
+me: Lovely, then that is closed.
+=
+- Auditors accept the login link ⟦1-2⟧
+@ 2027-02-11 10:00 | Gartenmarkt Kiesel | Wartungsvertrag: Entwurf
+me: Ich habe dir den Entwurf für den neuen Vertrag mitgebracht, dreihundertzehn im Monat.
+others: Ich lese ihn übers Wochenende.
+=
+- Entwurf für den neuen Wartungsvertrag, 310 im Monat ⟦1⟧
+### To-dos
+- [x] Andere: Entwurf lesen (übers Wochenende) ⟦2⟧
+@ 2027-02-15 09:00 | Hellblau | Wochenplanung: Serverumzug
+Torben: Ich ziehe den alten Server am zwanzigsten März um, das ist ein Samstag.
+me: Gut. Dann müssen die Kunden das vorher wissen.
+Torben: Den Text schreibe ich bis Ende Februar.
+=
+### Entscheidungen
+- Serverumzug am 20. März ⟦1-2⟧
+### To-dos
+- [ ] Torben: Text für die Kunden schreiben (bis Ende Februar) ⟦3⟧
+@ 2027-02-15 14:00 | Speichenwerk | Terminkalender: Test mit der Werkstatt
+Malte: Das geht jetzt mit dreckigen Fingern, super.
+Katrin: Uns fehlt noch, dass die Leute eine SMS kriegen.
+me: Das kläre ich, was das kostet. Bis nächsten Mittwoch weißt du es.
+=
+- Test in der Werkstatt war gut ⟦1⟧
+- Es fehlt eine SMS an die Kunden ⟦2⟧
+### To-dos
+- [ ] Ich: Kosten für SMS klären (bis nächsten Mittwoch) ⟦3⟧
+@ 2027-02-16 10:30 | Nordwind | Neuer Starttermin und Etiketten
+others: Der erste April klappt nicht, da ist Ostern vorbei und alle im Lager.
+me: Dann der neunzehnte April. Ist das besser?
+others: Ja, neunzehnter April, das machen wir.
+me: Und ich teste bis Freitag den Etikettendruck mit eurem Drucker.
+=
+### Entscheidungen
+- Start erst am 19. April ⟦2-3⟧
+### To-dos
+- [ ] Ich: Etikettendruck testen (bis Freitag) ⟦4⟧
+@ 2027-02-17 09:00 | Praxis Lohmann | Angebot angenommen
+others: Das Angebot passt. Wir können loslegen, aber die Fotos dauern.
+me: Ohne die Fotos können wir die Startseite nicht bauen.
+others: Der Fotograf kommt am dritten März. Danach schicke ich sie dir.
+=
+- Die Startseite wartet auf die Fotos ⟦2⟧
+### Entscheidungen
+- Angebot ist angenommen ⟦1⟧
+### To-dos
+- [ ] Andere: Fotos schicken (nach dem 3. März) ⟦3⟧
+@ 2027-02-17 15:00 | Pebble | Portal: rooms and import
+Priya: The import went through, all nine hundred members are in.
+me: Great. Then rooms are next, we start on Monday.
+Oliver: Can we see something by the end of the month?
+me: Yes, a first version of the room booking.
+=
+- Import finished, all 900 members are in ⟦1⟧
+### To-dos
+- [ ] Me: Show a first version of the room booking (by the end of the month) ⟦3-4⟧
+@ 2027-02-18 11:00 | Gartenmarkt Kiesel | Wartungsvertrag: Rückfragen
+others: Dreihundertzehn ist in Ordnung, aber mein Anwalt will die Haftung sehen.
+me: Das ist Absatz sieben. Wann meldet er sich?
+others: Bis zum ersten März, sagt er. Dann unterschreibe ich.
+=
+- 310 im Monat ist in Ordnung ⟦1⟧
+- Der Anwalt prüft die Haftung, danach unterschreibt der Kunde ⟦1,3⟧
+### To-dos
+- [ ] Andere: Rückmeldung des Anwalts geben (bis 1. März) ⟦3⟧
+@ 2027-02-18 16:00 | Hellblau | Gespräch wegen Trennung | locked
+me: Es geht um die Abfindung, das bleibt unter uns.
+others: Drei Monatsgehälter, darunter nicht.
+me: Ich prüfe das bis Montag.
+=
+- Abfindung: drei Monatsgehälter gefordert ⟦1-2⟧
+### To-dos
+- [ ] Ich: Abfindung prüfen (bis Montag) ⟦3⟧
+@ 2027-02-19 10:00 | - | Kerstin Vogel: freie Texterin
+others: Ich schreibe Texte für Webseiten, sechzig Euro die Stunde.
+me: Wir suchen gerade jemanden. Kannst du mir zwei Proben schicken?
+others: Klar, die hast du nächste Woche.
+=
+- Kerstin Vogel schreibt Texte für 60 Euro die Stunde ⟦1⟧
+### To-dos
+- [ ] Kerstin: Zwei Textproben schicken (nächste Woche) ⟦2-3⟧
+@ 2027-02-22 09:00 | Hellblau | Wochenplanung: Auslastung
+Jonas: Mit Nordwind bin ich bis zum Start voll.
+me: Dann übernimmt Torben die Praxis.
+Torben: Passt.
+=
+### Entscheidungen
+- Torben übernimmt die Praxis Lohmann ⟦2-3⟧
+@ 2027-02-22 14:00 | Hofladen Brandt | Abokisten: Beispiel gezeigt
+me: So könnte die Kiste im Shop aussehen, der Kunde wählt klein oder groß.
+Imke: Schön. Aber ich weiß nicht, ob ich im Winter genug Gemüse habe.
+me: Dann starten wir im Mai?
+Imke: Ich rede mit meinem Mann und sage dir bis zum fünften März Bescheid.
+=
+- Beispiel für kleine und große Abokisten gezeigt ⟦1⟧
+- Start im Mai ist offen, im Winter fehlt vielleicht Gemüse ⟦2-3⟧
+### To-dos
+- [ ] Imke: Bescheid geben, ob es im Mai losgeht (bis 5. März) ⟦4⟧
+@ 2027-02-23 11:00 | Projekt Zobel | Zobel: Unterlagen
+others: Zobel schickt die Bilanzen nur gegen eine Vertraulichkeitserklärung.
+me: Die unterschreibe ich morgen.
+=
+- Bilanzen von Zobel nur gegen Erklärung ⟦1⟧
+### To-dos
+- [ ] Ich: Erklärung für Zobel unterschreiben (morgen) ⟦2⟧
+@ 2027-02-24 10:00 | Speichenwerk | Terminkalender: SMS und Preise
+me: Die SMS kosten sieben Cent das Stück, das sind bei euch etwa zwanzig Euro im Monat.
+Katrin: Das nehmen wir. Einbauen bitte.
+me: Dann bauen wir das ein. Für die Freigabe brauche ich noch eure Preisliste.
+Katrin: Die kriegst du am Montag.
+me: Und ich schicke dir morgen den Termin für die Einweisung.
+=
+- SMS kosten 7 Cent, etwa 20 Euro im Monat ⟦1⟧
+### Entscheidungen
+- SMS an die Kunden wird eingebaut ⟦2-3⟧
+### To-dos
+- [ ] Katrin: Preisliste schicken (Montag) ⟦3-4⟧
+- [ ] Ich: Termin für die Einweisung schicken (morgen) ⟦5⟧
+@ 2027-02-25 09:00 | Hellblau | Kurze Runde: Workshop
+Leyla: Für den Workshop im März fehlt noch ein Raum.
+me: Ich buche den Raum heute Mittag.
+Torben: Und wer macht die neue Preisseite?
+me: Ich schreibe den Text dafür, bis nächsten Mittwoch.
+Jonas: Ich baue sie dann.
+=
+### To-dos
+- [x] Ich: Raum für den Workshop buchen (heute Mittag) ⟦2⟧
+- [ ] Ich: Text für die Preisseite schreiben (bis nächsten Mittwoch) ⟦4⟧
+- [ ] Jonas: Preisseite bauen ⟦5⟧
+@ 2027-02-25 10:30 | Nordwind | Retouren im neuen Shop
+others: Der Etikettendruck läuft übrigens, vielen Dank, das hat sofort geklappt.
+me: Sehr schön. Dann heute die Retouren.
+others: Die Kunden sollen das selbst anmelden können. Was kostet das extra?
+me: Ich schätze das und schicke dir das Angebot bis Dienstag, den zweiten März.
+others: Gut. Ich frage im Lager, wie viele Retouren wir im Monat haben, das kriegst du morgen.
+me: Den Link zum Beispiel schicke ich dir sofort. So, ist raus.
+others: Ist da, danke.
+=
+- Kunden sollen Retouren selbst anmelden ⟦3⟧
+- Etikettendruck läuft ⟦1⟧
+### To-dos
+- [ ] Ich: Angebot für die Retouren schicken (bis Dienstag, 2. März) ⟦4⟧
+- [ ] Andere: Zahl der Retouren im Monat nennen (morgen) ⟦5⟧
+@ 2027-02-25 14:00 | Pebble | Portal: room booking preview
+me: So this is the first version of the room booking.
+Priya: Oh, that is exactly what we wanted.
+Oliver: Can our front desk try it?
+me: Yes. I'll set up three test accounts for them by Monday.
+Priya: And I'll send you the house rules for the rooms tomorrow.
+Oliver: One day we should think about an app.
+me: One day, yes.
+=
+- First version of the room booking shown and liked ⟦1-2⟧
+### To-dos
+- [ ] Me: Set up three test accounts for the front desk (by Monday) ⟦3-4⟧
+- [ ] Priya: Send the house rules for the rooms (tomorrow) ⟦5⟧
+@ 2027-02-25 15:30 | Projekt Zobel | Zobel: Kaufpreis
+others: Zobel geht auf dreihundertfünfzig runter.
+me: Dann mache ich Zobel bis Freitag ein Gegenangebot.
+=
+- Zobel geht auf 350.000 herunter ⟦1⟧
+### To-dos
+- [ ] Ich: Gegenangebot an Zobel schicken (bis Freitag) ⟦2⟧
