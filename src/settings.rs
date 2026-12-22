@@ -130,7 +130,6 @@ impl Settings {
         self.choosing.iter_mut().for_each(SelectState::close);
     }
 
-    #[cfg(test)]
     pub fn is_loaded(&self) -> bool {
         self.about.is_some()
     }
@@ -176,6 +175,10 @@ impl State {
             let about = db::setting(conn, ai::ABOUT).ok();
             let hours = WorkHours::load(conn).ok();
             app.update(move |s: &mut State, tx: &mut Tx| {
+                // Read for an earlier visit as well: by now, the user may have typed something.
+                if s.settings.as_ref().is_none_or(Settings::is_loaded) {
+                    return;
+                }
                 s.templates_loaded(own, tx);
                 let unsaved = s.unsaved.value(&Place::Setting(connectors::KEY)).cloned();
                 let about = s.unsaved.value(&Place::Setting(ai::ABOUT)).cloned().or(about);
@@ -1128,6 +1131,33 @@ mod tests {
         let day = rt.state.settings.as_ref().unwrap().hours.as_ref().unwrap().0.days;
         assert_eq!(day, [true, true, true, true, true, false, false]);
     }
+    #[test]
+    fn what_was_read_for_an_earlier_visit_does_not_replace_what_is_being_typed() {
+        let (mut rt, dir, _say) = with_ai("settings-twice");
+        let conn = db::open(&dir).unwrap();
+        db::set_setting(&conn, ai::ABOUT, Some("Old")).unwrap();
+        // The second visit gets what was read for the first one, and its own only while the user is typing.
+        let (go, held) = std::sync::mpsc::channel::<()>();
+        rt.update(|s, tx| {
+            s.open_settings(tx);
+            s.close_settings(tx);
+            s.back.as_ref().unwrap().store.run(move |_| _ = held.recv());
+            s.open_settings(tx);
+        });
+        wait(&mut rt, |s| s.settings.as_ref().unwrap().is_loaded());
+        rt.update(|s, tx| {
+            s.settings.as_mut().unwrap().about.as_mut().unwrap().1 = TextEdit::new("New");
+            s.settings.as_mut().unwrap().hours.as_mut().unwrap().1[0] = TextEdit::new("7:15");
+            s.settings_changed("about", tx);
+        });
+        go.send(()).unwrap();
+        rt.state.back.as_ref().unwrap().store.flush();
+        rt.frame(0.01);
+        rt.update(|s, _| s.quit());
+        assert_eq!(db::setting(&conn, ai::ABOUT).unwrap().as_deref(), Some("New"));
+        assert_eq!(WorkHours::load(&conn).unwrap().start, 435);
+    }
+
     /// Clicks through the interface, with a calendar next to the database.
     #[test]
     fn the_calendar_for_next_steps_is_chosen_once_for_all() {
