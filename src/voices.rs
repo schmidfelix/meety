@@ -70,7 +70,8 @@ pub fn settle(conn: &mut Connection, id: &str, start_ms: i64) -> Result<()> {
         .collect::<rusqlite::Result<_>>()?;
     let lines =
         rows.iter().map(|(start_ms, end_ms, v)| Line { start_ms: *start_ms, end_ms: *end_ms, voice: v.as_deref() });
-    let said = assign(&lines.collect::<Vec<_>>(), heard, &named);
+    let lines: Vec<_> = lines.collect();
+    let said = if same_call(&lines, &heard) { assign(&lines, heard, &named) } else { Vec::new() };
 
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     for ((start_ms, end_ms, _), said) in rows.iter().zip(said) {
@@ -116,9 +117,10 @@ pub fn offer(conn: &Connection, id: &str) -> Result<Vec<String>> {
     Ok(conn.prepare(&sql)?.query_map([id], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?)
 }
 
-/// Gives the lines their names.
-pub fn take(conn: &Connection, id: &str) -> Result<()> {
-    conn.execute(&format!("UPDATE meet_lines SET taken = 1 WHERE {OPEN}"), [id])?;
+/// Gives the lines their names, only these, as the user has seen no others.
+pub fn take(conn: &Connection, id: &str, names: &[String]) -> Result<()> {
+    let sql = format!("UPDATE meet_lines SET taken = 1 WHERE {OPEN} AND name IN (SELECT value FROM json_each(?2))");
+    conn.execute(&sql, params![id, json!(names).to_string()])?;
     Ok(())
 }
 
@@ -182,19 +184,22 @@ fn leader(shares: &BTreeMap<u32, i64>, percent: i64) -> Option<(u32, i64)> {
 }
 
 /// Which voice from Hex is which one in the browser. Only counts while Hex hears no other one. A person can have several;
-/// one that Hex made of several people belongs to nobody.
+/// one that Hex made of several people belongs to nobody. That only shows if the browser was there for enough of it, so
+/// it takes a good part of what the voice says.
 fn same_voices<'a>(lines: &[Line<'a>], heard: &[Heard]) -> HashMap<&'a str, u32> {
     let mut common: HashMap<&str, BTreeMap<u32, i64>> = HashMap::new();
+    let mut said: HashMap<&str, i64> = HashMap::new();
     for l in lines {
         let Some(voice) = l.voice else { continue };
+        *said.entry(voice).or_default() += l.end_ms - l.start_ms;
         let other = |o: &Line| o.voice.is_some_and(|v| v != voice) && o.start_ms < l.end_ms && o.end_ms > l.start_ms;
         if !lines.iter().any(other) {
             let all = common.entry(voice).or_default();
             shares(l, heard).into_iter().for_each(|(v, ms)| *all.entry(v).or_default() += ms);
         }
     }
-    let sure = |all: &BTreeMap<u32, i64>| leader(all, 90).filter(|(_, ms)| *ms >= 5_000);
-    common.iter().filter_map(|(voice, all)| Some((*voice, sure(all)?.0))).collect()
+    let sure = |voice, all| leader(all, 97).filter(|(_, ms)| *ms >= 5_000 && ms * 100 >= 30 * said[voice]);
+    common.iter().filter_map(|(voice, all)| Some((*voice, sure(*voice, all)?.0))).collect()
 }
 
 /// Somebody who reloads the page comes back as another voice of the same name. Two people of the same name are there at
@@ -222,13 +227,37 @@ fn one_voice_each(heard: &mut [Heard], names: &HashMap<u32, &str>) {
     heard.iter_mut().for_each(|h| h.voice = first.get(&h.voice).copied().unwrap_or(h.voice));
 }
 
+/// Whether the browser heard the call that was recorded, and not another one in a tab next to it: then talking and
+/// silence go together. As a correlation, made-up calls have 0.78 or more with themselves, but with each other 0.36 at
+/// most, 0.5 now and then in a few seconds.
+fn same_call(lines: &[Line], heard: &[Heard]) -> bool {
+    let late = delay(lines, heard);
+    let heard = steps(heard.iter().map(|h| (h.start_ms - late, h.end_ms - late)));
+    let said = steps(lines.iter().map(|l| (l.start_ms, l.end_ms)));
+    let mut order: Vec<i64> = heard.iter().copied().collect();
+    order.sort_unstable();
+    // Only while the browser was there. It may have come later, left earlier or been away for a while: nothing for half
+    // a minute.
+    let mut there: HashSet<i64> = order.iter().copied().collect();
+    there.extend(order.windows(2).filter(|w| w[1] - w[0] < 30_000 / STEP).flat_map(|w| w[0]..w[1]));
+    let [all, h, s, both] =
+        [there.len(), heard.len(), said.intersection(&there).count(), said.intersection(&heard).count()]
+            .map(|n| n as f64);
+    // Without any silence there is nothing to compare, and the result is no number.
+    (all * both - h * s) / (h * s * (all - h) * (all - s)).sqrt() >= 0.5
+}
+
+const STEP: i64 = 50;
+
+fn steps(times: impl Iterator<Item = (i64, i64)>) -> HashSet<i64> {
+    times.flat_map(|(start, end)| start.div_euclid(STEP)..end.div_euclid(STEP)).collect()
+}
+
 /// By how much the browser is late, up to five seconds: where most of what it heard falls into lines. With less than
 /// half a minute that could be chance.
 fn delay(lines: &[Line], heard: &[Heard]) -> i64 {
-    const STEP: i64 = 50;
-    let steps = |start: i64, end: i64| start.div_euclid(STEP)..end.div_euclid(STEP);
-    let said: HashSet<i64> = lines.iter().flat_map(|l| steps(l.start_ms, l.end_ms)).collect();
-    let heard: HashSet<i64> = heard.iter().flat_map(|h| steps(h.start_ms, h.end_ms)).collect();
+    let said = steps(lines.iter().map(|l| (l.start_ms, l.end_ms)));
+    let heard = steps(heard.iter().map(|h| (h.start_ms, h.end_ms)));
     if heard.len() < 600 {
         return 0;
     }
@@ -311,6 +340,13 @@ mod tests {
         // The browser was there but unsure: the voice does not help out.
         let both = [(0, 6_000, "s1"), (20_000, 23_000, "s1")];
         assert_eq!(who(&both, &[(1, 0, 6_000), (1, 20_000, 23_000), (2, 20_000, 23_000)]), "A-");
+        // The browser was only there for a small part: who else the voice is, nobody knows.
+        let rest = [(0, 6_000, "s1"), (20_000, 34_000, "s1")];
+        assert_eq!(who(&rest, &[(1, 0, 6_000)]), "AA");
+        assert_eq!(who(&[rest[0], (20_000, 35_000, "s1")], &[(1, 0, 6_000)]), "A-");
+        // Hardly anybody else, but more than a word.
+        let nearly = [(0, 38_000, "s1"), (38_000, 40_000, "s1"), (50_000, 53_000, "s1")];
+        assert_eq!(who(&nearly, &[(1, 0, 38_000), (2, 38_000, 40_000)]), "AB-");
         // While Hex hears two voices, nothing counts for either.
         let over = [(0, 6_000, "s1"), (1_000, 5_000, "s2"), (20_000, 23_000, "s1")];
         assert_eq!(who(&over, &[(1, 0, 6_000)]), "AA-");
@@ -326,6 +362,40 @@ mod tests {
         };
         assert_eq!(voices(&[(2, 0, 3_000), (2, 5_000, 8_000), (1, 60_000, 63_000)]), [2, 2, 2], "reloaded");
         assert_eq!(voices(&[(1, 0, 3_000), (2, 5_000, 8_000), (1, 60_000, 63_000)]), [1, 2, 1], "two people");
+    }
+
+    #[test]
+    fn another_call_in_the_browser_says_nothing() {
+        // Turns and pauses of made-up calls, somewhere between one and six seconds.
+        let call = |mut seed: i64| -> Vec<(i64, i64, i64)> {
+            let mut at = 0;
+            let mut next = |from: i64, to: i64| {
+                seed = seed * 48_271 % 2_147_483_647;
+                from + seed % (to - from)
+            };
+            let turn = |_| {
+                let start = at + next(300, 3_000);
+                at = start + next(1_000, 6_000);
+                (next(1, 4), start, at)
+            };
+            (0..60).map(turn).collect()
+        };
+        let lines = |c: &[(i64, i64, i64)]| -> Vec<Line> {
+            c.iter().map(|&(_, start_ms, end_ms)| Line { start_ms, end_ms, voice: None }).collect()
+        };
+        let heard = |c: &[(i64, i64, i64)]| -> Vec<Heard> {
+            c.iter().map(|&(v, s, e)| Heard { voice: v as u32, start_ms: s + 1_400, end_ms: e + 1_500 }).collect()
+        };
+        let calls: Vec<_> = (1..12).map(|i| call(i * 7_919)).collect();
+        for (i, a) in calls.iter().enumerate() {
+            for (j, b) in calls.iter().enumerate() {
+                assert_eq!(same_call(&lines(a), &heard(b)), i == j, "{i} {j}");
+                assert_eq!(same_call(&lines(a), &heard(&b[20..35])), i == j, "{i} {j}, a part");
+            }
+            let away: Vec<_> = a[..20].iter().chain(&a[40..]).copied().collect();
+            assert!(same_call(&lines(a), &heard(&away)), "{i}, away for a while");
+        }
+        assert!(!same_call(&lines(&calls[0]), &[]) && !same_call(&[], &heard(&calls[0])));
     }
 
     #[test]

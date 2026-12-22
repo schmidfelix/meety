@@ -4,6 +4,7 @@
 
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
+use std::time::{Duration, Instant};
 
 use rune::{El, Tx, row, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, Kit, glyphs};
@@ -20,6 +21,8 @@ pub struct Offers {
     pub word: Option<Word>,
     /// Who spoke according to Google Meet.
     pub meet: Vec<String>,
+    /// Since when all of them are shown, if the user asked for that.
+    pub meet_all: Option<Instant>,
     pub speaker: Option<Speaker>,
 }
 
@@ -63,6 +66,7 @@ pub fn offers(conn: &Connection, id: &str) -> Result<Offers> {
     Ok(Offers {
         word: word(conn, id, &guests, &lines)?,
         meet: voices::offer(conn, id)?,
+        meet_all: None,
         speaker: speaker(conn, id, &guests, &lines)?,
     })
 }
@@ -74,7 +78,7 @@ pub fn answer(conn: &Connection, id: &str, kind: Kind, heard: &str, correct: &st
         Kind::Word => "word",
         Kind::Speaker => "speaker",
         // It keeps its own books, for each line.
-        Kind::Meet => return if taken { voices::take(conn, id) } else { voices::dismiss(conn, id) },
+        Kind::Meet => return voices::dismiss(conn, id),
     };
     conn.execute(
         "INSERT OR REPLACE INTO name_offers (meeting_id, kind, heard, correct, state) VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -483,14 +487,23 @@ impl State {
         self.replace_name(heard, correct, Some(false));
     }
 
-    /// Names the speakers as in Google Meet.
-    pub fn take_meet(&mut self, tx: &mut Tx) {
-        let Some(open) = self.open.as_mut().filter(|o| !o.offers.meet.is_empty()) else { return };
+    fn show_meet(&mut self, tx: &mut Tx) {
+        tx.instant();
+        if let Some(open) = &mut self.open {
+            open.offers.meet_all = Some(Instant::now());
+        }
+    }
+
+    /// Names the speakers as in Google Meet, only those the user has seen.
+    fn take_meet(&mut self, tx: &mut Tx) {
+        // The button takes the place of "Show all", so a double click there would take them.
+        let seen = |o: &&mut Open| o.offers.meet_all.is_none_or(|at| at.elapsed() > Duration::from_millis(700));
+        let Some(open) = self.open.as_mut().filter(|o| !o.offers.meet.is_empty()).filter(seen) else { return };
         let (id, names) = (open.id.clone(), std::mem::take(&mut open.offers.meet));
         tx.instant();
         self.change(
-            move |conn| answer(conn, &id, Kind::Meet, "", "", true).map(|()| id),
-            move |s, id, tx| {
+            move |conn| voices::take(conn, &id, &names).map(|()| (id, names)),
+            move |s, (id, names), tx| {
                 s.load_transcript(tx);
                 s.offer(format!("Named {}.", listed(&names)), Some(Revert::Voices(id)), Next::Again, tx);
             },
@@ -560,10 +573,25 @@ fn listed(names: &[String]) -> String {
 /// Above the transcript or at the people.
 pub fn speaker_offer(open: &Open, k: &Kit) -> Option<El> {
     if !open.offers.meet.is_empty() {
-        let names = listed(&open.offers.meet);
-        let take = ("Name", format!("Name the speakers from Meet: {names}"));
+        // They come from other people and go to Claude with the transcript, so nobody takes one unseen.
+        let all = &open.offers.meet;
+        let short = listed(all);
+        let hidden = open.offers.meet_all.is_none() && all.len() > 3;
+        let names = if hidden { short } else { all.join(", ") };
         let line = format!("Name the speakers from Meet? {names}");
-        return Some(quiet(line, take, State::take_meet, None, Kind::Meet, k));
+        let all = format!("the {} names from Meet", all.len());
+        return Some(if hidden {
+            quiet(line, ("Show all", format!("Show all of {all}")), State::show_meet, None, Kind::Meet, k)
+        } else {
+            quiet(
+                line,
+                ("Name", format!("Name the speakers from Meet: {names}")),
+                State::take_meet,
+                None,
+                Kind::Meet,
+                k,
+            )
+        });
     }
     let Speaker { now, name, .. } = open.offers.speaker.as_ref()?;
     let line = format!("Is “{now}” {name}?");
@@ -916,6 +944,41 @@ mod tests {
         assert!(offers(&rt.state).meet.is_empty() && offers(&rt.state).speaker.is_some());
         rt.state.back.as_ref().unwrap().store.flush();
         assert_eq!(voices::offer(&conn, "m1").unwrap(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn nobody_takes_names_from_meet_unseen() {
+        let (mut rt, dir, _say) = opened("names-meet-all", "Text");
+        let mut conn = db::open(&dir).unwrap();
+        meeting(&mut conn, "m1", &[], &["Eins.", "Ja.", "Zwei.", "Ja.", "Drei.", "Ja.", "Vier."]);
+        let add = |i: i64, name: &str| {
+            let sql = "INSERT INTO meet_lines (meeting_id, start_ms, end_ms, voice, name) VALUES ('m1', ?1, ?1 + 9000, ?1, ?2)";
+            conn.execute(sql, params![i * 20_000, name]).unwrap();
+        };
+        (0..).zip(["Anna", "Ben", "Cem", "Dora"]).for_each(|(i, name)| add(i, name));
+        let offers = |s: &State| s.open.as_ref().unwrap().offers.clone();
+        rt.update(|s, tx| {
+            s.transcript_open = true;
+            s.load_transcript(tx);
+            s.load_offers();
+        });
+        wait(&mut rt, |s| offers(s).meet.len() == 4);
+        rt.frame(1.0 / 60.0);
+        click(&mut rt, "offer-take");
+        rt.frame(1.0 / 60.0);
+        click(&mut rt, "offer-take");
+        assert!(
+            offers(&rt.state).meet_all.is_some() && offers(&rt.state).meet.len() == 4,
+            "a double click only shows them"
+        );
+        std::thread::sleep(Duration::from_millis(750));
+        // Something else has come up meanwhile.
+        conn.execute("UPDATE meet_lines SET name = 'Eva' WHERE name = 'Dora'", []).unwrap();
+        rt.frame(1.0 / 60.0);
+        click(&mut rt, "offer-take");
+        rt.state.back.as_ref().unwrap().store.flush();
+        let sql = "SELECT group_concat(name, ' ') FROM (SELECT name FROM meet_lines WHERE taken ORDER BY start_ms)";
+        assert_eq!(conn.query_row(sql, [], |r| r.get::<_, String>(0)).unwrap(), "Anna Ben Cem");
     }
 
     #[test]

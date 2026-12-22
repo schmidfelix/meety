@@ -443,7 +443,7 @@ pub mod tests {
         // What the user has named stays.
         db::rename_speaker(&conn, "m1", "s1", "Mia").unwrap();
         assert_eq!(voices::offer(&conn, "m1").unwrap(), ["Ben"]);
-        voices::take(&conn, "m1").unwrap();
+        voices::take(&conn, "m1", &voices::offer(&conn, "m1").unwrap()).unwrap();
         assert_eq!(shown(&conn), ["Me", "Mia", "Ben"]);
         db::rename_speaker(&conn, "m1", "meet:2", "Benno").unwrap();
         // Hex writes it anew.
@@ -463,8 +463,10 @@ pub mod tests {
         let (hex, mut conn) = setup("meet-known");
         write(&hex, "m1", &MANIFEST.replace("Speaker 1", "Mia"), LINES);
         let heard = voices::Heard { voice: 1, start_ms: 1_767_260_004_000, end_ms: 1_767_260_005_000 };
+        // With a pause, or nobody could tell that it is the same call.
+        let next = voices::Heard { voice: 2, start_ms: 1_767_260_006_000, end_ms: 1_767_260_007_000 };
         let named = voices::Named { voice: 1, name: "Anna".into(), sure: 0.8 };
-        voices::keep(&mut conn, "m1", &[heard], &[named]).unwrap();
+        voices::keep(&mut conn, "m1", &[heard, next], &[named]).unwrap();
         scan(&hex, &mut conn);
         assert!(voices::offer(&conn, "m1").unwrap().is_empty());
     }
@@ -475,8 +477,10 @@ pub mod tests {
         // Hex may not call the voice anything.
         write(&hex, "m1", &MANIFEST.replace("\"name\":\"Speaker 1\",", ""), LINES);
         let heard = voices::Heard { voice: 1, start_ms: 1_767_260_004_000, end_ms: 1_767_260_005_000 };
+        // With a pause, or nobody could tell that it is the same call.
+        let next = voices::Heard { voice: 2, start_ms: 1_767_260_006_000, end_ms: 1_767_260_007_000 };
         let named = voices::Named { voice: 1, name: "Anna".into(), sure: 0.8 };
-        voices::keep(&mut conn, "m1", &[heard], &[named]).unwrap();
+        voices::keep(&mut conn, "m1", &[heard, next], &[named]).unwrap();
         scan(&hex, &mut conn);
         assert_eq!(voices::offer(&conn, "m1").unwrap(), ["Anna"]);
         for (name, offered) in [("Speaker 12", true), ("Speaker 2 Mia", false), ("Mia", false)] {
@@ -484,7 +488,7 @@ pub mod tests {
             scan(&hex, &mut conn);
             assert_eq!(!voices::offer(&conn, "m1").unwrap().is_empty(), offered, "{name}");
         }
-        voices::take(&conn, "m1").unwrap();
+        voices::take(&conn, "m1", &["Anna".into()]).unwrap();
         assert_eq!(db::transcript(&conn, "m1").unwrap().lines[1].speaker, "Mia");
     }
 }

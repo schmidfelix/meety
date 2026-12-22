@@ -833,7 +833,7 @@ mod tests {
                    SELECT meeting_id, start_ms, end_ms, 1, 'Carla' FROM segments WHERE meeting_id = 'neither' AND seq = 1";
         conn.execute(sql, []).unwrap();
         assert!(ids(&conn, "carla").is_empty());
-        crate::voices::take(&conn, "neither").unwrap();
+        crate::voices::take(&conn, "neither", &crate::voices::offer(&conn, "neither").unwrap()).unwrap();
         assert_eq!(look("carla")[0].people, ["Carla"]);
         assert_eq!(look("carla johanna")[0].spot, Spot::Said { seq: 1, speaker: "Carla".into(), start_ms: 9_000 });
 
