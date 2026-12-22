@@ -660,6 +660,32 @@ mod tests {
         assert_eq!(rows(&dir)[0].0, "event-a", "the user said no");
     }
 
+    /// Notes go to their recording before the list is made anew.
+    #[test]
+    fn notes_can_join_while_the_list_shows_them() {
+        for (i, query) in ["", "nordwind"].into_iter().enumerate() {
+            let (mut rt, dir) = start(&format!("prep-list-{i}"));
+            prepared(&mut rt);
+            let conn = db::open(&dir).unwrap();
+            live::save_notes(&conn, "draft-1", "<p>Nordwind old</p>").unwrap();
+            conn.execute("UPDATE notes SET created_at_ms = 1000 WHERE id = 'draft-1'", []).unwrap();
+            rt.update(|s, _| s.reload());
+            wait(&mut rt, |s| s.record.loose.len() == 2);
+            assert_eq!(rt.state.record.loose[1].id, "draft-1", "below the one that goes");
+            rt.update(|s, tx| {
+                s.query = rune::TextEdit::new(query);
+                s.query_changed(tx);
+            });
+            rt.frame(1.0 / 60.0);
+            assert!(rt.state.open.is_none() && rt.find("notes/draft-1").is_some());
+            assert_eq!(rt.find("notes/event-a").is_some(), !query.is_empty());
+            // Hex begins by itself, as it does with the call.
+            hex(&mut rt, "r1", Some("Nordwind weekly"), Status::Recording);
+            wait(&mut rt, |s| s.record.loose.iter().all(|l| l.id != "event-a"));
+            assert!(rt.find("notes/draft-1").is_some());
+        }
+    }
+
     /// The writer is busy, for example with the import, while the user opens the page and types.
     #[test]
     fn typing_before_the_notes_are_loaded_adds_to_them() {

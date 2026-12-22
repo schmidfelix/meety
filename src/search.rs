@@ -334,7 +334,7 @@ impl State {
 
     /// The results in the list; titles that match are above and not repeated.
     fn shown_inside(&self) -> impl Iterator<Item = &Found> {
-        self.results().map(|i| &self.inside.found[i])
+        self.results()
     }
 
     /// Shows the place a result stands for, once its text is there. `written`: the summary or the notes are.

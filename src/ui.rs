@@ -142,17 +142,26 @@ pub fn kits() -> [Rc<Kit>; 2] {
     [kit("#ffffff", "#1d1d1f", "#2a6ae0"), kit("#1c1c1e", "#ececee", "#7fb0ff")]
 }
 
+/// Meetings, notes and results by id, as they can change before the list is made anew. One that is gone shows nothing.
 enum HomeRow {
     Day(String),
-    Meeting(usize),
-    /// Notes without a meeting, by their place in `Recorder::loose`.
-    Loose(usize),
+    Meeting(String),
+    /// Notes without a meeting.
+    Loose(String),
     /// From here on what was found in the meetings.
     Inside,
-    /// By its place in `Inside::found`.
-    Found(usize),
+    Found(String),
     /// Leads to the rest, how many there are in all.
     All(usize),
+}
+
+impl HomeRow {
+    fn titled(&self) -> Option<&str> {
+        match self {
+            HomeRow::Meeting(id) | HomeRow::Loose(id) => Some(id),
+            _ => None,
+        }
+    }
 }
 
 impl State {
@@ -271,7 +280,7 @@ impl State {
         self.home.clear();
         let mut day = None;
         let everywhere = self.manage.place == Place::All && self.manage.tag.is_none();
-        let loose = self.record.loose.iter().enumerate().filter(|(_, l)| {
+        let loose = self.record.loose.iter().filter(|l| {
             let title = fold(&record::loose_title(l));
             let fits = if words.is_empty() { everywhere } else { words.iter().all(|w| title.contains(w)) };
             // The current recording is in the toolbar, and notes for an event in the block above are with it.
@@ -281,7 +290,7 @@ impl State {
             fits && !self.record.is_open(&l.id) && !in_today
         });
         let mut loose = loose.peekable();
-        for (i, m) in self.meetings.iter().enumerate() {
+        for m in &self.meetings {
             let title = fold(&format!("{} {}", m.title, m.planned.as_deref().unwrap_or_default()));
             let fits = if words.is_empty() {
                 let folder = match self.manage.place {
@@ -295,9 +304,9 @@ impl State {
             if !fits {
                 continue;
             }
-            let newer = std::iter::from_fn(|| loose.next_if(|(_, l)| l.at_ms > m.started_at_ms));
-            let newer = newer.map(|(i, l)| (&l.day, HomeRow::Loose(i)));
-            for (of, row) in newer.collect::<Vec<_>>().into_iter().chain([(&m.day, HomeRow::Meeting(i))]) {
+            let newer = std::iter::from_fn(|| loose.next_if(|l| l.at_ms > m.started_at_ms));
+            let newer = newer.map(|l| (&l.day, HomeRow::Loose(l.id.clone())));
+            for (of, row) in newer.collect::<Vec<_>>().into_iter().chain([(&m.day, HomeRow::Meeting(m.id.clone()))]) {
                 if day != Some(of) {
                     self.home.push(HomeRow::Day(of.clone()));
                     day = Some(of);
@@ -305,40 +314,33 @@ impl State {
                 self.home.push(row);
             }
         }
-        for (i, l) in loose {
+        for l in loose {
             if day != Some(&l.day) {
                 self.home.push(HomeRow::Day(l.day.clone()));
                 day = Some(&l.day);
             }
-            self.home.push(HomeRow::Loose(i));
+            self.home.push(HomeRow::Loose(l.id.clone()));
         }
-        let found: Vec<usize> = self.results().collect();
+        let found: Vec<String> = self.results().map(|f| f.id.clone()).collect();
         if !words.is_empty() && !found.is_empty() {
             let shown = if self.inside.all { found.len() } else { search::SHOWN };
             self.home.push(HomeRow::Inside);
-            self.home.extend(found.iter().take(shown).map(|i| HomeRow::Found(*i)));
-            if found.len() > shown {
-                self.home.push(HomeRow::All(found.len()));
+            let count = found.len();
+            self.home.extend(found.into_iter().take(shown).map(HomeRow::Found));
+            if count > shown {
+                self.home.push(HomeRow::All(count));
             }
         }
     }
 
     /// What was found in the meetings, without those whose title is in the list already. Deleted ones are gone here
     /// before they are in the database.
-    pub fn results(&self) -> impl Iterator<Item = usize> {
-        let titles: HashSet<&str> = self.home.iter().filter_map(|row| self.titled(row)).collect();
+    pub fn results(&self) -> impl Iterator<Item = &search::Found> {
+        let titles: HashSet<&str> = self.home.iter().filter_map(HomeRow::titled).collect();
         let there: HashSet<&str> = self.meetings.iter().map(|m| &*m.id).collect();
         let loose = |id: &str| !self.record.is_open(id) && self.record.loose.iter().any(|l| l.id == id);
         let fits = move |f: &search::Found| !titles.contains(&*f.id) && (there.contains(&*f.id) || loose(&f.id));
-        self.inside.found.iter().enumerate().filter(move |(_, f)| fits(f)).map(|(i, _)| i)
-    }
-
-    fn titled(&self, row: &HomeRow) -> Option<&str> {
-        match row {
-            HomeRow::Meeting(i) => Some(&self.meetings[*i].id),
-            HomeRow::Loose(i) => Some(&self.record.loose[*i].id),
-            _ => None,
-        }
+        self.inside.found.iter().filter(move |f| fits(f))
     }
 
     /// Result of an import pass; also refreshes the open meeting.
@@ -440,9 +442,9 @@ impl State {
 
     /// The visible meetings, from top to bottom.
     pub fn listed(&self) -> impl Iterator<Item = &Meeting> {
-        self.home.iter().filter_map(|row| match row {
-            HomeRow::Meeting(i) => Some(&self.meetings[*i]),
-            HomeRow::Found(i) => self.meetings.iter().find(|m| m.id == self.inside.found[*i].id),
+        let meetings: HashMap<&str, &Meeting> = self.meetings.iter().map(|m| (&*m.id, m)).collect();
+        self.home.iter().filter_map(move |row| match row {
+            HomeRow::Meeting(id) | HomeRow::Found(id) => meetings.get(&**id).copied(),
             _ => None,
         })
     }
@@ -450,9 +452,9 @@ impl State {
     /// Everything in the list that can be chosen, by id: meetings, and notes without one.
     pub fn ids(&self) -> impl Iterator<Item = &str> {
         self.home.iter().filter_map(|row| match row {
-            HomeRow::Found(i) => Some(&*self.inside.found[*i].id),
+            HomeRow::Found(id) => Some(&**id),
             HomeRow::All(_) => Some(search::ALL),
-            _ => self.titled(row),
+            _ => row.titled(),
         })
     }
 
@@ -844,33 +846,33 @@ fn home(s: &State, k: &Rc<Kit>, (width, height): (f32, f32), glass: bool) -> El 
         58.0,
         |s, i| match &s.home[i] {
             HomeRow::Day(day) => Cow::Owned(format!("day/{day}")),
-            HomeRow::Meeting(m) => Cow::Borrowed(&s.meetings[*m].id),
-            HomeRow::Loose(i) => Cow::Owned(format!("notes/{}", s.record.loose[*i].id)),
+            HomeRow::Meeting(id) => Cow::Borrowed(&**id),
+            HomeRow::Loose(id) => Cow::Owned(format!("notes/{id}")),
             HomeRow::Inside => Cow::Borrowed("inside"),
-            HomeRow::Found(i) => s.row_key(&s.inside.found[*i].id),
+            HomeRow::Found(id) => s.row_key(id),
             HomeRow::All(_) => Cow::Borrowed(search::ALL),
         },
         move |s, i| match &s.home[i] {
             HomeRow::Day(day) => {
                 text(day.clone()).font(kit.ty.ui_medium).color(kit.c.text_muted).pt(22.0).pb(6.0).role("heading")
             }
-            HomeRow::Meeting(m) => {
-                let m = &s.meetings[*m];
+            HomeRow::Meeting(id) => {
+                let Some(m) = s.meetings.iter().find(|m| m.id == *id) else { return row() };
                 let chosen = chosen.as_deref() == Some(&m.id) || s.manage.marked.contains(&m.id);
                 // Goes without saying in the folder itself.
                 let folder = (s.searching() || s.manage.place == Place::All)
                     .then(|| manage::folder_of(s, m, chosen, if width < 640.0 { 96.0 } else { 160.0 }, &kit));
                 meeting_row(m, chosen, folder, &kit)
             }
-            HomeRow::Loose(i) => {
-                let l = &s.record.loose[*i];
+            HomeRow::Loose(id) => {
+                let Some(l) = s.record.loose.iter().find(|l| l.id == *id) else { return row() };
                 record::loose_row(l, chosen.as_deref() == Some(&l.id), &kit)
             }
             HomeRow::Inside => {
                 text("In meetings").font(kit.ty.ui_medium).color(kit.c.text_muted).pt(22.0).pb(6.0).role("heading")
             }
-            HomeRow::Found(i) => {
-                let found = &s.inside.found[*i];
+            HomeRow::Found(id) => {
+                let Some(found) = s.inside.found.iter().find(|f| f.id == *id) else { return row() };
                 let chosen = chosen.as_deref() == Some(&found.id) || s.manage.marked.contains(&found.id);
                 search::result(s, found, chosen, &kit)
             }
