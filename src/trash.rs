@@ -9,7 +9,7 @@ use crate::db::{self, Result};
 
 /// Every table with something about a meeting, and which rows; `?1` is a JSON list of meetings. In the order for
 /// bringing them back, because later ones refer to earlier ones. A new table belongs in here, a test reminds of it.
-const TABLES: [(&str, &str); 14] = [
+const TABLES: [(&str, &str); 16] = [
     ("meetings", "id IN (SELECT value FROM json_each(?1))"),
     ("speakers", OF_MEETING),
     ("segments", OF_MEETING),
@@ -28,6 +28,8 @@ const TABLES: [(&str, &str); 14] = [
         "event_id IN (SELECT b.event_id FROM briefings b, json_each(b.meetings) m
              WHERE m.value IN (SELECT value FROM json_each(?1)))",
     ),
+    ("action_runs", OF_MEETING),
+    ("actions", OF_MEETING),
 ];
 const OF_MEETING: &str = "meeting_id IN (SELECT value FROM json_each(?1))";
 
@@ -289,7 +291,11 @@ pub fn tidy(conn: &Connection) -> Result<()> {
 /// Answers in other chats stay, and so do older backups.
 pub fn purge(conn: &mut Connection, batch: Option<i64>) -> Result<()> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    if tx.execute("DELETE FROM trash WHERE batch = coalesce(?1, batch)", [batch])? > 0 {
+    // Suggestions rest on the whole transcript, so they go with every part of it.
+    let differs = format!("state IS NOT {}", db::TRANSCRIPT_STATE);
+    let stale = tx.execute(&format!("DELETE FROM actions WHERE status = 'open' AND {differs}"), [])?
+        + tx.execute(&format!("UPDATE actions SET content = NULL WHERE content IS NOT NULL AND {differs}"), [])?;
+    if tx.execute("DELETE FROM trash WHERE batch = coalesce(?1, batch)", [batch])? + stale > 0 {
         untidy(&tx)?;
     }
     tx.commit()?;
@@ -347,6 +353,11 @@ mod tests {
             conn.execute("INSERT INTO suggestions (meeting_id, name) VALUES (?1, ?2)", [id, text]).unwrap();
             let sql = "INSERT INTO briefings VALUES ('e-' || ?1, 1, json_array('other', ?1), '', 1, ?2)";
             conn.execute(sql, [id, text]).unwrap();
+            conn.execute("INSERT INTO action_runs (meeting_id, state) VALUES (?1, '1:1')", [id]).unwrap();
+            let sql = "INSERT INTO actions (meeting_id, state, status, kind, content, sources)
+                       VALUES (?1, '1:1', ?3, 'mail', ?2, '[]')";
+            conn.execute(sql, [id, text, "open"]).unwrap();
+            conn.execute(sql, [id, text, "done"]).unwrap();
         }
         let folder = filing::create_folder(&conn, "Garten").unwrap();
         filing::place(&mut conn, &["m1".into()], Some(folder), filing::Scope::Auto).unwrap();
@@ -675,5 +686,19 @@ mod tests {
         assert!(clean(&mut conn, "m1", false, true).unwrap());
         assert_eq!((left(&conn), db::summary(&conn, "m1").unwrap().html), (0, None));
         assert!(!in_files(&dir));
+    }
+
+    #[test]
+    fn suggestions_go_with_a_part_of_the_transcript() {
+        let mut conn = full(&crate::hex::tests::temp_dir("trash-actions"));
+        let count = |conn: &Connection| -> (i64, i64) {
+            let sql = "SELECT count(*), count(content) FROM actions WHERE meeting_id = 'm1'";
+            conn.query_row(sql, [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap()
+        };
+        purge(&mut conn, None).unwrap();
+        assert_eq!(count(&conn), (2, 2));
+        conn.execute("DELETE FROM segments WHERE meeting_id = 'm1'", []).unwrap();
+        purge(&mut conn, None).unwrap();
+        assert_eq!(count(&conn), (1, 0), "a handled one without its text");
     }
 }

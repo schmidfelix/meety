@@ -288,6 +288,35 @@ const MIGRATIONS: &[&str] = &[
     -- The event whose recording was started from the home page, until the meeting is assigned to it.
     ALTER TABLE notes ADD COLUMN event_id TEXT;
 ",
+    "
+    -- Suggestions for what to do after a meeting; see actions.rs.
+    -- state: transcript version and number of lines, which removing a passage changes and undo restores.
+    CREATE TABLE action_runs (
+        meeting_id TEXT PRIMARY KEY REFERENCES meetings(id) ON DELETE CASCADE,
+        state      TEXT NOT NULL,
+        -- Calls to the AI for this state, counted before they begin.
+        calls      INTEGER NOT NULL DEFAULT 0,
+        finished   INTEGER NOT NULL DEFAULT 0,
+        -- The user asked for it, and why that failed.
+        wanted     INTEGER NOT NULL DEFAULT 0,
+        error      TEXT
+    ) WITHOUT ROWID;
+    -- AUTOINCREMENT: a click on a suggestion that is gone must not reach another one.
+    CREATE TABLE actions (
+        id         INTEGER PRIMARY KEY AUTOINCREMENT,
+        meeting_id TEXT NOT NULL REFERENCES meetings(id) ON DELETE CASCADE,
+        state      TEXT NOT NULL,
+        status     TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open', 'done', 'dismissed')),
+        kind       TEXT NOT NULL CHECK (kind IN ('block', 'reminder', 'mail')),
+        -- JSON. NULL: handled, but what it rests on was removed; the rest keeps it from being suggested again.
+        content    TEXT,
+        -- JSON: line number and start of every transcript line it rests on.
+        sources    TEXT NOT NULL,
+        -- JSON: what was created in Calendar or Reminders, for undo.
+        created    TEXT
+    );
+    CREATE INDEX actions_meeting ON actions(meeting_id);
+",
 ];
 
 /// A meeting as it comes from the source.
@@ -659,6 +688,10 @@ pub const TITLE: &str = "coalesce(user_title, ai_title, event_title, title)";
 pub const PLANNED: &str = "coalesce(event_title, CASE WHEN NOT default_title THEN title END)";
 pub const FOLDER: &str =
     "CASE WHEN folder_by_user THEN folder_id ELSE (SELECT folder_id FROM series WHERE id = meetings.series) END";
+
+/// For tables with a `meeting_id`: changes with every part of the transcript, see `action_runs`.
+pub const TRANSCRIPT_STATE: &str = "(SELECT m.transcript_version || ':' ||
+    (SELECT count(*) FROM segments s WHERE s.meeting_id = m.id) FROM meetings m WHERE m.id = meeting_id)";
 
 pub fn split_lines(s: Option<String>) -> Vec<String> {
     s.iter().flat_map(|s| s.lines()).map(str::to_owned).collect()
