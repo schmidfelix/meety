@@ -21,6 +21,12 @@ pub struct Offers {
     pub speaker: Option<Speaker>,
 }
 
+impl Offers {
+    pub fn any(&self) -> bool {
+        self.word.is_some() || self.speaker.is_some()
+    }
+}
+
 /// "Maier → Mayr, 4 places".
 #[derive(Clone, Debug, PartialEq)]
 pub struct Word {

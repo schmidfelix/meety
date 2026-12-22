@@ -933,7 +933,8 @@ pub fn view(s: &State, open: &Open, k: &Rc<Kit>, (width, height): (f32, f32), gl
             scroller(transcript_key(&open.page), transcript(s, open, k).pb(if split.is_none() { below } else { 64.0 }));
         let list = k.scroll_bar(list.scroll(rune::ScrollSpec { stick_bottom: follow }));
         // The people show the one about a voice themselves.
-        let offer = if matches!(open.overlay, Some(Overlay::People)) { None } else { names::offer(open, k) };
+        let turn = m.is_none_or(|m| s.turn_of(m, open) == Some(manage::Offer::Name));
+        let offer = names::offer(open, k).filter(|_| turn && !matches!(open.overlay, Some(Overlay::People)));
         let offer = offer.map(|o| o.key("offer").pl(40.0).pr(34.0).pb(8.0));
         let column = col()
             .key("transcript")
@@ -1520,7 +1521,7 @@ fn overlay_view(s: &State, open: &Open, m: &Meeting, overlay: &Overlay, k: &Rc<K
                 .placement(Placement::BottomStart)
                 .focus_return_key(manage::PEOPLE_KEY)
                 .width(320.0)
-                .child(manage::people(m, open, k))
+                .child(manage::people(s, m, open, k))
                 .build_overlay(k, layer);
         }
         Overlay::Step(e) => steps::value_view(open, e, k, glass, layer),

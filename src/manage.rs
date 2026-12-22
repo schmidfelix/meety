@@ -109,6 +109,14 @@ impl Manage {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Offer {
+    Event,
+    Folder,
+    /// A misheard name, or who the other voice is.
+    Name,
+}
+
 #[derive(Clone, Copy, PartialEq)]
 pub enum Pick {
     Folder,
@@ -1088,6 +1096,19 @@ impl State {
         });
     }
 
+    /// The one suggestion a meeting shows; the next one follows when this is answered or dismissed. First where it
+    /// belongs, as that helps with the others. The next steps are no part of this.
+    pub fn turn_of(&self, m: &Meeting, open: &Open) -> Option<Offer> {
+        let unsure = m.event.is_none() && !m.event_by_user && open.choices.iter().any(|c| c.likely);
+        if unsure && self.place_in_series(m).is_none() {
+            Some(Offer::Event)
+        } else if m.suggested.is_some() {
+            Some(Offer::Folder)
+        } else {
+            open.offers.any().then_some(Offer::Name)
+        }
+    }
+
     /// All events of the series, newest first. Empty without a series.
     fn series<'a>(&'a self, m: &'a Meeting) -> impl Iterator<Item = &'a Meeting> {
         self.meetings.iter().filter(|o| o.series.is_some() && o.series == m.series)
@@ -1406,9 +1427,10 @@ pub fn meta(s: &State, m: &Meeting, open: &Open, width: f32, k: &Kit) -> El {
     };
     let space = if wide { 230.0 } else { 120.0 };
     let folder = folder.max_w(space).min_w(0.0).shrink().help("Move to folder  ⌘O");
+    let offer = s.turn_of(m, open);
     let folder = match &m.suggested {
-        Some(name) => suggestion(m, name, "pick-folder", space, k),
-        None => pick(folder, "pick-folder", Pick::Folder),
+        Some(name) if offer == Some(Offer::Folder) => suggestion(m, name, "pick-folder", space, k),
+        _ => pick(folder, "pick-folder", Pick::Folder),
     };
     let mut line = row().key("meta").w_full().gap(2.0).pt(2.0).ml(-8.0).center_y();
     line = line.child(show(date, || Overlay::Info)).child(folder);
@@ -1434,10 +1456,13 @@ pub fn meta(s: &State, m: &Meeting, open: &Open, width: f32, k: &Kit) -> El {
             .children(place)
             .child(step(&glyphs::CHEVRON_RIGHT, "Next event  ⌥⌘→", "series-next", 1));
         line = line.child(steps);
-    } else if m.event.is_none() && !m.event_by_user && open.choices.iter().any(|c| c.likely) {
+    } else if offer == Some(Offer::Event) {
         let label = if wide { "Which event?" } else { "Event?" };
         let ask = chip(Some(&glyphs::CALENDAR), label.into(), "pick-event").fill(k.c.text_accent.alpha(0.1));
-        line = line.child(pick(ask.help("Several events fit this recording"), "pick-event", Pick::Event));
+        let no = small(&glyphs::CLOSE, "It belongs to no event", "no-event", k)
+            .on_press(|s: &mut State, _: &mut Tx| s.link(None));
+        let ask = pick(ask.help("Several events fit this recording"), "pick-event", Pick::Event);
+        line = line.child(row().key("event-offer").center_y().child(ask).child(no));
     }
     let people = (m.attendees.len() + 1).max(open.people.len());
     if !m.attendees.is_empty() || !open.people.is_empty() {
@@ -1526,13 +1551,15 @@ pub fn info(s: &State, m: &Meeting, k: &Kit) -> El {
 }
 
 /// Behind the people: who spoke, with names to correct, and who was invited.
-pub fn people(m: &Meeting, open: &Open, k: &Kit) -> El {
+pub fn people(s: &State, m: &Meeting, open: &Open, k: &Kit) -> El {
     let heading = |s: &str| text(s.to_owned()).font(k.ty.ui).color(k.c.text_muted).px(10.0).pt(6.0).pb(2.0);
     let mut list = col().w_full().max_h(380.0).scroll(Default::default());
     if !open.people.is_empty() {
         list = list.child(heading("Speakers"));
     }
-    list = list.children(names::speaker_offer(open, k).map(|o| o.key("offer").pl(10.0).pr(4.0).pb(6.0)));
+    let offer =
+        names::speaker_offer(open, k).filter(|_| s.turn_of(m, open) == Some(Offer::Name) && open.offers.word.is_none());
+    list = list.children(offer.map(|o| o.key("offer").pl(10.0).pr(4.0).pb(6.0)));
     for (i, (key, name)) in open.people.iter().enumerate() {
         let line = row()
             .key(format!("person-{key}"))
@@ -2156,6 +2183,47 @@ mod tests {
     use crate::ui::tests::{opened, wait, write};
     use rune::{Mods, Runtime};
     use std::path::Path;
+
+    #[test]
+    fn a_meeting_shows_one_suggestion_and_the_next_one_only_after_it() {
+        let (mut rt, dir, _say) = opened("one-offer", "Text");
+        let conn = db::open(&dir).unwrap();
+        conn.execute("INSERT INTO suggestions (meeting_id, name) VALUES ('m1', 'Northwind')", []).unwrap();
+        rt.update(|s, _| s.reload());
+        wait(&mut rt, |s| s.meetings.iter().any(|m| m.id == "m1" && m.suggested.is_some()));
+        rt.update(|s, _| {
+            let open = s.open.as_mut().unwrap();
+            let event = crate::calendar::Event {
+                id: "e1".into(),
+                series: None,
+                title: "Weekly".into(),
+                start_ms: 0,
+                end_ms: 1,
+                all_day: false,
+                canceled: false,
+                attendees: vec![],
+                link: None,
+                calendar: "Work".into(),
+                copies: vec![],
+            };
+            open.choices = vec![crate::filing::Choice { event, when: "today".into(), likely: true }];
+            let (key, now, name) = ("system".into(), "Others".into(), "Mia Berg".into());
+            open.offers.speaker = Some(names::Speaker { key, now, name });
+        });
+        let shown = |rt: &mut Runtime<State>| {
+            rt.frame(1.0 / 60.0);
+            let open = rt.state.open.as_ref().unwrap();
+            let turn = rt.state.turn_of(rt.state.meetings.iter().find(|m| m.id == "m1").unwrap(), open);
+            (turn, rt.find("no-event").is_some(), rt.find("decline-m1").is_some())
+        };
+        assert_eq!(shown(&mut rt), (Some(Offer::Event), true, false));
+        crate::steps::tests::click(&mut rt, "no-event");
+        wait(&mut rt, |s| s.meetings.iter().any(|m| m.id == "m1" && m.event_by_user));
+        assert_eq!(shown(&mut rt), (Some(Offer::Folder), false, true));
+        crate::steps::tests::click(&mut rt, "decline-m1");
+        wait(&mut rt, |s| s.meetings.iter().all(|m| m.suggested.is_none()));
+        assert_eq!(shown(&mut rt), (Some(Offer::Name), false, false));
+    }
 
     #[test]
     fn keys_without_effect_say_why() {
