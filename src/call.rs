@@ -293,14 +293,14 @@ impl State {
     fn wait_for_hex(&mut self, what: What, tx: &mut Tx) {
         let after = self.record.current.as_ref().map(|r| r.id.clone());
         self.calls.waiting = Some(Waiting { what, since: now(), after, missed: false });
-        self.record_waiting(tx);
+        self.record_waiting(true, tx);
         self.refresh_hud();
         // Hex may never say anything again.
         if let (Some(_), Some(back)) = (&self.calls.waiting, &self.back) {
             let app = back.app.clone();
             std::thread::spawn(move || {
                 std::thread::sleep(Duration::from_millis(PATIENCE as u64 + 1000));
-                app.update(|s: &mut State, tx| s.record_waiting(tx));
+                app.update(|s: &mut State, tx| s.record_waiting(false, tx));
             });
         }
     }
@@ -392,8 +392,8 @@ impl State {
         }
     }
 
-    /// Hex takes a new recording only once it is done with the last one.
-    pub fn record_waiting(&mut self, tx: &mut Tx) {
+    /// Hex takes a new recording only once it is done with the last one. `clicked`: the user asked for it just now.
+    pub fn record_waiting(&mut self, clicked: bool, tx: &mut Tx) {
         let other =
             |w: &Waiting| self.recording().is_some_and(|r| !self.record.stopping && w.after.as_ref() != Some(&r.id));
         if self.calls.waiting.as_ref().is_some_and(other) {
@@ -413,9 +413,11 @@ impl State {
             }
             return self.refresh_hud();
         }
+        // Whoever is writing somewhere else must not find the rest of the sentence in these notes.
+        let page = clicked || !self.front.get() || self.is_next(self.open.as_ref()) && self.open.is_some();
         let Some(waiting) = self.calls.waiting.take_if(|_| idle) else { return };
         match &waiting.what {
-            What::Event(event) => self.record_event(event, tx),
+            What::Event(event) => self.record_event_on(event, page, tx),
             What::Notes(id, folder) => self.start(id.clone(), *folder, None),
         }
         // Until Hex has confirmed it.
@@ -714,7 +716,7 @@ mod tests {
 
         recorded(&mut rt, "7-1", "Etwas anderes", Status::Finished);
         // More news from Hex while it is starting.
-        rt.update(|s, tx| s.record_waiting(tx));
+        rt.update(|s, tx| s.record_waiting(false, tx));
         rt.update(|s, tx| s.record(tx));
         wait(&mut rt, |s| s.record.is_current("7-2"));
         assert_eq!(asked(&hex).matches("record|").count(), 1);
@@ -729,6 +731,30 @@ mod tests {
         assert!(!rt.state.is_next(rt.state.open.as_ref()));
         rt.update(|s, tx| s.record_missed(tx));
         assert!(rt.state.record.starting.is_some(), "only if the user still wants it");
+    }
+
+    #[test]
+    fn begins_without_taking_the_page_away() {
+        let (mut rt, _dir, _ai) = opened("ungestoert", "Beet");
+        let hex = fake("ungestoert-hex");
+        answer(&hex, 0, r#"{"version":6,"status":"done","changed":true,"id":"7-2"}"#);
+        rt.state.back.as_mut().unwrap().hex = hex.clone();
+        let open = |rt: &Runtime<State>| rt.state.open.as_ref().unwrap().id.clone();
+        let next = event("a", 1);
+        recorded(&mut rt, "7-1", "Etwas anderes", Status::Transcribing);
+        rt.update(|s, tx| s.join_and_record(&next, tx));
+        assert_eq!(open(&rt), "m1");
+        rt.state.front.set(true);
+        recorded(&mut rt, "7-1", "Etwas anderes", Status::Finished);
+        wait(&mut rt, |s| s.record.is_current("7-2"));
+        assert_eq!(open(&rt), "m1", "the user is writing there");
+        assert!(asked(&hex).contains(&format!("--title={}", next.title)), "{}", asked(&hex));
+
+        recorded(&mut rt, "7-2", &next.title, Status::Transcribing);
+        rt.update(|s, tx| s.join_and_record(&event("b", 1), tx));
+        rt.state.front.set(false);
+        recorded(&mut rt, "7-2", &next.title, Status::Finished);
+        assert_eq!(open(&rt), "event-b", "ready for notes when the user comes back");
     }
 
     #[test]
@@ -760,7 +786,7 @@ mod tests {
         rt.update(|s, tx| s.record(tx));
         let page = rt.state.open.as_ref().unwrap().id.clone();
         rt.state.calls.waiting.as_mut().unwrap().since -= PATIENCE + 1;
-        rt.update(|s, tx| s.record_waiting(tx));
+        rt.update(|s, tx| s.record_waiting(false, tx));
         assert!(matches!(rt.state.call_prompt(), Some(Prompt::Missed)), "without any news from Hex");
         rt.update(|s, tx| s.record(tx));
         assert!(matches!(rt.state.call_prompt(), Some(Prompt::Waiting { .. })), "the user still wants it");
@@ -770,7 +796,7 @@ mod tests {
         rt.update(|s, tx| s.record_event(&over, tx));
         assert!(rt.state.is_next(None), "it goes on longer than planned");
         rt.state.calls.waiting.as_mut().unwrap().since -= 20 * MINUTE;
-        rt.update(|s, tx| s.record_waiting(tx));
+        rt.update(|s, tx| s.record_waiting(false, tx));
         assert!(matches!(rt.state.call_prompt(), Some(Prompt::Missed)));
         over.id = "b".into();
         rt.update(|s, _| s.remind(vec![over], None));
