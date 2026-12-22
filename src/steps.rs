@@ -1189,6 +1189,17 @@ pub fn value_view(open: &Open, e: &Editing, k: &Kit, glass: bool, layer: &mut Ve
         .build_overlay(k, layer);
 }
 
+/// The AI does not get lines the user wrote or changed, as a mail could repeat what is private in them. So it does not
+/// know of a corrected deadline either.
+fn edited_hint(s: &State, open: &Open) -> Option<&'static str> {
+    let edited = matches!(&open.summary, Some(Ok(summary)) if summary.edited);
+    let from_notes = s.meetings.iter().any(|m| m.id == open.id && m.from_notes);
+    edited.then_some(match from_notes {
+        true => "You edited the summary. This email goes by your notes, so check dates and numbers.",
+        false => "You edited the summary. This email goes by what was said, so check dates and numbers.",
+    })
+}
+
 pub fn mail_view(s: &State, open: &Open, m: &Mail, k: &Kit, glass: bool, layer: &mut Vec<El>) {
     fn field(s: &mut State, of: fn(&mut Mail) -> &mut TextEdit) -> Option<&mut TextEdit> {
         match s.open.as_mut()?.overlay.as_mut()? {
@@ -1227,6 +1238,8 @@ pub fn mail_view(s: &State, open: &Open, m: &Mail, k: &Kit, glass: bool, layer: 
         let hint = format!("No address known for {}.", missing.join(", "));
         text(hint).font(k.ty.ui).color(k.c.text_muted).wrap().px(8.0).pb(6.0)
     });
+    let edited = edited_hint(s, open)
+        .map(|hint| text(hint).font(k.ty.ui).color(k.c.text_muted).wrap().px(8.0).pt(6.0).key("mail-edited"));
     let copy = Button::new("Copy text")
         .variant(ButtonVariant::Ghost)
         .on_press(|s: &mut State, tx: &mut Tx| s.mail_done(false, tx))
@@ -1249,6 +1262,7 @@ pub fn mail_view(s: &State, open: &Open, m: &Mail, k: &Kit, glass: bool, layer: 
         .child(col().w_full().children(missing))
         .child(line(&m.subject, "Subject", "Subject", |m| &mut m.subject))
         .child(body)
+        .child(col().w_full().children(edited))
         .child(col().w_full().children(m.error.as_ref().map(|e| error(e, k).key("mail-error"))))
         .child(row().w_full().gap(6.0).justify_end().pt(8.0).child(copy).child(go))
         .build_overlay(k, layer);
@@ -1719,6 +1733,23 @@ pub mod tests {
         assert_eq!((&*mail.to.text, to(&rt.state).as_str()), ("anna@new.example", "anna@new.example"));
         let Draft::Mail { body, .. } = &cards(&rt.state)[2].shown.draft else { panic!() };
         assert!(body.contains("Hello, ") && body.contains("again ") && body.contains("Hi Anna"), "{body}");
+    }
+
+    #[test]
+    fn a_mail_says_that_it_does_not_know_an_edited_summary() {
+        let (mut rt, dir, _say) = setup("steps-edited");
+        let mut conn = db::open(&dir).unwrap();
+        db::save_summary(&mut conn, "m1", "<ul data-list=\"todo\"><li>Ben: Slides by Friday</li></ul>").unwrap();
+        for (edited, sql) in [(false, "UPDATE summaries SET edited = 0"), (true, "UPDATE summaries SET edited = 1")] {
+            conn.execute(sql, []).unwrap();
+            let summary = db::summary(&conn, "m1").unwrap();
+            rt.update(|s, _| s.open.as_mut().unwrap().summary = Some(Ok(summary)));
+            click(&mut rt, "step-3-add");
+            assert_eq!(rt.find("mail-edited").is_some(), edited);
+            press(&mut rt, Key::Escape, false);
+        }
+        rt.update(|s, _| s.meetings.iter_mut().for_each(|m| m.from_notes = true));
+        assert!(edited_hint(&rt.state, rt.state.open.as_ref().unwrap()).unwrap().contains("your notes"));
     }
 
     /// What was removed from the transcript must not live on in a suggestion.
