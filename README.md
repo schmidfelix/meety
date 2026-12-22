@@ -190,7 +190,9 @@ Meety keeps its data in `~/Library/Application Support/Meety` on this Mac and ha
 
 Everything goes through the `claude` CLI and its account. Without a signed-in CLI, nothing is sent. Meety runs it without your Claude Code settings, tools, hooks and project files, and tells it not to save the session.
 
-**By itself, without a click**, Meety sends summaries, folder suggestions, briefings and suggested actions as listed below. There is no switch for that. This includes all meetings Hex still has when Meety starts for the first time.
+**By itself, without a click**, Meety sends summaries, folder suggestions, briefings and suggested actions as listed below. This includes all meetings Hex still has when Meety starts for the first time.
+
+**Never send to Claude** in the "…" menu of a meeting or a folder keeps it out of all of this: no summary, suggestions or briefing by itself, no questions about it, and nothing of it in questions about other meetings or in the MCP server. It also works during a recording and on the page of an event. A folder decides for everything in it, and a meeting that leaves such a folder stays out. It holds from then on; what was sent before can't be taken back. Turning it off again asks first, because Meety then sends right away what is missing. The only exception is a summary you ask for on such a meeting: Meety says what it would send, and after your click sends it that one time.
 
 - **Summary**, once per transcript, and again if you ask for it, also after changing your notes: transcript with speaker names, date, event title, people invited, your notes from the meeting, your template, and the tasks you ticked off if there was a summary before. Recordings with less than about 20 seconds of talking are left out.
 - **Folder suggestion**, once per meeting without a folder: its title, event title, people invited and their web domains, tags, search terms and the start of the summary; besides that the names of your folders with up to five meeting titles each, the folder names already suggested and the web domain of your own company. No transcript.

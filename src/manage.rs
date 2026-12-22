@@ -16,6 +16,7 @@ use crate::db::{self, Meeting};
 use crate::detail::{self, Open, Overlay, line_icon};
 use crate::filing::{self, Folder, Placed, Scope, Undo};
 use crate::folder;
+use crate::gate::{self, What};
 use crate::questions::Question;
 use crate::settings::Area;
 use crate::summary::TaskKey;
@@ -39,6 +40,8 @@ static TAG: Icon = line_icon(
     "tag",
     r#"<path d="M2.75 3.75C2.75 3.2 3.2 2.75 3.75 2.75H7.9C8.2 2.75 8.45 2.85 8.65 3.05L12.95 7.35C13.35 7.75 13.35 8.35 12.95 8.75L8.75 12.95C8.35 13.35 7.75 13.35 7.35 12.95L3.05 8.65C2.85 8.45 2.75 8.2 2.75 7.9V3.75Z M5.75 5.75H5.76" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/>"#,
 );
+/// Wide enough for everything in a menu, so that it stays where it opens.
+const MENU: f32 = 224.0;
 static MORE: Icon = line_icon(
     "more",
     r#"<path d="M3.5 8H3.51 M8 8H8.01 M12.5 8H12.51" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>"#,
@@ -92,6 +95,8 @@ pub struct Manage {
     pub asking: bool,
     /// The overview of all suggested folders is open.
     pub reviewing: bool,
+    /// The question before Claude gets something again, and where it opens.
+    pub allowing: Option<(What, (f32, f32))>,
     /// Meetings deleted since the start. A list that was read right before may still have them.
     pub deleted: HashSet<String>,
 }
@@ -238,7 +243,7 @@ impl State {
     pub fn dismiss(&mut self) {
         let m = &mut self.manage;
         (m.picker, m.menu, m.renaming, m.folder) = (None, None, None, None);
-        (m.connecting, m.reviewing) = (false, false);
+        (m.connecting, m.reviewing, m.allowing) = (false, false, None);
         self.settings.iter_mut().for_each(crate::settings::Settings::close_lists);
         if let Some(open) = &mut self.open {
             open.overlay = None;
@@ -1236,6 +1241,9 @@ pub fn sidebar(s: &State, mut bar: Sidebar, k: &Rc<Kit>) -> Sidebar {
         if let Some(n) = count.get(&id) {
             line = line.detail(n.to_string());
         }
+        if f.no_ai {
+            line = line.trailing(gate::sign(k));
+        }
         let mut line = line
             .on_select(move |s: &mut State, tx: &mut Tx| s.go(Place::Folder(id), tx))
             .on_double_click(move |s: &mut State, tx: &mut Tx| s.start_rename(Some(id), tx))
@@ -1311,9 +1319,17 @@ pub fn home_head(s: &State, title: El, k: &Kit) -> El {
         })
     });
     let about = folder.map(|id| folder::context_button(id, k));
+    let sign = s.folder(folder).filter(|f| f.no_ai).map(|_| gate::sign(k));
     let mark = s.folder(folder).and_then(|f| folder::head_mark(f, k));
-    let mut head =
-        row().w_full().gap(8.0).center_y().children(mark).child(title.shrink()).children(about).children(more);
+    let mut head = row()
+        .w_full()
+        .gap(8.0)
+        .center_y()
+        .children(mark)
+        .child(title.shrink())
+        .children(sign)
+        .children(about)
+        .children(more);
     let open: usize = s.suggestions().values().map(Vec::len).sum();
     let review = (open > 1 && s.at_all()).then(|| {
         let label = text(format!("{open} folder suggestions")).font(k.ty.ui).color(k.c.text_muted);
@@ -1388,6 +1404,7 @@ pub fn meta(s: &State, m: &Meeting, open: &Open, width: f32, k: &Kit) -> El {
     };
     let mut line = row().key("meta").w_full().gap(2.0).pt(2.0).ml(-8.0).center_y();
     line = line.child(show(date, || Overlay::Info)).child(folder);
+    line = line.children(gate::sign_of(s, &m.id, k).map(|sign| row().key("no-ai-at").px(8.0).child(sign)));
 
     if let Some((at, count)) = s.place_in_series(m) {
         let step = |icon, help: &str, key: &str, by: isize| {
@@ -1403,6 +1420,7 @@ pub fn meta(s: &State, m: &Meeting, open: &Open, width: f32, k: &Kit) -> El {
             pick(chip, "pick-event", Pick::Series)
         });
         let steps = row()
+            .key("series")
             .center_y()
             .child(step(&glyphs::CHEVRON_LEFT, "Previous event  ⌥⌘←", "series-previous", -1))
             .children(place)
@@ -1655,8 +1673,8 @@ pub fn row_actions(line: El, m: &Meeting) -> El {
         })
 }
 
-/// The menu of the open meeting or notes; nothing to do there while Hex is still at it.
-pub fn page_menu(s: &State, id: &str, k: &Kit) -> Option<El> {
+/// The menu of the open page.
+pub fn page_menu(id: &str, k: &Kit) -> El {
     const KEY: &str = "page-menu";
     let id = id.to_owned();
     let button = IconButton::new(&MORE).variant(IconButtonVariant::GhostMuted).control_size(ControlSize::Large);
@@ -1666,10 +1684,10 @@ pub fn page_menu(s: &State, id: &str, k: &Kit) -> Option<El> {
         tx.read_layout(KEY, move |s: &mut State, at, tx| {
             let Some([x, y, w, h]) = at else { return };
             tx.instant();
-            s.manage.menu = Some((MenuFor::Meetings(vec![id]), x + w - 200.0, y + h + 4.0));
+            s.manage.menu = Some((MenuFor::Meetings(vec![id]), x + w - MENU, y + h + 4.0));
         });
     };
-    (!s.record.is_busy(&s.open.as_ref()?.id)).then(|| button.help("More").build(k).key(KEY).on_press(open))
+    button.help("More").build(k).key(KEY).on_press(open)
 }
 
 /// Whatever floats above everything. `left`: width of the sidebar, `glass`: transparency is allowed.
@@ -1707,6 +1725,9 @@ pub fn overlays(s: &State, k: &Rc<Kit>, (left, height): (f32, f32), glass: bool,
         let chat = s.floating_talk().map_or(0.0, |_| chat::panel_height(height));
         let stack = col().key("bars").pin(Some(left), None, Some(0.0), Some(20.0 + field + chat));
         layer.push(stack.px(16.0).gap(8.0).items_center().children(bars));
+    }
+    if let Some(allowing) = &m.allowing {
+        gate::allow_view(s, allowing, k, glass, layer);
     }
     if let Some((target, x, y)) = &m.menu {
         menu(s, target, *x, *y, k, glass, layer);
@@ -1809,7 +1830,7 @@ fn selection_bar(count: usize, k: &Kit) -> El {
 
 fn menu(s: &State, target: &MenuFor, x: f32, y: f32, k: &Kit, glass: bool, layer: &mut Vec<El>) {
     let mut menu =
-        Menu::new("context-menu").at(x, y).open(true).min_width(200.0).on_close_tx(|s: &mut State, tx: &mut Tx| {
+        Menu::new("context-menu").at(x, y).open(true).min_width(MENU).on_close_tx(|s: &mut State, tx: &mut Tx| {
             tx.instant();
             s.manage.menu = None;
         });
@@ -1830,6 +1851,7 @@ fn menu(s: &State, target: &MenuFor, x: f32, y: f32, k: &Kit, glass: bool, layer
                 .item(MenuItem::new("Context and template…").on_select_tx(move |s: &mut State, tx: &mut Tx| {
                     s.edit_context(id, Anchor::Point(x, y), tx);
                 }))
+                .item(gate::menu_item(s, What::Folder(id), (x, y)))
                 .separator()
                 .item(
                     MenuItem::new("Delete folder")
@@ -1840,6 +1862,13 @@ fn menu(s: &State, target: &MenuFor, x: f32, y: f32, k: &Kit, glass: bool, layer
         MenuFor::Meetings(ids) => {
             // Opened from the page itself.
             let here = s.open.is_some();
+            let no_ai = |id: &String| gate::menu_item(s, What::Page(id.clone()), (x + MENU, y));
+            if let (Some(open), [id]) = (&s.open, &ids[..]) {
+                // Nothing else to do while Hex is still at it or as long as there is nothing.
+                if s.record.is_busy(id) || open.transcript.is_none() && open.is_blank() {
+                    return menu.item(no_ai(id)).build_overlay(k, layer);
+                }
+            }
             if let ([id], false) = (&ids[..], here) {
                 let id = id.clone();
                 menu = menu
@@ -1884,13 +1913,14 @@ fn menu(s: &State, target: &MenuFor, x: f32, y: f32, k: &Kit, glass: bool, layer
                 n => format!("Delete {n} meetings"),
             };
             if here && s.can_suggest_steps() {
-                menu = menu
-                    .item(
-                        MenuItem::new("Suggest next steps")
-                            .icon(&glyphs::SPARKLE)
-                            .on_select_tx(|s: &mut State, tx: &mut Tx| s.suggest_steps(tx)),
-                    )
-                    .separator();
+                menu = menu.item(
+                    MenuItem::new("Suggest next steps")
+                        .icon(&glyphs::SPARKLE)
+                        .on_select_tx(|s: &mut State, tx: &mut Tx| s.suggest_steps(tx)),
+                );
+            }
+            if let ([id], true) = (&ids[..], here) {
+                menu = menu.item(no_ai(id)).separator();
             }
             let ids = ids.clone();
             menu = menu.item(

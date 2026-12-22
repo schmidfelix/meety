@@ -901,6 +901,9 @@ pub fn view(s: &State, open: &Open, k: &Rc<Kit>, (width, height): (f32, f32), gl
     }
     let panel = || s.floating_talk().map(|talk| chat::panel(s, talk, height, 40.0, glass, k));
     let ask = || {
+        if s.is_silent() {
+            return chat::docked(gate::instead_of_chat(s, k), 40.0);
+        }
         let field = chat::field(s, prep::ask_hint(open), k);
         chat::docked(col().w_full().children(chat::quick(s, k)).child(field), 40.0)
     };
@@ -1048,9 +1051,7 @@ pub fn toolbar(s: &State, width: f32, k: &Kit) -> El {
             .key("transcript-button")
             .on_press(|s: &mut State, tx: &mut Tx| s.toggle_transcript(tx))
     });
-    // Without a word written, there is nothing to do with the page of an event.
-    let menu = manage::page_menu(s, &open.id, k).filter(|_| transcript.is_some() || !open.is_blank());
-    bar.children(transcript).children(menu)
+    bar.children(transcript).child(manage::page_menu(&open.id, k))
 }
 
 /// The title for the toolbar while the heading is out of view.
@@ -1216,6 +1217,9 @@ fn status(open: &Open, summary: &db::Summary, live: bool, blank: bool, k: &Kit) 
                 .child(start("Try again")),
         ),
         None if blank && !summary.worthwhile => Some(line("Too little was said in this meeting to summarize it.")),
+        None if blank && open.no_ai => {
+            Some(line("Never sent to Claude, so there is no summary.").child(start("Summarize anyway…")))
+        }
         None if blank => Some(line("No summary yet.").child(start("Summarize"))),
         None if summary.is_older() => {
             let show = button("Show current version", "show-current");
@@ -1527,7 +1531,7 @@ fn overlay_view(s: &State, open: &Open, m: &Meeting, overlay: &Overlay, k: &Rc<K
             }
         }
         Overlay::Anyway => {
-            let go = Button::new("Send and summarize")
+            let go = Button::new("Send once and summarize")
                 .variant(ButtonVariant::Contrast)
                 .on_press(|s: &mut State, tx: &mut Tx| {
                     tx.instant();
@@ -1536,9 +1540,9 @@ fn overlay_view(s: &State, open: &Open, m: &Meeting, overlay: &Overlay, k: &Rc<K
                 .build(k)
                 .key("confirm");
             let no = Button::new("Cancel").variant(ButtonVariant::Ghost).on_press(close_overlay).build(k);
-            let what = "Claude gets the transcript, your notes, the title and the people invited, and what you wrote about \
-                        the folder, only for this summary. AI stays off for everything else.";
-            popover("confirm-anyway", "AI is off for this meeting")
+            let what = "This meeting is never sent to Claude. For this one summary, Claude would get the transcript, your \
+                        notes, the title, the people invited and what you wrote about the folder.";
+            popover("confirm-anyway", "Send for this summary only")
                 .anchor_key(if open.unsummarized() { "start-summary" } else { AGAIN })
                 .placement(Placement::BottomEnd)
                 .width(320.0)

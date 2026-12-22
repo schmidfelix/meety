@@ -11,16 +11,20 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{RecvTimeoutError, channel};
 use std::time::Duration;
 
-use rune::Tx;
+use rune::{El, Icon, Tx, icon, row, text};
+use rune_kit::{Button, ButtonVariant, Kit, MenuItem, Placement};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params};
 
 use crate::db::{self, Result};
-use crate::ui::State;
+use crate::detail::{self, line_icon};
+use crate::filing::Folder;
+use crate::manage::{Note, Place};
+use crate::ui::{BODY, State};
 use crate::{ai, calendar, filing};
 
-pub const OFF: &str = "AI is turned off for this meeting.";
-const EARLIER: &str = "AI is turned off for an earlier meeting this is about.";
-const CHANGED: &str = "AI was turned off for a meeting while Claude was at work, so the answer was dropped. Please try \
+pub const OFF: &str = "This meeting is never sent to Claude.";
+const EARLIER: &str = "An earlier meeting this is about is never sent to Claude.";
+const CHANGED: &str = "A meeting was excluded from Claude while it was at work, so the answer was dropped. Please try \
     again.";
 
 /// How often a running call looks whether AI has been turned off meanwhile.
@@ -178,7 +182,7 @@ pub fn set_meeting(conn: &Connection, id: &str, off: bool) -> Result<()> {
     let sql = format!("SELECT name FROM folders WHERE no_ai AND id = (SELECT folder FROM ({}) WHERE id = ?1)", filed());
     let folder: Option<String> = tx.query_row(&sql, [id], |r| r.get(0)).optional()?;
     if let (Some(name), false) = (folder, off) {
-        return Err(format!("AI is turned off for everything in “{name}”.").into());
+        return Err(format!("Nothing in “{name}” is ever sent to Claude.").into());
     }
     match off {
         true => tx.execute("INSERT OR REPLACE INTO no_ai VALUES (?1, 0)", [id])?,
@@ -232,8 +236,141 @@ impl State {
         self.change(work, |s: &mut State, library, _: &mut Tx| {
             s.set_library(library);
             s.load_steps();
+            // What is open may be no meeting yet.
+            s.reload();
         });
     }
+
+    /// The folder that settles it for a page.
+    fn locked_by(&self, id: &str) -> Option<&Folder> {
+        let event = || self.event_of(id).or(self.open.as_ref().filter(|o| o.id == id)?.event.as_deref());
+        let folder = match self.meetings.iter().find(|m| m.id == id) {
+            Some(m) => m.folder,
+            None => event().and_then(|e| e.folder),
+        };
+        self.folder(folder).filter(|f| f.no_ai)
+    }
+
+    fn is_excluded(&self, what: &What) -> bool {
+        match what {
+            What::Page(id) => self.no_ai(id),
+            What::Folder(id) => self.folder(Some(*id)).is_some_and(|f| f.no_ai),
+        }
+    }
+
+    /// There is nothing to ask about what is shown.
+    pub fn is_silent(&self) -> bool {
+        match (&self.open, &self.manage.place) {
+            (Some(open), _) => self.no_ai(&open.id),
+            (None, Place::Folder(id)) => self.is_excluded(&What::Folder(*id)),
+            (None, Place::All) => false,
+        }
+    }
+
+    /// Out at once. Back in only after a question, as Claude then gets right away what is missing.
+    fn exclude(&mut self, what: What, at: (f32, f32), tx: &mut Tx) {
+        self.dismiss();
+        tx.instant();
+        if self.is_excluded(&what) {
+            self.manage.allowing = Some((what, at));
+            return;
+        }
+        let text = "No longer sent to Claude. What was sent before can’t be taken back.".into();
+        self.note(Note { text, undo: None, instead: None, next: None, until: 0.0 }, tx);
+        self.set(what, true);
+    }
+
+    fn set(&mut self, what: What, off: bool) {
+        match what {
+            What::Page(id) => self.set_no_ai(id, off),
+            What::Folder(id) => self.set_folder_no_ai(id, off),
+        }
+    }
+}
+
+// Views
+
+/// What the switch is for.
+#[derive(Clone)]
+pub enum What {
+    /// A meeting, a recording, notes or an event.
+    Page(String),
+    Folder(i64),
+}
+
+static SIGN: Icon = line_icon(
+    "no-ai",
+    r#"<path d="M5.2 5.6Q3.7 7 1.5 8Q6 10 8 14.5Q9 12.3 10.4 10.8 M12.1 9.2Q13.2 8.5 14.5 8Q10 6 8 1.5Q7.5 2.7 6.9 3.6 M2.5 2.5L13.5 13.5" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/>"#,
+);
+
+/// The quiet sign for it.
+pub fn sign(k: &Kit) -> El {
+    icon(&SIGN, 14.0).color(k.c.icon_muted).label("Never sent to Claude").help("Never sent to Claude")
+}
+
+/// In the line below the title.
+pub fn sign_of(s: &State, page: &str, k: &Kit) -> Option<El> {
+    s.no_ai(page).then(|| sign(k).key("no-ai"))
+}
+
+/// In a menu; `at` is where the question opens.
+pub fn menu_item(s: &State, what: What, at: (f32, f32)) -> MenuItem {
+    let mut item = MenuItem::new("Never send to Claude").checked(s.is_excluded(&what));
+    let mut locked = None;
+    if let What::Page(id) = &what {
+        (item, locked) = (item.icon(&SIGN), s.locked_by(id));
+    }
+    match locked {
+        Some(f) => {
+            let hint = format!("Set for the folder “{}”. You can change it there.", f.name);
+            item.description("Set for the folder").on_select_tx(move |s: &mut State, tx: &mut Tx| s.hint(&hint, tx))
+        }
+        None => item.on_select_tx(move |s: &mut State, tx: &mut Tx| s.exclude(what.clone(), at, tx)),
+    }
+}
+
+/// In the place of the field for questions.
+pub fn instead_of_chat(s: &State, k: &Kit) -> El {
+    let what = if s.open.is_some() { "Never sent to Claude" } else { "Nothing in this folder is sent to Claude" };
+    let line = text(format!("{what}, so there are no questions here.")).font(BODY).color(k.c.text_muted).wrap();
+    row().key("no-chat").w_full().min_h(36.0).gap(8.0).center_y().child(sign(k)).child(line.shrink().min_w(0.0))
+}
+
+/// The question before something may be sent again.
+pub fn allow_view(s: &State, (what, (x, y)): &(What, (f32, f32)), k: &Kit, glass: bool, layer: &mut Vec<El>) {
+    let (title, about) = match what {
+        What::Page(_) => (
+            "Send this meeting to Claude again?".to_owned(),
+            "Meety then does what is missing right away. For a summary it sends the transcript and your notes, and it may \
+             suggest a folder and next steps.",
+        ),
+        What::Folder(id) => (
+            format!("Send “{}” to Claude again?", s.folder(Some(*id)).map_or("", |f| &f.name)),
+            "Meety then does what is missing right away: it sends the transcripts and notes of all meetings in this folder \
+             without a summary. Meetings you excluded one by one stay out.",
+        ),
+    };
+    let go = Button::new("Allow and send").variant(ButtonVariant::Contrast).on_press(|s: &mut State, tx: &mut Tx| {
+        tx.instant();
+        if let Some((what, _)) = s.manage.allowing.take() {
+            s.set(what, false);
+        }
+    });
+    let close = |s: &mut State, tx: &mut Tx| {
+        tx.instant();
+        s.manage.allowing = None;
+    };
+    let no = Button::new("Cancel").variant(ButtonVariant::Ghost).on_press(close).build(k);
+    let line = |t: String| text(t).font(k.ty.ui).wrap().px(10.0);
+    detail::popover("allow-ai", "Send to Claude again", k, glass)
+        .on_close_tx(close)
+        .at(*x, *y)
+        .placement(if let What::Page(_) = what { Placement::BottomEnd } else { Placement::BottomStart })
+        .width(320.0)
+        .child(line(title).font(k.ty.ui_medium).color(k.c.text_base).pt(6.0))
+        .child(line(about.into()).color(k.c.text_muted).py(6.0))
+        .child(row().w_full().gap(6.0).justify_end().pt(4.0).child(no).child(go.build(k).key("allow")))
+        .build_overlay(k, layer);
 }
 
 #[cfg(test)]
@@ -758,6 +895,24 @@ mod tests {
             s.change(|conn| filing::create_folder(conn, "Client"), |s, id, _| s.set_folder_no_ai(id, true))
         });
         wait(&mut rt, |s| s.manage.folders.iter().any(|f| f.no_ai));
+        // From the menus: out at once, in only after a question, and not at all if the folder says so.
+        rt.update(|s, tx| s.exclude(What::Page("m1".into()), (0.0, 0.0), tx));
+        click(&mut rt, "allow");
+        wait(&mut rt, |s| !s.no_ai("m1") && !s.is_silent() && s.manage.allowing.is_none());
+        rt.update(|s, tx| s.exclude(What::Page("m1".into()), (0.0, 0.0), tx));
+        assert!(rt.state.manage.allowing.is_none());
+        wait(&mut rt, |s| s.is_silent() && s.locked_by("m1").is_none());
+        rt.update(|s, _| {
+            let id = s.manage.folders[0].id;
+            s.change(move |conn| place(conn, &["m1".into()], Some(id), Scope::Auto), |s, _, _| s.reload());
+        });
+        wait(&mut rt, |s| s.locked_by("m1").is_some_and(|f| f.name == "Client"));
+        rt.update(|s, _| s.close());
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("no-chat").is_none(), "there is more than this folder");
+        rt.update(|s, tx| s.go(Place::Folder(s.manage.folders[0].id), tx));
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("no-chat").is_some() && rt.find(chat::FIELD).is_none());
         // A question gets no answer.
         rt.update(|s, tx| _ = s.ask_for("What?".into(), tx));
         wait(&mut rt, |s| s.chats().count() == 1 && !s.talk().unwrap().answered());

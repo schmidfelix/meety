@@ -30,6 +30,7 @@ use crate::copy;
 use crate::db::{self, Meeting, Transcript};
 use crate::detail::{self, Live, Open, page_key, transcript_key};
 use crate::filing::{self, Field, Library};
+use crate::gate;
 use crate::jobs::{Store, Wanted};
 use crate::listen::{self, Listening};
 use crate::live;
@@ -538,6 +539,7 @@ impl State {
             || m.folder.is_some()
             || m.connecting
             || m.reviewing
+            || m.allowing.is_some()
             || m.renaming.is_some()
     }
 
@@ -934,7 +936,8 @@ fn home(s: &State, k: &Rc<Kit>, (width, height): (f32, f32), glass: bool) -> El 
         Place::All => "Ask about all your meetings…".into(),
     };
     let panel = talk.map(|talk| chat::panel(s, talk, height, 40.0, glass, k));
-    col().w_full().h_full().child(list.children(panel)).child(chat::docked(chat::field(s, &hint, k), 40.0))
+    let field = if s.is_silent() { gate::instead_of_chat(s, k) } else { chat::field(s, &hint, k) };
+    col().w_full().h_full().child(list.children(panel)).child(chat::docked(field, 40.0))
 }
 
 /// What the page says as long as there is no meeting.

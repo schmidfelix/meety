@@ -11,6 +11,7 @@ use crate::calendar;
 use crate::call;
 use crate::db::{Segment, Transcript};
 use crate::detail::{DOC, NOTES, Open, line_icon};
+use crate::gate;
 use crate::hud;
 use crate::live::{self, Event, Loose, Recording, Status};
 use crate::manage::{self, MenuFor};
@@ -503,7 +504,9 @@ pub fn meta(s: &State, open: &Open, k: &Kit) -> El {
         }
         _ => "Notes".to_owned(),
     };
-    row().key("meta").w_full().py(5.0).child(text(label).font(k.ty.ui).color(k.c.text_muted))
+    let label = text(label).font(k.ty.ui).color(k.c.text_muted);
+    let line = row().key("meta").w_full().py(5.0).gap(14.0).center_y();
+    line.child(label).children(gate::sign_of(s, &open.id, k))
 }
 
 /// What is above the notes while there is no meeting.

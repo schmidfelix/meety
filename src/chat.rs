@@ -1192,8 +1192,12 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
             tx.instant();
             (talk.shown, talk.full) = (true, !roomy);
             s.restore_talk(tx);
+        } else if s.is_silent() && s.talk().is_none() {
+            s.hint("Never sent to Claude, so there are no questions here.", tx);
         }
-        tx.focus_when_shown(FIELD, false);
+        if !s.is_silent() {
+            tx.focus_when_shown(FIELD, false);
+        }
         return true;
     }
     false
@@ -1399,6 +1403,9 @@ fn foot(s: &State, talk: &Talk, margin: f32, k: &Kit) -> El {
     if matches!(talk.scope, Scope::Folder(id) if s.folder(id).is_none()) {
         let note = text("The folder of this chat was deleted. You can still read it.");
         return docked(note.font(k.ty.ui).color(k.c.text_muted).wrap(), margin);
+    }
+    if s.is_silent() {
+        return docked(gate::instead_of_chat(s, k), margin);
     }
     docked(col().w_full().children(quick(s, k)).child(field(s, "Ask a follow-up question…", k)), margin)
 }

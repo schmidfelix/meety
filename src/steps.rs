@@ -475,6 +475,7 @@ impl State {
         self.open.as_ref().is_some_and(|o| {
             matches!(&o.summary, Some(Ok(s)) if s.html.is_some() && !s.up_next())
                 && !o.steps.asked
+                && !self.no_ai(&o.id)
                 && o.steps.state.as_ref().is_some_and(|s| *s != actions::State::Waiting)
         })
     }

@@ -15,7 +15,7 @@ use crate::db::{Meeting, Result};
 use crate::detail::{DOC, Open};
 use crate::live::{self, Loose, Status};
 use crate::ui::{BODY, State};
-use crate::{ai, filing, folder, manage, summary, today};
+use crate::{ai, filing, folder, gate, manage, summary, today};
 
 /// A recording that starts this much earlier than planned may still be the one of the event.
 const EARLY: i64 = 15 * 60 * 1000;
@@ -239,7 +239,7 @@ pub fn meta(s: &State, open: &Open, width: f32, k: &Kit) -> Option<El> {
     let day = u.day.as_ref().map(|day| manage::short_day(day, true) + ", ");
     let when = day.unwrap_or_default() + &u.when;
     let line = row().key("meta").w_full().gap(14.0).py(5.0).center_y().child(label(when).nowrap());
-    Some(line.children(folder).children(people))
+    Some(line.children(folder).children(gate::sign_of(s, &open.id, k)).children(people))
 }
 
 /// What is known from earlier meetings. Never part of the notes: it may change until the event begins.
