@@ -19,13 +19,15 @@ use crate::folder;
 use crate::questions::Question;
 use crate::settings::Area;
 use crate::summary::TaskKey;
-use crate::ui::{QUICK, State, duration, fold};
+use crate::ui::{BODY, QUICK, State, duration, fold, pressable};
 use crate::{live, search, spelling, steps, suggest, trash, unsaved};
 
 const FOLDER_FIELD: &str = "folder-name";
 const PICKER_FIELD: &str = "picker-field";
 const PICKER_LIST: &str = "picker-list";
 const REVIEW: &str = "review-suggestions";
+const ADD_MEETINGS: &str = "add-meetings";
+const ADD_CONTEXT: &str = "add-context";
 const CALENDAR_ROW: &str = "calendar";
 /// How long a notice with "Undo" stays.
 const NOTE_SECONDS: f64 = 8.0;
@@ -69,7 +71,7 @@ pub struct Manage {
     pub marked: HashSet<String>,
     /// Name being edited: `Some(None)` creates a new folder.
     pub renaming: Option<Option<i64>>,
-    folder_name: TextEdit,
+    pub folder_name: TextEdit,
     /// The folder whose look or context is being changed.
     pub folder: Option<folder::Editing>,
     pub picker: Option<Picker>,
@@ -111,6 +113,8 @@ pub enum Pick {
     Chats,
     /// Saved questions for the chat.
     Questions,
+    /// Meetings for the folder that is shown.
+    Meetings,
 }
 
 /// A field with a list below, the same for everything one can pick.
@@ -216,6 +220,8 @@ enum Act {
     Accept(String),
     Create(String),
     Tag(String, bool),
+    /// Puts a meeting into the folder that is shown, or takes it out.
+    Add(String, bool),
     Open(String),
     Pick(Pick),
     Link(Option<usize>),
@@ -694,8 +700,12 @@ impl State {
     }
 
     fn start_rename(&mut self, folder: Option<i64>, tx: &mut Tx) {
-        if !self.sidebar.is_open() {
-            self.sidebar.toggle();
+        if self.wide.get() {
+            self.sidebar.set_open(true);
+        } else {
+            // Over the page, as there is no room next to it.
+            self.sidebar.set_open(false);
+            self.sidebar.peek();
         }
         let mut name = TextEdit::new(self.folder(folder).map_or("", |f| &f.name));
         name.set_selection(0, name.text.len());
@@ -707,16 +717,30 @@ impl State {
     }
 
     fn finish_rename(&mut self, tx: &mut Tx) {
-        let Some(folder) = self.manage.renaming.take() else { return };
-        tx.instant();
+        let Some(folder) = self.end_rename(tx) else { return };
         let name = self.manage.folder_name.text.clone();
         if name.trim().is_empty() {
             return;
         }
         match folder {
             Some(id) => self.change(move |conn| filing::rename_folder(conn, id, &name), |_, (), _| {}),
-            None => self.change(move |conn| filing::create_folder(conn, &name), |_, _, _| {}),
+            None => self.change(
+                move |conn| filing::create_folder(conn, &name),
+                |s, folder, tx| {
+                    tx.instant();
+                    s.go(Place::Folder(folder), tx);
+                },
+            ),
         }
+    }
+
+    fn end_rename(&mut self, tx: &mut Tx) -> Option<Option<i64>> {
+        tx.instant();
+        // Hides a sidebar that was only there for the name; it is back once there is room.
+        if !self.wide.get() {
+            self.sidebar.set_open(true);
+        }
+        self.manage.renaming.take()
     }
 
     fn delete_folder(&mut self, id: i64) {
@@ -742,6 +766,7 @@ impl State {
                 Pick::Folder => "pick-folder".into(),
                 // Always there, unlike the entries for tags and events.
                 Pick::Tags | Pick::Series | Pick::Event => INFO.into(),
+                Pick::Meetings => ADD_MEETINGS.into(),
             };
             Anchor::Key(key)
         });
@@ -880,6 +905,26 @@ impl State {
                     });
                 }
             }
+            Pick::Meetings => {
+                let Place::Folder(here) = self.manage.place else { return items };
+                // ponytail: every item is a row of its own; the rest is found by typing.
+                for m in self.meetings.iter().filter(|m| fits(&m.title)).take(60) {
+                    let on = m.folder == Some(here);
+                    let folder = self.folder(m.folder).filter(|_| !on).map(|f| f.name.clone());
+                    items.push(Item {
+                        key: format!("pick-{}", m.id),
+                        icon: &glyphs::FILE_TEXT,
+                        label: m.title.clone(),
+                        detail: [Some(short_day(&m.day, false)), folder]
+                            .into_iter()
+                            .flatten()
+                            .collect::<Vec<_>>()
+                            .join(" · "),
+                        checked: on,
+                        act: Act::Add(m.id.clone(), !on),
+                    });
+                }
+            }
             Pick::Chats => {
                 for c in self.chats().filter(|c| fits(&c.question)) {
                     let folder = match c.scope {
@@ -937,6 +982,10 @@ impl State {
             picker.query.focused = true;
             return self.change(move |conn| filing::tag(conn, &ids, &name, on), |_, (), _| {});
         }
+        if let (Act::Add(id, on), Place::Folder(folder)) = (&act, self.manage.place) {
+            picker.query.focused = true;
+            return self.place(vec![id.clone()], on.then_some(folder), Scope::Auto, None);
+        }
         let anchor = picker.anchor.clone();
         self.manage.picker = None;
         match act {
@@ -954,7 +1003,7 @@ impl State {
             Act::EditQuestions => {
                 self.open_settings_at(Area::Chat, tx);
             }
-            Act::Tag(..) => {}
+            Act::Tag(..) | Act::Add(..) => {}
         }
     }
 
@@ -1116,10 +1165,7 @@ pub fn sidebar(s: &State, mut bar: Sidebar, k: &Rc<Kit>) -> Sidebar {
             &m.folder_name,
             |s: &mut State| &mut s.manage.folder_name,
             |s: &mut State, tx: &mut Tx| s.finish_rename(tx),
-            |s: &mut State, tx: &mut Tx| {
-                tx.instant();
-                s.manage.renaming = None;
-            },
+            |s: &mut State, tx: &mut Tx| _ = s.end_rename(tx),
         )
     };
     let mut count: HashMap<i64, usize> = HashMap::new();
@@ -1808,6 +1854,7 @@ fn picker_view(s: &State, p: &Picker, k: &Rc<Kit>, glass: bool, layer: &mut Vec<
         Pick::Event => ("Assign event", "Find event"),
         Pick::Chats => ("Earlier chats", "Find chat"),
         Pick::Questions => ("Saved questions", "Find question"),
+        Pick::Meetings => ("Add meetings", "Find meeting"),
     };
     let items = s.items(p);
     let field = TextInput::new(&p.query)
@@ -1894,7 +1941,7 @@ fn picker_view(s: &State, p: &Picker, k: &Rc<Kit>, glass: bool, layer: &mut Vec<
         .width(match p.pick {
             Pick::Folder | Pick::Tags | Pick::Event => 320.0,
             Pick::Series => 400.0,
-            Pick::Chats | Pick::Questions => 460.0,
+            Pick::Chats | Pick::Questions | Pick::Meetings => 460.0,
         })
         .child(field)
         .child(el().h(6.0))
@@ -1950,6 +1997,35 @@ pub fn connect_offer(s: &State, k: &Kit) -> Option<El> {
         let what = text(connect_text(denied)).font(k.ty.ui).color(k.c.text_muted).wrap().max_w(420.0);
         col().gap(10.0).pt(28.0).items_center().child(what).child(connect_button(denied, m.asking, k)).key("connect")
     })
+}
+
+/// What to do in a folder without meetings, or with a tag that none of them has.
+pub fn empty_folder(s: &State, k: &Kit) -> El {
+    let page = col().w_full().pt(16.0).gap(2.0);
+    let hint = |label: &str| text(label.to_owned()).font(BODY).color(k.c.text_muted).wrap();
+    let Place::Folder(id) = s.manage.place else { return page.child(hint("Nothing here.")) };
+    if s.manage.tag.is_some() {
+        return page.child(hint("Nothing in this folder has this tag."));
+    }
+    let line = |glyph, label: &str, key: &str| {
+        let label = text(label.to_owned()).font(BODY).color(k.c.text_base);
+        let line = pressable(row(), false, k).w_full().min_h(36.0).gap(10.0).center_y();
+        line.child(icon(glyph, 16.0).color(k.c.icon_muted)).child(label).key(key.to_owned())
+    };
+    // Also once there is some, as the popover hangs on the row.
+    let about = line(&detail::NOTES, "Add background for summaries…", ADD_CONTEXT)
+        .on_press(move |s: &mut State, tx: &mut Tx| s.edit_context(id, Anchor::Key(ADD_CONTEXT.into()), tx));
+    let meetings = (!s.meetings.is_empty()).then(|| {
+        line(&glyphs::PLUS, "Add meetings…", ADD_MEETINGS).on_press(move |_: &mut State, tx: &mut Tx| {
+            // The row is gone as soon as there is a meeting, so its place counts.
+            tx.read_layout(ADD_MEETINGS, move |s: &mut State, at, tx| {
+                let Some([x, y, _, h]) = at else { return };
+                s.pick(Pick::Meetings, vec![id.to_string()], Some(Anchor::Point(x, y + h)), tx);
+            });
+        })
+    });
+    let drag = "You can also drag meetings onto the folder, or select them and press ⌘O.";
+    page.children(meetings).child(about).child(hint(drag).pt(10.0))
 }
 
 fn connect_view(denied: bool, asking: bool, k: &Rc<Kit>, glass: bool, layer: &mut Vec<El>) {

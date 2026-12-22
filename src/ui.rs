@@ -913,13 +913,7 @@ fn home(s: &State, k: &Rc<Kit>, (width, height): (f32, f32), glass: bool) -> El 
         .children(block)
         .children(nothing)
         .child(list)
-        .children((s.home.is_empty() && !s.searching() && !empty).then(|| {
-            text("Nothing here yet. Drag meetings onto the folder, or select them and press ⌘O.")
-                .font(BODY)
-                .color(k.c.text_muted)
-                .wrap()
-                .pt(20.0)
-        }));
+        .children((s.home.is_empty() && !s.searching() && !empty).then(|| manage::empty_folder(s, k)));
     let talk = s.floating_talk();
     let content = content.pb(if talk.is_some() { 64.0 + chat::panel_height(height) } else { 64.0 });
     let offset = s.list_offset.clone();
@@ -1212,7 +1206,7 @@ pub mod tests {
     }
 
     #[test]
-    fn a_first_start_says_what_is_missing() {
+    fn a_first_start_says_what_is_missing_and_a_new_folder_opens() {
         let dir = crate::hex::tests::temp_dir("first");
         let conn = db::open(&dir).unwrap();
         let app = App::new(spec());
@@ -1236,6 +1230,42 @@ pub mod tests {
         crate::prep::tests::tap(&mut rt, "check-hex");
         rt.frame(1.0 / 60.0);
         assert!(rt.find("get-hex").is_none() && rt.find("connect-calendar").is_some());
+
+        let mut conn = db::open(&dir).unwrap();
+        for i in 0..3 {
+            db::save(&mut conn, &db::tests::meeting(&format!("m{i}"), 1_767_260_000_000 + i)).unwrap();
+        }
+        rt.update(|s, _| s.reload());
+        wait(&mut rt, |s| s.meetings.len() == 3);
+        let press = |rt: &mut Runtime<State>, key: Key, mods: rune::Mods| {
+            rt.key(KeyEvent { key, mods });
+            (0..3).for_each(|_| _ = rt.frame(1.0 / 60.0));
+        };
+        press(&mut rt, Key::Command('n'), rune::Mods { cmd: true, shift: true, ..Default::default() });
+        press(&mut rt, Key::Text("Garden".into()), Default::default());
+        press(&mut rt, Key::Enter, Default::default());
+        wait(&mut rt, |s| matches!(s.manage.place, Place::Folder(_)) && s.manage.folders.len() == 1);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("add-context").is_some());
+        // Too narrow for the sidebar, which has the field for the name.
+        rt.set_viewport((480.0, 620.0), 1.0);
+        rt.frame(1.0 / 60.0);
+        press(&mut rt, Key::Command('n'), rune::Mods { cmd: true, shift: true, ..Default::default() });
+        press(&mut rt, Key::Text("Shed".into()), Default::default());
+        assert!(rt.state.sidebar.is_peeking() && rt.state.manage.folder_name.text == "Shed");
+        press(&mut rt, Key::Escape, Default::default());
+        assert!(!rt.state.sidebar.is_peeking() && rt.state.manage.renaming.is_none());
+        rt.set_viewport((1080.0, 720.0), 1.0);
+        rt.frame(1.0 / 60.0);
+        crate::prep::tests::tap(&mut rt, "add-meetings");
+        (0..3).for_each(|_| _ = rt.frame(1.0 / 60.0));
+        press(&mut rt, Key::Enter, Default::default());
+        press(&mut rt, Key::Down, Default::default());
+        press(&mut rt, Key::Enter, Default::default());
+        wait(&mut rt, |s| s.meetings.iter().filter(|m| m.folder.is_some()).count() == 2);
+        assert!(rt.state.manage.picker.is_some(), "stays for more");
+        press(&mut rt, Key::Enter, Default::default());
+        wait(&mut rt, |s| s.meetings.iter().filter(|m| m.folder.is_some()).count() == 1);
     }
 
     #[test]
