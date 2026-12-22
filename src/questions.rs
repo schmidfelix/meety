@@ -167,7 +167,10 @@ fn line(i: usize, q: &Question, editing: Option<&Editing>, k: &Kit) -> El {
         .on_press(move |s: &mut State, tx: &mut Tx| s.delete_question(i, tx))
         .build(k)
         .key("delete-question");
-    let foot = row().w_full().justify_end().child(delete);
+    let mail = q.mail;
+    let mail = crate::passage::checkbox("The answer is an email, offer to review it".into(), mail, "question-mail", k)
+        .on_press(move |s: &mut State, tx: &mut Tx| s.set_question_mail(i, !mail, tx));
+    let foot = row().w_full().gap(8.0).center_y().child(mail.grow(1.0).min_w(0.0).ml(-10.0)).child(delete);
     col()
         .w_full()
         .child(head)

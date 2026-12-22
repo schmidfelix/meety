@@ -446,6 +446,7 @@ impl State {
                     s.note(Note { text, undo: None, instead: None, next: None, until: 0.0 }, tx);
                 }
                 if let Some(id) = review {
+                    tx.scroll_into_view(format!("step-{id}-add"));
                     s.review_mail(id, tx);
                 }
             }),
@@ -735,7 +736,6 @@ impl State {
     }
 
     /// Shows a mail that was just added to the suggestions, unless the user has moved on.
-    #[cfg_attr(not(test), expect(dead_code, reason = "see reply_mail.rs"))]
     pub fn review_when_loaded(&mut self, meeting: &str, id: i64) {
         if let Some(open) = self.open.as_mut().filter(|o| o.id == meeting) {
             open.steps.review = Some(id);

@@ -809,7 +809,6 @@ impl State {
     }
 
     /// What the chat is about, the question and the answer as it is shown, if there is one.
-    #[cfg_attr(not(test), expect(dead_code, reason = "see reply_mail.rs"))]
     pub fn answered_turn(&self, id: i64) -> Option<(&Scope, &str, &str)> {
         let talk = self.any_talk()?;
         let turn = talk.turns.iter().find(|t| t.id == id)?;
@@ -1445,7 +1444,17 @@ fn reply(s: &State, turn: &Turn, last: bool, k: &Rc<Kit>) -> El {
                     .help("How far the meeting was when you asked")
             });
             let copy = copy::button(s, &copy_key(turn), Some(text.clone()), k);
-            let below = row().gap(6.0).center_y().ml(-6.0).child(copy).children(as_of);
+            let id = turn.id;
+            let mail = s.offers_mail(id).then(|| {
+                Button::new("Review as email")
+                    .variant(ButtonVariant::Neutral)
+                    .control_size(ControlSize::Small)
+                    .on_press(move |s: &mut State, tx: &mut Tx| s.draft_mail(id, tx))
+                    .build(k)
+                    .key(format!("mail-{id}"))
+                    .help("Check recipients, subject and text. Nothing is sent.")
+            });
+            let below = row().gap(6.0).center_y().ml(-6.0).child(copy).children(mail).children(as_of);
             col().w_full().gap(4.0).child(markdown(text, false, k)).child(below)
         }
         Reply::Failed(e) if e == ai::CANCELLED => offer(quiet("Stopped.")),

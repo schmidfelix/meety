@@ -78,6 +78,8 @@ impl State {
         // Only one meeting has guests to write to and next steps, and only once it is over.
         let Scope::Meeting(id) = scope else { return None };
         let fits = self.questions.iter().any(|q| q.mail && q.text == question)
+            // The draft goes below the summary.
+            && self.open.as_ref().is_some_and(|o| !o.unsummarized())
             && self.meetings.iter().any(|m| m.id == *id)
             && !self.no_ai(id);
         let (subject, body) = fits.then(|| read(answer)).flatten()?;
@@ -96,8 +98,22 @@ impl State {
         let meeting = id.clone();
         self.change(
             move |conn| actions::add_mail(conn, &id, &subject, &body),
-            move |s, step, _| s.review_when_loaded(&meeting, step),
+            move |s, step, tx| {
+                if s.open.as_ref().is_some_and(|o| o.id == meeting) {
+                    s.show_steps(tx);
+                }
+                s.review_when_loaded(&meeting, step);
+            },
         );
+    }
+
+    /// Out of the way with everything that covers the cards below the summary, which the window of the mail belongs to.
+    fn show_steps(&mut self, tx: &mut Tx) {
+        self.close_talk(tx);
+        if self.open.as_ref().is_some_and(|o| o.notes) {
+            self.toggle_notes(tx);
+        }
+        self.transcript_open &= self.beside.get();
     }
 
     /// Whether the answer to this saved question is an email.
@@ -115,6 +131,7 @@ mod tests {
     use crate::actions::Draft;
     use crate::detail::Overlay;
     use crate::gate::{self, Checked};
+    use crate::steps::tests::click;
     use crate::ui::tests::{opened, wait};
     use crate::{ai, db};
     use rune::Runtime;
@@ -188,11 +205,23 @@ mod tests {
         let turn = say(&mut rt, &mail, good);
         assert!(rt.state.offers_mail(turn));
         let shown = |s: &State| matches!(s.open.as_ref().unwrap().overlay, Some(Overlay::Mail(_)));
-        for _ in 0..2 {
-            rt.update(|s, tx| s.draft_mail(turn, tx));
-            wait(&mut rt, shown);
-            rt.update(|s, _| s.dismiss());
-        }
+        // Below the answer. The chat makes room for the card, also when it is large or the transcript is in the way.
+        let key = format!("mail-{turn}");
+        wait(&mut rt, |s| s.talk().is_some());
+        rt.frame(1.0 / 60.0);
+        click(&mut rt, &key);
+        wait(&mut rt, shown);
+        assert!(rt.state.talk().is_none());
+        rt.set_viewport((560.0, 700.0), 1.0);
+        rt.update(|s, tx| {
+            s.dismiss();
+            s.transcript_open = true;
+            s.draft_mail(turn, tx);
+        });
+        wait(&mut rt, shown);
+        rt.frame(1.0 / 60.0);
+        assert!(!rt.state.transcript_open && rt.find("mail-body").is_some());
+        rt.update(|s, _| s.dismiss());
         assert_eq!(steps(), 1, "the same one again");
         let planner = rt.state.back.as_ref().unwrap().planner.clone();
         let list = actions::list(&conn, &planner, "m1", 0).unwrap();

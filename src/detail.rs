@@ -276,7 +276,7 @@ impl Open {
     }
 
     /// There is no summary to read yet.
-    fn unsummarized(&self) -> bool {
+    pub fn unsummarized(&self) -> bool {
         if self.notes {
             let html = self.summary.as_ref().and_then(|s| s.as_ref().ok()?.html.as_deref());
             summary::plain(html.unwrap_or_default()).trim().is_empty()
@@ -726,7 +726,7 @@ impl State {
     }
 
     /// Changes between the summary and the user's notes.
-    fn toggle_notes(&mut self, tx: &mut Tx) {
+    pub fn toggle_notes(&mut self, tx: &mut Tx) {
         self.save();
         let Some(open) = self.open.as_mut().filter(|o| o.summary.is_some()) else { return };
         // The page only changes together with its text, once that is loaded.
@@ -907,6 +907,7 @@ pub fn view(s: &State, open: &Open, k: &Rc<Kit>, (width, height): (f32, f32), gl
         let main = col().key("text").w_full().grow(1.0).min_h(0.0).child(main).children(panel());
         col().w_full().h_full().child(main).child(ask())
     };
+    s.beside.set(width >= SPLIT_MIN);
     let split = (s.shows_transcript() && width >= SPLIT_MIN).then(|| (width * 0.42).clamp(300.0, 440.0));
     let page_width = width - split.unwrap_or(0.0);
     // So that a chat above the page never hides its end for good.

@@ -339,7 +339,7 @@ pub fn gap(from: i64, to: i64, k: &Kit) -> El {
 }
 
 /// A line of the popover with a checkbox.
-fn checkbox(label: String, on: bool, key: &'static str, k: &Kit) -> El {
+pub fn checkbox(label: String, on: bool, key: &'static str, k: &Kit) -> El {
     let mark = icon(if on { &detail::BOX_DONE } else { &detail::BOX }, 16.0);
     let mark = mark.color(if on { k.c.text_accent } else { k.c.icon_muted });
     let line = row().gap(8.0).px(10.0).py(6.0).radius(8.0).items_start().child(mark.mt(1.0));

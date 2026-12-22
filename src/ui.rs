@@ -125,6 +125,8 @@ pub struct State {
     pub height: Cell<f32>,
     /// It has room for the sidebar.
     pub wide: Cell<bool>,
+    /// The transcript has room next to the summary; else it takes its place.
+    pub beside: Cell<bool>,
     /// The search field is on the page, as the sidebar has no room.
     search_here: bool,
     pub inside: Inside,
@@ -201,6 +203,7 @@ impl State {
             list_offset: Rc::default(),
             height: Cell::new(f32::MAX),
             wide: Cell::new(true),
+            beside: Cell::new(true),
             search_here: false,
             inside: Inside::default(),
             transcripts: Latest::default(),

@@ -33,7 +33,6 @@ mod prep;
 mod quality;
 mod questions;
 mod record;
-#[cfg_attr(not(test), expect(dead_code, reason = "nothing in the interface calls it yet"))]
 mod reply_mail;
 mod search;
 mod settings;

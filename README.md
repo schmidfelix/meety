@@ -124,7 +124,7 @@ If Hex begins to record by itself, the notes only join on their own if the recor
 
 Ask about one meeting, a folder or all meetings, for example "What is still open from the last call with Northwind, and how high was the offer?". Answers name the meetings and times they rest on, and a click opens them there. A chat about a folder never sees other meetings. If a single transcript is longer than about six hours of talking, the chat about it leaves out the middle.
 
-The chat floats above the page: ⇧⌘J makes it large and small again, Esc hides it, ⌘J brings it back. "/" in the empty field offers saved questions such as "Follow-up email"; they are answered in the language of the meeting and can be changed in the settings under "Chat".
+The chat floats above the page: ⇧⌘J makes it large and small again, Esc hides it, ⌘J brings it back. "/" in the empty field offers saved questions such as "Follow-up email"; they are answered in the language of the meeting and can be changed in the settings under "Chat". The answer to "Follow-up email" has a button "Review as email": it becomes a card under "Next steps" with the guests as recipients, to check and open in your mail program. Your own questions can do that as well, with the check mark below their text.
 
 If you turn it on, the chat also looks things up in Missive, Gmail, Google Calendar, Google Drive, Notion and Asana, as far as they are connected to your Claude account: "What did the client write after the call?" It can only read there, see [Other services in the chat](#other-services-in-the-chat).
 
@@ -362,7 +362,7 @@ Real meeting content does not belong in the repository, not even as a screenshot
 - `src/unsaved.rs`: what the user wrote and the database does not have yet; retries, and quitting waits for it
 - `src/chat.rs`: questions and answers, references to meetings
 - `src/questions.rs`: saved questions, their defaults are in `prompts/questions.json`
-- `src/reply_mail.rs`: turns the answer to a saved question marked as an email into a draft among the next steps; not in the interface yet
+- `src/reply_mail.rs`: turns the answer to a saved question marked as an email into a draft among the next steps
 - `src/copy.rs`: copying summaries and answers without references
 - `src/connectors.rs`: other services for the chat and which of their tools may run
 - `src/jobs.rs`: writer and summarizing in the background
