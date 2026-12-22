@@ -8,4 +8,6 @@ task Ich: öffnungszeiten | morgen
 task Mayrhofer|Herr: foto | heute
 notask: petersen
 steps: 1
-step any 2026-12-16..2026-12-17: öffnungszeiten
+step any 2026-12-16..2026-12-17: öffnungszeiten|website|webseite
+said: wartung
+numbers: 24 12

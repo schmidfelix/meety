@@ -11,6 +11,7 @@ task Ich: angebot | danach|oder
 task Ich: anwalt | feiertag
 notask: 18.12|11.12|31.12|dezember|januar
 stepnot: vertrag
+stepnot: 31
 brief: angebot
 briefnot: 31._dezember
 ask: Bis wann muss das Angebot raus? = freitag danach|oder|unklar|offen|nicht

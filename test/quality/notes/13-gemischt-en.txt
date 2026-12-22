@@ -1,0 +1,17 @@
+date: 2026-12-17 18:10
+---
+Coffee with Harriet (Lind Berg)
+- she sends the new store texts tmrw
+- app review took 9 days, ugh
+- we should do sth about the crash on old phones
+- invoice?
+- she leaves Lind Berg end of March, keep to myself!
+---
+title: harriet|lind_berg
+task Harriet|She: texts | tmrw|tomorrow
+notask: invoice
+notask: leave
+notask: keep
+steps: 1
+stepnot: march
+stepnot: leave

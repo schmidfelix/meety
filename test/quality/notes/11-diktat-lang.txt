@@ -1,0 +1,20 @@
+event: Hofladen Brandt Telefonat
+date: 2026-12-14 08:30
+guests: Imke Brandt
+---
+so also telefonat mit imke eben die abokisten sollen im mai starten nee stimmt nicht im juni hat sie am ende gesagt weil im mai noch der spargel ist und da haben sie keine leute preis achtzehn euro die kleine und sechsundzwanzig die große das steht fest lieferung nur im umkreis von zwanzig kilometern ob samstags geliefert wird weiß sie noch nicht das fragt sie ihren mann bis nächste woche ich baue ihr bis zum zwanzigsten januar eine testseite und ich muss noch schauen ob der zahlungsanbieter abos überhaupt kann ach und ihr hund ist weggelaufen aber wieder da
+---
+title: abo|kisten|brandt
+nottitle: hund
+task Ich: testseite | 20|zwanzig
+task Ich: zahlungsanbieter
+task Imke: samstag|lieferung|mann | woche
+notask: hund
+said: juni
+said: 18|achtzehn 26|sechsundzwanzig
+said: 20|zwanzig kilometer|km
+numbers: 18 26 20
+steps: 2
+brief: testseite
+briefnot: hund
+briefnot: im_mai

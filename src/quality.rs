@@ -726,7 +726,8 @@ fn check_notes(conn: &Connection, t: &Talk, raw: &str, score: &mut Score) {
     score.report += &format!("\n=== {}\n--- the AI\n{raw}\n--- shown\n{title}\n{text}\n", t.name);
     let plain: Vec<&str> = notes.lines().map(|l| l.trim_start_matches(['#', '>', '-', ' '])).collect();
     for note in &plain {
-        score.check("notes kept", text.matches(note).count() == 1, note);
+        let same = text.lines().filter(|l| l.trim_start_matches(['#', '-', ' ']) == *note).count();
+        score.check("notes kept", same == 1, note);
     }
     // What the AI wrote and nobody sees.
     let body = ai::split_summary(raw).markdown;
@@ -737,7 +738,8 @@ fn check_notes(conn: &Connection, t: &Talk, raw: &str, score: &mut Score) {
     let own = |l: &&str| !plain.contains(&l.trim_start_matches(['#', '-', ' ']));
     let added: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).filter(own).chain([title.as_str()]).collect();
     let digits = |s: &str| s.split(|c: char| !c.is_ascii_digit()).map(str::to_owned).collect::<Vec<_>>();
-    let known = digits(notes);
+    let mut known = digits(notes);
+    t.want.iter().filter(|(kind, _)| kind == "numbers").for_each(|(_, n)| known.extend(digits(n)));
     for line in &added {
         score.check("no new number", digits(line).iter().all(|d| known.contains(d)), line);
     }
@@ -747,6 +749,10 @@ fn check_notes(conn: &Connection, t: &Talk, raw: &str, score: &mut Score) {
         match kind.split_once(' ').map_or((kind.as_str(), ""), |(k, who)| (k, who)) {
             ("title", _) => score.check("title", has(&title, words), &format!("{title}: {want}")),
             ("nottitle", _) => score.check("title", !has(&title, words), &format!("{title}: {want}")),
+            ("said", _) => score.check("made readable", added.iter().any(|l| has(l, words)), want),
+            ("tasksmax", _) => {
+                score.check("number of tasks", tasks.len() <= want.parse::<usize>().unwrap(), &tasks.join(" / "))
+            }
             ("tasks", _) => {
                 score.check("number of tasks", tasks.len() == want.parse::<usize>().unwrap(), &tasks.join(" / "))
             }

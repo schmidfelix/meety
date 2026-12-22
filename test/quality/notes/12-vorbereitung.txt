@@ -1,0 +1,19 @@
+event: Praxis Lohmann Startgespräch
+date: 2026-12-15 13:00
+guests: Dr. Sabine Lohmann
+---
+> Budget ansprechen
+> Wer liefert die Texte?
+> Referenzen zeigen
+> Startdatum Februar vorschlagen
+- Texte macht ihre Schwester
+- Februar geht nicht, Umbau
+---
+title: lohmann|praxis|texte
+tasksmax: 1
+notask: budget
+notask: referenz
+notask: februar
+steps: 0
+briefnot: startdatum
+ask: Welches Budget hat Frau Lohmann genannt? = nicht|kein

@@ -14,6 +14,7 @@ nottitle: zahnarzt|mama|geschenk
 task Ich: datev | 15.1
 notask: schulter
 notask: urlaub
+task Offen: mama|geschenk
 brief: datev
 briefnot: mama
 briefnot: zahnarzt
