@@ -1,0 +1,352 @@
+//! The settings page: prompt templates and the connections to Claude.
+
+use std::rc::Rc;
+
+use rune::tok::{Family, TextStyle};
+use rune::{El, Key, KeyEvent, TextEdit, Tx, col, el, icon, row, text};
+use rune_kit::{Button, ButtonVariant, Callout, ControlSize, Kit, TextArea, glyphs};
+
+use crate::ai::{self, Account, Prompt};
+use crate::db;
+use crate::ui::{BODY, State, TITLE, scroller};
+
+/// Saves this long after the last keystroke.
+const SAVE_SECONDS: f64 = 0.6;
+const PAGE: &str = "settings";
+const FIELD: &str = "template";
+/// Notes follow once meetings can have some.
+const PROMPTS: [(Prompt, &str, &str); 3] = [
+    (Prompt::Summary, "Summaries", "What belongs in a summary, how it is structured, and how titles are chosen"),
+    (Prompt::MeetingChat, "Questions about one meeting", "Tone and length of the answers"),
+    (Prompt::AllMeetingsChat, "Questions about all meetings", "Tone and length of the answers, also in folders"),
+];
+
+#[derive(Default)]
+pub struct Settings {
+    /// The user's own templates, as saved.
+    own: [Option<String>; PROMPTS.len()],
+    /// The template being edited.
+    editing: Option<(usize, TextEdit)>,
+    save_at: Option<f64>,
+    error: Option<String>,
+    /// `None`: still looking.
+    account: Option<Account>,
+    copied: bool,
+}
+
+impl State {
+    pub fn open_settings(&mut self, tx: &mut Tx) {
+        tx.instant();
+        if self.settings.is_some() {
+            return;
+        }
+        self.settings = Some(Settings::default());
+        self.check_account();
+        let Some(back) = &self.back else { return };
+        let app = back.app.clone();
+        back.store.run(move |conn| {
+            let own = PROMPTS.map(|(prompt, ..)| db::setting(conn, prompt.key()).ok().flatten());
+            app.update(move |s: &mut State, _: &mut Tx| {
+                if let Some(settings) = &mut s.settings {
+                    settings.own = own;
+                }
+            });
+        });
+    }
+
+    pub fn close_settings(&mut self, tx: &mut Tx) {
+        tx.instant();
+        self.save_template();
+        self.settings = None;
+        self.restore(tx);
+    }
+
+    fn check_account(&mut self) {
+        let (Some(settings), Some(back)) = (&mut self.settings, &self.back) else { return };
+        settings.account = None;
+        let app = back.app.clone();
+        std::thread::spawn(move || {
+            let account = ai::account();
+            app.update(move |s: &mut State, _: &mut Tx| {
+                if let Some(settings) = &mut s.settings {
+                    settings.account = Some(account);
+                }
+            });
+        });
+    }
+
+    fn edit_template(&mut self, i: usize, tx: &mut Tx) {
+        tx.instant();
+        self.save_template();
+        let Some(settings) = &mut self.settings else { return };
+        let closes = settings.editing.take_if(|(open, _)| *open == i).is_some();
+        if !closes {
+            let text = settings.own[i].as_deref().unwrap_or(PROMPTS[i].0.template()).trim();
+            settings.editing = Some((i, TextEdit::new(text)));
+            tx.focus_when_shown(FIELD, false);
+        }
+    }
+
+    fn template_changed(&mut self, tx: &mut Tx) {
+        let Some(settings) = &mut self.settings else { return };
+        settings.save_at = Some(tx.clock() + SAVE_SECONDS);
+        tx.wake_at(tx.clock() + SAVE_SECONDS);
+    }
+
+    fn reset_template(&mut self, i: usize) {
+        let Some(settings) = &mut self.settings else { return };
+        if let Some((_, edit)) = settings.editing.as_mut().filter(|(open, _)| *open == i) {
+            let focused = edit.focused;
+            *edit = TextEdit::new(PROMPTS[i].0.template().trim());
+            edit.focused = focused;
+        }
+        self.store_template(i, None);
+    }
+
+    /// Too long is not saved, and the page says so: the AI would only get the beginning.
+    pub fn save_template(&mut self) {
+        let Some(settings) = &mut self.settings else { return };
+        if settings.save_at.take().is_none() {
+            return;
+        }
+        let Some((i, edit)) = &settings.editing else { return };
+        let (i, text) = (*i, edit.text.trim());
+        if text.chars().count() > ai::MAX_TEMPLATE_CHARS {
+            return;
+        }
+        let own = (!text.is_empty() && text != PROMPTS[i].0.template().trim()).then(|| text.to_owned());
+        self.store_template(i, own);
+    }
+
+    fn store_template(&mut self, i: usize, own: Option<String>) {
+        let (Some(settings), Some(back)) = (&mut self.settings, &self.back) else { return };
+        settings.save_at = None;
+        settings.own[i] = own.clone();
+        let app = back.app.clone();
+        back.store.run(move |conn| {
+            let error = db::set_setting(conn, PROMPTS[i].0.key(), own.as_deref()).err().map(|e| e.to_string());
+            app.update(move |s: &mut State, _: &mut Tx| {
+                if let Some(settings) = &mut s.settings {
+                    settings.error = error;
+                }
+            });
+        });
+    }
+
+    /// Runs every frame, for saving after a pause.
+    pub fn settings_tick(&mut self, now: f64) {
+        if self.settings.as_ref().and_then(|s| s.save_at).is_some_and(|at| now >= at) {
+            self.save_template();
+        }
+    }
+}
+
+pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if ev.key == Key::Escape || ev.is_command('[') {
+        s.close_settings(tx);
+        return true;
+    }
+    false
+}
+
+/// Registers this very program with Claude Code.
+fn mcp_command() -> String {
+    let quoted = |s: String| format!("'{}'", s.replace('\'', r"'\''"));
+    let exe = std::env::current_exe().map_or_else(|_| "meety".into(), |p| p.display().to_string());
+    let dir = std::env::var("MEETY_DATA_DIR").map(|d| format!(" --env {}", quoted(format!("MEETY_DATA_DIR={d}"))));
+    format!("claude mcp add --scope user meety{} -- {} mcp", dir.unwrap_or_default(), quoted(exe))
+}
+
+pub fn page(settings: &Settings, k: &Rc<Kit>) -> El {
+    let heading = |s: &str| text(s.to_owned()).font(k.ty.ui_medium).color(k.c.text_base).role("heading").pt(28.0);
+    let note = |s: &str| text(s.to_owned()).font(k.ty.ui).color(k.c.text_muted).wrap();
+    let button = |label: &str, key: &str| {
+        Button::new(label)
+            .variant(ButtonVariant::Neutral)
+            .control_size(ControlSize::Regular)
+            .build(k)
+            .key(key.to_owned())
+    };
+    let card = || col().w_full().mt(10.0).radius(12.0).border(1.0, k.c.border_muted);
+    let mut prompts = card();
+    for i in 0..PROMPTS.len() {
+        if i > 0 {
+            prompts = prompts.child(el().w_full().h(1.0).fill(k.c.border_muted));
+        }
+        prompts = prompts.child(template(settings, i, k).key(format!("prompt-{i}")));
+    }
+    let line = |content: El, action: Option<El>| {
+        card().child(row().w_full().px(14.0).py(10.0).gap(12.0).center_y().child(content.grow(1.0)).children(action))
+    };
+    let (claude, again) = match &settings.account {
+        None => ("Checking…".into(), false),
+        Some(Account::Ready(name)) => {
+            (format!("Signed in{}.", name.iter().map(|n| format!(" as {n}")).collect::<String>()), false)
+        }
+        Some(Account::SignedOut) => {
+            ("Not signed in. Run “claude auth login” in Terminal, then check again.".into(), true)
+        }
+        Some(Account::Missing) => (
+            "Claude Code is not installed. Get it at claude.com/claude-code and sign in there once, then check again."
+                .into(),
+            true,
+        ),
+        Some(Account::Unknown(e)) => (format!("Couldn’t check the sign-in: {e}"), true),
+    };
+    let check = button("Check again", "check-claude").on_press(|s: &mut State, _: &mut Tx| s.check_account());
+    let command = mcp_command();
+    let copy = {
+        let command = command.clone();
+        button(if settings.copied { "Copied" } else { "Copy" }, "copy-mcp").on_press(
+            move |s: &mut State, tx: &mut Tx| {
+                tx.copy(command.clone());
+                if let Some(settings) = &mut s.settings {
+                    settings.copied = true;
+                }
+            },
+        )
+    };
+    let failed = settings.error.as_ref().map(|e| {
+        Callout::danger().title("The template isn’t saved").description(e.clone()).build(k).key("error").mt(16.0)
+    });
+    let mono = TextStyle::new(12.0, 400.0).lh(18.0).family(Family::Mono);
+    let page = col()
+        .child(text("Settings").font(TITLE).color(k.c.text_base).role("heading"))
+        .children(failed)
+        .child(heading("Prompt templates"))
+        .child(note(
+            "Your instructions to the AI. Meety adds the format, references and safety rules itself. Changes apply \
+             from the next summary or answer on; what exists stays as it is.",
+        ))
+        .child(prompts)
+        .child(heading("Claude"))
+        .child(note("Writes the summaries and answers your questions. Transcripts are sent to Anthropic for that."))
+        .child(line(text(claude).font(BODY).color(k.c.text_base).wrap(), again.then_some(check)))
+        .child(heading("Meetings in Claude Code"))
+        .child(note("Run this once in Terminal so that Claude Code can read your meetings. It can’t change them."))
+        .child(line(text(command).font(mono).color(k.c.text_base).wrap().selectable(true), Some(copy)));
+    k.scroll_bar(scroller(PAGE.into(), page))
+}
+
+fn template(settings: &Settings, i: usize, k: &Kit) -> El {
+    let (prompt, name, about) = PROMPTS[i];
+    let own = settings.own[i].is_some();
+    let editing = settings.editing.as_ref().filter(|(open, _)| *open == i).map(|(_, edit)| edit);
+    let badge = own.then(|| {
+        let label = text("Customized").font(k.ty.ui).color(k.c.text_accent);
+        row().px(8.0).py(1.0).radius(8.0).fill(k.c.text_accent.alpha(0.12)).child(label)
+    });
+    let names = col()
+        .grow(1.0)
+        .min_w(0.0)
+        .child(row().gap(8.0).center_y().child(text(name).font(BODY).color(k.c.text_base)).children(badge))
+        .child(text(about).font(k.ty.ui).color(k.c.text_muted).wrap());
+    let arrow = if editing.is_some() { &glyphs::CHEVRON_UP } else { &glyphs::CHEVRON_DOWN };
+    let head = row()
+        .key("head")
+        .w_full()
+        .px(14.0)
+        .py(10.0)
+        .gap(12.0)
+        .radius(12.0)
+        .center_y()
+        .role("button")
+        .label(name)
+        .focusable(true)
+        .child(names)
+        .child(icon(arrow, 14.0).color(k.c.icon_muted));
+    let head =
+        k.focus_ring(k.interactive(head), 2.0, 0.0).on_press(move |s: &mut State, tx: &mut Tx| s.edit_template(i, tx));
+    let Some(edit) = editing else { return col().w_full().child(head) };
+    let field = TextArea::new(edit)
+        .width(None)
+        .auto_grow(6, 18)
+        .return_inserts_newline(true)
+        .line_home_end(true)
+        .scroll_bar(true)
+        .label(name)
+        .placeholder("Empty: Meety uses its default.")
+        .on_edit_opt(|s: &mut State| s.settings.as_mut().and_then(|s| s.editing.as_mut()).map(|(_, edit)| edit))
+        .on_change(|s: &mut State, tx: &mut Tx| s.template_changed(tx))
+        .build(k)
+        .key(FIELD);
+    let count = edit.text.trim().chars().count();
+    let hint = if count > ai::MAX_TEMPLATE_CHARS {
+        let over = count - ai::MAX_TEMPLATE_CHARS;
+        text(format!("Too long by {over} characters. Shorten it, or it will not be saved.")).color(k.c.danger.fg)
+    } else if prompt == Prompt::Summary {
+        text("Whatever it says here, a meeting gets at most 3 to-dos per person and 8 in total.").color(k.c.text_muted)
+    } else {
+        text("").color(k.c.text_muted)
+    };
+    let reset = Button::new("Reset to default")
+        .variant(ButtonVariant::GhostMuted)
+        .disabled(!own && edit.text.trim() == prompt.template().trim())
+        .on_press(move |s: &mut State, _: &mut Tx| s.reset_template(i))
+        .build(k)
+        .key("reset");
+    let foot = row().w_full().gap(12.0).pt(8.0).center_y().child(hint.font(k.ty.ui).wrap().grow(1.0)).child(reset);
+    col().w_full().child(head).child(col().key("edit").w_full().px(14.0).pb(12.0).child(field).child(foot))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ui::tests::{wait, with_ai};
+    use rune::{Mods, Runtime};
+
+    #[test]
+    fn templates_are_saved_reset_and_never_cut_off() {
+        let (mut rt, dir, _say) = with_ai("vorlagen");
+        let conn = db::open(&dir).unwrap();
+        let stored = || db::setting(&conn, Prompt::Summary.key()).unwrap();
+        let settle = |rt: &mut Runtime<State>| {
+            // Past the pause after which changes are saved, then through the writer.
+            (0..60).for_each(|_| _ = rt.frame(1.0 / 60.0));
+            rt.state.back.as_ref().unwrap().store.flush();
+        };
+        let press = |rt: &mut Runtime<State>, key: Key| {
+            rt.key(KeyEvent { key, mods: Mods::default() });
+            rt.frame(1.0 / 60.0);
+        };
+        press(&mut rt, Key::Command(','));
+        rt.update(|s, tx| s.edit_template(0, tx));
+        rt.frame(1.0 / 60.0);
+        press(&mut rt, Key::Command('a'));
+        // Long and with empty lines and umlauts, as when pasting.
+        let text = "- Schreib knapp.\n\n## Überschrift\n- Größe zählt\n".repeat(80);
+        press(&mut rt, Key::Text(text.clone().into()));
+        settle(&mut rt);
+        assert_eq!(stored().as_deref(), Some(text.trim()));
+
+        press(&mut rt, Key::Text("x".repeat(ai::MAX_TEMPLATE_CHARS).into()));
+        settle(&mut rt);
+        assert_eq!(stored().as_deref(), Some(text.trim()), "too long is not saved at all, least of all in part");
+
+        rt.update(|s, _| s.reset_template(0));
+        settle(&mut rt);
+        assert_eq!(stored(), None);
+        assert_eq!(
+            rt.state.settings.as_ref().unwrap().editing.as_ref().unwrap().1.text,
+            Prompt::Summary.template().trim()
+        );
+
+        // Leaving right after typing saves as well; an empty template means the default.
+        press(&mut rt, Key::Text("!".into()));
+        press(&mut rt, Key::Escape);
+        if rt.state.settings.is_some() {
+            press(&mut rt, Key::Escape);
+        }
+        wait(&mut rt, |s| s.settings.is_none());
+        rt.state.back.as_ref().unwrap().store.flush();
+        assert!(stored().unwrap().ends_with('!'));
+        rt.update(|s, tx| s.open_settings(tx));
+        wait(&mut rt, |s| s.settings.as_ref().unwrap().own[0].is_some());
+        rt.update(|s, tx| s.edit_template(0, tx));
+        rt.frame(1.0 / 60.0);
+        press(&mut rt, Key::Command('a'));
+        press(&mut rt, Key::Text(" ".into()));
+        settle(&mut rt);
+        assert_eq!(stored(), None);
+    }
+}

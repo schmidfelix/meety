@@ -174,6 +174,8 @@ impl Open {
 impl State {
     /// Opens a meeting, with `target` right at a transcript line.
     pub fn open(&mut self, id: String, target: Option<i64>, tx: &mut Tx) {
+        self.save_template();
+        self.settings = None;
         self.transcript_open |= target.is_some();
         if let Some(open) = self.open.as_mut().filter(|o| o.id == id) {
             open.target = target;

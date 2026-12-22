@@ -26,6 +26,7 @@ use crate::detail::{self, Live, Open, page_key, transcript_key};
 use crate::filing::{self, Library};
 use crate::jobs::Store;
 use crate::manage::{self, Manage, Place};
+use crate::settings::{self, Settings};
 
 /// Shared read connection; the import writes through its own.
 pub type Reader = Arc<Mutex<Connection>>;
@@ -76,6 +77,8 @@ pub struct State {
     pub cursor: Option<usize>,
     pub manage: Manage,
     pub chat: chat::Chats,
+    /// Covers everything else while open.
+    pub settings: Option<Settings>,
     /// Scroll position of the list, for the way back from a meeting.
     list_offset: Rc<Cell<f32>>,
     transcripts: Latest<(String, Answer<Transcript>)>,
@@ -113,6 +116,7 @@ impl State {
             cursor: None,
             manage: Manage::default(),
             chat: chat::Chats::default(),
+            settings: None,
             list_offset: Rc::default(),
             transcripts: Latest::default(),
             sidebar: PaneState::new(248.0).range(200.0, 380.0),
@@ -221,12 +225,15 @@ impl State {
     /// When quitting: everything onto the disk before the process ends.
     pub fn quit(&mut self) {
         self.save();
+        self.save_template();
         if let Some(back) = &self.back {
             back.store.flush();
         }
     }
 
     pub fn query_changed(&mut self, tx: &mut Tx) {
+        self.save_template();
+        self.settings = None;
         self.close();
         self.chat.talk = None;
         self.manage.marked.clear();
@@ -269,8 +276,13 @@ impl State {
             self.close_talk(tx);
         } else {
             self.close();
-            if self.chat.talk.is_some() { self.restore_talk(tx) } else { self.show_list(tx) }
+            self.restore(tx);
         }
+    }
+
+    /// Scrolls the page that shows again to where it was.
+    pub fn restore(&self, tx: &mut Tx) {
+        if self.open.is_none() && self.chat.talk.is_none() { self.show_list(tx) } else { self.restore_talk(tx) }
     }
 
     pub fn show_list(&self, tx: &mut Tx) {
@@ -284,6 +296,7 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     if let Some((id, transcript)) = loaded {
         s.transcript_loaded(&id, transcript, tx);
     }
+    s.settings_tick(now);
     s.tick(now) | s.note_faded(now) | changed
 }
 
@@ -295,6 +308,11 @@ fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
             s.sidebar.toggle();
         }
         tx.focus_when_shown(SEARCH_FIELD, false);
+    } else if ev.is_command(',') {
+        // Without a window menu, as in tests.
+        s.open_settings(tx);
+    } else if s.settings.is_some() {
+        return settings::on_key(s, ev, tx);
     } else if manage::on_key(s, ev, tx)
         || chat::on_key(s, ev, tx)
         || s.open.is_some() && detail::on_key(s, ev, tx)
@@ -353,6 +371,8 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     let sidebar_width = if s.sidebar.is_open() { s.sidebar.width() } else { 0.0 };
     let main = if let Some(error) = &s.fatal {
         message(k, "Meety can’t open its database", error)
+    } else if let Some(settings) = &s.settings {
+        settings::page(settings, k)
     } else if let Some(open) = &s.open {
         detail::view(s, open, k, cx.window_width() - sidebar_width, glass, &mut layer)
     } else if let Some(talk) = &s.chat.talk {
@@ -361,7 +381,8 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         home(s, k, cx.window_width() - sidebar_width)
     };
     let mut toolbar = Toolbar::new();
-    if s.open.is_some() {
+    if s.settings.is_some() {
+    } else if s.open.is_some() {
         if let Some(title) = detail::toolbar_title(s) {
             toolbar = toolbar.title(title);
         }
@@ -369,7 +390,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     } else if let Some(talk) = &s.chat.talk {
         toolbar = toolbar.title(chat::place_name(s, talk)).trailing(chat::actions(k));
     }
-    if s.open.is_some() || s.chat.talk.is_some() {
+    if s.settings.is_some() || s.open.is_some() || s.chat.talk.is_some() {
         toolbar = toolbar.leading(
             IconButton::new(&glyphs::CHEVRON_LEFT)
                 .variant(IconButtonVariant::GhostMuted)
@@ -378,7 +399,11 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 .shortcut("esc")
                 .build(k)
                 .mount_whole()
-                .on_press(|s: &mut State, tx: &mut Tx| s.back(tx))
+                .on_press(
+                    |s: &mut State, tx: &mut Tx| {
+                        if s.settings.is_some() { s.close_settings(tx) } else { s.back(tx) }
+                    },
+                )
                 .key("back"),
         );
     } else {
@@ -434,7 +459,7 @@ fn sidebar(s: &State, k: &Rc<Kit>) -> El {
             .on_action(|s: &mut State, tx: &mut Tx| s.go_home(tx));
     }
     let search = search.build(k).key(SEARCH_FIELD);
-    let at_home = s.open.is_none() && !s.searching() && s.manage.place == Place::All;
+    let at_home = s.settings.is_none() && s.open.is_none() && !s.searching() && s.manage.place == Place::All;
     let start = SidebarRow::new("All meetings")
         .icon(&glyphs::FILE_TEXT)
         .selected(at_home)

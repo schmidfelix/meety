@@ -649,6 +649,7 @@ pub fn sidebar(s: &State, mut bar: Sidebar, k: &Rc<Kit>) -> Sidebar {
         .on_press(|s: &mut State, tx: &mut Tx| s.start_rename(None, tx));
     bar = bar.child(SidebarHeader::new("Folders").action(plus).build(k).key("folders"));
     let shown = match &s.open {
+        _ if s.settings.is_some() => None,
         Some(open) => s.meeting(&open.id).and_then(|m| m.folder),
         None if s.searching() => None,
         None => match m.place {

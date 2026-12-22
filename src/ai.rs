@@ -138,6 +138,41 @@ fn find_cli() -> Option<PathBuf> {
     dirs.into_iter().map(|d| d.join("claude")).find(|p| p.is_file())
 }
 
+/// Whether questions can work at all.
+pub enum Account {
+    /// With the name of the account, if known.
+    Ready(Option<String>),
+    SignedOut,
+    Missing,
+    Unknown(String),
+}
+
+/// Asks the CLI who is signed in. Costs nothing, but takes a moment.
+pub fn account() -> Account {
+    let Some(exe) = find_cli() else { return Account::Missing };
+    // The same bare environment as for questions, otherwise this could be about another account.
+    let output = Command::new(exe)
+        .current_dir(env::temp_dir())
+        .env_clear()
+        .envs(["HOME", "USER", "TMPDIR"].iter().filter_map(|k| Some((k, env::var_os(k)?))))
+        .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+        .args(["auth", "status"])
+        .stdin(Stdio::null())
+        .output();
+    match output {
+        Ok(output) => account_from(&output.stdout),
+        Err(e) => Account::Unknown(e.to_string()),
+    }
+}
+
+fn account_from(status: &[u8]) -> Account {
+    match serde_json::from_slice::<Value>(status) {
+        Ok(v) if v["loggedIn"] == true => Account::Ready(v["email"].as_str().map(str::to_owned)),
+        Ok(v) if v["loggedIn"] == false => Account::SignedOut,
+        _ => Account::Unknown("Claude Code gave no clear answer. An update may help.".into()),
+    }
+}
+
 /// SIGTERM first so the CLI can finish e.g. a token refresh, SIGKILL after 2 s.
 fn stop(child: &mut Child) {
     let _ = Command::new("/bin/kill").arg(child.id().to_string()).stderr(Stdio::null()).status();
@@ -407,6 +442,14 @@ fn split_sources(line: &str, transcript_len: usize) -> (String, Vec<usize>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn understands_who_is_signed_in() {
+        let ready = account_from(br#"{"loggedIn": true, "email": "a@b.example"}"#);
+        assert!(matches!(ready, Account::Ready(Some(name)) if name == "a@b.example"));
+        assert!(matches!(account_from(br#"{"loggedIn": false}"#), Account::SignedOut));
+        assert!(matches!(account_from(b"Unknown command"), Account::Unknown(_)));
+    }
 
     /// Recorded lines, see test/stream_*.jsonl.
     fn replay(lines: &str) -> (Vec<Event>, Result<String, String>) {
