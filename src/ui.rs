@@ -215,6 +215,7 @@ impl State {
         self.cursor = chosen.and_then(|id| self.listed().position(|m| m.id == id));
         let listed: HashSet<String> = self.listed().map(|m| m.id.clone()).collect();
         self.manage.marked.retain(|id| listed.contains(id));
+        self.steps_follow_event();
     }
 
     /// Takes meetings and notes off the list right away. The row chosen moves on to the next one.

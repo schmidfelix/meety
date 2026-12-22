@@ -3,7 +3,7 @@
 
 use rune::{El, Icon, Key, KeyEvent, TextEdit, Tx, col, el, icon, row, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, Kit, Placement, TextArea, TextInput, glyphs};
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 
 use crate::actions::{self, Change, Draft, Recipient};
 use crate::calendar::{self, Access, Planner, Target};
@@ -36,6 +36,8 @@ pub struct Steps {
     /// The next days, `YYYY-MM-DD` and to show. The first one is today.
     days: Vec<(String, String)>,
     state: Option<actions::State>,
+    /// The event of the meeting, whose guests get the mails.
+    event: Option<String>,
     /// The user asked for suggestions and there is no answer yet.
     asked: bool,
 }
@@ -281,7 +283,8 @@ impl Steps {
 
     fn set(&mut self, new: Loaded) {
         let mut old = std::mem::take(&mut self.cards);
-        let Loaded { cards, targets, lists, days, state } = new;
+        let Loaded { cards, targets, lists, days, state, event } = new;
+        let other_event = self.event != event;
         self.cards = cards;
         for card in &mut self.cards {
             if let Some(i) = old.iter().position(|o| o.id == card.id && (o.changed || o.busy)) {
@@ -289,12 +292,18 @@ impl Steps {
                 if !card.busy {
                     let there = if matches!(new, Draft::Reminder { .. }) { &lists } else { &targets };
                     card.shown.draft.follow_calendar(&new, there);
+                    // Never to the guests of an event it no longer belongs to. What the user wrote stays.
+                    if let (true, Draft::Mail { to, .. }, Draft::Mail { to: new, .. }) =
+                        (other_event, &mut card.shown.draft, new)
+                    {
+                        *to = new;
+                    }
                 }
             }
         }
         (self.targets, self.lists, self.days) = (targets, lists, days);
         self.asked &= state == actions::State::Waiting;
-        self.state = Some(state);
+        (self.state, self.event) = (Some(state), event);
     }
 
     /// What there is to choose from for this value.
@@ -346,10 +355,13 @@ struct Loaded {
     lists: Vec<Target>,
     days: Vec<(String, String)>,
     state: actions::State,
+    event: Option<String>,
 }
 
 fn load(conn: &Connection, planner: &Planner, meeting: &str) -> Result<Loaded> {
     let list = actions::list(conn, planner, meeting, now())?;
+    let sql = "SELECT event_id FROM meetings WHERE id = ?1";
+    let event = conn.query_row(sql, [meeting], |r| r.get(0)).optional()?.flatten();
     let open: Vec<_> = list.actions.into_iter().filter(|a| !a.done).collect();
     let mut cards = Vec::new();
     for action in &open {
@@ -374,7 +386,7 @@ fn load(conn: &Connection, planner: &Planner, meeting: &str) -> Result<Loaded> {
         Ok((day, short_day(&db::day_of(conn, noon)?, true)))
     };
     let days = if open.is_empty() { vec![] } else { (0..7).map(day).collect::<Result<_>>()? };
-    Ok(Loaded { cards, targets, lists, days, state: list.state })
+    Ok(Loaded { cards, targets, lists, days, state: list.state, event })
 }
 
 impl State {
@@ -386,7 +398,13 @@ impl State {
             Ok(new) => app.update(move |s: &mut State, tx: &mut Tx| {
                 let Some(open) = s.open.as_mut().filter(|o| o.id == id) else { return };
                 let asked = open.steps.asked;
+                let other_event = open.steps.event != new.event;
                 open.steps.set(new);
+                if let (true, Some(Overlay::Mail(mail))) = (other_event, &mut open.overlay)
+                    && let Some(card) = open.steps.card(mail.id)
+                {
+                    mail.to = TextEdit::new(addresses(&card.shown.draft));
+                }
                 // One that is gone can’t be edited any more.
                 let edited = match &open.overlay {
                     Some(Overlay::Step(e)) => Some(e.id),
@@ -403,6 +421,14 @@ impl State {
             }),
             Err(e) => eprintln!("Next steps: {e}"),
         });
+    }
+
+    /// The open meeting may belong to another event now.
+    pub fn steps_follow_event(&self) {
+        let Some(open) = self.open.as_ref().filter(|o| !o.steps.cards.is_empty()) else { return };
+        if self.meetings.iter().any(|m| m.id == open.id && m.event != open.steps.event) {
+            self.load_steps();
+        }
     }
 
     /// The AI has looked at a meeting.
@@ -639,11 +665,10 @@ impl State {
 
     fn review_mail(&mut self, id: i64, tx: &mut Tx) {
         let Some(card) = self.step_card(id).filter(|c| !c.busy) else { return };
-        let Draft::Mail { to, subject, body } = &card.shown.draft else { return };
-        let to: Vec<&str> = to.iter().filter_map(|r| r.email.as_deref()).collect();
+        let Draft::Mail { subject, body, .. } = &card.shown.draft else { return };
+        let to = addresses(&card.shown.draft);
         let field = |s: &str| TextEdit::new(s);
-        let mail =
-            Mail { id, to: field(&to.join(", ")), subject: field(subject), body: field(body.as_str()), error: None };
+        let mail = Mail { id, to: field(&to), subject: field(subject), body: field(body.as_str()), error: None };
         tx.focus_when_shown("mail-body", false);
         self.show(Overlay::Mail(mail), tx);
     }
@@ -690,6 +715,24 @@ impl State {
             "Copied the text of the mail."
         };
         self.accept_step(id, draft, text.into(), opens);
+    }
+}
+
+fn addresses(draft: &Draft) -> String {
+    let Draft::Mail { to, .. } = draft else { return String::new() };
+    to.iter().filter_map(|r| r.email.as_deref()).collect::<Vec<_>>().join(", ")
+}
+
+/// Who gets a mail, with the address, since a name alone does not show a wrong one.
+fn recipients(to: &[Recipient]) -> String {
+    let one = |r: &Recipient| match &r.email {
+        Some(email) if *email == r.name => email.clone(),
+        Some(email) => format!("{} ({email})", r.name),
+        None => format!("{} (no address)", r.name),
+    };
+    match to {
+        [] => "Draft of a mail".into(),
+        to => format!("To {}", to.iter().map(one).collect::<Vec<_>>().join(", ")),
     }
 }
 
@@ -818,10 +861,10 @@ fn step(s: &State, steps: &Steps, c: &Card, k: &Kit) -> El {
                 &BELL
             }
             Draft::Mail { to, .. } => {
-                let names: Vec<&str> = to.iter().map(|r| &*r.name).collect();
-                let names =
-                    if names.is_empty() { "Draft of a mail".into() } else { format!("To {}", names.join(", ")) };
-                values = values.child(text(names).font(k.ty.ui).color(k.c.text_muted).truncate().shrink());
+                let to = recipients(to);
+                let line = text(to.clone()).font(k.ty.ui).color(k.c.text_muted).wrap().max_lines(2);
+                let line = col().key(key("to")).help(to).min_w(0.0).shrink().child(line);
+                values = row().w_full().gap(6.0).items_start().pt(6.0).child(line);
                 &MAIL
             }
         };
@@ -1250,6 +1293,44 @@ pub mod tests {
         wait(&mut rt, |s| cards(s).len() == 2 && s.manage.note.is_some());
         press(&mut rt, Key::Command('z'), true);
         wait(&mut rt, |s| cards(s).len() == 3);
+    }
+
+    #[test]
+    fn a_mail_follows_the_event_and_keeps_what_was_written() {
+        let (mut rt, dir, _say) = setup("steps-event");
+        let mut conn = db::open(&dir).unwrap();
+        let ms: i64 = conn.query_row("SELECT started_at_ms FROM meetings WHERE id = 'm1'", [], |r| r.get(0)).unwrap();
+        let event = |id: &str, email: &str| {
+            let guest = |name: &str, email: &str, is_me: bool| serde_json::json!({ "name": name, "email": email, "is_me": is_me, "reply": "Accepted" });
+            serde_json::json!({ "id": id, "series": null, "title": id, "start_ms": ms, "end_ms": ms + 3_600_000,
+                "all_day": false, "canceled": false, "link": null, "calendar": "Work",
+                "attendees": [guest("Me", "me@own.example", true), guest("Anna", email, false)] })
+        };
+        let list = serde_json::json!([event("old", "anna@old.example"), event("new", "anna@new.example")]);
+        std::fs::write(dir.join("calendar.json"), list.to_string()).unwrap();
+        let events = calendar::Planner::Invented(dir.join("calendar.json")).events(ms, ms + 1).unwrap();
+        let mut link = |rt: &mut Runtime<State>, id: &str| {
+            crate::filing::link(&mut conn, "m1", events.iter().find(|e| e.id == id), true).unwrap();
+            rt.update(|s, _| s.reload());
+        };
+        let to = |s: &State| addresses(&cards(s)[2].shown.draft);
+        link(&mut rt, "old");
+        wait(&mut rt, |s| to(s) == "anna@old.example");
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("step-3-to").is_some());
+        assert!(matches!(&cards(&rt.state)[2].shown.draft, Draft::Mail { to, .. }
+            if recipients(to) == "To Anna (anna@old.example)"));
+        click(&mut rt, "step-3-add");
+        press(&mut rt, Key::Text("Hello, ".into()), false);
+
+        // Another event while the mail is open.
+        link(&mut rt, "new");
+        wait(&mut rt, |s| to(s) == "anna@new.example");
+        press(&mut rt, Key::Text("again ".into()), false);
+        let Some(Overlay::Mail(mail)) = &rt.state.open.as_ref().unwrap().overlay else { panic!() };
+        assert_eq!((&*mail.to.text, to(&rt.state).as_str()), ("anna@new.example", "anna@new.example"));
+        let Draft::Mail { body, .. } = &cards(&rt.state)[2].shown.draft else { panic!() };
+        assert!(body.contains("Hello, ") && body.contains("again ") && body.contains("Hi Anna"), "{body}");
     }
 
     /// What was removed from the transcript must not live on in a suggestion.
