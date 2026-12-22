@@ -884,7 +884,7 @@ pub mod tests {
     pub fn fake(name: &str) -> Hex {
         let root = temp_dir(name);
         let cli = root.join("hex");
-        let script = "#!/bin/sh\ncd \"$(dirname \"$0\")\"\nfor a; do printf '%s|' \"$a\"; done >> args\n\
+        let script = "#!/bin/sh\ncd \"$(dirname \"$0\")\" || exit\nfor a; do printf '%s|' \"$a\"; done >> args\n\
                       echo >> args\ncat reply\nexit $(cat code)\n";
         fs::write(&cli, script).unwrap();
         fs::set_permissions(&cli, fs::Permissions::from_mode(0o755)).unwrap();
