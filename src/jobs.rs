@@ -88,7 +88,8 @@ pub enum Progress {
 
 /// This many errors in a row suggest the individual meeting is not the cause (no network, limit).
 const FAILURES: u32 = 2;
-const REST: Duration = Duration::from_secs(60 * 60);
+/// Also how long a meeting waits for another attempt after an error.
+const REST: Duration = Duration::from_secs(15 * 60);
 const POLL: Duration = Duration::from_secs(3);
 
 /// Summarizes whatever is due, one after another; requests from `wanted` first. Returns once nobody
@@ -101,6 +102,8 @@ pub fn summarize(
 ) {
     let (mut failures, mut rest_until, mut wait) = (0, Instant::now(), Duration::ZERO);
     let (mut requests, mut last) = (VecDeque::new(), None);
+    // Not in the database: a new start is a good time to try again.
+    let mut failed: Vec<(String, Instant)> = Vec::new();
     loop {
         let next = requests.pop_front().map_or_else(|| wanted.recv_timeout(wait), Ok);
         let id = match next {
@@ -110,18 +113,24 @@ pub fn summarize(
             Err(RecvTimeoutError::Timeout) => {
                 drop(crate::hex::IMPORTING.lock());
                 // Whatever left it undone, for example a refusal: never the same one again without a pause.
-                let next = db::next_pending(conn).ok().flatten().filter(|id| last.as_ref() != Some(id));
+                let next = next_due(conn, &failed).filter(|id| last.as_ref() != Some(id));
                 next.map(|id| Wanted { id, confirmed: false })
             }
         };
         wait = if id.is_some() { Duration::ZERO } else { POLL };
         last = id.as_ref().map(|w| w.id.clone());
         let Some(Wanted { id, confirmed }) = id else { continue };
-        match generate(conn, &id, confirmed, &ask, &notify) {
+        let known = failed.iter().position(|(f, _)| *f == id).map(|at| failed.remove(at)).is_some();
+        let done = generate(conn, &id, confirmed, &ask, &notify);
+        if !matches!(done, Ok(true)) {
+            failed.push((id.clone(), Instant::now()));
+        }
+        match done {
             Ok(true) => failures = 0,
             // Deleted in the meantime: nobody needs the result anymore, and nothing is wrong.
             _ if db::title(conn, &id).is_ok_and(|t| t.is_none()) => {}
-            Ok(false) => failures += 1,
+            // The same meeting over and over says nothing about the others.
+            Ok(false) => failures += u32::from(!known),
             // Without the database there is no record that an attempt was made. So pause.
             Err(e) => {
                 eprintln!("Summary {id}: {e}");
@@ -135,6 +144,14 @@ pub fn summarize(
         rest_until = Instant::now() + if failures >= FAILURES { REST } else { Duration::ZERO };
         notify(&id, Progress::Done);
     }
+}
+
+/// The newest meeting without a failed attempt, else the one whose attempt is the longest ago, so that none holds up
+/// the others.
+fn next_due(conn: &Connection, failed: &[(String, Instant)]) -> Option<String> {
+    let tried = |id: &String| failed.iter().find(|(f, _)| f == id).map(|(_, at)| *at);
+    let pending = db::all_pending(conn).unwrap_or_default().into_iter().map(|(id, _)| id);
+    pending.filter(|id| tried(id).is_none_or(|at| at.elapsed() >= REST)).min_by_key(tried)
 }
 
 /// `false`: the AI did not deliver; the reason is in the database.
@@ -658,10 +675,57 @@ mod tests {
 
     #[test]
     fn repeated_failures_pause_the_queue() {
-        let (conn, asked) = run("stoerung", Err("Kein Netz".into()));
+        let (mut conn, asked) = run("stoerung", Err("Kein Netz".into()));
         assert_eq!(asked.len(), 2, "then a pause instead of further calls");
         assert_eq!(db::summary(&conn, "m3").unwrap().error.as_deref(), Some("Kein Netz"));
-        assert_eq!(db::next_pending(&conn).unwrap().as_deref(), Some("m1"), "the third stays queued");
+        let ids = |all: Vec<(String, bool)>| all.into_iter().map(|(id, _)| id).collect::<Vec<_>>();
+        assert_eq!(ids(db::all_pending(&conn).unwrap()), ["m3", "m2", "m1"], "none is given up");
+        // As after a new start, now with network.
+        let (tx, wanted) = channel();
+        let ask = |_: &Checked, _: &AtomicBool, _: &mut dyn FnMut(ai::Event)| Ok("TITLE: X\n\n- Da".into());
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            drop(tx);
+        });
+        summarize(&mut conn, &wanted, ask, |_, _| {});
+        assert!(db::meetings(&conn).unwrap().iter().all(|m| m.title == "X"));
+    }
+
+    #[test]
+    fn a_failed_meeting_waits_and_lets_the_others_go_first() {
+        let (conn, _) = run("vortritt", Err("Kein Netz".into()));
+        let ago = |id: &str, minutes: u64| (id.to_owned(), Instant::now() - Duration::from_secs(minutes * 60));
+        let next = |failed: &[(String, Instant)]| next_due(&conn, failed);
+        assert_eq!(next(&[]).as_deref(), Some("m3"));
+        assert_eq!(next(&[ago("m3", 20), ago("m2", 1)]).as_deref(), Some("m1"));
+        assert_eq!(next(&[ago("m3", 20), ago("m2", 30), ago("m1", 1)]).as_deref(), Some("m2"));
+        assert_eq!(next(&[ago("m3", 1), ago("m2", 1), ago("m1", 1)]), None);
+        gate::set_meeting(&conn, "m3", true).unwrap();
+        assert_eq!(next(&[ago("m2", 1), ago("m1", 1)]), None, "not without AI, also when catching up");
+    }
+
+    #[test]
+    fn a_meeting_that_always_fails_does_not_stop_the_queue() {
+        let mut conn = db::open(&crate::hex::tests::temp_dir("dauerfehler")).unwrap();
+        for i in 1..=4 {
+            db::save(&mut conn, &db::tests::meeting(&format!("m{i}"), i)).unwrap();
+        }
+        let (tx, wanted) = channel();
+        for _ in 0..3 {
+            tx.send(Wanted { id: "m4".into(), confirmed: false }).unwrap();
+        }
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            drop(tx);
+        });
+        let count = RefCell::new(0);
+        let ask = |_: &Checked, _: &AtomicBool, _: &mut dyn FnMut(ai::Event)| {
+            *count.borrow_mut() += 1;
+            if *count.borrow() == 1 { Err("API Error".into()) } else { Ok("TITLE: X\n\n- Da".into()) }
+        };
+        summarize(&mut conn, &wanted, ask, |_, _| {});
+        assert_eq!(db::all_pending(&conn).unwrap(), [("m4".into(), true)]);
+        assert_eq!(count.take(), 4, "and it is not asked about again right away");
     }
 
     fn html(conn: &Connection) -> String {

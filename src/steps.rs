@@ -473,7 +473,7 @@ impl State {
 
     pub fn can_suggest_steps(&self) -> bool {
         self.open.as_ref().is_some_and(|o| {
-            matches!(&o.summary, Some(Ok(s)) if s.html.is_some() && !s.pending)
+            matches!(&o.summary, Some(Ok(s)) if s.html.is_some() && !s.up_next())
                 && !o.steps.asked
                 && o.steps.state.as_ref().is_some_and(|s| *s != actions::State::Waiting)
         })

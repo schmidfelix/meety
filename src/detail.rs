@@ -457,7 +457,9 @@ impl State {
         let title = unsaved(Place::Title(id.to_owned())).filter(|t| !t.trim().is_empty()).or(title);
         if let Some(Ok(summary)) = &mut summary {
             // The request may not have reached the AI yet.
-            summary.pending |= self.asked.contains(id);
+            if self.asked.contains(id) {
+                (summary.pending, summary.error) = (true, None);
+            }
         }
         if let (Some(Ok(summary)), Some(html)) = (&mut summary, unsaved(Place::Summary(id.to_owned()))) {
             (summary.html, summary.edited) = (Some(html), true);
@@ -1167,6 +1169,13 @@ fn status(open: &Open, summary: &db::Summary, live: bool, blank: bool, k: &Kit) 
         );
         let spinner = Spinner::new().size(14.0).color(k.c.text_muted).build(k);
         return Some(row().w_full().gap(10.0).center_y().pb(16.0).child(spinner).child(label).child(cancel));
+    }
+    if let (true, Some(e)) = (summary.pending, &summary.error) {
+        let label = if blank { "There is no summary yet." } else { "The new version isn’t there yet." };
+        let label =
+            line(&format!("{label} Meety will try again by itself.")).pb(0.0).child(start("Try now")).key("not-yet");
+        let why = text(e.clone()).font(k.ty.ui).color(k.c.text_muted).wrap().key("why");
+        return Some(col().w_full().gap(4.0).pb(16.0).child(label).child(why));
     }
     if summary.pending {
         return Some(line(if blank { "The summary is up next." } else { "A new version is up next." }));

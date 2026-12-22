@@ -288,7 +288,7 @@ pub fn next(conn: &Connection, now: i64, auto: bool) -> Result<Option<String>> {
     let candidates: Vec<(String, bool)> = candidates.collect::<rusqlite::Result<_>>()?;
     for (id, fresh) in candidates {
         let summary = db::summary(conn, &id)?;
-        if summary.html.is_some() && !summary.pending && Run::of(conn, &id)?.due(fresh) {
+        if summary.html.is_some() && !summary.up_next() && Run::of(conn, &id)?.due(fresh) {
             return Ok(Some(id));
         }
     }

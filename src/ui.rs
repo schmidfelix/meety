@@ -1677,6 +1677,25 @@ pub mod tests {
     }
 
     #[test]
+    fn a_summary_that_failed_without_network_can_be_started_right_away() {
+        let (mut rt, _, say) = with_ai("try-now");
+        drop(say);
+        rt.update(|s, tx| s.open("m1".into(), None, tx));
+        let failed = |s: &State| match s.open.as_ref().map(|o| &o.summary) {
+            Some(Some(Ok(summary))) => summary.pending && summary.error.is_some() && s.live.is_none(),
+            _ => false,
+        };
+        wait(&mut rt, failed);
+        (0..20).for_each(|_| _ = rt.frame(1.0 / 60.0));
+        let (x, y) = rt.find("start-summary").expect("no need to wait for the next attempt");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(1.0 / 60.0);
+        assert!(!failed(&rt.state), "up next");
+        wait(&mut rt, failed);
+    }
+
+    #[test]
     fn folders_and_suggestions_in_the_list_work_without_opening_the_meeting() {
         let (mut rt, dir, _say) = with_ai("vorschlag-liste");
         let conn = db::open(&dir).unwrap();

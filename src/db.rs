@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, Transaction, TransactionBehavior, params};
 
-use crate::{gate, spelling, summary, trash};
+use crate::{ai, gate, spelling, summary, trash};
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
@@ -1007,6 +1007,11 @@ pub struct Summary {
 }
 
 impl Summary {
+    /// Pending, and nothing speaks against the AI getting to it soon.
+    pub fn up_next(&self) -> bool {
+        self.pending && self.error.is_none()
+    }
+
     pub fn is_older(&self) -> bool {
         self.has_previous && self.turned > 0
     }
@@ -1035,7 +1040,7 @@ fn worthwhile() -> String {
     format!("(SELECT total(length(text)) FROM segments WHERE meeting_id = m.id) >= {MIN_CHARS}")
 }
 
-/// One attempt per transcript version. After an error that is it until the user starts one.
+/// One attempt per transcript version, see `fail_summary` for those that do not count.
 fn pending() -> String {
     format!(
         "(m.id NOT IN (SELECT id FROM no_ai) AND coalesce(s.edited, 0) = 0 AND (s.tried_version IS NULL OR s.tried_version < m.transcript_version
@@ -1067,14 +1072,20 @@ pub fn summary(conn: &Connection, id: &str) -> Result<Summary> {
     })?)
 }
 
-/// The newest meeting the AI still has to summarize.
-pub fn next_pending(conn: &Connection) -> Result<Option<String>> {
-    let sql = format!(
-        "SELECT m.id FROM meetings m LEFT JOIN summaries s ON s.meeting_id = m.id
-         WHERE {} ORDER BY m.started_at_ms DESC, m.id LIMIT 1",
+/// The meetings the AI still has to summarize, newest first, and whether it has failed at them before.
+pub fn all_pending(conn: &Connection) -> Result<Vec<(String, bool)>> {
+    let mut q = conn.prepare(&format!(
+        "SELECT m.id, s.error IS NOT NULL FROM meetings m LEFT JOIN summaries s ON s.meeting_id = m.id
+         WHERE {} ORDER BY m.started_at_ms DESC, m.id",
         pending()
-    );
-    Ok(conn.query_row(&sql, [], |r| r.get(0)).optional()?)
+    ))?;
+    let rows = q.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// The newest one the AI has not failed at.
+pub fn next_pending(conn: &Connection) -> Result<Option<String>> {
+    Ok(all_pending(conn)?.into_iter().find(|(_, failed)| !failed).map(|(id, _)| id))
 }
 
 /// Records an attempt before it starts, so that even a crash costs at most `MAX_ATTEMPTS` calls.
@@ -1098,8 +1109,14 @@ pub fn drop_summary(conn: &Connection, id: &str) -> Result<()> {
     Ok(())
 }
 
+/// After an error about the text or a cancellation, that is it until the user starts another attempt. Without
+/// network or account the attempt does not count, so the meeting stays pending.
 pub fn fail_summary(conn: &Connection, id: &str, error: &str) -> Result<()> {
-    conn.execute("UPDATE summaries SET error = ?2 WHERE meeting_id = ?1", [id, error])?;
+    let counts = error == ai::CANCELLED || ai::is_about_the_text(error);
+    conn.execute(
+        "UPDATE summaries SET error = ?2, tried_version = CASE WHEN ?3 THEN tried_version END WHERE meeting_id = ?1",
+        params![id, error, counts],
+    )?;
     Ok(())
 }
 
@@ -1629,7 +1646,14 @@ pub mod tests {
         assert_eq!(next(&conn).as_deref(), Some("m2"), "newest first, empty ones never");
         begin_summary(&conn, "m2", 1).unwrap();
         fail_summary(&conn, "m2", "Kein Netz").unwrap();
-        assert_eq!(next(&conn).as_deref(), Some("m1"), "no second attempt after an error");
+        let all = |c: &Connection| all_pending(c).unwrap();
+        assert_eq!(all(&conn), [("m2".into(), true), ("m1".into(), false)], "not the fault of the meeting");
+        assert_eq!(next(&conn).as_deref(), Some("m1"));
+        for error in [ai::CANCELLED, "The text is too long for Claude."] {
+            begin_summary(&conn, "m2", 1).unwrap();
+            fail_summary(&conn, "m2", error).unwrap();
+            assert_eq!(all(&conn), [("m1".into(), false)], "no second attempt: {error}");
+        }
         for _ in 0..MAX_ATTEMPTS {
             assert_eq!(next(&conn).as_deref(), Some("m1"));
             begin_summary(&conn, "m1", 1).unwrap(); // and the app crashes
