@@ -29,6 +29,7 @@ mod passage;
 mod prep;
 mod questions;
 mod record;
+mod search;
 mod settings;
 mod spelling;
 mod steps;

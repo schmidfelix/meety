@@ -62,7 +62,7 @@ impl Find {
 }
 
 /// Without case and accents, each character with the bytes it comes from.
-fn folded(text: &str) -> Vec<(char, Range<usize>)> {
+pub fn folded(text: &str) -> Vec<(char, Range<usize>)> {
     let mut out = Vec::with_capacity(text.len());
     let mut buffer = [0; 4];
     for (at, c) in text.char_indices() {
@@ -92,7 +92,7 @@ fn folded(text: &str) -> Vec<(char, Range<usize>)> {
 }
 
 /// Where the folded `query` occurs, without overlaps.
-fn hits(text: &str, query: &[(char, Range<usize>)]) -> Vec<Range<usize>> {
+pub fn hits(text: &str, query: &[(char, Range<usize>)]) -> Vec<Range<usize>> {
     let text = folded(text);
     let (mut found, mut at) = (Vec::<Range<usize>>::new(), 0);
     while !query.is_empty() && at + query.len() <= text.len() {
@@ -144,6 +144,16 @@ impl State {
         self.transcript_open = true;
         tx.clear_text_selection();
         tx.focus_when_shown(FIELD, false);
+        self.show_hit(tx);
+    }
+
+    /// Shows the search for `word`, at its first hit from line `seq` on.
+    pub fn find_word(&mut self, word: String, seq: i64, tx: &mut Tx) {
+        let Some(open) = &mut self.open else { return };
+        tx.instant();
+        let mut find = Find { field: TextEdit::new(&word), hits: vec![], at: 0, writing: false };
+        find.search(open.lines(), Some((seq, 0)));
+        open.find = Some(find);
         self.show_hit(tx);
     }
 

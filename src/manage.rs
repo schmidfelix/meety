@@ -20,7 +20,7 @@ use crate::questions::Question;
 use crate::settings::Area;
 use crate::summary::TaskKey;
 use crate::ui::{QUICK, State, duration, fold};
-use crate::{live, spelling, steps, suggest, trash, unsaved};
+use crate::{live, search, spelling, steps, suggest, trash, unsaved};
 
 const FOLDER_FIELD: &str = "folder-name";
 const PICKER_FIELD: &str = "picker-field";
@@ -284,7 +284,7 @@ impl State {
             self.cursor = Some(at);
         } else {
             self.manage.marked.clear();
-            self.open(id, None, tx);
+            self.open_row(id, tx);
             if let Some(open) = &mut self.open {
                 open.slides = true;
             }
@@ -615,7 +615,7 @@ impl State {
         match &self.open {
             Some(open) if self.full_talk().is_none() => vec![open.id.clone()],
             None if self.full_talk().is_none() && self.manage.marked.is_empty() => {
-                self.chosen_id().into_iter().collect()
+                self.chosen_id().into_iter().filter(|id| id != search::ALL).collect()
             }
             _ => self.targets(),
         }

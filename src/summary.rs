@@ -170,6 +170,19 @@ pub fn plain(html: &str) -> String {
     load(html).text.replace(LABEL, "")
 }
 
+/// The same without the lines that rest on a passage the user removed.
+pub fn plain_without(html: &str, rest: &Rest) -> String {
+    let edit = load(html);
+    let stays = edit.paragraphs().into_iter().filter(|p| !rests_on_removed(&edit, p.range.start, rest));
+    stays.map(|p| edit.text[p.range].replace(LABEL, "") + "\n").collect()
+}
+
+/// Where a line of `plain` is.
+pub fn line_in(edit: &TextEdit, line: &str) -> Option<Range<usize>> {
+    let ranges = edit.paragraphs().into_iter().map(|p| p.range);
+    ranges.into_iter().find(|r| edit.text[r.clone()].replace(LABEL, "").trim() == line)
+}
+
 /// Readable text with headings, indentation and checkboxes, but without references.
 pub fn markdown(html: &str) -> String {
     let edit = load(html);

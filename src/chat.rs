@@ -788,7 +788,7 @@ impl State {
     }
 
     /// Whether a floating chat would have room for about six lines. If not, it starts out large.
-    fn roomy(&self) -> bool {
+    pub fn roomy(&self) -> bool {
         panel_height(self.height.get()) - PANEL_HEAD >= 156.0
     }
 

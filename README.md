@@ -14,6 +14,7 @@ Meety is a Mac app that turns the meetings [Hex](https://anoma.ly/hex) records i
 - **Questions** about one meeting, a folder or all meetings, answered with links to where it was said
 - **Next steps** after a meeting: time in the calendar, a reminder or a mail, added with one click
 - **Coming up**: your next events, today and tomorrow, with what is still open from earlier meetings
+- **Search** across titles, summaries, notes and transcripts
 - **Folders**, tags and series, with suggestions where a meeting belongs
 - **Recording overlay** with the time, a microphone switch and Stop above all windows
 - **MCP server** so that Claude Code can read your meetings
@@ -118,7 +119,11 @@ If you turn it on, the chat also looks things up in Missive, Gmail, Google Calen
 
 A meeting is in one folder at most and can have several tags. The first time you file a meeting of a series, the whole series goes along, also its future events; a meeting you move after that is an exception. For meetings without a folder, the AI suggests one; nothing moves until you accept. A folder can have an emoji and a color, a few sentences for the AI about the client or project, and its own template for summaries.
 
-### Searching the transcript and correcting names
+### Search
+
+⌘K finds meetings by title as you type. In a narrow window, the field is on the page instead of in the sidebar. From three letters on, "In meetings" below them lists others in which the words occur in the summary, your notes or the transcript, each with the best line and, for the transcript, who said it and when. Return or a click opens that very place. All words have to occur in the meeting; "quotes" keep words together, parts of words count, and case and accents do not matter. The search always covers all folders and stays on this Mac.
+
+### Searching a transcript and correcting names
 
 ⌘F searches the transcript of the open meeting, also while it is recorded. Case and accents do not matter. The pencil next to the number of hits (⌥Return) corrects the spelling of the word everywhere in the meeting. You can also select a misheard name in the transcript and choose "Correct spelling…".
 
@@ -128,7 +133,7 @@ That corrects the transcript of this meeting, also after a new import, and leave
 
 | Keys | Where | What |
 | --- | --- | --- |
-| ⌘K | everywhere | search meetings by title, also the one from the calendar |
+| ⌘K | everywhere | search meetings: titles, also the one from the calendar, then what was said and written |
 | ⌘J | everywhere | ask a question, or bring the chat back |
 | ⇧⌘J | chat | large or floating |
 | / | empty question field | saved questions |
@@ -332,6 +337,7 @@ Real meeting content does not belong in the repository, not even as a screenshot
 - `src/today.rs`: "Coming up", the next events above the list, with their briefing
 - `src/prep.rs`: the page of an event before its recording, and which recording its notes belong to
 - `src/trash.rs`: deleting meetings and passages of a transcript, undo, and erasing them for good
+- `src/search.rs`: search inside summaries, notes and transcripts for the field in the sidebar. `search_times` measures it with 1000 made-up meetings, only on request
 - `src/find.rs`: search in the transcript of the open meeting
 - `src/passage.rs`: what one can do with selected text in the transcript, and cleaning up after a removed passage
 - `src/actions.rs`: suggestions for what to do after a meeting. `live_actions` checks them with the real AI, only on request

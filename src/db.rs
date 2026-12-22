@@ -900,15 +900,24 @@ pub fn transcript(conn: &Connection, id: &str) -> Result<Transcript> {
 
 pub fn transcript_in(conn: &Transaction, id: &str) -> Result<Transcript> {
     let version = conn.query_row("SELECT transcript_version FROM meetings WHERE id = ?1", [id], |r| r.get(0))?;
-    let mut q = conn.prepare(
+    Ok(Transcript { version, lines: lines(conn, id, None)?, removed: removed(conn, id)?, has_sound: false })
+}
+
+/// One line as in `transcript`.
+pub fn line(conn: &Connection, id: &str, seq: i64) -> Result<Option<Segment>> {
+    Ok(lines(conn, id, Some(seq))?.pop())
+}
+
+fn lines(conn: &Connection, id: &str, only: Option<i64>) -> Result<Vec<Segment>> {
+    let mut q = conn.prepare_cached(
         "WITH g AS (SELECT *, CASE source WHEN 'system' THEN coalesce(speaker, 'system') ELSE source END AS key
-                    FROM segments WHERE meeting_id = ?1)
+                    FROM segments WHERE meeting_id = ?1 AND (?2 IS NULL OR seq = ?2))
          SELECT g.seq, g.key, coalesce(n.name, p.name), g.start_ms, g.text FROM g
          LEFT JOIN speakers p ON p.meeting_id = ?1 AND p.key = g.key
          LEFT JOIN speaker_names n ON n.meeting_id = ?1 AND n.key = g.key
          ORDER BY g.seq",
     )?;
-    let rows = q.query_map([id], |r| {
+    let rows = q.query_map(params![id, only], |r| {
         let (key, name): (String, Option<String>) = (r.get(1)?, r.get(2)?);
         let speaker = name.unwrap_or_else(|| if key == ME { "Me" } else { "Others" }.into());
         Ok(Segment { seq: r.get(0)?, key, speaker, start_ms: r.get(3)?, text: r.get(4)? })
@@ -918,7 +927,7 @@ pub fn transcript_in(conn: &Transaction, id: &str) -> Result<Transcript> {
     if !corrections.is_empty() {
         lines.iter_mut().for_each(|l| l.text = spelling::corrected(&l.text, &corrections));
     }
-    Ok(Transcript { version, lines, removed: removed(conn, id)?, has_sound: false })
+    Ok(lines)
 }
 
 /// Sets the name of a speaker for this meeting; empty restores the one from Hex.

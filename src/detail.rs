@@ -3,12 +3,13 @@
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 use std::rc::Rc;
 use std::sync::atomic::Ordering;
 
 use rune::{
-    Block, Color, El, Icon, InlineImage, KeyEvent, LineLayout, Mark, Pixels, RichStyle, Span, TextEdit, Tx, col, el,
-    row, text, text_input,
+    Block, Color, El, Icon, InlineImage, KeyEvent, LineLayout, Mark, Pixels, RichStyle, Span, TextEdit, TextHighlight,
+    Tx, col, el, row, text, text_input,
 };
 use rune_kit::{
     Button, ButtonVariant, Callout, ControlSize, IconButton, IconButtonVariant, Kit, Placement, Popover, Spinner,
@@ -27,13 +28,15 @@ use crate::manage::{self, Tick};
 use crate::summary::{self, Source, TaskKey};
 use crate::ui::{Answer, BODY, QUICK, State, TIME, TITLE, clock, fold, pressable, rows, scroller};
 use crate::unsaved::{self, Place};
-use crate::{find, live, moment, names, passage, prep, record, steps, trash};
+use crate::{find, live, moment, names, passage, prep, record, search, steps, trash};
 
 /// How long a transcript line stays highlighted after jumping to it.
 const MARK_SECONDS: f64 = 2.5;
 /// Saves this long after the last keystroke.
 const SAVE_SECONDS: f64 = 0.6;
 pub const DOC: &str = "summary";
+/// The first word found in it.
+const LIT: &str = "found-here";
 const TITLE_FIELD: &str = "title";
 const NAME_FIELD: &str = "speaker-name";
 const SYMBOL_WIDTH: f32 = 22.0;
@@ -84,6 +87,10 @@ pub struct Open {
     pub page: String,
     /// Transcript line (`Segment::seq`) still to jump to.
     target: Option<i64>,
+    /// Result of the search still to jump to.
+    pub seek: Option<search::Seek>,
+    /// Words found in the text, and when their highlight fades again.
+    lit: Option<(Vec<Range<usize>>, f64)>,
     /// Opened by click, so the page moves into place.
     pub slides: bool,
     /// Highlighted line and when its highlight fades again.
@@ -192,6 +199,8 @@ impl Open {
             wrote: false,
             written: None,
             target,
+            seek: None,
+            lit: None,
             slides: false,
             marked: None,
             title_hidden: false,
@@ -227,6 +236,13 @@ impl Open {
         if person { format!("person-{}", line.key) } else { format!("speaker-{}", line.seq) }
     }
 
+    /// Something is highlighted in this line of the text.
+    #[cfg(test)]
+    pub fn is_lit(&self, line: &str) -> bool {
+        let at = summary::line_in(&self.doc, line);
+        at.is_some_and(|at| self.lit.as_ref().is_some_and(|(r, _)| at.start <= r[0].start && r[0].end <= at.end))
+    }
+
     pub fn lines(&self) -> &[Segment] {
         self.transcript.as_ref().and_then(|t| t.as_ref().ok()).map_or(&[], |t| &t.lines)
     }
@@ -237,6 +253,18 @@ impl Open {
 
     pub fn is_blank(&self) -> bool {
         summary::is_blank(&self.doc)
+    }
+
+    /// Shows a line of the text, with `marks` in it.
+    pub fn show_line(&mut self, line: &str, marks: impl Fn(&str) -> Vec<Range<usize>>, tx: &mut Tx) {
+        // Written anew since then.
+        let Some(at) = summary::line_in(&self.doc, line) else { return };
+        let moved = |r: Range<usize>| at.start + r.start..at.start + r.end;
+        let until = tx.clock() + MARK_SECONDS;
+        self.lit = Some((marks(&self.doc.text[at.clone()]).into_iter().map(moved).collect(), until));
+        tx.wake_at(until);
+        tx.instant();
+        tx.scroll_center_highlight_in_instant(page_key(&self.page), DOC, LIT);
     }
 
     /// There is no summary to read yet.
@@ -340,6 +368,7 @@ impl State {
         open.rows = transcript.as_ref().map(passage::rows).unwrap_or_default();
         open.transcript = Some(transcript);
         self.find_again();
+        self.arrive(false, tx);
         self.reveal(tx);
     }
 
@@ -439,9 +468,10 @@ impl State {
             // Leave unchanged text alone: otherwise cursor and undo history would be gone.
             if summary::text_of(html) != open.doc.to_html() {
                 (open.doc, open.ai) = (summary::load(html), summary::ai_lines(html));
-                (open.overlay, open.hover) = (None, None);
+                (open.overlay, open.hover, open.lit) = (None, None, None);
             }
         }
+        self.arrive(true, tx);
     }
 
     /// Puts the notes for the event above those of the recording on the open page already, as `live::adopt_draft` does
@@ -482,7 +512,7 @@ impl State {
     pub fn doc_edited(&mut self, tx: &mut Tx) {
         let Some(open) = &mut self.open else { return };
         open.doc_changed = true;
-        (open.overlay, open.hover) = (None, None);
+        (open.overlay, open.hover, open.lit) = (None, None, None);
         open.wrote |= open.notes && !self.record.is_open(&open.id);
         if let Some(live) = self.live.as_ref().filter(|l| l.id == open.id && !open.notes) {
             live.run.touched.store(true, Ordering::SeqCst);
@@ -535,6 +565,7 @@ impl State {
         if faded {
             open.marked = None;
         }
+        let faded = open.lit.take_if(|(_, until)| now >= *until).is_some() || faded;
         if open.save_at.is_some_and(|at| now >= at) {
             self.save();
         }
@@ -1230,6 +1261,11 @@ fn doc_input(doc: &TextEdit, open: &Open, read_only: bool, k: &Kit) -> El {
     let with_word = |start: usize| doc.text[..start].rfind(char::is_whitespace).map_or(0, |i| i + 1);
     let glued: Vec<_> =
         doc.pills().filter(|(_, id)| id.starts_with('q')).map(|(r, _)| with_word(r.start)..r.end).collect();
+    let lit = open.lit.iter().filter(|_| !read_only).flat_map(|(ranges, _)| ranges);
+    let lit = lit.enumerate().map(|(i, r)| {
+        let mark = TextHighlight::new(r.clone(), k.c.text_accent.alpha(0.3));
+        if i == 0 { mark.key(LIT) } else { mark }
+    });
     let mut input = text_input(doc, BODY)
         .no_wrap_ranges(glued)
         .label(if open.notes { "Notes" } else { "Summary" })
@@ -1240,6 +1276,7 @@ fn doc_input(doc: &TextEdit, open: &Open, read_only: bool, k: &Kit) -> El {
         .line_layouts(layouts)
         .rich_style(RichStyle { marker: Some(k.c.text_faint), link: k.c.text_accent, ..RichStyle::default() })
         .spans(spans)
+        .text_highlights(lit)
         .pill_inline_image(move |id| {
             let (icon, color, label) = match id {
                 summary::TODO => (&BOX, strong, "To do"),

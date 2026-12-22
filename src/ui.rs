@@ -34,6 +34,7 @@ use crate::moment;
 use crate::passage;
 use crate::questions::{self, Question};
 use crate::record::{self, Recorder};
+use crate::search::{self, Inside};
 use crate::settings::{self, Settings};
 use crate::today::{self, Today};
 use crate::unsaved::{self, Unsaved};
@@ -43,6 +44,8 @@ pub type Reader = Arc<Mutex<Connection>>;
 pub type Answer<T> = Result<T, String>;
 
 const SEARCH_FIELD: &str = "search-field";
+/// The same on the page, in a window too narrow for the sidebar.
+const SEARCH_HERE: &str = "search-here";
 pub const TITLE: TextStyle =
     TextStyle::new(22.0, 500.0).family(Family::Named("ui-serif, Charter")).lh(28.0).tracking(-0.2);
 /// Key of the meeting list on the home page.
@@ -90,7 +93,7 @@ pub struct State {
     /// Key of the button that says "Copied", and until when.
     pub copied: Option<(String, f64)>,
     pub questions: Vec<Question>,
-    query: TextEdit,
+    pub query: TextEdit,
     pub open: Option<Open>,
     pub live: Option<Live>,
     pub record: Recorder,
@@ -112,6 +115,11 @@ pub struct State {
     list_offset: Rc<Cell<f32>>,
     /// Height of the window as last drawn.
     pub height: Cell<f32>,
+    /// It has room for the sidebar.
+    wide: Cell<bool>,
+    /// The search field is on the page, as the sidebar has no room.
+    search_here: bool,
+    pub inside: Inside,
     transcripts: Latest<(String, Answer<Transcript>)>,
     pub sidebar: PaneState,
     /// Forced appearance; `None` follows the system.
@@ -137,6 +145,12 @@ enum HomeRow {
     Meeting(usize),
     /// Notes without a meeting, by their place in `Recorder::loose`.
     Loose(usize),
+    /// From here on what was found in the meetings.
+    Inside,
+    /// By its place in `Inside::found`.
+    Found(usize),
+    /// Leads to the rest, how many there are in all.
+    All(usize),
 }
 
 impl State {
@@ -167,6 +181,9 @@ impl State {
             settings: None,
             list_offset: Rc::default(),
             height: Cell::new(f32::MAX),
+            wide: Cell::new(true),
+            search_here: false,
+            inside: Inside::default(),
             transcripts: Latest::default(),
             sidebar: PaneState::new(248.0).range(200.0, 380.0),
             force_dark,
@@ -220,6 +237,9 @@ impl State {
         let listed: HashSet<String> = self.listed().map(|m| m.id.clone()).collect();
         self.manage.marked.retain(|id| listed.contains(id));
         self.steps_follow_event();
+        if self.searching() {
+            self.look_inside();
+        }
     }
 
     /// Takes meetings and notes off the list right away. The row chosen moves on to the next one.
@@ -232,15 +252,19 @@ impl State {
         self.cursor = cursor.and_then(|at| Some(at.min(self.ids().count().checked_sub(1)?)));
     }
 
+    /// The search field is on the page. It stays as long as there is something in it.
+    fn searches_here(&self) -> bool {
+        !self.wide.get() && (self.search_here || self.searching()) && self.open.is_none() && self.settings.is_none()
+    }
+
     pub fn searching(&self) -> bool {
         !self.query.text.trim().is_empty()
     }
 
-    /// Builds the home page: when searching, all meetings whose title contains every search word, otherwise
-    /// those of the chosen folder and tag.
+    /// Builds the home page: when searching, all meetings whose title contains every search word, below them those
+    /// with the words in them; otherwise those of the chosen folder and tag.
     pub fn filter(&mut self) {
-        let query = fold(&self.query.text);
-        let words: Vec<&str> = query.split_whitespace().collect();
+        let words: Vec<String> = search::terms(&self.query.text).iter().map(|t| fold(t)).collect();
         self.home.clear();
         let mut day = None;
         let everywhere = self.manage.place == Place::All && self.manage.tag.is_none();
@@ -284,6 +308,33 @@ impl State {
                 day = Some(&l.day);
             }
             self.home.push(HomeRow::Loose(i));
+        }
+        let found: Vec<usize> = self.results().collect();
+        if !words.is_empty() && !found.is_empty() {
+            let shown = if self.inside.all { found.len() } else { search::SHOWN };
+            self.home.push(HomeRow::Inside);
+            self.home.extend(found.iter().take(shown).map(|i| HomeRow::Found(*i)));
+            if found.len() > shown {
+                self.home.push(HomeRow::All(found.len()));
+            }
+        }
+    }
+
+    /// What was found in the meetings, without those whose title is in the list already. Deleted ones are gone here
+    /// before they are in the database.
+    pub fn results(&self) -> impl Iterator<Item = usize> {
+        let titles: HashSet<&str> = self.home.iter().filter_map(|row| self.titled(row)).collect();
+        let there: HashSet<&str> = self.meetings.iter().map(|m| &*m.id).collect();
+        let loose = |id: &str| !self.record.is_open(id) && self.record.loose.iter().any(|l| l.id == id);
+        let fits = move |f: &search::Found| !titles.contains(&*f.id) && (there.contains(&*f.id) || loose(&f.id));
+        self.inside.found.iter().enumerate().filter(move |(_, f)| fits(f)).map(|(i, _)| i)
+    }
+
+    fn titled(&self, row: &HomeRow) -> Option<&str> {
+        match row {
+            HomeRow::Meeting(i) => Some(&self.meetings[*i].id),
+            HomeRow::Loose(i) => Some(&self.record.loose[*i].id),
+            _ => None,
         }
     }
 
@@ -346,6 +397,7 @@ impl State {
 
     pub fn go_home(&mut self, tx: &mut Tx) {
         self.query = TextEdit::new("");
+        self.search_here = false;
         self.query_changed(tx);
     }
 
@@ -375,7 +427,9 @@ impl State {
         self.close();
         self.chat.talk = None;
         self.manage.marked.clear();
+        self.narrow();
         self.filter();
+        self.look_inside();
         // While searching, the first hit is chosen and Return opens it.
         self.cursor = self.searching().then_some(0);
         tx.scroll_to_y(LIST, 0.0);
@@ -385,17 +439,24 @@ impl State {
     pub fn listed(&self) -> impl Iterator<Item = &Meeting> {
         self.home.iter().filter_map(|row| match row {
             HomeRow::Meeting(i) => Some(&self.meetings[*i]),
-            HomeRow::Day(_) | HomeRow::Loose(_) => None,
+            HomeRow::Found(i) => self.meetings.iter().find(|m| m.id == self.inside.found[*i].id),
+            _ => None,
         })
     }
 
     /// Everything in the list that can be chosen, by id: meetings, and notes without one.
     pub fn ids(&self) -> impl Iterator<Item = &str> {
         self.home.iter().filter_map(|row| match row {
-            HomeRow::Meeting(i) => Some(&*self.meetings[*i].id),
-            HomeRow::Loose(i) => Some(&*self.record.loose[*i].id),
-            HomeRow::Day(_) => None,
+            HomeRow::Found(i) => Some(&*self.inside.found[*i].id),
+            HomeRow::All(_) => Some(search::ALL),
+            _ => self.titled(row),
         })
+    }
+
+    /// Key of its row. Notes have one of their own, as they can still be there when their meeting comes in.
+    fn row_key<'a>(&self, id: &'a str) -> Cow<'a, str> {
+        let loose = self.record.loose.iter().any(|l| l.id == id);
+        if loose { Cow::Owned(format!("notes/{id}")) } else { Cow::Borrowed(id) }
     }
 
     pub fn position(&self, id: &str) -> Option<usize> {
@@ -421,8 +482,7 @@ impl State {
         if next == 0 {
             tx.scroll_to_y(LIST, 0.0);
         } else if let Some(id) = self.chosen_id() {
-            let loose = self.record.loose.iter().any(|l| l.id == id);
-            tx.scroll_into_view_in(LIST, if loose { format!("notes/{id}") } else { id });
+            tx.scroll_into_view_in(LIST, self.row_key(&id).into_owned());
         }
     }
 
@@ -476,6 +536,7 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     if let Some((id, transcript)) = loaded {
         s.transcript_loaded(&id, transcript, tx);
     }
+    let changed = s.looked_inside(tx) | changed;
     s.settings_tick(now);
     s.retry(now);
     s.tick(now) | s.copied_faded(now) | s.note_faded(now) | s.record_tick(tx) | s.listen_tick(tx) | changed
@@ -485,10 +546,14 @@ fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if shell::is_sidebar_toggle(ev) {
         s.sidebar.toggle();
     } else if ev.is_command('k') || ev.is_command('f') && (s.open.is_none() || s.settings.is_some()) {
-        if !s.sidebar.is_open() {
-            s.sidebar.toggle();
+        if s.wide.get() {
+            s.sidebar.set_open(true);
+            tx.focus_when_shown(SEARCH_FIELD, false);
+        } else {
+            s.query_changed(tx);
+            s.search_here = true;
+            tx.focus_when_shown(SEARCH_HERE, false);
         }
-        tx.focus_when_shown(SEARCH_FIELD, false);
     } else if ev.is_command(',') {
         // Without a window menu, as in tests.
         s.open_settings(tx);
@@ -539,10 +604,13 @@ fn list_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         Key::Enter => {
             let Some(id) = s.chosen_id() else { return false };
             tx.instant();
-            s.open(id, None, tx);
-            tx.blur();
+            let all = id == search::ALL;
+            s.open_row(id, tx);
+            if !all {
+                tx.blur();
+            }
         }
-        Key::Escape if !s.query.text.is_empty() => {
+        Key::Escape if !s.query.text.is_empty() || s.search_here => {
             tx.instant();
             s.go_home(tx);
         }
@@ -558,7 +626,8 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     let mut layer = Vec::new();
     // Without the room for both, Rune hides it by itself.
     // ponytail: opened again in spite of that, it does not count here, and Rune does not tell.
-    let docked = s.sidebar.is_open() && cx.window_width() >= s.sidebar.width() + MAIN_MIN;
+    s.wide.set(cx.window_width() >= s.sidebar.width() + MAIN_MIN);
+    let docked = s.sidebar.is_open() && s.wide.get();
     let sidebar_width = if docked { s.sidebar.width() } else { 0.0 };
     let main = if let Some(error) = &s.fatal {
         message(k, "Meety can’t open its database", error)
@@ -649,9 +718,9 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         .children(layer)
 }
 
-fn sidebar(s: &State, k: &Rc<Kit>) -> El {
+fn search_field(s: &State, k: &Kit) -> El {
     let mut search = TextInput::new(&s.query)
-        .label("Search meetings by title")
+        .label("Search meetings")
         .placeholder("Search meetings")
         .leading_icon(&glyphs::SEARCH)
         .width(None)
@@ -664,7 +733,12 @@ fn sidebar(s: &State, k: &Rc<Kit>) -> El {
             .clear_button_label("Clear search")
             .on_action(|s: &mut State, tx: &mut Tx| s.go_home(tx));
     }
-    let search = search.build(k).key(SEARCH_FIELD);
+    search.build(k)
+}
+
+fn sidebar(s: &State, k: &Rc<Kit>) -> El {
+    // Only one field at a time can have the text and the focus.
+    let search = if s.searches_here() { el() } else { search_field(s, k).key(SEARCH_FIELD) };
     let at_home = s.open.is_none() && !s.searching() && s.manage.place == Place::All;
     let bar = Sidebar::new().label("Navigation").header_gap(8.0).header(search);
     if let Some(settings) = &s.settings {
@@ -745,8 +819,20 @@ fn home(s: &State, k: &Rc<Kit>, (width, height): (f32, f32), glass: bool) -> El 
             message(k, "Importing meetings", "This only takes a moment.")
         };
     }
-    if s.home.is_empty() && s.searching() {
-        return message(k, "No meetings found", &format!("No title matches “{}”.", s.query.text.trim()));
+    let mut nothing = None;
+    if s.home.is_empty() && s.searching() && !s.inside.looking {
+        let query = s.query.text.trim();
+        let inside = search::terms(query).iter().any(|t| search::is_long(t));
+        let body = if inside {
+            format!("No title matches “{query}”, and it isn’t in any summary, note or transcript.")
+        } else {
+            format!("No title matches “{query}”. From three letters on, Meety also looks inside the meetings.")
+        };
+        let message = message(k, "No meetings found", &body);
+        if !s.searches_here() {
+            return message;
+        }
+        nothing = Some(message.key("nothing"));
     }
     let kit = k.clone();
     let chosen = s.chosen_id();
@@ -757,6 +843,9 @@ fn home(s: &State, k: &Rc<Kit>, (width, height): (f32, f32), glass: bool) -> El 
             HomeRow::Day(day) => Cow::Owned(format!("day/{day}")),
             HomeRow::Meeting(m) => Cow::Borrowed(&s.meetings[*m].id),
             HomeRow::Loose(i) => Cow::Owned(format!("notes/{}", s.record.loose[*i].id)),
+            HomeRow::Inside => Cow::Borrowed("inside"),
+            HomeRow::Found(i) => s.row_key(&s.inside.found[*i].id),
+            HomeRow::All(_) => Cow::Borrowed(search::ALL),
         },
         move |s, i| match &s.home[i] {
             HomeRow::Day(day) => {
@@ -774,6 +863,15 @@ fn home(s: &State, k: &Rc<Kit>, (width, height): (f32, f32), glass: bool) -> El 
                 let l = &s.record.loose[*i];
                 record::loose_row(l, chosen.as_deref() == Some(&l.id), &kit)
             }
+            HomeRow::Inside => {
+                text("In meetings").font(kit.ty.ui_medium).color(kit.c.text_muted).pt(22.0).pb(6.0).role("heading")
+            }
+            HomeRow::Found(i) => {
+                let found = &s.inside.found[*i];
+                let chosen = chosen.as_deref() == Some(&found.id) || s.manage.marked.contains(&found.id);
+                search::result(s, found, chosen, &kit)
+            }
+            HomeRow::All(count) => search::all_row(*count, chosen.as_deref() == Some(search::ALL), &kit),
         },
     );
     let title = match s.manage.place {
@@ -781,12 +879,18 @@ fn home(s: &State, k: &Rc<Kit>, (width, height): (f32, f32), glass: bool) -> El 
         Place::Folder(id) => s.folder(Some(id)).map_or_else(String::new, |f| f.name.clone()),
         Place::All => "Meetings".to_owned(),
     };
+    let head = if s.searches_here() {
+        col().w_full().h(32.0).justify_center().child(search_field(s, k).key(SEARCH_HERE)).key("search")
+    } else {
+        manage::home_head(s, text(title.clone()).font(TITLE).color(k.c.text_base).truncate().role("heading"), k)
+    };
     let content = col()
-        .child(manage::home_head(s, text(title.clone()).font(TITLE).color(k.c.text_base).truncate().role("heading"), k))
+        .child(head)
         .children([unsaved::notice(s, k), problems(s, k)].into_iter().flatten().map(|p| p.mt(16.0)))
+        .children(nothing)
         .children(today::block(s, width, height, k))
         .child(list)
-        .children(s.home.is_empty().then(|| {
+        .children((s.home.is_empty() && !s.searching()).then(|| {
             text("Nothing here yet. Drag meetings onto the folder, or select them and press ⌘O.")
                 .font(BODY)
                 .color(k.c.text_muted)
@@ -823,6 +927,7 @@ fn meeting_row(m: &Meeting, chosen: bool, folder: Option<El>, k: &Kit) -> El {
     let steps = fresh.then(|| if m.steps == 1 { "1 next step".into() } else { format!("{} next steps", m.steps) });
     let facts =
         [m.duration_ms.map(duration), m.app.clone(), steps].into_iter().flatten().collect::<Vec<_>>().join(" · ");
+    let facts = (!facts.is_empty()).then(|| text(facts).font(k.ty.ui).color(k.c.text_muted).truncate());
     let line = list_row(&glyphs::FILE_TEXT, m.title.clone(), facts, folder, &m.time, chosen, k)
         .on_press(move |s: &mut State, tx: &mut Tx| s.row_pressed(id.clone(), tx));
     col().w_full().child(manage::row_actions(line, m))
@@ -845,7 +950,7 @@ pub fn card_row(line: El, first: bool, last: bool, k: &Kit) -> El {
 pub fn list_row(
     glyph: &'static rune::Icon,
     title: String,
-    facts: String,
+    facts: Option<El>,
     folder: Option<El>,
     time: &str,
     chosen: bool,
@@ -862,7 +967,7 @@ pub fn list_row(
         .min_w(0.0)
         .gap(1.0)
         .child(text(title).font(TextStyle::new(14.0, 500.0).lh(20.0)).color(k.c.text_base).truncate())
-        .children((!facts.is_empty()).then(|| text(facts).font(k.ty.ui).color(k.c.text_muted).truncate()));
+        .children(facts);
     pressable(row(), chosen, k)
         .hover_group()
         .py(9.0)
@@ -902,6 +1007,7 @@ pub fn spec() -> AppSpec<State> {
         min_size: Some((480.0, 400.0)),
         families: ("system-ui", "ui-monospace"),
         setup: Some(|s, waker| {
+            s.inside.set_waker(waker.clone());
             s.transcripts.set_waker(waker);
         }),
         poll: Some(poll),
@@ -1044,6 +1150,22 @@ pub mod tests {
         rt.frame(1.0 / 60.0);
         rt.key(KeyEvent { key: Key::Text(text.into()), mods: Default::default() });
         rt.frame(1.0 / 60.0);
+    }
+
+    #[test]
+    fn a_narrow_window_has_the_search_on_the_page() {
+        let (mut rt, _dir, _say) = opened("narrow-search", "Text");
+        rt.set_viewport((480.0, 620.0), 1.0);
+        rt.frame(1.0 / 60.0);
+        rt.key(KeyEvent { key: Key::Command('k'), mods: rune::Mods { cmd: true, ..Default::default() } });
+        (0..3).for_each(|_| _ = rt.frame(1.0 / 60.0));
+        assert!(rt.state.open.is_none() && rt.find(SEARCH_HERE).is_some());
+        rt.key(KeyEvent { key: Key::Text("zz".into()), mods: Default::default() });
+        rt.frame(1.0 / 60.0);
+        assert_eq!((rt.state.query.text.as_str(), rt.find(SEARCH_HERE).is_some()), ("zz", true), "also without hits");
+        rt.key(KeyEvent { key: Key::Escape, mods: Default::default() });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find(SEARCH_HERE).is_none() && !rt.state.searching());
     }
 
     #[test]

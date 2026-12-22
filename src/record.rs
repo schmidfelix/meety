@@ -508,7 +508,8 @@ pub fn status(s: &State, open: &Open, k: &Kit) -> Option<El> {
 /// Notes without a meeting, in the list of meetings.
 pub fn loose_row(l: &Loose, chosen: bool, k: &Kit) -> El {
     let (id, of) = (l.id.clone(), l.id.clone());
-    list_row(&NOTES, loose_title(l), "Only notes, no recording".into(), None, &l.time, chosen, k)
+    let facts = text("Only notes, no recording").font(k.ty.ui).color(k.c.text_muted).truncate();
+    list_row(&NOTES, loose_title(l), Some(facts), None, &l.time, chosen, k)
         .on_press(move |s: &mut State, tx: &mut Tx| s.open(id.clone(), None, tx))
         .on_secondary_press(move |s: &mut State, at, tx: &mut Tx| {
             tx.instant();
