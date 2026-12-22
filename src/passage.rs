@@ -131,7 +131,7 @@ impl State {
 
     /// Corrects the meeting first. Whatever Hex says to it, that stays.
     fn corrected(&mut self, tx: &mut Tx) {
-        let (Some(open), Some(back)) = (&mut self.open, &self.back) else { return };
+        let Some(open) = &mut self.open else { return };
         let Some(Overlay::Correct(c)) = &mut open.overlay else { return };
         let (heard, correct) = match spelling::check(&c.heard, &c.field.text) {
             Ok(both) => both,
@@ -140,10 +140,17 @@ impl State {
                 return c.error = Some(e);
             }
         };
-        let (id, chosen) = (open.id.clone(), c.teach);
+        let chosen = c.teach;
         open.overlay = None;
         tx.clear_text_selection();
         self.focus_find(tx);
+        self.replace_name(heard, correct, chosen);
+    }
+
+    /// `chosen`: `None` for Hex to learn it unless there is a warning.
+    pub fn replace_name(&mut self, heard: String, correct: String, chosen: Option<bool>) {
+        let (Some(open), Some(back)) = (&self.open, &self.back) else { return };
+        let id = open.id.clone();
         let (hex, app) = (back.hex.clone(), back.app.clone());
         self.change(
             move |conn| {

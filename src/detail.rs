@@ -27,7 +27,7 @@ use crate::manage::{self, Tick};
 use crate::summary::{self, Source, TaskKey};
 use crate::ui::{Answer, BODY, QUICK, State, TIME, TITLE, clock, fold, pressable, rows, scroller};
 use crate::unsaved::{self, Place};
-use crate::{find, live, moment, passage, prep, record, steps, trash};
+use crate::{find, live, moment, names, passage, prep, record, steps, trash};
 
 /// How long a transcript line stays highlighted after jumping to it.
 const MARK_SECONDS: f64 = 2.5;
@@ -136,6 +136,9 @@ pub struct Open {
     pub talk: Option<chat::Talk>,
     /// Question being written.
     pub draft: TextEdit,
+    /// Names the transcript may have got wrong.
+    #[cfg_attr(not(test), expect(dead_code, reason = "nothing in the interface shows them yet"))]
+    pub offers: names::Offers,
 }
 
 #[allow(clippy::large_enum_variant)] // There is only ever one.
@@ -214,6 +217,7 @@ impl Open {
             event: None,
             talk: None,
             draft: TextEdit::new(""),
+            offers: Default::default(),
         }
     }
 

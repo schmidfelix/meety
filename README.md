@@ -320,6 +320,7 @@ Real meeting content does not belong in the repository, not even as a screenshot
 - `src/hud.rs`: the capsule above all windows during a recording, the microphone switch and Hex's own indicator
 - `src/moment.rs`: moments marked during the recording, as lines in the notes. `live_marked` in `src/jobs.rs` checks them with the real AI, only on request
 - `src/spelling.rs`: teaches misheard names to Hex and corrects them in existing meetings; the database keeps what Hex wrote
+- `src/names.rs`: finds misheard names of guests and terms on this Mac, one suggestion per meeting, and the name for the only other voice; not in the interface yet
 - `src/gate.rs`: meetings and folders without AI, and the check every request to Claude passes. Whoever adds one adds it to the tests there
 - `src/ai.rs`, `prompts/`: calling the `claude` CLI and taking its answer apart. Each purpose has a template (`*.md`) the user can replace and fixed rules (`*.rules.md`) that are always added; `about.rules.md` says what may become of the lines about the user
 - `src/summary.rs`: the summary as editor text, references and checkboxes

@@ -333,6 +333,18 @@ const MIGRATIONS: &[&str] = &[
     ALTER TABLE meetings ADD COLUMN no_ai INTEGER NOT NULL DEFAULT 0;
     ALTER TABLE notes ADD COLUMN no_ai INTEGER NOT NULL DEFAULT 0;
 ",
+    "
+    -- Suggested once per meeting: another spelling for a word, or the name of a guest for a voice; see names.rs.
+    CREATE TABLE name_offers (
+        meeting_id TEXT NOT NULL REFERENCES meetings(id) ON DELETE CASCADE,
+        kind       TEXT NOT NULL CHECK (kind IN ('word', 'speaker')),
+        -- The word in the transcript or the key of the voice.
+        heard      TEXT NOT NULL,
+        correct    TEXT NOT NULL,
+        state      TEXT NOT NULL CHECK (state IN ('open', 'taken', 'dismissed')),
+        PRIMARY KEY (meeting_id, kind)
+    );
+",
 ];
 
 /// A meeting as it comes from the source.

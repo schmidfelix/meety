@@ -84,26 +84,10 @@ impl Hex {
 // nouns written in upper case only count by how often they occur. The spelling dictionaries of macOS would know more.
 pub fn warning(conn: &Connection, heard: &str) -> Result<Option<String>> {
     let heard = clean(heard);
-    let mut q = conn.prepare("SELECT meeting_id, text FROM segments ORDER BY meeting_id")?;
-    let mut rows = q.query([])?;
-    let (mut lines, mut meetings, mut last, mut small) = (0, 0, String::new(), false);
-    while let Some(row) = rows.next()? {
-        let (id, text): (String, String) = (row.get(0)?, row.get(1)?);
-        let found = find(&text, &[&heard]);
-        if found.is_empty() {
-            continue;
-        }
-        lines += 1;
-        meetings += i32::from(id != last);
-        last = id;
-        small |= found.iter().any(|(at, _)| !text[at.clone()].contains(char::is_uppercase));
-    }
-    let listed = || {
-        let words = std::fs::read_to_string("/usr/share/dict/words").unwrap_or_default();
-        words.lines().any(|w| w == heard.to_lowercase())
-    };
+    let seen = seen(conn, &heard)?;
+    let (lines, meetings) = (seen.lines, seen.meetings.len());
     let everywhere = "Hex would replace it every time, also in dictation.";
-    Ok(if small || listed() {
+    Ok(if seen.is_ordinary(&heard) {
         Some(format!("“{heard}” also looks like an ordinary word. {everywhere}"))
     } else if lines >= 10 || meetings >= 3 {
         let plural = if meetings == 1 { "" } else { "s" };
@@ -111,6 +95,44 @@ pub fn warning(conn: &Connection, heard: &str) -> Result<Option<String>> {
     } else {
         None
     })
+}
+
+/// Where a word occurs in all transcripts, as Hex wrote them.
+#[derive(Default)]
+pub struct Seen {
+    lines: usize,
+    pub meetings: Vec<String>,
+    /// Once at least without a capital.
+    small: bool,
+}
+
+impl Seen {
+    pub fn is_ordinary(&self, word: &str) -> bool {
+        let listed = || {
+            let words = std::fs::read_to_string("/usr/share/dict/words").unwrap_or_default();
+            words.lines().any(|w| w == word.to_lowercase())
+        };
+        self.small || listed()
+    }
+}
+
+pub fn seen(conn: &Connection, word: &str) -> Result<Seen> {
+    let mut q = conn.prepare("SELECT meeting_id, text FROM segments ORDER BY meeting_id")?;
+    let mut rows = q.query([])?;
+    let mut seen = Seen::default();
+    while let Some(row) = rows.next()? {
+        let (id, text): (String, String) = (row.get(0)?, row.get(1)?);
+        let found = find(&text, &[word]);
+        if found.is_empty() {
+            continue;
+        }
+        seen.lines += 1;
+        if seen.meetings.last() != Some(&id) {
+            seen.meetings.push(id);
+        }
+        seen.small |= found.iter().any(|(at, _)| !text[at.clone()].contains(char::is_uppercase));
+    }
+    Ok(seen)
 }
 
 /// The words that `range` touches, if they could be a name.

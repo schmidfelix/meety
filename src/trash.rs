@@ -9,7 +9,7 @@ use crate::db::{self, Result};
 
 /// Every table with something about a meeting, and which rows; `?1` is a JSON list of meetings. In the order for
 /// bringing them back, because later ones refer to earlier ones. A new table belongs in here, a test reminds of it.
-const TABLES: [(&str, &str); 16] = [
+const TABLES: [(&str, &str); 17] = [
     ("meetings", "id IN (SELECT value FROM json_each(?1))"),
     ("speakers", OF_MEETING),
     ("segments", OF_MEETING),
@@ -30,6 +30,7 @@ const TABLES: [(&str, &str); 16] = [
     ),
     ("action_runs", OF_MEETING),
     ("actions", OF_MEETING),
+    ("name_offers", OF_MEETING),
 ];
 const OF_MEETING: &str = "meeting_id IN (SELECT value FROM json_each(?1))";
 
@@ -353,6 +354,7 @@ mod tests {
             conn.execute("INSERT INTO speaker_names (meeting_id, key, name) VALUES (?1, 'spk1', ?2)", [id, text])
                 .unwrap();
             conn.execute("INSERT INTO corrections VALUES (?1, 'x', ?2)", [id, text]).unwrap();
+            conn.execute("INSERT INTO name_offers VALUES (?1, 'word', 'x', ?2, 'open')", [id, text]).unwrap();
             conn.execute("INSERT INTO removed VALUES (?1, 'system', 5000, 6000)", [id]).unwrap();
             conn.execute("INSERT INTO suggestions (meeting_id, name) VALUES (?1, ?2)", [id, text]).unwrap();
             let sql = "INSERT INTO briefings VALUES ('e-' || ?1, 1, json_array('other', ?1), '', 1, ?2)";

@@ -23,6 +23,8 @@ mod live;
 mod manage;
 mod mcp;
 mod moment;
+#[cfg_attr(not(test), expect(dead_code, reason = "nothing in the interface calls it yet"))]
+mod names;
 mod passage;
 mod prep;
 mod questions;
