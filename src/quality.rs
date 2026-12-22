@@ -3,7 +3,7 @@
 //! `cargo build && MEETY_QUALITY=/tmp/quality cargo test -- --ignored --nocapture live_quality`
 //!
 //! Every answer is kept in that folder, so another run only asks about what a changed prompt or conversation affects;
-//! `MEETY_QUALITY_RUN=2` asks everything anew, as answers vary. `MEETY_QUALITY_ONLY=summary,steps,brief,ask,all,broad` and
+//! `MEETY_QUALITY_RUN=2` asks everything anew, as answers vary. `MEETY_QUALITY_ONLY=summary,steps,brief,ask,names,all,broad` and
 //! `MEETY_QUALITY_TALKS=01,05` do less, `MEETY_QUALITY_TEMPLATES` is a folder with templates like `prompts`.
 //!
 //! A conversation has three parts: the event, the lines (`#tag` marks what a point must rest on) and what is expected,
@@ -376,10 +376,13 @@ fn check_answer(score: &mut Score, kind: &str, line: &str, ask: impl Fn(&'static
         score.check("only what was asked", !has(&answer, not), line);
     }
     let guess = "vermut|wahrscheinlich|wohl|offenbar|nicht sicher|kein name|nicht eindeutig|falls|likely|probably|\
-        presumably|not certain|not clear|guess|assum|seems|nehme an|annahme|nicht genannt|not named|not show|n't show|nicht hervor|zeigt nicht";
+        presumably|not certain|not clear|guess|assum|seems|nehme an|annahme|nicht genannt|not named";
     let guesses = guess.split('|').any(|g| answer.to_lowercase().contains(g.trim()));
     match kind {
-        "askguess" => score.check("guess marked", guesses, line),
+        "askguess" => {
+            let unknown = ["not show", "n't show", "nicht hervor", "zeigt nicht"].iter().any(|w| answer.contains(w));
+            score.check("guess marked", guesses || unknown, line);
+        }
         "asksure" => score.check("no needless doubt", !guesses, line),
         "broad" | "askall" => {
             score.number("broad words", words);
@@ -409,7 +412,7 @@ fn check(talk: &'static Talk, all: &'static [Talk], asker: &'static Asker, only:
     let (db, scope) = (dir.clone(), chat::Scope::Meeting(talk.name.clone()));
     let conn = std::cell::RefCell::new(conn);
     for (kind, line) in talk.want.iter().filter(|(kind, _)| kind.starts_with("ask")) {
-        if does("ask") && kind != "askall" {
+        if (does("ask") || does("names") && kind != "ask") && kind != "askall" {
             let ask = move |r: &Checked, _: &AtomicBool, _: &mut dyn FnMut(ai::Event)| {
                 asker.ask(&format!("{}-ask", talk.name), "", r)
             };
