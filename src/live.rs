@@ -36,6 +36,8 @@ const STOP_ANY: &str = "labs.stop_any_call_recording";
 const STOP_OWN: &str = "meetings.stop_when_call_ends";
 pub const REMINDER: &str = "meetings.calendar.remind";
 
+const ELSEWHERE: &str = "Hex itself still sends the transcript to its OpenCode model, which you can turn off in Hex.";
+
 /// Why Hex could not record right now, only if it is beyond doubt.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Trouble {
@@ -235,6 +237,15 @@ impl Hex {
     pub fn setting(&self, key: &str) -> std::result::Result<bool, String> {
         let reply = self.call(&["settings", "get", key, "--json"]).map_err(|e| e.message)?;
         reply["settings"][0]["value"].as_bool().ok_or("Hex gave no clear answer. An update of Hex may help.".into())
+    }
+
+    /// Where Hex sends every transcript for notes of its own, if that leaves this Mac: a sentence for where the user keeps
+    /// something from Claude, as Meety can't prevent it for a single meeting. Runs the CLI, so not for the UI thread.
+    #[cfg_attr(not(test), expect(dead_code, reason = "for the page of a meeting without AI"))]
+    pub fn sends_elsewhere(&self) -> Option<&'static str> {
+        let reply = self.call(&["settings", "get", "meetings.summaries", "--json"]).ok()?;
+        // "off" and "mac" stay here. About a value of a later version nobody knows.
+        (reply["settings"][0]["value"] == "opencode").then_some(ELSEWHERE)
     }
 
     pub fn trouble(&self) -> Option<Trouble> {
@@ -957,6 +968,21 @@ pub mod tests {
     }
 
     /// One pass; events as "id status" or "id from: texts".
+    #[test]
+    fn knows_whether_hex_sends_transcripts_elsewhere() {
+        let hex = fake("woanders");
+        for (value, elsewhere) in [("opencode", true), ("mac", false), ("off", false), ("new", false)] {
+            answer(
+                &hex,
+                0,
+                &format!(r#"{{"status":"settings","settings":[{{"key":"meetings.summaries","value":"{value}"}}]}}"#),
+            );
+            assert_eq!(hex.sends_elsewhere().is_some(), elsewhere, "{value}");
+        }
+        answer(&hex, 1, "");
+        assert!(hex.sends_elsewhere().is_none(), "nothing is claimed without an answer");
+    }
+
     #[test]
     fn says_only_what_is_certain() {
         let hex = fake("bereit");
