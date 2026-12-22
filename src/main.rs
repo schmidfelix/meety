@@ -1,8 +1,9 @@
 #![deny(unsafe_code)] // calendar.rs is the only exception
 
-#[allow(dead_code)] // Tools and notes follow in stages 4 and 5.
+#[allow(dead_code)] // Notes follow in stage 5.
 mod ai;
 mod calendar;
+mod chat;
 mod db;
 mod detail;
 mod filing;
@@ -37,12 +38,16 @@ fn main() {
         // Check calendar access, also without a window.
         Some("calendar") => return calendar::diagnose(args.get(1).is_some_and(|a| a == "request")),
         // Read access for Claude over stdin and stdout, without a window and without importing.
-        Some("mcp") => return mcp::run(&data_dir),
+        Some("mcp") if args.len() == 1 => return mcp::run(mcp::Source { dir: &data_dir, folder: None }),
+        // The same for a chat about one folder. Anything unclear must not widen it to all meetings.
+        Some("mcp") if args.len() == 3 && args[1] == "--folder" && args[2].parse::<i64>().is_ok() => {
+            return mcp::run(mcp::Source { dir: &data_dir, folder: args[2].parse().ok() });
+        }
         _ if starts_app(command, env::var_os("MEETY_DATA_DIR").is_some()) => {}
         _ => {
             let arg = command.unwrap_or_default();
             eprintln!(
-                "Unknown command \"{arg}\". Available: import, calendar [request], mcp. Without a command, the app starts."
+                "Unknown command \"{arg}\". Available: import, calendar [request], mcp [--folder ID]. Without a command, the app starts."
             );
             std::process::exit(2);
         }
@@ -63,7 +68,13 @@ fn main() {
     }
     let (wanted, requests) = channel();
     let mut requests = Some(requests);
-    let back = db::open(&data_dir).ok().map(|conn| ui::Back { app: handle.clone(), store: Store::start(conn), wanted });
+    let back = db::open(&data_dir).ok().map(|conn| ui::Back {
+        app: handle.clone(),
+        store: Store::start(conn),
+        wanted,
+        dir: data_dir.clone(),
+        ask: Arc::new(jobs::ask_claude),
+    });
     app.init(move || ui::State::new(reader, back, force_dark))
         .chrome(Chrome { full_size_content: true, traffic_lights: Some((18.0, 25.0)), drag_regions: true })
         .transparent(true)

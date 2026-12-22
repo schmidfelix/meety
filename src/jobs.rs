@@ -67,7 +67,7 @@ const POLL: Duration = Duration::from_secs(3);
 pub fn summarize(
     conn: &mut Connection,
     wanted: &Receiver<String>,
-    ask: impl Fn(&str, &AtomicBool, &mut dyn FnMut(&str)) -> std::result::Result<String, String>,
+    ask: impl Fn(&ai::Request, &AtomicBool, &mut dyn FnMut(ai::Event)) -> std::result::Result<String, String>,
     notify: impl Fn(&str, Progress),
 ) {
     let (mut failures, mut rest_until, mut wait) = (0, Instant::now(), Duration::ZERO);
@@ -100,7 +100,7 @@ pub fn summarize(
 fn generate(
     conn: &mut Connection,
     id: &str,
-    ask: &impl Fn(&str, &AtomicBool, &mut dyn FnMut(&str)) -> std::result::Result<String, String>,
+    ask: &impl Fn(&ai::Request, &AtomicBool, &mut dyn FnMut(ai::Event)) -> std::result::Result<String, String>,
     notify: &impl Fn(&str, Progress),
 ) -> Result<bool> {
     let transcript = db::transcript(conn, id)?;
@@ -116,8 +116,17 @@ fn generate(
     };
     let mut so_far = String::new();
     let mut shown = Instant::now();
-    let answer = ask(&prompt(&meeting, &transcript.lines), &run.cancel, &mut |delta| {
-        so_far += delta;
+    let own = db::setting(conn, ai::Prompt::Summary.key())?;
+    let request = ai::Request {
+        system: &ai::system(&[(ai::Prompt::Summary, own.as_deref())]),
+        input: &prompt(&meeting, &transcript.lines),
+        model: "sonnet",
+        effort: "low",
+        mcp: None,
+    };
+    let answer = ask(&request, &run.cancel, &mut |event| {
+        let ai::Event::Delta(delta) = event else { return };
+        so_far += &delta;
         // Smooth enough to read along without laying out the text again for every fragment.
         if shown.elapsed() > Duration::from_millis(60) {
             shown = Instant::now();
@@ -140,16 +149,18 @@ fn generate(
     }
 }
 
+/// Transcript lines as the AI gets them: "[mm:ss] Speaker: Text".
+pub fn spoken(lines: &[db::Segment]) -> Vec<String> {
+    let line = |l: &db::Segment| {
+        let s = l.start_ms.max(0) / 1000;
+        format!("[{:02}:{:02}] {}: {}", s / 60, s % 60, l.speaker, l.text.replace(['\n', '\r'], " "))
+    };
+    lines.iter().map(line).collect()
+}
+
 fn prompt(m: &db::Meeting, lines: &[db::Segment]) -> String {
     let clean = |s: &str| s.replace(['\n', '\r', '<'], " ");
-    let lines: Vec<_> = lines
-        .iter()
-        .map(|l| {
-            let s = l.start_ms.max(0) / 1000;
-            format!("[{:02}:{:02}] {}: {}", s / 60, s % 60, l.speaker, l.text)
-        })
-        .collect();
-    let transcript = ai::numbered_transcript(lines.iter().map(String::as_str));
+    let transcript = ai::numbered_transcript(spoken(lines).iter().map(String::as_str));
     let planned = m.planned.as_ref().map_or(String::new(), |p| format!("Calendar title: {}\n", clean(p)));
     // Invitations are written by others: names only, and neither too many nor too long.
     let names: Vec<String> = m.attendees.iter().take(30).map(|n| clean(n).chars().take(60).collect()).collect();
@@ -159,38 +170,31 @@ fn prompt(m: &db::Meeting, lines: &[db::Segment]) -> String {
 
 /// The real call.
 pub fn ask_claude(
-    input: &str,
+    request: &ai::Request,
     cancel: &AtomicBool,
-    on_text: &mut dyn FnMut(&str),
+    on_event: &mut dyn FnMut(ai::Event),
 ) -> std::result::Result<String, String> {
     // For screenshots and manual tests without AI: streams the content of a file. If it starts with
     // "ERROR", the rest is the error message.
     #[cfg(debug_assertions)]
     if let Some(path) = std::env::var_os("MEETY_TEST_ANSWER") {
         let answer = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+        if request.mcp.is_some() {
+            on_event(ai::Event::Tool("mcp__meety__search_meetings".into()));
+            std::thread::sleep(Duration::from_millis(500));
+        }
         for word in answer.split_inclusive(' ') {
             if cancel.load(Ordering::Relaxed) {
                 return Err(ai::CANCELLED.into());
             }
             std::thread::sleep(Duration::from_millis(8));
             if !answer.starts_with("ERROR") {
-                on_text(word);
+                on_event(ai::Event::Delta(word.into()));
             }
         }
         return answer.strip_prefix("ERROR").map_or(Ok(answer.clone()), |e| Err(e.trim().into()));
     }
-    let request = ai::Request {
-        system: &ai::system(&[(ai::Prompt::Summary, None)]),
-        input,
-        model: "sonnet",
-        effort: "low",
-        mcp: None,
-    };
-    ai::run(&request, cancel, |event| {
-        if let ai::Event::Delta(text) = event {
-            on_text(&text);
-        }
-    })
+    ai::run(request, cancel, on_event)
 }
 
 #[cfg(test)]
@@ -211,9 +215,9 @@ mod tests {
             drop(tx);
         });
         let asked = RefCell::new(Vec::new());
-        let ask = |input: &str, _: &AtomicBool, on_text: &mut dyn FnMut(&str)| {
-            asked.borrow_mut().push(input.to_owned());
-            on_text("TITLE: Bera");
+        let ask = |request: &ai::Request, _: &AtomicBool, on_event: &mut dyn FnMut(ai::Event)| {
+            asked.borrow_mut().push(request.input.to_owned());
+            on_event(ai::Event::Delta("TITLE: Bera".into()));
             answer.clone()
         };
         summarize(&mut conn, &wanted, ask, |_, _| {});
@@ -247,9 +251,9 @@ mod tests {
         let id = db::next_pending(&conn).unwrap().unwrap();
         let guests = std::env::var("MEETY_LIVE_GUESTS").unwrap_or_default().replace(", ", "\n");
         conn.execute("UPDATE meetings SET attendees = nullif(?1, '')", [guests]).unwrap();
-        let ask = |input: &str, cancel: &AtomicBool, on_text: &mut dyn FnMut(&str)| {
-            println!("{}\n", input.lines().take(5).collect::<Vec<_>>().join("\n"));
-            ask_claude(input, cancel, on_text)
+        let ask = |request: &ai::Request, cancel: &AtomicBool, on_event: &mut dyn FnMut(ai::Event)| {
+            println!("{}\n", request.input.lines().take(5).collect::<Vec<_>>().join("\n"));
+            ask_claude(request, cancel, on_event)
         };
         let done = generate(&mut conn, &id, &ask, &|_, _| {}).unwrap();
         let summary = db::summary(&conn, &id).unwrap();

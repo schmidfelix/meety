@@ -2,6 +2,7 @@
 
 use std::borrow::Cow;
 use std::cell::Cell;
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
@@ -19,6 +20,7 @@ use rune_kit::{Callout, ControlSize, IconButton, IconButtonVariant, Kit, Palette
 use rusqlite::Connection;
 
 use crate::calendar::Access;
+use crate::chat;
 use crate::db::{self, Meeting, Transcript};
 use crate::detail::{self, Live, Open, page_key, transcript_key};
 use crate::filing::{self, Library};
@@ -49,6 +51,9 @@ pub struct Back {
     pub store: Store,
     /// Meetings the user wants summarized now.
     pub wanted: Sender<String>,
+    /// Folder of the database; every chat opens a connection of its own.
+    pub dir: PathBuf,
+    pub ask: Arc<chat::Ask>,
 }
 
 pub struct State {
@@ -70,6 +75,7 @@ pub struct State {
     /// Chosen meeting, by its position in the list.
     pub cursor: Option<usize>,
     pub manage: Manage,
+    pub chat: chat::Chats,
     /// Scroll position of the list, for the way back from a meeting.
     list_offset: Rc<Cell<f32>>,
     transcripts: Latest<(String, Answer<Transcript>)>,
@@ -106,6 +112,7 @@ impl State {
             transcript_open: false,
             cursor: None,
             manage: Manage::default(),
+            chat: chat::Chats::default(),
             list_offset: Rc::default(),
             transcripts: Latest::default(),
             sidebar: PaneState::new(248.0).range(200.0, 380.0),
@@ -115,9 +122,14 @@ impl State {
         match reader {
             Ok(reader) => {
                 // A small table, read once before the first frame, so the app starts filled.
-                let library = filing::library(&reader.lock().unwrap());
-                match library {
-                    Ok(library) => s.set_library(library),
+                let conn = reader.lock().unwrap();
+                let read = chat::purge(&conn).and_then(|()| Ok((filing::library(&conn)?, chat::list(&conn)?)));
+                drop(conn);
+                match read {
+                    Ok((library, chats)) => {
+                        s.set_library(library);
+                        s.chat.list = chats;
+                    }
                     Err(e) => s.fatal = Some(e.to_string()),
                 }
                 s.reader = Some(reader);
@@ -216,6 +228,7 @@ impl State {
 
     pub fn query_changed(&mut self, tx: &mut Tx) {
         self.close();
+        self.chat.talk = None;
         self.manage.marked.clear();
         self.filter();
         // While searching, the first hit is chosen and Return opens it.
@@ -248,10 +261,19 @@ impl State {
         }
     }
 
-    /// Back to the list, at the same place.
-    fn back(&mut self, tx: &mut Tx) {
+    /// One step back, to the same place: from the chat column, then the meeting, then the chat to the list.
+    pub fn back(&mut self, tx: &mut Tx) {
         tx.instant();
-        self.close();
+        if self.back_to_talk(tx) {
+        } else if self.open.as_ref().is_none_or(|o| o.talk_shown) {
+            self.close_talk(tx);
+        } else {
+            self.close();
+            if self.chat.talk.is_some() { self.restore_talk(tx) } else { self.show_list(tx) }
+        }
+    }
+
+    pub fn show_list(&self, tx: &mut Tx) {
         tx.scroll_to_y(LIST, self.list_offset.get());
     }
 }
@@ -274,6 +296,7 @@ fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         }
         tx.focus_when_shown(SEARCH_FIELD, false);
     } else if manage::on_key(s, ev, tx)
+        || chat::on_key(s, ev, tx)
         || s.open.is_some() && detail::on_key(s, ev, tx)
         || manage::on_free_key(s, ev, tx)
     {
@@ -284,6 +307,12 @@ fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
             _ if ev.is_command('[') => s.back(tx),
             Key::Down => tx.scroll_by_f64(key, None, Some(LINE_STEP)),
             Key::Up => tx.scroll_by_f64(key, None, Some(-LINE_STEP)),
+            _ => return false,
+        }
+    } else if s.chat.talk.is_some() {
+        match ev.key {
+            Key::Escape => s.back(tx),
+            _ if ev.is_command('[') => s.back(tx),
             _ => return false,
         }
     } else {
@@ -326,15 +355,22 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         message(k, "Meety can’t open its database", error)
     } else if let Some(open) = &s.open {
         detail::view(s, open, k, cx.window_width() - sidebar_width, glass, &mut layer)
+    } else if let Some(talk) = &s.chat.talk {
+        chat::page(s, talk, k)
     } else {
-        home(s, k)
+        home(s, k, cx.window_width() - sidebar_width)
     };
     let mut toolbar = Toolbar::new();
     if s.open.is_some() {
         if let Some(title) = detail::toolbar_title(s) {
             toolbar = toolbar.title(title);
         }
-        toolbar = toolbar.trailing(detail::toolbar(s, k)).leading(
+        toolbar = toolbar.trailing(detail::toolbar(s, k));
+    } else if let Some(talk) = &s.chat.talk {
+        toolbar = toolbar.title(chat::place_name(s, talk)).trailing(chat::actions(k));
+    }
+    if s.open.is_some() || s.chat.talk.is_some() {
+        toolbar = toolbar.leading(
             IconButton::new(&glyphs::CHEVRON_LEFT)
                 .variant(IconButtonVariant::GhostMuted)
                 .control_size(ControlSize::Large)
@@ -463,7 +499,8 @@ fn problems(s: &State, k: &Kit) -> Option<El> {
     Some(Callout::warning().title(title).description(lines.join("\n")).build(k).key("problems"))
 }
 
-fn home(s: &State, k: &Rc<Kit>) -> El {
+/// `width`: width of the content card.
+fn home(s: &State, k: &Rc<Kit>, width: f32) -> El {
     if s.meetings.is_empty() && s.problems.is_empty() {
         return if s.scanned {
             message(k, "No meetings yet", "Recordings show up here on their own once Hex has transcribed them.")
@@ -489,9 +526,11 @@ fn home(s: &State, k: &Rc<Kit>) -> El {
             }
             HomeRow::Meeting(m) => {
                 let m = &s.meetings[*m];
-                let folder = s.folder(m.folder).filter(|_| s.searching() || s.manage.place == Place::All);
                 let chosen = chosen.as_deref() == Some(&m.id) || s.manage.marked.contains(&m.id);
-                meeting_row(m, chosen, folder.map(|f| f.name.clone()), &kit)
+                // Goes without saying in the folder itself.
+                let folder = (s.searching() || s.manage.place == Place::All)
+                    .then(|| manage::folder_of(s, m, chosen, if width < 640.0 { 96.0 } else { 160.0 }, &kit));
+                meeting_row(m, chosen, folder, &kit)
             }
         },
     );
@@ -501,7 +540,14 @@ fn home(s: &State, k: &Rc<Kit>) -> El {
         Place::All => "Meetings".to_owned(),
     };
     let content = col()
-        .child(manage::home_head(s, text(title).font(TITLE).color(k.c.text_base).truncate().role("heading"), k))
+        .child(manage::home_head(s, text(title.clone()).font(TITLE).color(k.c.text_base).truncate().role("heading"), k))
+        .children((!s.searching()).then(|| {
+            let hint = match s.manage.place {
+                Place::Folder(_) => format!("Ask about the meetings in “{title}”…"),
+                Place::All => "Ask about all your meetings…".into(),
+            };
+            el().w_full().pt(16.0).child(chat::field(s, &hint, k))
+        }))
         .children(problems(s, k).map(|p| p.mt(16.0)))
         .child(list)
         .children(s.home.is_empty().then(|| {
@@ -522,10 +568,9 @@ pub fn pressable(line: El, chosen: bool, k: &Kit) -> El {
     if chosen { line.fill(k.c.pressed) } else { line }
 }
 
-fn meeting_row(m: &Meeting, chosen: bool, folder: Option<String>, k: &Kit) -> El {
+fn meeting_row(m: &Meeting, chosen: bool, folder: Option<El>, k: &Kit) -> El {
     let id = m.id.clone();
-    let facts =
-        [folder, m.duration_ms.map(duration), m.app.clone()].into_iter().flatten().collect::<Vec<_>>().join(" · ");
+    let facts = [m.duration_ms.map(duration), m.app.clone()].into_iter().flatten().collect::<Vec<_>>().join(" · ");
     let tile = row()
         .size(36.0, 36.0)
         .radius(10.0)
@@ -539,11 +584,13 @@ fn meeting_row(m: &Meeting, chosen: bool, folder: Option<String>, k: &Kit) -> El
         .child(text(m.title.clone()).font(TextStyle::new(14.0, 500.0).lh(20.0)).color(k.c.text_base).truncate())
         .children((!facts.is_empty()).then(|| text(facts).font(k.ty.ui).color(k.c.text_muted).truncate()));
     let line = pressable(row(), chosen, k)
+        .hover_group()
         .py(9.0)
         .gap(12.0)
         .center_y()
         .child(tile)
         .child(names)
+        .children(folder)
         .child(text(m.time.clone()).font(k.ty.ui).color(k.c.text_muted))
         .on_press(move |s: &mut State, tx: &mut Tx| s.row_pressed(id.clone(), tx));
     col().w_full().child(manage::row_actions(line, m))
@@ -585,15 +632,17 @@ pub fn spec() -> AppSpec<State> {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
+    use crate::ai;
     use crate::detail::line_key;
     use rune::{App, Env, Runtime};
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::mpsc::channel;
 
     /// Runs frames until `done` holds; queries answer from background threads.
     #[track_caller]
-    fn wait(rt: &mut Runtime<State>, done: impl Fn(&State) -> bool) {
+    pub fn wait(rt: &mut Runtime<State>, done: impl Fn(&State) -> bool) {
         for _ in 0..500 {
             rt.frame(1.0 / 60.0);
             if done(&rt.state) {
@@ -607,7 +656,7 @@ mod tests {
     }
 
     /// App with two meetings, a running writer and an AI that only answers on demand.
-    fn with_ai(name: &str) -> (Runtime<State>, std::path::PathBuf, Sender<&'static str>) {
+    pub fn with_ai(name: &str) -> (Runtime<State>, std::path::PathBuf, Sender<&'static str>) {
         let dir = crate::hex::tests::temp_dir(name);
         let mut conn = db::open(&dir).unwrap();
         db::save(&mut conn, &db::tests::meeting("m1", 1_767_260_000_000)).unwrap();
@@ -619,9 +668,9 @@ mod tests {
         let (say, answers) = channel::<&str>();
         let (mut ai, updates) = (db::open(&dir).unwrap(), handle.clone());
         std::thread::spawn(move || {
-            let ask = |_: &str, _: &_, on_text: &mut dyn FnMut(&str)| {
+            let ask = |_: &ai::Request, _: &_, on_event: &mut dyn FnMut(ai::Event)| {
                 std::thread::sleep(Duration::from_millis(70));
-                on_text("TITLE: X\n\n- Entwurf");
+                on_event(ai::Event::Delta("TITLE: X\n\n- Entwurf".into()));
                 answers.recv().map(str::to_owned).map_err(|_| "Ende".into())
             };
             crate::jobs::summarize(&mut ai, &requests, ask, |id, progress| {
@@ -629,7 +678,14 @@ mod tests {
                 updates.update(move |s, _| s.progress(&id, progress));
             })
         });
-        let back = Some(Back { app: handle, store, wanted });
+        // Quotes the first meeting; a question with "wait" only ends when it is stopped.
+        let ask = |r: &ai::Request, cancel: &AtomicBool, _: &mut dyn FnMut(ai::Event)| {
+            while r.input.contains("wait") && !cancel.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            if r.input.contains("wait") { Err(ai::CANCELLED.into()) } else { Ok("Yes [m1@00:00] [00:00].".into()) }
+        };
+        let back = Some(Back { app: handle, store, wanted, dir: dir.clone(), ask: Arc::new(ask) });
         let app = app.init(move || State::new(Ok(Arc::new(Mutex::new(conn))), back, None));
         let mut rt = app.headless_runtime((1080.0, 720.0), Env { system_dark: false, scale: 1.0 });
         rt.frame(0.0);

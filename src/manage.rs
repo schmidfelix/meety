@@ -11,6 +11,7 @@ use rune_kit::{
 };
 
 use crate::calendar::{self, Access};
+use crate::chat;
 use crate::db::{self, Meeting};
 use crate::detail::{self, Open, line_icon};
 use crate::filing::{self, Folder, Placed, Scope, Undo};
@@ -79,6 +80,8 @@ pub enum Pick {
     Series,
     /// Events around the open meeting.
     Event,
+    /// Earlier chats about what is open.
+    Chats,
 }
 
 /// A field with a list below, the same for everything one can pick.
@@ -91,7 +94,7 @@ pub struct Picker {
 }
 
 #[derive(Clone)]
-enum Anchor {
+pub enum Anchor {
     Key(String),
     Point(f32, f32),
 }
@@ -102,9 +105,15 @@ enum MenuFor {
     Folder(i64),
 }
 
+enum Revert {
+    Filing(Undo),
+    /// Brings a deleted chat back.
+    Chat(i64),
+}
+
 struct Note {
     text: String,
-    undo: Option<Undo>,
+    undo: Option<Revert>,
     /// The same again, but for the whole series or only for these events.
     instead: Option<(&'static str, Vec<String>, Option<i64>, Scope)>,
     until: f64,
@@ -130,6 +139,7 @@ enum Act {
     Open(String),
     Pick(Pick),
     Link(Option<usize>),
+    Chat(i64),
 }
 
 impl State {
@@ -255,15 +265,34 @@ impl State {
                     Placed::Series => Some((only, ids, folder, Scope::Single)),
                     Placed::Exception => Some(("Whole series", ids, folder, Scope::Series)),
                 };
-                s.note(Note { text, undo: Some(undo), instead, until: 0.0 }, tx);
+                s.note(Note { text, undo: Some(Revert::Filing(undo)), instead, until: 0.0 }, tx);
             },
         );
     }
 
     fn undo(&mut self) {
-        if let Some(undo) = self.manage.note.take().and_then(|n| n.undo) {
-            self.change(move |conn| filing::undo(conn, &undo), |_, (), _| {});
+        match self.manage.note.take().and_then(|n| n.undo) {
+            Some(Revert::Filing(undo)) => self.change(move |conn| filing::undo(conn, &undo), |_, (), _| {}),
+            Some(Revert::Chat(id)) => self.delete_chat(id, false),
+            None => {}
         }
+    }
+
+    /// Hides a chat or brings it back; it is only gone for good after the next start.
+    pub fn delete_chat(&mut self, id: i64, deleted: bool) {
+        self.change(
+            move |conn| {
+                chat::set_deleted(conn, id, deleted)?;
+                chat::list(conn)
+            },
+            move |s, chats, tx| {
+                s.chat.list = chats;
+                if deleted {
+                    let undo = Some(Revert::Chat(id));
+                    s.note(Note { text: "Deleted the chat.".into(), undo, instead: None, until: 0.0 }, tx);
+                }
+            },
+        );
     }
 
     /// Runs every frame. `true`: the notice has expired.
@@ -303,16 +332,17 @@ impl State {
             move |conn| filing::delete_folder(conn, id),
             move |s, undo, tx| {
                 let text = format!("Deleted the folder “{name}”. Its meetings are still there.");
-                s.note(Note { text, undo: Some(undo), instead: None, until: 0.0 }, tx);
+                s.note(Note { text, undo: Some(Revert::Filing(undo)), instead: None, until: 0.0 }, tx);
             },
         );
     }
 
     /// Opens the picker at its button on the meeting page or at the row in the list.
-    fn pick(&mut self, pick: Pick, ids: Vec<String>, anchor: Option<Anchor>, tx: &mut Tx) {
+    pub fn pick(&mut self, pick: Pick, ids: Vec<String>, anchor: Option<Anchor>, tx: &mut Tx) {
         let Some(first) = ids.first() else { return };
         let anchor = anchor.unwrap_or_else(|| {
             let key = match pick {
+                Pick::Chats => chat::HISTORY.into(),
                 _ if self.open.is_none() && !self.manage.marked.is_empty() => "selection-bar".into(),
                 _ if self.open.is_none() => first.clone(),
                 Pick::Folder => "pick-folder".into(),
@@ -445,6 +475,24 @@ impl State {
                     });
                 }
             }
+            Pick::Chats => {
+                for c in self.chats().filter(|c| fits(&c.question)) {
+                    let folder = match c.scope {
+                        chat::Scope::Folder(id) if self.manage.place == Place::All => {
+                            Some(self.folder(id).map_or("Deleted folder", |f| &f.name))
+                        }
+                        _ => None,
+                    };
+                    items.push(Item {
+                        key: format!("pick-{}", c.id),
+                        icon: &glyphs::CLOCK,
+                        label: c.question.split_whitespace().collect::<Vec<_>>().join(" "),
+                        detail: folder.into_iter().chain([c.day.as_str()]).collect::<Vec<_>>().join(" · "),
+                        checked: false,
+                        act: Act::Chat(c.id),
+                    });
+                }
+            }
         }
         items
     }
@@ -470,6 +518,7 @@ impl State {
             Act::Open(id) => self.open(id, None, tx),
             Act::Pick(pick) => self.pick(pick, ids, Some(anchor), tx),
             Act::Link(choice) => self.link(choice),
+            Act::Chat(id) => self.open_chat(id, tx),
             Act::Tag(..) => {}
         }
     }
@@ -584,7 +633,7 @@ pub fn tags<'a>(meetings: impl IntoIterator<Item = &'a Meeting>) -> Vec<(String,
     tags
 }
 
-fn small(icon: &'static Icon, label: &str, key: &str, k: &Kit) -> El {
+pub fn small(icon: &'static Icon, label: &str, key: &str, k: &Kit) -> El {
     IconButton::new(icon)
         .variant(IconButtonVariant::GhostMuted)
         .control_size(ControlSize::Small)
@@ -824,6 +873,24 @@ pub fn chips(s: &State, m: &Meeting, open: &Open, k: &Kit) -> El {
     block
 }
 
+/// The folder of a meeting in the list, always at the same place so that one can skim it. Without a folder, an
+/// offer that only shows on the row under the pointer or chosen with the keys.
+pub fn folder_of(s: &State, m: &Meeting, chosen: bool, width: f32, k: &Kit) -> El {
+    let (id, key) = (m.id.clone(), format!("folder-of-{}", m.id));
+    let name = s.folder(m.folder).map(|f| f.name.clone());
+    let set = name.is_some();
+    let (glyph, color) = if set { (&glyphs::FOLDER, k.c.text_muted) } else { (&glyphs::PLUS, k.c.text_faint) };
+    let label = text(name.unwrap_or_else(|| "Add folder".into())).font(k.ty.ui).color(color).truncate().shrink();
+    let content = row().child(icon(glyph, 14.0).color(k.c.icon_muted)).child(label);
+    let mut chip = pressed_chip(content, false, k).max_w(width).key(key.clone()).help("Move to folder  ⌘O").on_press(
+        move |s: &mut State, tx: &mut Tx| s.pick(Pick::Folder, vec![id.clone()], Some(Anchor::Key(key.clone())), tx),
+    );
+    if !set && !chosen {
+        chip = chip.group_opacity(0.0, 1.0);
+    }
+    row().w(width).child(chip)
+}
+
 /// Makes a row of the list draggable and gives it the context menu.
 pub fn row_actions(line: El, m: &Meeting) -> El {
     let (id, dragged) = (m.id.clone(), m.id.clone());
@@ -891,7 +958,10 @@ fn note_bar(note: &Note, k: &Kit) -> El {
         let (ids, folder, scope) = (ids.clone(), *folder, *scope);
         bar = bar.child(button(label, "instead").on_press(move |s: &mut State, tx: &mut Tx| {
             tx.instant();
-            let before = s.manage.note.take().and_then(|n| n.undo);
+            let before = s.manage.note.take().and_then(|n| match n.undo? {
+                Revert::Filing(undo) => Some(undo),
+                Revert::Chat(_) => None,
+            });
             s.place(ids.clone(), folder, scope, before);
         }));
     }
@@ -997,6 +1067,7 @@ fn picker_view(s: &State, p: &Picker, k: &Rc<Kit>, glass: bool, layer: &mut Vec<
         Pick::Tags => ("Tags", "Find or create tag"),
         Pick::Series => ("Events in this series", "Find event"),
         Pick::Event => ("Assign event", "Find event"),
+        Pick::Chats => ("Earlier chats", "Find chat"),
     };
     let items = s.items(p);
     let field = TextInput::new(&p.query)
@@ -1075,7 +1146,11 @@ fn picker_view(s: &State, p: &Picker, k: &Rc<Kit>, glass: bool, layer: &mut Vec<
             s.manage.picker = None;
         })
         .placement(Placement::BottomStart)
-        .width(if p.pick == Pick::Series { 400.0 } else { 320.0 })
+        .width(match p.pick {
+            Pick::Folder | Pick::Tags | Pick::Event => 320.0,
+            Pick::Series => 400.0,
+            Pick::Chats => 460.0,
+        })
         .child(field)
         .child(el().h(6.0))
         .child(list);

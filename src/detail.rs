@@ -16,6 +16,7 @@ use rune_kit::{
 };
 
 use crate::ai;
+use crate::chat;
 use crate::db::{self, Meeting, Segment, Transcript};
 use crate::filing::{self, Choice};
 use crate::jobs::{Progress, Run};
@@ -96,6 +97,14 @@ pub struct Open {
     pub choices: Vec<Choice>,
     /// A new AI version arrived while the user was writing.
     fresh_version: bool,
+    /// Chat about this meeting; it may be hidden while a reference is shown.
+    pub talk: Option<chat::Talk>,
+    /// The chat has the place of the transcript.
+    pub talk_shown: bool,
+    /// A reference in the chat was followed, so back leads there. Holds `transcript_open` from before.
+    pub to_talk: Option<bool>,
+    /// Question being written.
+    pub draft: TextEdit,
 }
 
 #[allow(clippy::large_enum_variant)] // There is only ever one.
@@ -146,6 +155,10 @@ impl Open {
             overlay: None,
             choices: Vec::new(),
             fresh_version: false,
+            talk: None,
+            talk_shown: false,
+            to_talk: None,
+            draft: TextEdit::new(""),
         }
     }
 
@@ -411,7 +424,10 @@ impl State {
 
     fn toggle_transcript(&mut self, tx: &mut Tx) {
         tx.instant();
-        self.transcript_open = !self.transcript_open;
+        let Some(open) = &mut self.open else { return };
+        // The chat gives its place to the transcript.
+        self.transcript_open = open.talk_shown || !self.transcript_open;
+        (open.talk_shown, open.to_talk) = (false, None);
     }
 }
 
@@ -443,7 +459,7 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
 }
 
 fn doc_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
-    if manage::on_key(s, ev, tx) || on_key(s, ev, tx) {
+    if manage::on_key(s, ev, tx) || chat::on_key(s, ev, tx) || on_key(s, ev, tx) {
         return true;
     }
     let Some(open) = &mut s.open else { return false };
@@ -481,23 +497,38 @@ pub fn view(s: &State, open: &Open, k: &Rc<Kit>, width: f32, glass: bool, layer:
     if let Some(overlay) = &open.overlay {
         overlay_view(open, m, overlay, k, glass, layer);
     }
-    let split = (s.transcript_open && width >= SPLIT_MIN).then(|| (width * 0.42).clamp(300.0, 440.0));
+    let talk = open.talk.as_ref().filter(|_| open.talk_shown);
+    let ask = || chat::docked(chat::field(s, "Ask about this meeting…", k), 40.0);
+    // The field for questions has its own space below the text. An open chat brings its own.
+    let above = |main: El| {
+        let main = col().key("text").w_full().grow(1.0).min_h(0.0).child(main);
+        col().w_full().h_full().child(main).children(talk.is_none().then(ask))
+    };
+    let split =
+        ((s.transcript_open || talk.is_some()) && width >= SPLIT_MIN).then(|| (width * 0.42).clamp(300.0, 440.0));
     let page_width = width - split.unwrap_or(0.0);
     let main = k.scroll_bar(scroller(page_key(&open.id), summary_page(s, open, m, page_width, k)));
-    if !s.transcript_open {
-        return main.key("page");
+    if !s.transcript_open && talk.is_none() {
+        return above(main).key("page");
     }
     let column = |width: Option<f32>| {
+        let to_chat = open.to_talk.map(|_| {
+            manage::small(&glyphs::CHEVRON_LEFT, "Back to chat  esc", "back-to-chat", k)
+                .on_press(|s: &mut State, tx: &mut Tx| _ = s.back_to_talk(tx))
+        });
         let head = row()
             .w_full()
             .px(40.0)
             .pt(8.0)
             .pb(6.0)
+            .gap(4.0)
             .center_y()
+            .children(to_chat)
             .child(text("Transcript").font(k.ty.ui_medium).color(k.c.text_muted).role("heading"));
         let list = k.scroll_bar(scroller(transcript_key(&open.id), transcript(open, k)).key(transcript_key(&open.id)));
-        let column =
+        let transcript =
             col().key("transcript").h_full().child(head).child(col().w_full().grow(1.0).min_h(0.0).child(list));
+        let column = talk.map_or(transcript, |talk| chat::column(s, talk, k));
         match width {
             Some(w) => row()
                 .w(w)
@@ -507,8 +538,8 @@ pub fn view(s: &State, open: &Open, k: &Rc<Kit>, width: f32, glass: bool, layer:
             None => column.w_full(),
         }
     };
-    let Some(split) = split else { return column(None).key("page") };
-    row().key("page").w_full().h_full().child(col().grow(1.0).min_w(0.0).h_full().child(main)).child(enter(
+    let Some(split) = split else { return above(column(None)).key("page") };
+    row().key("page").w_full().h_full().child(col().grow(1.0).min_w(0.0).h_full().child(above(main))).child(enter(
         column(Some(split)),
         10.0,
         0.0,
@@ -573,7 +604,7 @@ pub fn toolbar(s: &State, k: &Kit) -> El {
             );
         }
     }
-    let on = s.transcript_open;
+    let on = s.transcript_open && !open.talk_shown;
     let label = if on { "Hide transcript  ⌘T" } else { "Show transcript  ⌘T" };
     bar.child(
         IconButton::new(&TRANSCRIPT)

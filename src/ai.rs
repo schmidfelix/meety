@@ -230,7 +230,20 @@ pub enum Prompt {
     AllMeetingsChat,
 }
 
+/// The prompt is a command line argument, so its size is limited.
+pub const MAX_TEMPLATE_CHARS: usize = 20_000;
+
 impl Prompt {
+    /// Under this name, the database holds the user's own template.
+    pub fn key(self) -> &'static str {
+        match self {
+            Prompt::Summary => "prompt.summary",
+            Prompt::Notes => "prompt.notes",
+            Prompt::MeetingChat => "prompt.chat-meeting",
+            Prompt::AllMeetingsChat => "prompt.chat-all",
+        }
+    }
+
     /// The default template, for the settings and for "reset".
     pub fn template(self) -> &'static str {
         match self {
@@ -254,12 +267,10 @@ impl Prompt {
 /// The system prompt: the user's templates, or the default where there is none or only blanks, then the
 /// fixed rules. With notes: `[(Prompt::Summary, …), (Prompt::Notes, …)]`.
 pub fn system(parts: &[(Prompt, Option<&str>)]) -> String {
-    /// The prompt is a command line argument, so its size is limited.
-    const MAX_CHARS: usize = 20_000;
     let templates = parts.iter().map(|(prompt, own)| {
         let text = own.filter(|t| !t.trim().is_empty()).unwrap_or(prompt.template());
         // A NUL would keep the CLI from starting.
-        let text: String = text.chars().filter(|c| *c != '\0').take(MAX_CHARS).collect();
+        let text: String = text.chars().filter(|c| *c != '\0').take(MAX_TEMPLATE_CHARS).collect();
         block("template", text.trim())
     });
     templates.chain(parts.iter().map(|(prompt, _)| format!("\n{}", prompt.rules()))).collect()

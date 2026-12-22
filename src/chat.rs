@@ -1,0 +1,1128 @@
+//! Chats with the AI: storage, references, the call and its views.
+
+use std::cell::Cell;
+use std::collections::HashMap;
+use std::path::Path;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant, SystemTime};
+
+use rune::{El, Icon, Key, KeyEvent, PillStyle, ScrollSpec, TextEdit, Tx, col, el, row, text};
+use rune_kit::{
+    Button, ButtonVariant, Callout, ControlSize, IconButton, IconButtonVariant, Kit, Markdown, MarkdownStyle, Spinner,
+    TextArea, glyphs,
+};
+use rusqlite::{Connection, params};
+use serde_json::json;
+
+use crate::ai::{self, Prompt};
+use crate::db::{self, Result};
+use crate::detail::line_icon;
+use crate::jobs::spoken;
+use crate::manage::{Pick, Place, small};
+use crate::ui::{BODY, State, clock};
+use crate::{filing, mcp, summary};
+
+/// Key of the field for questions; every view has one at most.
+const FIELD: &str = "ask";
+/// Key of the button with earlier chats.
+pub const HISTORY: &str = "chats";
+/// Links to a place in a meeting: `meety:<id>/<seq>`, without a place `meety:<id>/`.
+const LINK: &str = "meety:";
+/// How much of the chat so far goes along with a follow-up question.
+const HISTORY_TURNS: i64 = 10;
+const HISTORY_CHARS: usize = 20_000;
+/// About 130,000 tokens; a meeting of six hours.
+const TRANSCRIPT_CHARS: usize = 400_000;
+
+static SEND: Icon = line_icon(
+    "send",
+    r#"<path d="M8 12.5V3.5 M4 7.5L8 3.5L12 7.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>"#,
+);
+static STOP: Icon =
+    line_icon("stop", r#"<rect x="4.5" y="4.5" width="7" height="7" rx="1.5" fill="currentColor" stroke="none"/>"#);
+static TRASH: Icon = line_icon(
+    "delete",
+    r#"<path d="M3 4.5H13 M6.25 4.25V3.25C6.25 2.85 6.6 2.5 7 2.5H9C9.4 2.5 9.75 2.85 9.75 3.25V4.25 M4.25 4.75L4.75 12.25C4.8 13 5.35 13.5 6 13.5H10C10.65 13.5 11.2 13 11.25 12.25L11.75 4.75" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/>"#,
+);
+
+/// What a chat is about.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Scope {
+    All,
+    /// `None`: the folder is gone; the chat can only be read.
+    Folder(Option<i64>),
+    Meeting(String),
+}
+
+/// A chat in the list of earlier ones.
+#[derive(Clone, Debug)]
+pub struct Chat {
+    pub id: i64,
+    pub scope: Scope,
+    /// The first question stands in for a title.
+    pub question: String,
+    pub day: String,
+}
+
+/// An open chat.
+pub struct Talk {
+    pub id: i64,
+    pub scope: Scope,
+    turns: Vec<Turn>,
+    /// Scroll position, for the way back from a reference.
+    offset: Rc<Cell<f32>>,
+}
+
+struct Turn {
+    id: i64,
+    question: String,
+    reply: Reply,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Reply {
+    /// Still running, or the app quit in the middle of it.
+    None,
+    /// Markdown whose references are already links.
+    Answer(Arc<str>),
+    Failed(String),
+}
+
+/// A question the AI is working on. It goes on when the chat is closed.
+struct Run {
+    cancel: Arc<AtomicBool>,
+    text: Option<Arc<str>>,
+    status: &'static str,
+}
+
+#[derive(Default)]
+pub struct Chats {
+    pub list: Vec<Chat>,
+    /// Open chat about all meetings or a folder.
+    pub talk: Option<Talk>,
+    runs: HashMap<i64, Run>,
+    /// Question being written, outside of a meeting.
+    draft: TextEdit,
+    last_id: i64,
+}
+
+/// The call to the AI; tests put their own in place.
+pub type Ask =
+    dyn Fn(&ai::Request, &AtomicBool, &mut dyn FnMut(ai::Event)) -> std::result::Result<String, String> + Send + Sync;
+
+// Storage
+
+/// All chats, the latest first.
+pub fn list(conn: &Connection) -> Result<Vec<Chat>> {
+    let mut q = conn.prepare(
+        "SELECT c.id, scope, meeting_id, folder_id, max(t.id) AS latest,
+             (SELECT question FROM turns WHERE chat_id = c.id ORDER BY id LIMIT 1)
+         FROM chats c JOIN turns t ON t.chat_id = c.id WHERE NOT deleted GROUP BY c.id ORDER BY latest DESC",
+    )?;
+    let rows = q.query_map([], |r| Ok((r.get(0)?, scope(r)?, r.get(4)?, r.get(5)?)))?;
+    let rows: Vec<(i64, Scope, i64, String)> = rows.collect::<rusqlite::Result<_>>()?;
+    let chat = |(id, scope, latest, question)| Ok(Chat { id, scope, question, day: db::day_of(conn, latest / 1000)? });
+    rows.into_iter().map(chat).collect()
+}
+
+/// From a row with scope, meeting_id and folder_id in columns 1 to 3.
+fn scope(r: &rusqlite::Row) -> rusqlite::Result<Scope> {
+    Ok(match (r.get::<_, String>(1)?.as_str(), r.get(2)?) {
+        ("all", _) => Scope::All,
+        ("meeting", Some(id)) => Scope::Meeting(id),
+        _ => Scope::Folder(r.get(3)?),
+    })
+}
+
+fn load(conn: &Connection, chat: i64) -> Result<(Scope, Vec<Turn>)> {
+    let sql = "SELECT id, scope, meeting_id, folder_id FROM chats WHERE id = ?1";
+    let scope = conn.query_row(sql, [chat], scope)?;
+    let mut q = conn.prepare("SELECT id, question, answer, error FROM turns WHERE chat_id = ?1 ORDER BY id")?;
+    let mut links = Links::new(conn, &scope);
+    let turns = q.query_map([chat], |r| {
+        let reply = match (r.get::<_, Option<String>>(2)?, r.get(3)?) {
+            (Some(answer), _) => Reply::Answer(links.resolve(&answer, true).into()),
+            (None, Some(error)) => Reply::Failed(error),
+            (None, None) => Reply::None,
+        };
+        Ok(Turn { id: r.get(0)?, question: r.get(1)?, reply })
+    })?;
+    let turns = turns.collect::<rusqlite::Result<_>>()?;
+    Ok((scope, turns))
+}
+
+/// Saves a question before it is asked; one that exists already is asked again.
+fn save_question(conn: &mut Connection, chat: i64, scope: &Scope, turn: i64, question: &str) -> Result<()> {
+    let tx = conn.transaction()?;
+    let (kind, meeting, folder) = match scope {
+        Scope::All => ("all", None, None),
+        Scope::Folder(id) => ("folder", None, *id),
+        Scope::Meeting(id) => ("meeting", Some(id), None),
+    };
+    tx.execute(
+        "INSERT OR IGNORE INTO chats (id, scope, meeting_id, folder_id) VALUES (?1, ?2, ?3, ?4)",
+        params![chat, kind, meeting, folder],
+    )?;
+    tx.execute(
+        "INSERT INTO turns (id, chat_id, question) VALUES (?1, ?2, ?3)
+         ON CONFLICT (id) DO UPDATE SET answer = NULL, error = NULL",
+        params![turn, chat, question],
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
+pub fn set_deleted(conn: &Connection, chat: i64, deleted: bool) -> Result<()> {
+    conn.execute("UPDATE chats SET deleted = ?2 WHERE id = ?1", params![chat, deleted])?;
+    Ok(())
+}
+
+/// Removes for good what was deleted before the last start; until then there is undo.
+pub fn purge(conn: &Connection) -> Result<()> {
+    conn.execute("DELETE FROM chats WHERE deleted", [])?;
+    Ok(())
+}
+
+// References
+
+/// Turns the AI's references into links, but only those that really exist.
+struct Links<'a> {
+    conn: &'a Connection,
+    /// In the chat about one meeting, references are times without an ID.
+    only: Option<String>,
+    known: HashMap<String, Option<Known>>,
+    /// Meeting of the mark right before.
+    last: Option<String>,
+}
+
+/// Title of a meeting and the first line in each second.
+type Known = (String, HashMap<i64, i64>);
+
+impl<'a> Links<'a> {
+    fn new(conn: &'a Connection, scope: &Scope) -> Self {
+        let only = if let Scope::Meeting(id) = scope { Some(id.clone()) } else { None };
+        Links { conn, only, known: HashMap::new(), last: None }
+    }
+
+    /// `done: false`: the text is still being written, so a reference at the end may be incomplete.
+    fn resolve(&mut self, text: &str, done: bool) -> String {
+        // The transcripts are foreign text. Only links made below may be links: others could be smuggled in
+        // to carry content out. ponytail: the backslashes would show inside code, which meetings hardly have.
+        let text = text.replace("](", "]\\(").replace("]:", "]\\:").replace('<', "\\<");
+        let (mut out, mut rest) = (String::new(), text.as_str());
+        // Where the last mark ended; the next one right behind it need not repeat the title.
+        let mut end_of_mark = 0;
+        // Where the text before a row of marks ends.
+        let mut end_of_text = 0;
+        while let Some(at) = rest.find('[') {
+            let (before, body) = (&rest[..at], &rest[at + 1..]);
+            let end = body.find(['[', ']', '\n']);
+            out += before;
+            match end.filter(|e| body[*e..].starts_with(']')) {
+                Some(end) => {
+                    let inside = &body[..end];
+                    rest = &body[end + 1..];
+                    let follows = end_of_mark > 0 && out[end_of_mark..].trim().is_empty();
+                    self.last = self.last.take().filter(|_| follows);
+                    match self.marks(inside) {
+                        // Invented: gone without a trace, including the space in front.
+                        Some(marks) if marks.is_empty() => out.truncate(out.trim_end_matches(' ').len()),
+                        Some(marks) => {
+                            if !follows {
+                                end_of_text = out.trim_end_matches(' ').len();
+                            }
+                            out += &marks.join(" ");
+                            // The full stop belongs to the sentence; behind the mark it could end up alone on a line.
+                            if let Some(c) = rest.chars().next().filter(|c| ".,;:!?".contains(*c)) {
+                                out.insert(end_of_text, c);
+                                rest = &rest[1..];
+                            }
+                            end_of_mark = out.len();
+                        }
+                        None => out += &format!("[{inside}]"),
+                    }
+                }
+                None if end.is_none() && !done => return out,
+                None => {
+                    out.push('[');
+                    rest = body;
+                }
+            }
+        }
+        out + rest
+    }
+
+    /// The links for the inside of a pair of brackets; `None` if it is no reference but ordinary text.
+    fn marks(&mut self, inside: &str) -> Option<Vec<String>> {
+        let mut id = self.only.clone();
+        let (mut marks, mut seen) = (Vec::new(), Vec::new());
+        for part in inside.split([',', ';']).map(str::trim) {
+            // Ranges count from their beginning.
+            let time = |t: &str| mcp::seconds(t.split(['-', '–']).next().unwrap_or_default()).ok();
+            let second = match part.rsplit_once('@') {
+                Some((meeting, t)) => {
+                    let second = time(t)?;
+                    if self.only.is_none() {
+                        id = Some(meeting.trim().to_owned());
+                    }
+                    Some(second)
+                }
+                None if part.contains(':') => Some(time(part)?),
+                None if self.only.is_none() && (self.place(part).is_some() || looks_like_id(part)) => {
+                    id = Some(part.to_owned());
+                    None
+                }
+                None => return None,
+            };
+            let Some(id) = id.as_deref() else { continue };
+            let whole = self.only.is_none();
+            let named = self.last.as_deref() == Some(id);
+            let Some((title, lines)) = self.place(id) else { continue };
+            let (label, seq) = match second {
+                None => (short(title), String::new()),
+                Some(second) => {
+                    let Some(seq) = lines.get(&second) else { continue };
+                    let at = clock(second * 1000);
+                    let label = if whole && !named { format!("{} · {at}", short(title)) } else { at };
+                    (label, seq.to_string())
+                }
+            };
+            let url = format!("{LINK}{id}/{seq}");
+            if !seen.contains(&url) {
+                marks.push(format!("[{label}](<{url}>)"));
+                seen.push(url);
+            }
+            self.last = Some(id.to_owned());
+        }
+        Some(marks)
+    }
+
+    fn place(&mut self, id: &str) -> Option<&Known> {
+        let conn = self.conn;
+        let look = || {
+            // Must fit between the angle brackets of a link.
+            let title = db::title(conn, id).ok()?.filter(|_| !id.contains(['<', '>', '\\', '\n']))?;
+            let mut lines = HashMap::new();
+            for l in db::transcript(conn, id).ok()?.lines {
+                lines.entry(l.start_ms.max(0) / 1000).or_insert(l.seq);
+            }
+            Some((title, lines))
+        };
+        self.known.entry(id.to_owned()).or_insert_with(look).as_ref()
+    }
+}
+
+/// An invented ID is worth hiding, ordinary words in brackets are not.
+fn looks_like_id(s: &str) -> bool {
+    s.len() >= 16
+        && s.contains(|c: char| c.is_ascii_digit())
+        && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+}
+
+/// A title for a mark, as literal Markdown text.
+fn short(title: &str) -> String {
+    const MAX: usize = 28;
+    let mut s: String = title.chars().take(MAX).collect();
+    if title.chars().count() > MAX {
+        s = format!("{}…", s.trim_end());
+    }
+    s.chars().flat_map(|c| c.is_ascii_punctuation().then_some('\\').into_iter().chain([c])).collect()
+}
+
+// The call
+
+/// Answers a saved question and saves the answer. `show` gets the text so far and what is going on.
+fn answer(
+    conn: &Connection,
+    dir: &Path,
+    (chat, turn): (i64, i64),
+    ask: &Ask,
+    cancel: &AtomicBool,
+    mut show: impl FnMut(Option<Arc<str>>, &'static str),
+) -> Result<Reply> {
+    let sql = "SELECT id, scope, meeting_id, folder_id FROM chats WHERE id = ?1";
+    let scope = conn.query_row(sql, [chat], scope)?;
+    let (prompt, input) = input(conn, chat, turn, &scope)?;
+    let own = db::setting(conn, prompt.key())?;
+    let (config, tools) = tools(dir, &scope)?;
+    let tools: Vec<&str> = tools.iter().map(String::as_str).collect();
+    let request = ai::Request {
+        system: &ai::system(&[(prompt, own.as_deref())]),
+        input: &input,
+        model: "sonnet",
+        effort: "low",
+        mcp: (prompt == Prompt::AllMeetingsChat).then_some(ai::Mcp { config: &config, tools: &tools }),
+    };
+    let mut links = Links::new(conn, &scope);
+    let (mut so_far, mut shown) = (String::new(), Instant::now());
+    let result = ask(&request, cancel, &mut |event| match event {
+        ai::Event::Delta(text) => {
+            so_far += &text;
+            // Smooth enough to read along.
+            if shown.elapsed() > Duration::from_millis(50) {
+                shown = Instant::now();
+                show(Some(links.resolve(&so_far, false).into()), "Writing…");
+            }
+        }
+        ai::Event::Tool(name) => {
+            so_far.clear();
+            show(None, status(&name));
+        }
+    });
+    let (answer, error) = match &result {
+        Ok(text) => (Some(text), None),
+        Err(e) => (None, Some(e)),
+    };
+    conn.execute("UPDATE turns SET answer = ?2, error = ?3 WHERE id = ?1", params![turn, answer, error])?;
+    Ok(match result {
+        Ok(text) => Reply::Answer(links.resolve(&text, true).into()),
+        Err(e) => Reply::Failed(e),
+    })
+}
+
+fn status(tool: &str) -> &'static str {
+    match tool.rsplit("__").next() {
+        Some("get_transcript") => "Reading transcripts…",
+        Some("get_summary") => "Reading summaries…",
+        _ => "Searching meetings…",
+    }
+}
+
+/// This program as the server for the AI. A folder chat gets a server that knows nothing but the folder.
+fn tools(dir: &Path, scope: &Scope) -> Result<(String, Vec<String>)> {
+    let mut args = vec!["mcp".to_owned()];
+    if let Scope::Folder(id) = scope {
+        args.extend(["--folder".into(), id.ok_or("The folder of this chat no longer exists.")?.to_string()]);
+    }
+    let server = json!({ "command": std::env::current_exe()?, "args": args,
+                         "env": { "MEETY_DATA_DIR": std::path::absolute(dir)? } });
+    let tools = ["search_meetings", "list_meetings", "get_transcript", "get_summary"];
+    Ok((json!({ "mcpServers": { "meety": server } }).to_string(), tools.map(|t| format!("mcp__meety__{t}")).into()))
+}
+
+/// Everything the AI gets to see besides the rules.
+fn input(conn: &Connection, chat: i64, turn: i64, scope: &Scope) -> Result<(Prompt, String)> {
+    let clean = |s: &str| s.replace(['\n', '\r', '<'], " ");
+    let (today, question): (String, String) = conn.query_row(
+        "SELECT strftime('%Y-%m-%d %H:%M', 'now', 'localtime'), question FROM turns WHERE id = ?1",
+        [turn],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    let weekday = "SELECT CAST(strftime('%w', 'now', 'localtime') AS INTEGER)";
+    let weekday = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"]
+        [conn.query_row(weekday, [], |r| r.get::<_, usize>(0))?];
+    let mut input = format!("Now: {weekday}, {today}\n");
+    let prompt = match scope {
+        Scope::Meeting(id) => {
+            let meeting =
+                db::meetings(conn)?.into_iter().find(|m| m.id == *id).ok_or("This meeting no longer exists.")?;
+            input += &format!("Meeting: {}, {}, {}\n", clean(&meeting.title), meeting.day, meeting.time);
+            input += &ai::block("transcript", &shortened(&spoken(&db::transcript(conn, id)?.lines)));
+            let summary = summary::markdown(db::summary(conn, id)?.html.as_deref().unwrap_or_default());
+            if !summary.trim().is_empty() {
+                input += &ai::block("summary", &summary);
+            }
+            Prompt::MeetingChat
+        }
+        Scope::Folder(id) => {
+            let folder = filing::folders(conn)?.into_iter().find(|f| Some(f.id) == *id);
+            let name = folder.ok_or("The folder of this chat no longer exists.")?.name;
+            input += &format!("This chat is only about the folder: {}\n", clean(&name));
+            Prompt::AllMeetingsChat
+        }
+        Scope::All => Prompt::AllMeetingsChat,
+    };
+    // Newest first until the space is used up. Raw text, so the AI finds its own references again.
+    let mut q = conn.prepare(
+        "SELECT question, answer FROM turns WHERE chat_id = ?1 AND id < ?2 AND answer IS NOT NULL
+         ORDER BY id DESC LIMIT ?3",
+    )?;
+    let earlier = q.query_map([chat, turn, HISTORY_TURNS], |r| {
+        Ok(format!("Question: {}\nAnswer: {}\n\n", r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+    })?;
+    let (mut history, mut size) = (Vec::new(), 0);
+    for turn in earlier {
+        let turn = turn?;
+        size += turn.chars().count();
+        if size > HISTORY_CHARS && !history.is_empty() {
+            break;
+        }
+        history.push(turn.chars().take(HISTORY_CHARS).collect::<String>());
+    }
+    if !history.is_empty() {
+        history.reverse();
+        input += &ai::block("history", history.concat().trim_end());
+    }
+    Ok((prompt, input + &ai::block("question", &question)))
+}
+
+/// Leaves out the middle of an extremely long transcript and says so.
+// ponytail: nobody meets for six hours; if they do, answer from the parts through the tools instead.
+fn shortened(lines: &[String]) -> String {
+    let length = |l: &String| l.chars().count() + 1;
+    if lines.iter().map(length).sum::<usize>() <= TRANSCRIPT_CHARS {
+        return lines.join("\n");
+    }
+    let fitting = |lines: &mut dyn Iterator<Item = &String>| {
+        let mut size = 0;
+        lines.take_while(|l| (size += length(l), size <= TRANSCRIPT_CHARS / 2).1).count()
+    };
+    let (head, tail) = (fitting(&mut lines.iter()), fitting(&mut lines.iter().rev()));
+    let gap = "(The middle of this very long transcript is missing here. Say so if the answer could be in it.)";
+    [&lines[..head], &[gap.to_owned()], &lines[lines.len() - tail..]].concat().join("\n")
+}
+
+// State
+
+impl Talk {
+    fn key(&self) -> String {
+        format!("chat-{}", self.id)
+    }
+
+    fn last(&self) -> Option<&Turn> {
+        self.turns.last()
+    }
+}
+
+impl State {
+    /// The open chat: next to the open meeting, otherwise the one that fills the page.
+    fn talk(&self) -> Option<&Talk> {
+        self.open.as_ref().map_or(self.chat.talk.as_ref(), |o| o.talk.as_ref().filter(|_| o.talk_shown))
+    }
+
+    fn draft(&mut self) -> &mut TextEdit {
+        self.open.as_mut().map_or(&mut self.chat.draft, |o| &mut o.draft)
+    }
+
+    /// The question the open chat is waiting for.
+    fn waiting(&self) -> Option<&Run> {
+        self.chat.runs.get(&self.talk()?.last()?.id)
+    }
+
+    /// Asks what is in the field, in the open chat or in a new one.
+    fn ask(&mut self, tx: &mut Tx) {
+        let question = self.draft().text.trim().to_owned();
+        if question.is_empty() || self.waiting().is_some() || self.back.is_none() {
+            return;
+        }
+        // Counts up even if the clock is set back.
+        let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_micros() as i64);
+        let known = self.chat.list.first().map_or(0, |c| c.id);
+        let id = now.max(self.chat.last_id + 1).max(known + 1);
+        self.chat.last_id = id;
+        if self.talk().is_none() {
+            let place = match self.manage.place {
+                Place::All => Scope::All,
+                Place::Folder(id) => Scope::Folder(Some(id)),
+            };
+            let scope = self.open.as_ref().map_or(place, |o| Scope::Meeting(o.id.clone()));
+            self.show_talk(Talk { id, scope, turns: Vec::new(), offset: Rc::default() }, tx);
+        }
+        *self.draft() = TextEdit::new("");
+        let Some(talk) = self.talk_mut() else { return };
+        talk.turns.push(Turn { id, question: question.clone(), reply: Reply::None });
+        let (chat, scope) = (talk.id, talk.scope.clone());
+        tx.scroll_to_bottom_instant(talk.key());
+        tx.focus_when_shown(FIELD, false);
+        self.send(chat, scope, id, question);
+    }
+
+    fn talk_mut(&mut self) -> Option<&mut Talk> {
+        match &mut self.open {
+            Some(open) => open.talk.as_mut(),
+            None => self.chat.talk.as_mut(),
+        }
+    }
+
+    fn show_talk(&mut self, talk: Talk, tx: &mut Tx) {
+        tx.instant();
+        match &mut self.open {
+            Some(open) => {
+                open.talk = Some(talk);
+                open.talk_shown = true;
+                open.to_talk = None;
+            }
+            None => self.chat.talk = Some(talk),
+        }
+    }
+
+    fn ask_again(&mut self) {
+        let Some(talk) = self.talk_mut() else { return };
+        let (chat, scope) = (talk.id, talk.scope.clone());
+        let Some(turn) = talk.turns.last_mut() else { return };
+        turn.reply = Reply::None;
+        let (id, question) = (turn.id, turn.question.clone());
+        self.send(chat, scope, id, question);
+    }
+
+    /// Every question has a thread and a connection of its own, so neither summaries nor other chats wait.
+    fn send(&mut self, chat: i64, scope: Scope, turn: i64, question: String) {
+        let Some(back) = &self.back else { return };
+        let run = Run { cancel: Arc::default(), text: None, status: "Thinking…" };
+        let (app, ask, dir, cancel) = (back.app.clone(), back.ask.clone(), back.dir.clone(), run.cancel.clone());
+        self.chat.runs.insert(turn, run);
+        back.store.run(move |conn| {
+            let saved = save_question(conn, chat, &scope, turn, &question).and_then(|()| list(conn));
+            let chats = match saved {
+                Ok(chats) => chats,
+                Err(e) => {
+                    let reply = Reply::Failed(e.to_string());
+                    return app.update(move |s: &mut State, _: &mut Tx| s.answered(turn, reply));
+                }
+            };
+            app.update(move |s: &mut State, _: &mut Tx| s.chat.list = chats);
+            std::thread::spawn(move || {
+                let show = |text, status| {
+                    app.update(move |s: &mut State, _: &mut Tx| {
+                        if let Some(run) = s.chat.runs.get_mut(&turn) {
+                            (run.text, run.status) = (text, status);
+                        }
+                    });
+                };
+                let reply = db::open(&dir)
+                    .and_then(|conn| answer(&conn, &dir, (chat, turn), &*ask, &cancel, show))
+                    .unwrap_or_else(|e| Reply::Failed(e.to_string()));
+                app.update(move |s: &mut State, _: &mut Tx| s.answered(turn, reply));
+            });
+        });
+    }
+
+    fn answered(&mut self, turn: i64, reply: Reply) {
+        self.chat.runs.remove(&turn);
+        let talks = self.chat.talk.iter_mut().chain(self.open.iter_mut().filter_map(|o| o.talk.as_mut()));
+        if let Some(turn) = talks.flat_map(|t| &mut t.turns).find(|t| t.id == turn) {
+            turn.reply = reply;
+        }
+    }
+
+    fn cancel_answer(&mut self) {
+        if let Some(run) = self.waiting() {
+            run.cancel.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// Earlier chats that fit the current view; outside of folders and meetings all but those about a meeting.
+    pub fn chats(&self) -> impl Iterator<Item = &Chat> {
+        self.chat.list.iter().filter(|c| match (&self.open, &c.scope) {
+            (Some(open), Scope::Meeting(id)) => open.id == *id,
+            (Some(_), _) | (None, Scope::Meeting(_)) => false,
+            (None, scope) => match self.manage.place {
+                Place::All => true,
+                Place::Folder(id) => *scope == Scope::Folder(Some(id)),
+            },
+        })
+    }
+
+    pub fn open_chat(&mut self, id: i64, tx: &mut Tx) {
+        let Some(back) = &self.back else { return };
+        let app = back.app.clone();
+        back.store.run(move |conn| {
+            let loaded = load(conn, id);
+            app.update(move |s: &mut State, tx: &mut Tx| match loaded {
+                Ok((scope, turns)) => {
+                    let talk = Talk { id, scope, turns, offset: Rc::default() };
+                    let fits = match (&talk.scope, &s.open) {
+                        (Scope::Meeting(id), open) => open.as_ref().is_some_and(|o| o.id == *id),
+                        (_, open) => open.is_none(),
+                    };
+                    if fits {
+                        tx.scroll_to_bottom_instant(talk.key());
+                        tx.focus_when_shown(FIELD, false);
+                        s.show_talk(talk, tx);
+                    }
+                }
+                Err(e) => s.problems.push(format!("The chat can’t be opened: {e}")),
+            });
+        });
+        tx.instant();
+    }
+
+    /// Closes the open chat; it stays among the earlier ones.
+    pub fn close_talk(&mut self, tx: &mut Tx) {
+        tx.instant();
+        match &mut self.open {
+            Some(open) => (open.talk, open.talk_shown, open.to_talk) = (None, false, None),
+            None => {
+                self.chat.talk = None;
+                self.show_list(tx);
+            }
+        }
+    }
+
+    fn delete_talk(&mut self, tx: &mut Tx) {
+        self.cancel_answer();
+        let Some(id) = self.talk().map(|t| t.id) else { return };
+        self.close_talk(tx);
+        self.delete_chat(id, true);
+    }
+
+    fn open_reference(&mut self, url: &str, tx: &mut Tx) {
+        let Some((id, seq)) = url.strip_prefix(LINK).and_then(|u| u.rsplit_once('/')) else { return };
+        tx.instant();
+        let (id, seq) = (id.to_owned(), seq.parse().ok());
+        if let Some(open) = self.open.as_mut().filter(|o| o.talk_shown) {
+            // The transcript takes the place of the chat for the time being.
+            open.to_talk = Some(self.transcript_open);
+            open.talk_shown = false;
+        }
+        self.open(id, seq, tx);
+        tx.blur();
+    }
+
+    /// From the transcript back to the chat next to it. `false`: did not come from there.
+    pub fn back_to_talk(&mut self, tx: &mut Tx) -> bool {
+        let Some(open) = &mut self.open else { return false };
+        let Some(transcript_open) = open.to_talk.take().filter(|_| open.talk.is_some()) else { return false };
+        open.talk_shown = true;
+        self.transcript_open = transcript_open;
+        self.restore_talk(tx);
+        true
+    }
+
+    /// Shows the open chat again where it was.
+    pub fn restore_talk(&self, tx: &mut Tx) {
+        tx.instant();
+        if let Some(talk) = self.talk() {
+            tx.scroll_to_y(talk.key(), talk.offset.get());
+        }
+    }
+}
+
+/// Keys that work everywhere, also while writing in a text.
+pub fn on_key(_: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if ev.is_command('j') {
+        tx.focus_when_shown(FIELD, false);
+        return true;
+    }
+    false
+}
+
+fn field_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if ev.key != Key::Escape {
+        return false;
+    }
+    // Nothing written: straight back, without a stop to leave the field.
+    tx.blur();
+    if s.draft().text.trim().is_empty() && s.talk().is_some() {
+        s.back(tx);
+    }
+    true
+}
+
+// Views
+
+/// The field for questions. `hint` says what about.
+pub fn field(s: &State, hint: &str, k: &Kit) -> El {
+    let draft = s.open.as_ref().map_or(&s.chat.draft, |o| &o.draft);
+    let running = s.waiting().is_some();
+    let ready = !draft.text.trim().is_empty();
+    let send = if running {
+        IconButton::new(&STOP).help("Stop").on_press(|s: &mut State, _: &mut Tx| s.cancel_answer())
+    } else {
+        IconButton::new(&SEND).help("Ask  ↩").on_press(|s: &mut State, tx: &mut Tx| s.ask(tx))
+    };
+    let send = send
+        .variant(if ready || running { IconButtonVariant::Contrast } else { IconButtonVariant::GhostMuted })
+        .control_size(ControlSize::Regular)
+        .build(k)
+        .size(28.0, 28.0)
+        .radius(14.0)
+        .mb(2.5)
+        .key("send");
+    let input = TextArea::new(draft)
+        .plain()
+        .width(None)
+        .auto_grow(1, 6)
+        .label(hint)
+        .placeholder(hint)
+        .on_edit(|s: &mut State| s.draft())
+        .on_submit(|s: &mut State, tx: &mut Tx| s.ask(tx))
+        .on_key(field_key)
+        .build(k)
+        .key(FIELD);
+    let mut line = row()
+        .key("ask-box")
+        .w_full()
+        .items_end()
+        .gap(2.0)
+        .pl(8.0)
+        .pr(7.0)
+        .py(3.0)
+        .radius(18.0)
+        .fill(k.c.bg_base)
+        .border(1.0, if draft.focused { k.c.text_accent.alpha(0.6) } else { k.c.border_base })
+        .child(input.grow(1.0).min_w(0.0));
+    if s.chats().next().is_some() {
+        line = line.child(
+            small(&glyphs::CLOCK, "Earlier chats", HISTORY, k).size(28.0, 28.0).radius(14.0).mb(2.5).on_press(
+                |s: &mut State, tx: &mut Tx| {
+                    let ids = vec![s.open.as_ref().map_or_else(String::new, |o| o.id.clone())];
+                    s.pick(Pick::Chats, ids, None, tx);
+                },
+            ),
+        );
+    }
+    line.child(send)
+}
+
+/// The field at the bottom of a page or column; it has its own space and covers nothing.
+pub fn docked(field: El, margin: f32) -> El {
+    col().key("dock").w_full().items_center().child(el().w_full().max_w(760.0).px(margin).pt(6.0).pb(16.0).child(field))
+}
+
+fn button(icon: &'static Icon, label: &str, key: &str, k: &Kit) -> El {
+    IconButton::new(icon)
+        .variant(IconButtonVariant::GhostMuted)
+        .control_size(ControlSize::Large)
+        .help(label.to_owned())
+        .build(k)
+        .key(key.to_owned())
+}
+
+/// Buttons for the open chat, in the toolbar or above the column.
+pub fn actions(k: &Kit) -> El {
+    row()
+        .gap(2.0)
+        .center_y()
+        .child(button(&glyphs::PLUS, "New chat", "new-chat", k).on_press(|s: &mut State, tx: &mut Tx| {
+            s.close_talk(tx);
+            tx.focus_when_shown(FIELD, false);
+        }))
+        .child(button(&TRASH, "Delete chat", "delete-chat", k).on_press(|s: &mut State, tx: &mut Tx| s.delete_talk(tx)))
+}
+
+/// A chat that fills the page.
+pub fn page(s: &State, talk: &Talk, k: &Rc<Kit>) -> El {
+    col().key(talk.key() + "-page").w_full().h_full().child(thread(s, talk, 40.0, k)).child(foot(s, talk, 40.0, k))
+}
+
+/// Name of what the chat is about, for the toolbar.
+pub fn place_name(s: &State, talk: &Talk) -> String {
+    match &talk.scope {
+        Scope::Folder(id) => s.folder(*id).map_or("Deleted folder".into(), |f| f.name.clone()),
+        _ => "All meetings".into(),
+    }
+}
+
+/// The chat next to the summary.
+pub fn column(s: &State, talk: &Talk, k: &Rc<Kit>) -> El {
+    let close = button(&glyphs::CLOSE, "Close chat  esc", "close-chat", k)
+        .on_press(|s: &mut State, tx: &mut Tx| s.close_talk(tx));
+    let head = row()
+        .w_full()
+        .pl(20.0)
+        .pr(12.0)
+        .pt(4.0)
+        .center_y()
+        .child(text("Chat").font(k.ty.ui_medium).color(k.c.text_muted).role("heading").grow(1.0))
+        .child(actions(k).child(close));
+    let page = col().key("chat").w_full().h_full().child(head);
+    page.child(thread(s, talk, 20.0, k)).child(foot(s, talk, 20.0, k))
+}
+
+fn foot(s: &State, talk: &Talk, margin: f32, k: &Kit) -> El {
+    if matches!(talk.scope, Scope::Folder(id) if s.folder(id).is_none()) {
+        let note = text("The folder of this chat was deleted. You can still read it.");
+        return docked(note.font(k.ty.ui).color(k.c.text_muted).wrap(), margin);
+    }
+    docked(field(s, "Ask a follow-up question…", k), margin)
+}
+
+fn thread(s: &State, talk: &Talk, margin: f32, k: &Rc<Kit>) -> El {
+    let mut turns = col().w_full().max_w(760.0).px(margin).pt(12.0).pb(12.0).gap(18.0);
+    for (i, turn) in talk.turns.iter().enumerate() {
+        let question = text(turn.question.clone()).font(BODY).color(k.c.text_base).wrap().selectable(true);
+        let bubble = el().max_w(560.0).px(14.0).py(8.0).radius(16.0).fill(k.c.layer_02).child(question);
+        let asked = row().key(format!("question-{}", turn.id)).w_full().justify_end().pl(40.0).child(bubble);
+        let last = i + 1 == talk.turns.len();
+        turns = turns.child(asked).child(reply(s, turn, last, k).key(format!("answer-{}", turn.id)));
+    }
+    let offset = talk.offset.clone();
+    let list = col()
+        .key(talk.key())
+        .w_full()
+        .h_full()
+        .items_center()
+        .scroll(ScrollSpec { stick_bottom: true })
+        .scroll_edge_fade(20.0)
+        .child(turns)
+        .on_scroll_offset(move |p| offset.set(p.offset[1]));
+    col().w_full().grow(1.0).min_h(0.0).child(k.scroll_bar(list))
+}
+
+fn reply(s: &State, turn: &Turn, last: bool, k: &Rc<Kit>) -> El {
+    let again = |label: &str| {
+        Button::new(label)
+            .variant(ButtonVariant::Neutral)
+            .control_size(ControlSize::Regular)
+            .on_press(|s: &mut State, _: &mut Tx| s.ask_again())
+            .build(k)
+            .key("ask-again")
+    };
+    let quiet = |label: &str| {
+        let label = text(label.to_owned()).font(BODY).color(k.c.text_muted);
+        row().w_full().gap(10.0).center_y().min_h(28.0).child(label)
+    };
+    if let Some(run) = s.chat.runs.get(&turn.id) {
+        return match &run.text {
+            Some(text) => markdown(text, true, k),
+            None => {
+                let spinner = Spinner::new().size(14.0).color(k.c.text_muted).build(k);
+                let label = text(run.status).font(BODY).color(k.c.text_muted);
+                row().w_full().gap(10.0).center_y().min_h(28.0).child(spinner).child(label)
+            }
+        };
+    }
+    let offer = |line: El| line.children(last.then(|| again("Try again")));
+    match &turn.reply {
+        Reply::Answer(text) => markdown(text, false, k),
+        Reply::Failed(e) if e == ai::CANCELLED => offer(quiet("Stopped.")),
+        Reply::None => offer(quiet("Meety quit before the answer was finished.")),
+        Reply::Failed(e) => offer(
+            col()
+                .w_full()
+                .gap(10.0)
+                .items_start()
+                .child(Callout::danger().title("Couldn’t answer this question").description(e.clone()).build(k)),
+        ),
+    }
+}
+
+fn markdown(source: &Arc<str>, streaming: bool, k: &Kit) -> El {
+    let style = MarkdownStyle::from_kit(k).body_font(BODY);
+    let chip = PillStyle::new().bg(k.c.text_accent.alpha(if k.dark { 0.16 } else { 0.1 })).fg(k.c.text_accent);
+    let chip = chip.radius(7.0).pad_x(6.0);
+    Markdown::from_shared(source.clone())
+        .streaming(streaming)
+        .streaming_motion(false)
+        .selectable(true)
+        .html_as_text(true)
+        .autolink(false)
+        .link_targets(|url| url.starts_with(LINK))
+        .link_pill(move |_| Some((chip, None)))
+        .link_pill_key(k.dark)
+        .link_menu(false)
+        .on_link_tx(|s: &mut State, url, tx| s.open_reference(url, tx))
+        .render(&style)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ui::tests::{wait, with_ai};
+    use rune::{Mods, Runtime};
+    use std::sync::Mutex;
+
+    /// Three made-up meetings, `m1` in the folder "Garden".
+    fn setup(name: &str) -> (std::path::PathBuf, Connection, i64) {
+        let dir = crate::hex::tests::temp_dir(name);
+        let mut conn = db::open(&dir).unwrap();
+        for (id, ms) in [("m1", 1_767_260_000_000), ("m2", 1_767_250_000_000), ("m3", 1_767_240_000_000)] {
+            db::save(&mut conn, &db::tests::meeting(id, ms)).unwrap();
+        }
+        let folder = filing::create_folder(&conn, "Garden").unwrap();
+        filing::place(&mut conn, &["m1".into()], Some(folder), filing::Scope::Auto).unwrap();
+        (dir, conn, folder)
+    }
+
+    #[test]
+    fn only_existing_references_become_links() {
+        let (_, mut conn, _) = setup("chat-links");
+        db::rename_meeting(&mut conn, "m1", "Beds [new] and *plans* for the coming garden season").unwrap();
+        let ms = db::transcript(&conn, "m1").unwrap().lines[0].start_ms;
+        let (at, seen) = (format!("{:02}:{:02}", ms / 60_000, ms / 1000 % 60), clock(ms));
+        let title = r"Beds \[new\] and \*plans\* for t…";
+
+        let mut all = Links::new(&conn, &Scope::All);
+        let mut check = |text: String, want: String| assert_eq!(all.resolve(&text, true), want, "{text}");
+        let link = format!("[{title} · {seen}](<meety:m1/0>)");
+        check(format!("Yes [m1@{at}]."), format!("Yes. {link}"));
+        check(format!("Yes [m1@{at}, m1@{at}; m1]."), format!("Yes. {link} [{title}](<meety:m1/>)"));
+        let again = format!("[{seen}](<meety:m1/0>)");
+        check(format!(" [m1@{at}] [m1@{at}], but [m1@{at}]"), format!(", {link} {again} but {link}"));
+        for invented in ["m1@59:59", "m9@00:00", "00:00", "1766412345678-99999", "m9@00:00, m1@59:59"] {
+            check(format!("Yes [{invented}]."), "Yes.".into());
+        }
+        for text in ["an [aside]", "- [ ] todo", "[a@b.example]", "[Note: later]", "open ["] {
+            check(text.into(), text.into());
+        }
+        // No links of its own, however they are written.
+        check("[x](meety:m9/1) ![i](http://a.example)".into(), "[x]\\(meety:m9/1) ![i]\\(http://a.example)".into());
+        check("[x]: http://a.example".into(), "[x]\\: http://a.example".into());
+        check("<http://a.example>".into(), "\\<http://a.example>".into());
+
+        let mut one = Links::new(&conn, &Scope::Meeting("m1".into()));
+        assert_eq!(
+            one.resolve(&format!("Yes [{at}] [58:00] [m2]."), true),
+            format!("Yes [{seen}](<meety:m1/0>) [m2].")
+        );
+        // While writing, there are never halves.
+        for end in ["[", "[0", "[00:0"] {
+            assert_eq!(one.resolve(&format!("Yes {end}"), false), "Yes ");
+        }
+    }
+
+    #[test]
+    fn a_follow_up_gets_the_chat_so_far_and_the_own_template() {
+        let (dir, mut conn, folder) = setup("chat-verlauf");
+        db::set_setting(&conn, Prompt::AllMeetingsChat.key(), Some("Talk like a gardener.")).unwrap();
+        let asked = Mutex::new(Vec::new());
+        let ask = move |r: &ai::Request, _: &AtomicBool, on: &mut dyn FnMut(ai::Event)| {
+            on(ai::Event::Delta("Let me look".into()));
+            on(ai::Event::Tool("mcp__meety__get_summary".into()));
+            asked.lock().unwrap().push((
+                r.system.to_owned(),
+                r.input.to_owned(),
+                r.mcp.as_ref().map(|m| m.config.to_owned()),
+            ));
+            Ok(serde_json::to_string(&*asked.lock().unwrap()).unwrap())
+        };
+        let mut run = |chat, turn, scope: &Scope, question| {
+            save_question(&mut conn, chat, scope, turn, question).unwrap();
+            let mut seen = Vec::new();
+            let reply = answer(&conn, &dir, (chat, turn), &ask, &AtomicBool::new(false), |t, s| seen.push((t, s)));
+            assert_eq!(seen, [(None, "Reading summaries…")]);
+            assert!(matches!(reply.unwrap(), Reply::Answer(_)));
+            let sql = "SELECT answer FROM turns WHERE id = ?1";
+            let all: String = conn.query_row(sql, [turn], |r| r.get(0)).unwrap();
+            serde_json::from_str::<Vec<(String, String, Option<String>)>>(&all).unwrap().pop().unwrap()
+        };
+        let garden = Scope::Folder(Some(folder));
+        let (system, input, config) = run(1, 1, &garden, "What about the beds?");
+        assert!(system.contains("Talk like a gardener.") && !input.contains("<history>"));
+        assert!(
+            input.contains("only about the folder: Garden") && input.ends_with("What about the beds?\n</question>\n")
+        );
+        let config: serde_json::Value = serde_json::from_str(&config.unwrap()).unwrap();
+        assert_eq!(config["mcpServers"]["meety"]["args"], json!(["mcp", "--folder", folder.to_string()]));
+        let (_, input, _) = run(1, 2, &garden, "And who?");
+        assert!(input.contains("<history>\nQuestion: What about the beds?\nAnswer: "), "{input}");
+
+        let (system, input, config) = run(3, 3, &Scope::Meeting("m1".into()), "How much?");
+        assert!(!system.contains("gardener") && config.is_none(), "no tools, the transcript is all it needs");
+        assert!(input.contains("<transcript>\n[00:00] ") && !input.contains("<history>"), "{input}");
+    }
+
+    #[test]
+    fn a_deleted_folder_never_widens_its_chat() {
+        let (dir, mut conn, folder) = setup("chat-ordner");
+        let garden = Scope::Folder(Some(folder));
+        save_question(&mut conn, 1, &garden, 1, "Beds?").unwrap();
+        let undo = filing::delete_folder(&mut conn, folder).unwrap();
+        let ask = |_: &ai::Request, _: &AtomicBool, _: &mut dyn FnMut(ai::Event)| panic!("must not ask");
+        let run = |conn: &Connection| answer(conn, &dir, (1, 1), &ask, &AtomicBool::new(false), |_, _| {});
+        assert!(run(&conn).unwrap_err().to_string().contains("no longer exists"));
+        filing::undo(&mut conn, &undo).unwrap();
+        assert_eq!(load(&conn, 1).unwrap().0, garden, "undo brings the folder back to its chat");
+        filing::delete_folder(&mut conn, folder).unwrap();
+        assert_eq!(filing::create_folder(&conn, "Other").unwrap(), folder, "the same id again");
+        assert_eq!(load(&conn, 1).unwrap().0, Scope::Folder(None));
+        assert!(run(&conn).is_err());
+    }
+
+    #[test]
+    fn chats_can_be_reopened_deleted_and_brought_back() {
+        let (_, mut conn, _) = setup("chat-liste");
+        save_question(&mut conn, 1, &Scope::All, 1, "First?").unwrap();
+        save_question(&mut conn, 2, &Scope::Meeting("m2".into()), 2, "Second?").unwrap();
+        save_question(&mut conn, 1, &Scope::All, 3, "Third?").unwrap();
+        conn.execute("UPDATE turns SET error = 'No network' WHERE id = 3", []).unwrap();
+        let ids = |conn: &Connection| list(conn).unwrap().iter().map(|c| c.id).collect::<Vec<_>>();
+        assert_eq!(ids(&conn), [1, 2]);
+        let (scope, turns) = load(&conn, 1).unwrap();
+        assert_eq!((scope, turns.len(), &turns[1].reply), (Scope::All, 2, &Reply::Failed("No network".into())));
+        save_question(&mut conn, 1, &Scope::All, 3, "Third?").unwrap();
+        assert_eq!(load(&conn, 1).unwrap().1[1].reply, Reply::None, "asked again");
+        set_deleted(&conn, 1, true).unwrap();
+        assert_eq!(ids(&conn), [2]);
+        set_deleted(&conn, 1, false).unwrap();
+        purge(&conn).unwrap();
+        assert_eq!(ids(&conn), [1, 2]);
+        set_deleted(&conn, 1, true).unwrap();
+        purge(&conn).unwrap();
+        assert!(load(&conn, 1).is_err());
+    }
+
+    #[test]
+    fn very_long_transcripts_lose_their_middle() {
+        let lines: Vec<String> = (0..TRANSCRIPT_CHARS / 50).map(|i| format!("{i:0>99}")).collect();
+        let text = shortened(&lines);
+        assert!(text.chars().count() <= TRANSCRIPT_CHARS + 200 && text.contains("is missing here"));
+        assert!(text.starts_with(&lines[0]) && text.ends_with(&lines[lines.len() - 1]));
+        assert_eq!(shortened(&lines[..2]), lines[..2].join("\n"));
+    }
+
+    fn press(rt: &mut Runtime<State>, key: Key) {
+        rt.key(KeyEvent { key, mods: Mods::default() });
+        rt.frame(1.0 / 60.0);
+    }
+
+    fn type_question(rt: &mut Runtime<State>, question: &str) {
+        press(rt, Key::Command('j'));
+        press(rt, Key::Text(question.into()));
+        press(rt, Key::Enter);
+    }
+
+    fn reply(s: &State) -> &Reply {
+        s.talk().and_then(|t| t.last()).map_or(&Reply::None, |t| &t.reply)
+    }
+
+    #[test]
+    fn a_reference_leads_to_the_transcript_and_back() {
+        let (mut rt, _dir, _say) = with_ai("chat-wege");
+        type_question(&mut rt, "How much?");
+        wait(&mut rt, |s| matches!(reply(s), Reply::Answer(_)));
+        let Reply::Answer(text) = reply(&rt.state).clone() else { unreachable!() };
+        let url = text.split(['<', '>']).nth(1).unwrap().to_owned();
+        assert_eq!(url, "meety:m1/0");
+        rt.update(|s, tx| s.open_reference(&url, tx));
+        wait(&mut rt, |s| s.open.as_ref().is_some_and(|o| o.marked.is_some_and(|(seq, _)| seq == 0)));
+        press(&mut rt, Key::Escape);
+        assert!(rt.state.open.is_none() && rt.state.talk().is_some(), "back in the chat");
+
+        // The same within a meeting, where the transcript takes the place of the chat.
+        rt.update(|s, tx| s.open("m1".into(), None, tx));
+        rt.update(|s, _| s.transcript_open = false);
+        type_question(&mut rt, "And here?");
+        wait(&mut rt, |s| matches!(reply(s), Reply::Answer(_)));
+        rt.update(|s, tx| s.open_reference(&url, tx));
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.transcript_open && rt.state.talk().is_none());
+        press(&mut rt, Key::Escape);
+        assert!(!rt.state.transcript_open && rt.state.talk().is_some_and(|t| t.turns.len() == 1));
+        press(&mut rt, Key::Escape);
+        assert!(rt.state.open.is_some() && rt.state.talk().is_none());
+        press(&mut rt, Key::Escape);
+        assert!(rt.state.open.is_none() && rt.state.talk().is_some());
+        press(&mut rt, Key::Escape);
+        assert!(rt.state.talk().is_none());
+        assert_eq!(rt.state.chats().map(|c| c.question.as_str()).collect::<Vec<_>>(), ["How much?"]);
+    }
+
+    #[test]
+    fn stopping_retrying_and_summaries_do_not_get_in_each_others_way() {
+        let (mut rt, _dir, say) = with_ai("chat-halt");
+        type_question(&mut rt, "Please wait");
+        wait(&mut rt, |s| !s.chats().collect::<Vec<_>>().is_empty());
+        assert!(rt.state.waiting().is_some());
+        // The question is still running while a summary comes in.
+        say.send("TITLE: Beratung\n\n- Nachlass steht ⟦1⟧").unwrap();
+        wait(&mut rt, |s| s.meetings[0].title == "Beratung");
+        type_question(&mut rt, "Too early");
+        assert_eq!(rt.state.talk().unwrap().turns.len(), 1, "one question at a time");
+        let (x, y) = rt.find("send").unwrap();
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        wait(&mut rt, |s| *reply(s) == Reply::Failed(ai::CANCELLED.into()));
+        rt.update(|s, _| s.ask_again());
+        assert!(rt.state.waiting().is_some());
+        // Deleting stops it as well, and undo brings the chat back.
+        rt.update(|s, tx| s.delete_talk(tx));
+        wait(&mut rt, |s| s.chat.list.is_empty() && s.chat.runs.is_empty());
+        press(&mut rt, Key::Escape);
+        press(&mut rt, Key::Command('z'));
+        wait(&mut rt, |s| s.chat.list.len() == 1);
+    }
+}

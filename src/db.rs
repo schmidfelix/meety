@@ -121,6 +121,29 @@ const MIGRATIONS: &[&str] = &[
     -- Read once more because of the tags.
     UPDATE meetings SET source_stamp = '';
 ",
+    "
+    -- Chats with the AI. Ids are the microseconds at which something was asked.
+    CREATE TABLE chats (
+        id         INTEGER PRIMARY KEY,
+        scope      TEXT NOT NULL CHECK (scope IN ('all', 'folder', 'meeting')),
+        meeting_id TEXT REFERENCES meetings(id) ON DELETE CASCADE,
+        -- Stays when the folder is deleted, so that the chat never quietly turns into one about everything
+        -- and undo brings it back. Cleared once a new folder gets the same id.
+        folder_id  INTEGER,
+        deleted    INTEGER NOT NULL DEFAULT 0
+    );
+    -- answer and error both NULL: the app quit while the AI was answering.
+    CREATE TABLE turns (
+        id       INTEGER PRIMARY KEY,
+        chat_id  INTEGER NOT NULL REFERENCES chats(id) ON DELETE CASCADE,
+        question TEXT NOT NULL,
+        answer   TEXT,
+        error    TEXT
+    );
+    CREATE INDEX turns_chat ON turns(chat_id);
+    -- What differs from the defaults.
+    CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID;
+",
 ];
 
 /// A meeting as it comes from the source.
@@ -413,6 +436,39 @@ fn meeting(r: &Row) -> rusqlite::Result<Meeting> {
         attendees: split_lines(r.get(14)?),
         event_by_user: r.get(15)?,
     })
+}
+
+/// The local day of a point in time, as in the list of meetings.
+pub fn day_of(conn: &Connection, ms: i64) -> Result<String> {
+    Ok(conn.query_row(
+        "SELECT date(?1 / 1000, 'unixepoch', 'localtime'),
+             CAST(strftime('%w', ?1 / 1000, 'unixepoch', 'localtime') AS INTEGER),
+             date('now', 'localtime'), date('now', 'localtime', '-1 day')",
+        [ms],
+        |r| {
+            let (day, today, yesterday): (String, String, String) = (r.get(0)?, r.get(2)?, r.get(3)?);
+            Ok(day_label(&day, r.get(1)?, &today, &yesterday))
+        },
+    )?)
+}
+
+/// Displayed title of a meeting; `None` if there is no such meeting.
+pub fn title(conn: &Connection, id: &str) -> Result<Option<String>> {
+    Ok(conn.query_row(&format!("SELECT {TITLE} FROM meetings WHERE id = ?1"), [id], |r| r.get(0)).optional()?)
+}
+
+/// What the user set differently from the default.
+pub fn setting(conn: &Connection, key: &str) -> Result<Option<String>> {
+    Ok(conn.query_row("SELECT value FROM settings WHERE key = ?1", [key], |r| r.get(0)).optional()?)
+}
+
+/// `None` returns to the default.
+pub fn set_setting(conn: &Connection, key: &str, value: Option<&str>) -> Result<()> {
+    match value {
+        Some(value) => conn.execute("INSERT OR REPLACE INTO settings VALUES (?1, ?2)", [key, value])?,
+        None => conn.execute("DELETE FROM settings WHERE key = ?1", [key])?,
+    };
+    Ok(())
 }
 
 /// `day`, `today` and `yesterday` as `YYYY-MM-DD`.
