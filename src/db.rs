@@ -612,6 +612,7 @@ pub fn save(conn: &mut Connection, m: &NewMeeting) -> Result<()> {
     if trash::is_deleted(&tx, &m.id)? {
         return Ok(());
     }
+    let new = tx.query_row("SELECT NOT EXISTS (SELECT 1 FROM meetings WHERE id = ?1)", [&m.id], |r| r.get(0))?;
     // Upsert instead of REPLACE, which would cascade and delete everything attached to the meeting.
     tx.execute(
         "INSERT INTO meetings (id, title, default_title, app, started_at_ms, ended_at_ms, duration_ms, source_stamp)
@@ -641,19 +642,23 @@ pub fn save(conn: &mut Connection, m: &NewMeeting) -> Result<()> {
     if tagged + filed > 0 {
         index_filing(&tx)?;
     }
-    save_details(&tx, m)?;
+    save_details(&tx, m, new)?;
     tx.commit()?;
     Ok(())
 }
 
-fn save_details(tx: &Transaction, m: &NewMeeting) -> Result<()> {
+fn save_details(tx: &Transaction, m: &NewMeeting, new: bool) -> Result<()> {
     let segments = without_removed(tx, m)?;
     if transcript_differs(tx, &m.id, &segments)? {
         tx.execute("UPDATE meetings SET transcript_version = transcript_version + 1 WHERE id = ?1", [&m.id])?;
     }
     tx.execute("DELETE FROM speakers WHERE meeting_id = ?1", [&m.id])?;
     tx.execute("DELETE FROM segments WHERE meeting_id = ?1", [&m.id])?;
-    index_title(tx, &m.id)?;
+    // Looking for old rows takes a pass over the whole index, so not for each meeting of a first import.
+    if !new {
+        tx.execute("DELETE FROM search WHERE meeting_id = ?1 AND kind IN ('title', 'segment')", [&m.id])?;
+    }
+    add_title(tx, &m.id)?;
 
     let mut speaker = tx.prepare("INSERT OR REPLACE INTO speakers (meeting_id, key, name) VALUES (?1, ?2, ?3)")?;
     for (key, name) in &m.speakers {
@@ -666,7 +671,7 @@ fn save_details(tx: &Transaction, m: &NewMeeting) -> Result<()> {
     for (seq, s) in segments {
         segment.execute(params![m.id, seq, s.source, s.speaker, s.start_ms, s.end_ms, s.text])?;
     }
-    index_transcript(tx, &m.id)
+    add_transcript(tx, &m.id)
 }
 
 /// Makes the transcript searchable as it is shown, with misheard names corrected.
@@ -674,6 +679,10 @@ fn save_details(tx: &Transaction, m: &NewMeeting) -> Result<()> {
 // correction; from a few hundred thousand lines, a mapping table rowid -> meeting.
 pub fn index_transcript(tx: &Transaction, id: &str) -> Result<()> {
     tx.execute("DELETE FROM search WHERE meeting_id = ?1 AND kind = 'segment'", [id])?;
+    add_transcript(tx, id)
+}
+
+fn add_transcript(tx: &Transaction, id: &str) -> Result<()> {
     let mut index = tx.prepare("INSERT INTO search (text, meeting_id, kind, seq) VALUES (?1, ?2, 'segment', ?3)")?;
     for line in transcript_in(tx, id)?.lines {
         index.execute(params![line.text, id, line.seq])?;
@@ -799,9 +808,15 @@ pub fn index_filing(tx: &Transaction) -> Result<()> {
 
 /// A meeting can be found by its displayed title and by that of its event.
 pub fn index_title(tx: &Transaction, id: &str) -> Result<()> {
+    tx.execute("DELETE FROM search WHERE meeting_id = ?1 AND kind = 'title'", [id])?;
+    add_title(tx, id)
+}
+
+fn add_title(tx: &Transaction, id: &str) -> Result<()> {
     let sql = format!("SELECT {TITLE} || coalesce(char(10) || {PLANNED}, '') FROM meetings WHERE id = ?1");
-    let title = tx.query_row(&sql, [id], |r| r.get(0))?;
-    index_text(tx, id, "title", title)
+    let title: String = tx.query_row(&sql, [id], |r| r.get(0))?;
+    tx.execute("INSERT INTO search (text, meeting_id, kind) VALUES (?1, ?2, 'title')", [&title, id])?;
+    Ok(())
 }
 
 /// Replaces the index text of a kind that exists once per meeting.
