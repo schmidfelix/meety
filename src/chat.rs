@@ -28,6 +28,8 @@ use crate::{connectors, filing, live, mcp, summary, trash};
 
 /// Key of the field for questions; every view has one at most.
 const FIELD: &str = "ask";
+/// Height of the buttons above a floating chat.
+const PANEL_HEAD: f32 = 40.0;
 /// Key of the button with earlier chats.
 pub const HISTORY: &str = "chats";
 /// Links to a place in a meeting: `meety:<id>/<seq>`, without a place `meety:<id>/`, and with one that is no longer
@@ -231,7 +233,7 @@ struct Links<'a> {
     /// In the chat about one meeting, references are times without an ID.
     only: Option<String>,
     known: HashMap<String, Option<Known>>,
-    /// Meeting of the mark right before.
+    /// Meeting of the last mark in this section; further marks for it only say when.
     last: Option<String>,
     /// What the text rests on.
     read: Versions,
@@ -256,7 +258,8 @@ impl<'a> Links<'a> {
         // to carry content out. ponytail: the backslashes would show inside code, which meetings hardly have.
         let text = text.replace("](", "]\\(").replace("]:", "]\\:").replace('<', "\\<");
         let (mut out, mut rest) = (String::new(), text.as_str());
-        // Where the last mark ended; the next one right behind it need not repeat the title.
+        self.last = None;
+        // Where the last mark ended.
         let mut end_of_mark = 0;
         // Where the text before a row of marks ends.
         let mut end_of_text = 0;
@@ -269,7 +272,7 @@ impl<'a> Links<'a> {
                     let inside = &body[..end];
                     rest = &body[end + 1..];
                     let follows = end_of_mark > 0 && out[end_of_mark..].trim().is_empty();
-                    self.last = self.last.take().filter(|_| follows);
+                    self.last = self.last.take().filter(|_| !new_section(&out[end_of_mark..]));
                     match self.marks(inside) {
                         // Invented, or says "deleted" once more: gone without a trace, including the space in front.
                         Some(marks)
@@ -410,6 +413,18 @@ impl<'a> Links<'a> {
         };
         self.known.entry(id.to_owned()).or_insert_with(look).as_ref()
     }
+}
+
+/// Whether a heading or a new paragraph begins in this text. The items of a list belong to what introduces them.
+fn new_section(text: &str) -> bool {
+    let mut blank = false;
+    text.lines().skip(1).any(|line| {
+        let item = line.starts_with([' ', '-', '*', '+', '|', '\t']) && !line.starts_with("**")
+            || line.trim_start_matches(|c: char| c.is_ascii_digit()).starts_with(". ");
+        let new = line.starts_with('#') || blank && !item && !line.is_empty();
+        blank = line.trim().is_empty();
+        new
+    })
 }
 
 /// An invented ID is worth hiding, ordinary words in brackets are not.
@@ -663,6 +678,11 @@ impl State {
         self.talk().filter(|t| !t.full)
     }
 
+    /// Whether a floating chat would have room for about six lines. If not, it starts out large.
+    fn roomy(&self) -> bool {
+        panel_height(self.height.get()) - PANEL_HEAD >= 156.0
+    }
+
     fn draft(&mut self) -> &mut TextEdit {
         self.open.as_mut().map_or(&mut self.chat.draft, |o| &mut o.draft)
     }
@@ -700,7 +720,9 @@ impl State {
             let scope = self.open.as_ref().map_or(place, |o| Scope::Meeting(o.id.clone()));
             self.show_talk(Talk::new(id, scope, Vec::new()), tx);
         }
+        let roomy = self.roomy();
         let Some(talk) = self.talk_mut() else { return false };
+        talk.full |= !talk.shown && !roomy;
         talk.shown = true;
         talk.turns.push(Turn { id, question, reply: Reply::None, as_of: None });
         tx.scroll_to_bottom_instant(talk.key());
@@ -716,8 +738,9 @@ impl State {
         }
     }
 
-    fn show_talk(&mut self, talk: Talk, tx: &mut Tx) {
+    fn show_talk(&mut self, mut talk: Talk, tx: &mut Tx) {
         tx.instant();
+        talk.full = !self.roomy();
         match &mut self.open {
             Some(open) => {
                 open.talk = Some(talk);
@@ -938,9 +961,10 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         return true;
     }
     if ev.is_command('j') {
+        let roomy = s.roomy();
         if let Some(talk) = s.talk_mut().filter(|t| !t.shown) {
             tx.instant();
-            talk.shown = true;
+            (talk.shown, talk.full) = (true, !roomy);
             s.restore_talk(tx);
         }
         tx.focus_when_shown(FIELD, false);
@@ -1121,7 +1145,7 @@ pub fn panel(s: &State, talk: &Talk, height: f32, margin: f32, glass: bool, k: &
         .border(1.0, k.c.border_base)
         .shadow(8.0, 28.0, rune::Color::BLACK.alpha(if k.dark { 0.45 } else { 0.16 }))
         .child(head)
-        .child(thread(s, talk, 16.0, Some(panel_height(height) - 40.0), k));
+        .child(thread(s, talk, 16.0, Some(panel_height(height) - PANEL_HEAD), k));
     let surface = if glass {
         // Denser than a menu: this is text to read.
         surface.backdrop_blur(28.0).fill(k.c.layer_01.alpha(if k.dark { 0.86 } else { 0.88 }))
@@ -1329,7 +1353,13 @@ mod tests {
         check(format!("Yes [m1@{at}]."), format!("Yes. {link}"));
         check(format!("Yes [m1@{at}, m1@{at}; m1]."), format!("Yes. {link} [{title}](<meety:m1/>)"));
         let again = format!("[{seen}](<meety:m1/0>)");
-        check(format!(" [m1@{at}] [m1@{at}], but [m1@{at}]"), format!(", {link} {again} but {link}"));
+        check(format!(" [m1@{at}] [m1@{at}], but [m1@{at}]"), format!(", {link} {again} but {again}"));
+        // The name comes back with every section, but not with every item of a list.
+        let list = |mark: &str, again: &str| format!("See {mark}\n\n- a {again}\n\n- b {again}\n1. c {again}\n\n**Costs** {mark}\n# D\nd {mark}");
+        let mark = format!("[m1@{at}]");
+        check(list(&mark, &mark), list(&link, &again));
+        let other = format!("[Meeting — 10\\:01 · {seen}](<meety:m2/0>)");
+        check(format!("{mark} and [m2@{at}] and {mark}"), format!("{link} and {other} and {link}"));
         for invented in ["m1@59:59", "m9@00:00", "00:00", "1766412345678-99999", "m9@00:00, m1@59:59"] {
             check(format!("Yes [{invented}]."), "Yes.".into());
         }
@@ -1626,6 +1656,15 @@ mod tests {
         assert!(rt.state.talk().is_none());
         // The writer may take a moment.
         wait(&mut rt, |s| s.chats().count() == 1);
+
+        // Where only a few lines would fit, a chat starts out large.
+        rt.set_viewport((720.0, 480.0), 1.0);
+        rt.frame(1.0 / 60.0);
+        type_question(&mut rt, "Please wait again");
+        assert!(rt.state.full_talk().is_some());
+        press(&mut rt, Key::Escape);
+        press(&mut rt, Key::Command('j'));
+        assert!(rt.state.full_talk().is_some_and(|t| t.turns.len() == 1));
     }
 
     /// Asked during the recording, read after it.

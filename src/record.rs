@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use rune::{El, KeyEvent, TextEdit, Tx, WakeKey, col, el, row, text};
+use rune::{El, KeyEvent, MenuItem, TextEdit, Tx, WakeKey, col, el, row, text};
 use rune_kit::{Button, ButtonVariant, Callout, ControlSize, Kit, Spinner};
 
 use crate::db::{Segment, Transcript};
@@ -32,6 +32,8 @@ pub struct Recorder {
     failed: HashMap<String, String>,
     /// Notes without a meeting, newest first.
     pub loose: Vec<Loose>,
+    /// The menu offers to stop.
+    in_menu: bool,
     /// The time last shown, in seconds.
     shown: i64,
 }
@@ -126,16 +128,17 @@ impl State {
         });
     }
 
-    /// Stops the recording on the open page, never another one.
-    fn stop(&mut self, tx: &mut Tx) {
-        let Some(open) = &self.open else { return };
-        if self.record.stopping || self.record.elapsed(&open.id).is_none() {
+    /// Stops the current recording, whatever page is open. There is only ever one.
+    pub fn stop(&mut self, tx: &mut Tx) {
+        let Some(id) = self.record.current.as_ref().map(|r| r.id.clone()) else { return };
+        if self.record.stopping || self.record.elapsed(&id).is_none() {
             return;
         }
-        let id = open.id.clone();
         self.save();
         // Without the cursor in the notes, the summary can take their place.
-        tx.blur();
+        if self.open.as_ref().is_some_and(|o| o.id == id) {
+            tx.blur();
+        }
         let Some(back) = &self.back else { return };
         let (hex, app) = (back.hex.clone(), back.app.clone());
         self.record.stopping = true;
@@ -227,6 +230,13 @@ impl State {
                 self.reload();
             }
         }
+        let recording = self.record.current.as_ref().is_some_and(|r| r.status != Status::Transcribing);
+        if recording != std::mem::replace(&mut self.record.in_menu, recording)
+            && let Some(back) = &self.back
+            && let Err(e) = back.app.set_menu(menu(recording))
+        {
+            eprintln!("Cannot update the menu: {e:?}");
+        }
         self.record_tick(tx);
     }
 
@@ -245,6 +255,29 @@ impl State {
         let id = self.open.as_ref().map(|o| o.id.clone());
         self.delete(id.into_iter().collect(), tx);
     }
+}
+
+/// What Meety adds to the menu bar. It also works while the window is closed.
+pub fn menu(recording: bool) -> [MenuItem<State>; 3] {
+    let keys = |keys: &str| keys.parse().expect("valid shortcut");
+    [
+        MenuItem::new("Settings…", |s: &mut State, tx| {
+            s.show_window();
+            s.open_settings(tx);
+        })
+        .key_equivalent(keys("cmd+,")),
+        MenuItem::new("New Meeting", |s: &mut State, tx| {
+            s.show_window();
+            s.record(tx);
+        })
+        .menu("File")
+        .key_equivalent(keys("cmd+n")),
+        // Without opening the window: often the next call is waiting.
+        MenuItem::new("Stop Recording", |s: &mut State, tx| s.stop(tx))
+            .menu("File")
+            .key_equivalent(keys("cmd+shift+s"))
+            .enabled(recording),
+    ]
 }
 
 pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
@@ -543,6 +576,27 @@ mod tests {
         assert!(rt.find("again-with-notes").is_some());
         cmd(&mut rt, 'm', true);
         wait(&mut rt, |s| !page(s).2 && page(s).1.contains("Von der KI"));
+    }
+
+    #[test]
+    fn the_menu_records_and_stops_from_any_page() {
+        let (mut rt, dir, _say) = opened("aufnahme-menue", "Text");
+        cli(&dir, r#"{"status":"done","changed":true,"id":"r1"}"#);
+        let press = |rt: &mut Runtime<State>, title: &str| {
+            let item = menu(true).into_iter().find(|i| i.title() == title).unwrap();
+            rt.update(|s, tx| assert!(item.invoke(s, tx)));
+            rt.frame(1.0 / 60.0);
+        };
+        press(&mut rt, "New Meeting");
+        wait(&mut rt, |s| page(s).0 == "r1");
+        news(&mut rt, "r1", Status::Recording);
+        assert!(rt.state.record.in_menu);
+        rt.update(|s, tx| s.open("m2".into(), None, tx));
+        press(&mut rt, "Stop Recording");
+        wait(&mut rt, |_| fs::read_to_string(dir.join("args")).unwrap().contains("stop"));
+        assert_eq!(page(&rt.state).0, "m2");
+        news(&mut rt, "r1", Status::Transcribing);
+        assert!(!rt.state.record.in_menu);
     }
 
     #[test]

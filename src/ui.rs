@@ -90,6 +90,8 @@ pub struct State {
     pub settings: Option<Settings>,
     /// Scroll position of the list, for the way back from a meeting.
     list_offset: Rc<Cell<f32>>,
+    /// Height of the window as last drawn.
+    pub height: Cell<f32>,
     transcripts: Latest<(String, Answer<Transcript>)>,
     pub sidebar: PaneState,
     /// Forced appearance; `None` follows the system.
@@ -134,6 +136,7 @@ impl State {
             chat: chat::Chats::default(),
             settings: None,
             list_offset: Rc::default(),
+            height: Cell::new(f32::MAX),
             transcripts: Latest::default(),
             sidebar: PaneState::new(248.0).range(200.0, 380.0),
             force_dark,
@@ -465,6 +468,7 @@ fn list_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
 fn view(s: &State, cx: &mut Cx<State>) -> El {
     let k = &s.kits[s.force_dark.unwrap_or(cx.system_dark()) as usize];
     let glass = !cx.system_reduced_transparency();
+    s.height.set(cx.window_height());
     let mut layer = Vec::new();
     let sidebar_width = if s.sidebar.is_open() { s.sidebar.width() } else { 0.0 };
     let main = if let Some(error) = &s.fatal {

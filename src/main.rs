@@ -25,7 +25,7 @@ use std::path::PathBuf;
 use std::sync::mpsc::channel;
 use std::sync::{Arc, Mutex};
 
-use rune::{App, Chrome, ColorScheme, MenuItem};
+use rune::{App, Chrome, ColorScheme};
 
 use crate::jobs::Store;
 
@@ -91,16 +91,10 @@ fn main() {
         hex: live::Hex::new(&hex_dir),
         ask: Arc::new(jobs::ask_claude),
     });
+    let app = record::menu(false).into_iter().fold(app, |app, item| app.menu_item(item));
     app.init(move || ui::State::new(reader, back, force_dark))
         .chrome(Chrome { full_size_content: true, traffic_lights: Some((18.0, 25.0)), drag_regions: true })
         .transparent(true)
-        .menu_item(
-            MenuItem::new("Settings…", |s: &mut ui::State, tx| {
-                s.show_window();
-                s.open_settings(tx);
-            })
-            .key_equivalent("cmd+,".parse().expect("valid shortcut")),
-        )
         .centered()
         .on_quit_request(|s, tx| s.may_quit(tx))
         // Closing the window hides it. The Dock icon brings it back by itself, only quitting ends the app.

@@ -822,8 +822,15 @@ fn summary_page(s: &State, open: &Open, m: Option<&Meeting>, width: f32, k: &Rc<
                 open.title_hidden = !visible;
             }
         });
+    // A field can’t end in "…", so the text to read lies above it until someone writes.
+    let shown = (!open.title.focused && !open.title.text.is_empty()).then(|| {
+        let shown = text(open.title.text.clone()).font(TITLE).color(k.c.text_base).max_lines(2).inert().a11y_hidden();
+        shown.pin(Some(0.0), Some(0.0), Some(0.0), None)
+    });
+    let title = if shown.is_some() { title.color(Color::TRANSPARENT) } else { title };
+    let title = el().w_full().child(rune::auto_grow(title, 1, 2)).children(shown);
     let mut page = col()
-        .child(rune::auto_grow(title, 1, 2))
+        .child(title)
         .child(match m {
             Some(m) => manage::meta(s, m, open, (width - 80.0).min(680.0), k),
             None => record::meta(s, open, k),
