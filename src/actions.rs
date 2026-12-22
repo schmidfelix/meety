@@ -25,13 +25,63 @@ const MAX_CALLS: i64 = 3;
 const POLL: Duration = Duration::from_secs(3);
 /// After an error of the network or the account, which does not count as a call.
 const REST: Duration = Duration::from_secs(15 * 60);
-/// Local time in which blocks are suggested, Monday to Friday.
-// ponytail: the same for everybody. A setting if somebody works differently.
-const WORK: (&str, &str) = ("09:00", "17:00");
 /// Blocks without a deadline are looked for in this many days.
 const AHEAD: i64 = 14;
+/// With a deadline in this many at most.
+const SPAN: i64 = 60;
+/// Setting with the hours of work, as JSON.
+const WORK: &str = "work-hours";
+/// Other times on offer for a block or a reminder.
+const MAX_ALTERNATIVES: usize = 3;
 /// Setting with the calendar last chosen for a block.
 const CALENDAR: &str = "actions-calendar";
+
+/// When blocks are suggested, in local time.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct WorkHours {
+    /// From Monday to Sunday.
+    pub days: [bool; 7],
+    /// Minutes since midnight.
+    pub start: i64,
+    /// At most 1440, which is midnight.
+    pub end: i64,
+}
+
+impl Default for WorkHours {
+    fn default() -> Self {
+        WorkHours { days: [true, true, true, true, true, false, false], start: 9 * 60, end: 17 * 60 }
+    }
+}
+
+impl WorkHours {
+    /// What the user has set. The default if there is nothing or it makes no sense.
+    pub fn load(conn: &Connection) -> Result<Self> {
+        let set = db::setting(conn, WORK)?.and_then(|json| serde_json::from_str::<Self>(&json).ok());
+        Ok(set.filter(|w| w.check().is_ok()).unwrap_or_default())
+    }
+
+    /// The error is one to show; then nothing changes.
+    pub fn save(&self, conn: &Connection) -> Result<()> {
+        self.check()?;
+        let json = serde_json::to_string(self)?;
+        db::set_setting(conn, WORK, (*self != Self::default()).then_some(&json))
+    }
+
+    fn check(&self) -> Result<()> {
+        if !self.days.contains(&true) {
+            return Err("Please choose at least one day.".into());
+        }
+        if !(0..self.end).contains(&self.start) || self.end > 24 * 60 {
+            return Err("The end has to be after the start, on the same day.".into());
+        }
+        Ok(())
+    }
+
+    /// `weekday` from Sunday, as SQLite counts.
+    fn works_on(&self, weekday: usize) -> bool {
+        self.days[(weekday + 6) % 7]
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Recipient {
@@ -48,6 +98,9 @@ pub enum Draft {
         title: String,
         /// `None`: no free time by `until`, or no access to the calendar.
         start_ms: Option<i64>,
+        /// The user chose the time, so nothing moves it, not even another event.
+        #[serde(default)]
+        by_hand: bool,
         minutes: i64,
         /// Id of one of `Planner::targets`. `None`: the user has to choose.
         calendar: Option<String>,
@@ -371,9 +424,9 @@ fn parse(conn: &Connection, answer: &str, m: &Meeting, lines: &[db::Segment], no
         }
         let draft = match e["kind"].as_str() {
             Some("block") => title.map(|title| {
-                let minutes = e["minutes"].as_i64().unwrap_or(60).clamp(15, 240);
-                let minutes = (minutes + 14) / 15 * 15;
-                Draft::Block { title, start_ms: None, minutes, calendar: None, from, until }
+                let minutes = e["minutes"].as_f64().unwrap_or(60.0).clamp(15.0, 240.0);
+                let minutes = (minutes / 15.0).ceil() as i64 * 15;
+                Draft::Block { title, start_ms: None, by_hand: false, minutes, calendar: None, from, until }
             }),
             Some("reminder") => title.map(|title| Draft::Reminder { title, due_ms: None, from, until }),
             Some("mail") => text(&e["subject"], 150).zip(text(&e["body"], 3000)).map(|(subject, body)| {
@@ -425,9 +478,11 @@ fn plus(conn: &Connection, day: &str, days: i64) -> Result<(String, usize)> {
     Ok(conn.query_row(sql, params![day, days], |r| Ok((r.get(0)?, r.get(1)?)))?)
 }
 
-/// `time` as `HH:MM` on this day, in local time.
-fn at(conn: &Connection, day: &str, time: &str) -> Result<i64> {
-    Ok(conn.query_row("SELECT unixepoch(?1 || ' ' || ?2, 'utc') * 1000", [day, time], |r| r.get(0))?)
+/// So many minutes after midnight on this day, by the clock.
+fn at(conn: &Connection, day: &str, minutes: i64) -> Result<i64> {
+    let sql = "SELECT unixepoch(date(?1, ?2 || ' days') || printf(' %02d:%02d', ?3, ?4), 'utc') * 1000";
+    let of_day = minutes % (24 * 60);
+    Ok(conn.query_row(sql, params![day, minutes / (24 * 60), of_day / 60, of_day % 60], |r| r.get(0))?)
 }
 
 /// Up to the next quarter of an hour.
@@ -435,53 +490,248 @@ fn quarter(ms: i64) -> i64 {
     (ms + 15 * MINUTE - 1).div_euclid(15 * MINUTE) * 15 * MINUTE
 }
 
-/// The first free stretch of this length during work, within these days and never in the past.
-fn free(
-    conn: &Connection,
-    busy: &[(i64, i64)],
-    (from, until): (Option<&str>, Option<&str>),
-    minutes: i64,
+/// Everything that decides about free time.
+struct Times<'a> {
+    conn: &'a Connection,
+    work: WorkHours,
+    busy: Vec<(i64, i64)>,
     now: i64,
-) -> Result<Option<i64>> {
-    let today = date(conn, now)?;
-    let first = from.filter(|f| **f > *today).unwrap_or(&today);
-    for i in 0..60 {
-        let (day, weekday) = plus(conn, first, i)?;
-        if until.map_or(i >= AHEAD, |until| *day > *until) {
-            break;
+}
+
+impl Times<'_> {
+    fn is_free(&self, start: i64, minutes: i64) -> bool {
+        self.busy.iter().all(|(a, b)| *a >= start + minutes * MINUTE || *b <= start)
+    }
+
+    /// The first free stretch of this length on this day, during work and not before `earliest`.
+    fn on(&self, day: &str, minutes: i64, earliest: i64) -> Result<Option<i64>> {
+        if !self.work.works_on(plus(self.conn, day, 0)?.1) {
+            return Ok(None);
         }
-        if weekday == 0 || weekday == 6 {
-            continue;
-        }
-        let close = at(conn, &day, WORK.1)?;
-        // Not right away, there has to be time to see it.
-        let mut start = at(conn, &day, WORK.0)?.max(quarter(now + 10 * MINUTE));
+        let close = at(self.conn, day, self.work.end)?;
+        let mut start = at(self.conn, day, self.work.start)?.max(earliest);
         while start + minutes * MINUTE <= close {
-            let taken = busy.iter().find(|(a, b)| *a < start + minutes * MINUTE && *b > start && b > a);
+            let taken = self.busy.iter().find(|(a, b)| *a < start + minutes * MINUTE && *b > start);
             match taken {
                 Some((_, end)) => start = quarter(*end),
                 None => return Ok(Some(start)),
             }
         }
+        Ok(None)
     }
-    Ok(None)
+
+    /// Not right away, there has to be time to see it.
+    fn soon(&self) -> i64 {
+        quarter(self.now + 10 * MINUTE)
+    }
+
+    /// The days that come into question, never past ones.
+    fn days(&self, from: Option<&str>, until: Option<&str>) -> Result<Vec<String>> {
+        let today = date(self.conn, self.now)?;
+        let first = from.filter(|f| **f > *today).unwrap_or(&today);
+        let mut days = Vec::new();
+        for i in 0..SPAN {
+            let (day, _) = plus(self.conn, first, i)?;
+            if until.map_or(i >= AHEAD, |until| *day > *until) {
+                break;
+            }
+            days.push(day);
+        }
+        Ok(days)
+    }
+
+    fn free(&self, from: Option<&str>, until: Option<&str>, minutes: i64) -> Result<Option<i64>> {
+        for day in self.days(from, until)? {
+            if let Some(start) = self.on(&day, minutes, self.soon())? {
+                return Ok(Some(start));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Some more, at most two a day so that there is a real choice: as early as possible and in the second half.
+    fn alternatives(&mut self, draft: (Option<&str>, Option<&str>, Option<i64>, i64)) -> Result<Vec<i64>> {
+        let (from, until, chosen, minutes) = draft;
+        self.busy.extend(chosen.map(|s| (s, s + minutes * MINUTE)));
+        let mut found = Vec::new();
+        for day in self.days(from, until)? {
+            let half = quarter(at(self.conn, &day, (self.work.start + self.work.end) / 2)?);
+            for earliest in [self.soon(), self.soon().max(half)] {
+                if found.len() < MAX_ALTERNATIVES
+                    && let Some(start) = self.on(&day, minutes, earliest)?
+                    // Two that overlap are no real choice.
+                    && found.iter().all(|f: &i64| (start - f).abs() >= minutes * MINUTE)
+                {
+                    found.push(start);
+                }
+            }
+        }
+        Ok(found)
+    }
+
+    /// On this day when work begins, but never in the past.
+    fn due_on(&self, day: &str) -> Result<i64> {
+        Ok(at(self.conn, day, self.work.start)?.max(quarter(self.now + 60 * MINUTE)))
+    }
+
+    /// The first day of work from this one on, or going back.
+    fn work_day(&self, day: &str, step: i64) -> Result<String> {
+        let mut day = plus(self.conn, day, 0)?;
+        while !self.work.works_on(day.1) {
+            day = plus(self.conn, &day.0, step)?;
+        }
+        Ok(day.0)
+    }
+
+    /// On the last possible day, on the next day of work if there is none.
+    fn due(&self, from: Option<&str>, until: Option<&str>) -> Result<i64> {
+        let today = date(self.conn, self.now)?;
+        match until.or(from).filter(|d| **d >= *today) {
+            Some(day) => self.due_on(day),
+            None => self.due_on(&self.work_day(&plus(self.conn, &today, 1)?.0, 1)?),
+        }
+    }
+
+    /// In an hour, on the next day of work, right before the deadline or at the beginning of next week, as far as
+    /// that is before the deadline.
+    fn other_dues(&self, until: Option<&str>, chosen: Option<i64>) -> Result<Vec<i64>> {
+        let (today, weekday) = plus(self.conn, &date(self.conn, self.now)?, 0)?;
+        let later = |days| Ok::<_, Box<dyn std::error::Error + Send + Sync>>(plus(self.conn, &today, days)?.0);
+        let mut found = Vec::new();
+        let hour = quarter(self.now + 60 * MINUTE);
+        if self.work.works_on(weekday) && hour <= at(self.conn, &today, self.work.end)? {
+            found.push(hour);
+        }
+        let mut days = vec![self.work_day(&later(1)?, 1)?];
+        if let Some(until) = until.filter(|u| **u > *today) {
+            days.push(self.work_day(&plus(self.conn, until, -1)?.0, -1)?);
+        }
+        days.push(self.work_day(&later(7 - (weekday as i64 + 6) % 7)?, 1)?);
+        for day in days.iter().filter(|d| **d > today && until.is_none_or(|u| d.as_str() <= u)) {
+            found.push(self.due_on(day)?);
+        }
+        let mut seen: Vec<i64> = chosen.into_iter().collect();
+        found.retain(|f| {
+            let new = !seen.contains(f);
+            seen.push(*f);
+            new
+        });
+        found.truncate(MAX_ALTERNATIVES);
+        found.sort();
+        Ok(found)
+    }
 }
 
-/// On the last possible day at nine, on the next working day if there is none. Never in the past.
-fn due(conn: &Connection, from: Option<&str>, until: Option<&str>, now: i64) -> Result<i64> {
-    let today = date(conn, now)?;
-    let day = match until.or(from).filter(|d| **d >= *today) {
-        Some(day) => day.to_owned(),
-        None => {
-            let mut day = plus(conn, &today, 1)?;
-            while day.1 == 0 || day.1 == 6 {
-                day = plus(conn, &day.0, 1)?;
-            }
-            day.0
-        }
-    };
-    Ok(at(conn, &day, WORK.0)?.max(quarter(now + 60 * MINUTE)))
+/// Everything taken until well after `last`. `None` without access to the calendar.
+fn busy(planner: &Planner, now: i64, last: i64) -> Option<Vec<(i64, i64)>> {
+    planner.busy(now, last.max(now) + SPAN * DAY).ok()
 }
+
+/// The one value the user wants different.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Change {
+    /// How long a block takes.
+    Minutes(i64),
+    /// `YYYY-MM-DD`. For a block the next free time from this day on.
+    Day(String),
+    /// Exactly then, start of a block or due time of a reminder.
+    Time(i64),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Adjusted {
+    /// To show and to `accept`.
+    pub draft: Draft,
+    /// Something else is in the calendar at this time.
+    pub overlaps: bool,
+    /// Later than the meeting asked for.
+    pub late: bool,
+    /// Other good times, at most three, earliest first; pass one as `Change::Time`.
+    pub alternatives: Vec<i64>,
+}
+
+/// Changes one value of a suggestion as it is shown and finds a new time if the old one no longer fits. Without a
+/// change only tells about overlaps and alternatives. `others`: the open drafts next to it, whose times are taken as
+/// well. Saves nothing. Every error is one to show.
+pub fn adjust(
+    conn: &Connection,
+    planner: &Planner,
+    draft: &Draft,
+    others: &[Draft],
+    change: Option<Change>,
+    now: i64,
+) -> Result<Adjusted> {
+    let mut draft = draft.clone();
+    let day = match &change {
+        Some(Change::Day(day)) => {
+            let sql = "SELECT date(?1) IS ?1 AND ?1 >= ?2";
+            if !conn.query_row(sql, [day, &date(conn, now)?], |r| r.get::<_, bool>(0))? {
+                return Err("Please choose a day from today on.".into());
+            }
+            Some(day.clone())
+        }
+        Some(Change::Time(ms)) if *ms < now => return Err(PAST.into()),
+        _ => None,
+    };
+    let is_late = |ms: Option<i64>, until: &Option<String>| -> Result<bool> {
+        let day = ms.map(|ms| date(conn, ms)).transpose()?;
+        Ok(day.zip(until.as_ref()).is_some_and(|(day, until)| day > *until))
+    };
+    let mut times = Times { conn, work: WorkHours::load(conn)?, busy: Vec::new(), now };
+    match &mut draft {
+        Draft::Block { start_ms, by_hand, minutes, from, until, .. } => {
+            match change {
+                Some(Change::Minutes(new)) if !(1..=24 * 60).contains(&new) => return Err(LENGTH.into()),
+                Some(Change::Minutes(new)) => *minutes = new,
+                Some(Change::Time(ms)) => (*start_ms, *by_hand) = (Some(ms), true),
+                Some(Change::Day(_)) => (*start_ms, *by_hand) = (None, false),
+                None => {}
+            }
+            let (from, until_day, minutes) = (from.as_deref(), until.as_deref(), *minutes);
+            let first = day.as_deref().or(from).map(|d| at(conn, d, 0)).transpose()?;
+            let Some(taken) = busy(planner, now, first.max(*start_ms).unwrap_or(now)) else {
+                // Without the calendar nobody knows what is free. A time that is there stays.
+                let late = is_late(*start_ms, until)?;
+                return Ok(Adjusted { draft, overlaps: false, late, alternatives: Vec::new() });
+            };
+            times.busy = taken;
+            times.busy.extend(others.iter().filter_map(|o| match o {
+                Draft::Block { start_ms, minutes, .. } => start_ms.map(|s| (s, s + minutes * MINUTE)),
+                _ => None,
+            }));
+            // The time before stays if it still fits, else another one on that day, else any.
+            if let (false, Some(start)) = (*by_hand, *start_ms) {
+                let before = date(conn, start)?;
+                let in_time = start >= now && until_day.is_none_or(|u| before.as_str() <= u);
+                if !in_time || times.on(&before, minutes, start)? != Some(start) {
+                    let later = times.free(Some(&before), until_day, minutes)?;
+                    *start_ms = later.map_or_else(|| times.free(from, until_day, minutes), |s| Ok(Some(s)))?;
+                }
+            } else if !*by_hand {
+                *start_ms = times.free(day.as_deref().or(from), until_day, minutes)?;
+            }
+            let overlaps = start_ms.is_some_and(|s| !times.is_free(s, minutes));
+            let alternatives = times.alternatives((day.as_deref().or(from), until_day, *start_ms, minutes))?;
+            let late = is_late(*start_ms, until)?;
+            Ok(Adjusted { overlaps, late, alternatives, draft })
+        }
+        Draft::Reminder { due_ms, until, .. } => {
+            match (change, &day) {
+                (Some(Change::Time(ms)), _) => *due_ms = Some(ms),
+                (_, Some(day)) => *due_ms = Some(times.due_on(day)?),
+                (Some(_), None) => return Err("A reminder has no duration.".into()),
+                (None, None) => {}
+            }
+            let alternatives = times.other_dues(until.as_deref(), *due_ms)?;
+            let late = is_late(*due_ms, until)?;
+            Ok(Adjusted { overlaps: false, late, alternatives, draft })
+        }
+        Draft::Mail { .. } => Ok(Adjusted { draft, overlaps: false, late: false, alternatives: Vec::new() }),
+    }
+}
+
+const PAST: &str = "This time has passed. Please choose a later one.";
+const LENGTH: &str = "A block takes between a minute and a day.";
 
 /// What there is to show for a meeting, with free times as of now.
 pub fn list(conn: &Connection, planner: &Planner, meeting: &str, now: i64) -> Result<List> {
@@ -517,29 +767,34 @@ pub fn list(conn: &Connection, planner: &Planner, meeting: &str, now: i64) -> Re
 
 /// Times, calendar and addresses for what is still open. Without access to the calendar they stay empty.
 fn fill_in(conn: &Connection, planner: &Planner, m: &Meeting, actions: &mut [Action], now: i64) -> Result<()> {
-    let mut busy: Option<Vec<(i64, i64)>> = None;
-    let mut calendar: Option<Option<String>> = None;
+    let (mut blocks, mut last) = (false, now);
+    for action in actions.iter().filter(|a| !a.done) {
+        if let Draft::Block { from, .. } = &action.draft {
+            blocks = true;
+            last = last.max(from.as_deref().map_or(Ok(now), |d| at(conn, d, 0))?);
+        }
+    }
+    let taken = if blocks { busy(planner, now, last) } else { None };
+    let has_calendar = taken.is_some();
+    let target_now = if blocks { preselected(conn, planner) } else { None };
+    let mut times = Times { conn, work: WorkHours::load(conn)?, busy: taken.unwrap_or_default(), now };
     let mut event: Option<Option<Event>> = None;
     for action in actions.iter_mut().filter(|a| !a.done) {
         match &mut action.draft {
-            Draft::Block { start_ms, minutes, calendar: target, from, until, .. } => {
-                let target_now = calendar.get_or_insert_with(|| preselected(conn, planner));
-                if target.is_none() {
-                    target.clone_from(target_now);
+            Draft::Block { start_ms, by_hand, minutes, calendar, from, until, .. } => {
+                if calendar.is_none() {
+                    calendar.clone_from(&target_now);
                 }
-                if busy.is_none() {
-                    busy = planner.busy(now, now + 60 * DAY).ok();
-                }
-                let Some(busy) = &mut busy else { continue };
-                // One the user chose before an undo stays, unless it has passed.
-                if start_ms.is_none_or(|s| s < now) {
-                    *start_ms = free(conn, busy, (from.as_deref(), until.as_deref()), *minutes, now)?;
+                // One from before an undo stays, unless it has passed.
+                if has_calendar && start_ms.is_none_or(|s| s < now) {
+                    *start_ms = times.free(from.as_deref(), until.as_deref(), *minutes)?;
+                    *by_hand = false;
                 }
                 // Not the same time for the next one.
-                busy.extend(start_ms.map(|s| (s, s + *minutes * MINUTE)));
+                times.busy.extend(start_ms.map(|s| (s, s + *minutes * MINUTE)));
             }
             Draft::Reminder { due_ms, from, until, .. } if due_ms.is_none_or(|d| d < now) => {
-                *due_ms = Some(due(conn, from.as_deref(), until.as_deref(), now)?);
+                *due_ms = Some(times.due(from.as_deref(), until.as_deref())?);
             }
             Draft::Mail { to, .. } => {
                 let event = event.get_or_insert_with(|| {
@@ -594,7 +849,6 @@ pub fn accept(conn: &Connection, planner: &Planner, id: i64, draft: &Draft, now:
     if title.is_empty() && draft.kind() != "mail" {
         return Err("Please enter a title.".into());
     }
-    const PAST: &str = "This time has passed. Please choose a later one.";
     let (new, link) = match draft {
         Draft::Block { start_ms, minutes, calendar, .. } => {
             let start_ms = start_ms.ok_or("Please choose a time.")?;
@@ -602,7 +856,7 @@ pub fn accept(conn: &Connection, planner: &Planner, id: i64, draft: &Draft, now:
                 return Err(PAST.into());
             }
             if !(1..=24 * 60).contains(minutes) {
-                return Err("A block takes between a minute and a day.".into());
+                return Err(LENGTH.into());
             }
             let calendar = calendar.as_deref().ok_or("Please choose a calendar.")?;
             (Some(New::Block { title: &title, start_ms, end_ms: start_ms + minutes * MINUTE, calendar }), None)
@@ -709,6 +963,11 @@ mod tests {
         now: i64,
     }
 
+    /// `mm:ss` reads the same as hours and minutes.
+    fn clock(conn: &Connection, day: &str, time: &str) -> i64 {
+        at(conn, day, crate::mcp::seconds(time).unwrap()).unwrap()
+    }
+
     fn event(id: &str, start_ms: i64, end_ms: i64, guests: &[(&str, &str)]) -> Value {
         let guest = |(name, email): &(&str, &str)| serde_json::json!({ "name": name, "email": email, "is_me": email.starts_with("me@"), "reply": "Accepted" });
         serde_json::json!({ "id": id, "series": null, "title": format!("Event {id}"), "start_ms": start_ms,
@@ -721,7 +980,7 @@ mod tests {
     fn setup(name: &str) -> Setup {
         let dir = crate::hex::tests::temp_dir(name);
         let mut conn = db::open(&dir).unwrap();
-        let ms = |day: &str, time: &str| at(&conn, day, time).unwrap();
+        let ms = |day: &str, time: &str| clock(&conn, day, time);
         let (now, met) = (ms("2026-05-06", "10:05"), ms("2026-05-05", "14:00"));
         let guests = [("Mia", "me@own.example"), ("Anna  Hoffmann", "anna@nordwind.example"), ("Ben", "ben@a.example")];
         let events = serde_json::json!([
@@ -775,7 +1034,7 @@ mod tests {
             }
         }
         fn at(&self, day: &str, time: &str) -> i64 {
-            at(&self.conn, day, time).unwrap()
+            clock(&self.conn, day, time)
         }
         fn accept(&self, a: &Action) -> Result<Option<String>> {
             accept(&self.conn, &self.planner, a.id, &a.draft, self.now)
@@ -804,6 +1063,7 @@ mod tests {
             title: "Write offer".into(),
             // The colleague’s event at noon does not count.
             start_ms: Some(s.at("2026-05-06", "12:00")),
+            by_hand: false,
             minutes: 60,
             calendar: Some("Work".into()),
             from: None,
@@ -827,7 +1087,8 @@ mod tests {
     fn free_time_is_during_work_before_the_deadline_and_never_past() {
         let s = setup("actions-free");
         let busy = s.planner.busy(s.now, s.now + 60 * DAY).unwrap();
-        let free = |busy: &[_], days, minutes, now| free(&s.conn, busy, days, minutes, now).unwrap();
+        let times = |busy: &[_], now| Times { conn: &s.conn, work: WorkHours::default(), busy: busy.to_vec(), now };
+        let free = |busy: &[_], (from, until), minutes, now| times(busy, now).free(from, until, minutes).unwrap();
         let (none, wednesday) = ((None, None), (None, Some("2026-05-06")));
         assert_eq!(free(&busy, none, 60, s.now), Some(s.at("2026-05-06", "12:00")));
         assert_eq!(free(&busy, none, 90, s.now), Some(s.at("2026-05-06", "15:00")));
@@ -856,10 +1117,125 @@ mod tests {
         assert_eq!(free(&busy, none, 60, now), Some(s.at("2026-12-31", "09:00")));
         assert_eq!(free(&busy, (None, Some("2026-12-30")), 60, now), None);
 
-        let due = |from, until, now| due(&s.conn, from, until, now).unwrap();
+        let due = |from, until, now| times(&[], now).due(from, until).unwrap();
         assert_eq!(due(None, None, late), s.at("2026-05-11", "09:00"));
         assert_eq!(due(None, Some("2026-05-08"), late), s.at("2026-05-08", "17:30"));
         assert_eq!(due(None, Some("2026-05-01"), s.now), s.at("2026-05-07", "09:00"));
+    }
+
+    #[test]
+    fn hours_of_work_are_a_setting_that_always_makes_sense() {
+        let mut s = setup("actions-hours");
+        assert_eq!(WorkHours::load(&s.conn).unwrap(), WorkHours::default());
+        let early = WorkHours { days: [true, true, false, true, false, false, true], start: 7 * 60 + 30, end: 16 * 60 };
+        early.save(&s.conn).unwrap();
+        assert_eq!(WorkHours::load(&s.conn).unwrap(), early);
+        for (days, start, end) in
+            [([false; 7], 0, 60), ([true; 7], 600, 600), ([true; 7], -1, 60), ([true; 7], 0, 1441)]
+        {
+            assert!(WorkHours { days, start, end }.save(&s.conn).is_err());
+        }
+        assert_eq!(WorkHours::load(&s.conn).unwrap(), early, "unchanged");
+        // Not on Wednesday, and the day begins at half past seven.
+        s.run(&*answer(ANSWER));
+        let start = |s: &Setup| match s.list().actions[0].draft {
+            Draft::Block { start_ms, .. } => start_ms,
+            _ => panic!(),
+        };
+        assert_eq!(start(&s), Some(s.at("2026-05-07", "07:30")));
+        for broken in [
+            "",
+            "7:30",
+            r#"{"days":[true],"start":1,"end":2}"#,
+            r#"{"days":[true,true,true,true,true,true,true],"start":9,"end":8}"#,
+        ] {
+            db::set_setting(&s.conn, WORK, Some(broken)).unwrap();
+            assert_eq!(WorkHours::load(&s.conn).unwrap(), WorkHours::default(), "{broken}");
+        }
+        assert_eq!(start(&s), Some(s.at("2026-05-06", "12:00")));
+        WorkHours::default().save(&s.conn).unwrap();
+        assert_eq!(db::setting(&s.conn, WORK).unwrap(), None);
+        let night = WorkHours { days: [true; 7], start: 0, end: 24 * 60 };
+        night.save(&s.conn).unwrap();
+        assert_eq!(at(&s.conn, "2026-05-07", 24 * 60).unwrap(), s.at("2026-05-08", "00:00"));
+    }
+
+    #[test]
+    fn one_value_can_change_and_the_time_follows() {
+        let mut s = setup("actions-adjust");
+        s.run(&*answer(ANSWER));
+        let drafts: Vec<Draft> = s.list().actions.into_iter().map(|a| a.draft).collect();
+        let [block, mail, reminder] = &drafts[..] else { panic!() };
+        let others = [mail.clone(), reminder.clone()];
+        let adjust = |d: &Draft, change| adjust(&s.conn, &s.planner, d, &others, change, s.now);
+        let start = |a: &Adjusted| match a.draft {
+            Draft::Block { start_ms: Some(ms), .. } | Draft::Reminder { due_ms: Some(ms), .. } => {
+                let (day, time) =
+                    (date(&s.conn, ms).unwrap(), "SELECT strftime('%H:%M', ?1 / 1000, 'unixepoch', 'localtime')");
+                format!("{day} {}", s.conn.query_row(time, [ms], |r| r.get::<_, String>(0)).unwrap())
+            }
+            _ => "-".into(),
+        };
+        let day = |d: &str| Some(Change::Day(d.into()));
+
+        // Wednesday 12:00 for an hour, due on Friday.
+        let same = adjust(block, None).unwrap();
+        assert_eq!((&same.draft, same.overlaps, same.late), (block, false, false));
+        let expected = [s.at("2026-05-06", "15:00"), s.at("2026-05-07", "09:00"), s.at("2026-05-07", "13:00")];
+        assert_eq!(same.alternatives, expected);
+        let short = adjust(block, Some(Change::Minutes(45))).unwrap();
+        assert_eq!(start(&short), "2026-05-06 12:00", "still fits");
+        assert!(matches!(short.draft, Draft::Block { minutes: 45, by_hand: false, .. }));
+        let long = adjust(block, Some(Change::Minutes(120))).unwrap();
+        assert_eq!(start(&long), "2026-05-06 15:00", "the same day");
+        assert_eq!(start(&adjust(&long.draft, Some(Change::Minutes(180))).unwrap()), "2026-05-07 09:00");
+        assert_eq!(start(&adjust(block, Some(Change::Minutes(9 * 60))).unwrap()), "-", "never fits");
+        assert!(adjust(block, Some(Change::Minutes(0))).is_err());
+
+        let friday = adjust(block, day("2026-05-08")).unwrap();
+        assert_eq!(start(&friday), "2026-05-08 09:00");
+        assert_eq!(start(&adjust(&friday.draft, Some(Change::Minutes(240))).unwrap()), "2026-05-08 09:00");
+        // After the deadline there is only a time chosen by hand.
+        let monday = adjust(block, day("2026-05-11")).unwrap();
+        assert_eq!((start(&monday).as_str(), monday.alternatives.len()), ("-", 0));
+        for bad in ["2026-05-05", "2026-02-30", "Friday"] {
+            assert!(adjust(block, day(bad)).is_err(), "{bad}");
+        }
+
+        // By hand anything goes: in the evening, on top of something else, after the deadline.
+        let by_hand = |day, time| adjust(block, Some(Change::Time(s.at(day, time)))).unwrap();
+        let evening = by_hand("2026-05-07", "20:10");
+        assert_eq!((start(&evening).as_str(), evening.overlaps, evening.late), ("2026-05-07 20:10", false, false));
+        let double = by_hand("2026-05-06", "14:00");
+        assert_eq!((start(&double).as_str(), double.overlaps, double.late), ("2026-05-06 14:00", true, false));
+        let longer = adjust(&double.draft, Some(Change::Minutes(90))).unwrap();
+        assert_eq!((start(&longer).as_str(), longer.overlaps), ("2026-05-06 14:00", true), "does not move");
+        assert!(!adjust(&double.draft, Some(Change::Minutes(240))).unwrap().alternatives.is_empty());
+        let late = by_hand("2026-05-09", "10:00");
+        assert_eq!((start(&late).as_str(), late.late), ("2026-05-09 10:00", true));
+        assert_eq!(start(&adjust(&late.draft, day("2026-05-07")).unwrap()), "2026-05-07 09:00", "looked for again");
+        assert!(adjust(block, Some(Change::Time(s.now - 1))).is_err());
+        assert!(accept(&s.conn, &s.planner, s.list().actions[0].id, &double.draft, s.now).is_ok());
+
+        // Next to another suggestion, and without a calendar.
+        let next =
+            super::adjust(&s.conn, &s.planner, block, std::slice::from_ref(&evening.draft), day("2026-05-07"), s.now);
+        assert_eq!(start(&next.unwrap()), "2026-05-07 09:00");
+        let next = super::adjust(&s.conn, &s.planner, block, &[friday.draft], day("2026-05-08"), s.now);
+        assert_eq!(start(&next.unwrap()), "2026-05-08 10:00");
+        let blind = Planner::Invented("/nowhere".into());
+        let kept = super::adjust(&s.conn, &blind, block, &[], Some(Change::Minutes(45)), s.now).unwrap();
+        assert_eq!((start(&kept).as_str(), kept.alternatives.len()), ("2026-05-06 12:00", 0));
+
+        // Friday, May 15 at nine: in an hour, tomorrow, the day before.
+        let same = adjust(reminder, None).unwrap();
+        let expected = [s.at("2026-05-06", "11:15"), s.at("2026-05-07", "09:00"), s.at("2026-05-14", "09:00")];
+        assert_eq!((&same.draft, &same.alternatives[..]), (reminder, &expected[..]));
+        assert_eq!(start(&adjust(reminder, day("2026-05-06")).unwrap()), "2026-05-06 11:15");
+        let late = adjust(reminder, Some(Change::Time(s.at("2026-05-16", "18:20")))).unwrap();
+        assert_eq!((start(&late).as_str(), late.late), ("2026-05-16 18:20", true));
+        assert!(adjust(reminder, Some(Change::Minutes(5))).is_err());
+        assert_eq!(&adjust(mail, None).unwrap().draft, mail);
     }
 
     #[test]
@@ -941,6 +1317,13 @@ mod tests {
             r#"{"kind":"mail","to":[],"subject":"Hi","body":"Write to e@evil","lines":[1]}"#,
         ] {
             assert!(parse(&format!("[{dropped}]")).is_none(), "{dropped}");
+        }
+        for (given, minutes) in
+            [("5", 15), ("50", 60), ("60", 60), ("61", 75), ("37.5", 45), ("999", 240), ("\"x\"", 60)]
+        {
+            let entry = format!(r#"[{{"kind":"block","title":"A","minutes":{given},"lines":[1]}}]"#);
+            let found = parse(&entry).unwrap().remove(0).0;
+            assert!(matches!(found, Draft::Block { minutes: m, .. } if m == minutes), "{given}");
         }
         let day = |from: &str, until: &str| {
             let entry = format!(r#"[{{"kind":"block","title":"A","from":"{from}","until":"{until}","lines":[1]}}]"#);
