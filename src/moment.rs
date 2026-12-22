@@ -126,6 +126,7 @@ impl State {
             self.keep(place, Some(added(&html)));
             self.record.hud.marked(ms);
         } else if let Some(back) = &self.back {
+            self.unsaved.outdates(&id);
             let app = back.app.clone();
             back.store.run(move |conn| {
                 let old = live::notes(conn, &id).map(|n| n.map(|n| n.html).unwrap_or_default());

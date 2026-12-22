@@ -2,6 +2,8 @@
 //! the meantime gives way to it, a failed write is tried again, and quitting waits for it.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::channel;
 
 use rune::{El, QuitResponse, Tx};
@@ -28,10 +30,13 @@ pub enum Place {
     Folder(i64, Field),
 }
 
+#[derive(Clone)]
 struct Change {
     value: Option<String>,
     /// Tells the result of this write from that of an earlier one.
     number: u64,
+    /// Set by the writer. What it does after that may build on this text, so it is not to be written again.
+    done: Arc<AtomicBool>,
     error: Option<String>,
 }
 
@@ -39,6 +44,8 @@ struct Change {
 pub struct Unsaved {
     changes: BTreeMap<Place, Change>,
     count: u64,
+    /// Notes changed since they were last read, and by which change.
+    behind: BTreeMap<String, u64>,
     retry_at: Option<f64>,
     /// The user was told that quitting would lose something.
     warned: bool,
@@ -59,6 +66,26 @@ impl Unsaved {
         self.changes.iter().filter(|(place, _)| mine(place)).map(|(p, c)| (p.clone(), c.value.clone())).collect()
     }
 
+    /// These notes change on the writer: what was read of them before is outdated.
+    pub fn outdates(&mut self, notes: &str) {
+        self.count += 1;
+        self.behind.insert(notes.to_owned(), self.count);
+    }
+
+    pub fn is_behind(&self, notes: &str) -> bool {
+        self.behind.contains_key(notes)
+    }
+
+    /// All changes up to now, for `read`.
+    pub fn count(&self) -> u64 {
+        self.count
+    }
+
+    /// Everything was read after this many changes.
+    pub fn read(&mut self, count: u64) {
+        self.behind.retain(|_, change| *change > count);
+    }
+
     pub fn forget(&mut self, places: &[(Place, Option<String>)]) {
         self.changes.retain(|place, _| !places.iter().any(|(p, _)| p == place));
     }
@@ -74,11 +101,24 @@ pub fn write(conn: &mut Connection, place: &Place, value: Option<&str>) -> Resul
     }
 }
 
+impl Change {
+    fn write(&self, conn: &mut Connection, place: &Place) -> Result<()> {
+        if !self.done.load(Ordering::SeqCst) {
+            write(conn, place, self.value.as_deref())?;
+            self.done.store(true, Ordering::SeqCst);
+        }
+        Ok(())
+    }
+}
+
 impl State {
     /// Writes a change of the user and does not let go of it before that has worked.
     pub fn keep(&mut self, place: Place, value: Option<String>) {
-        self.unsaved.count += 1;
-        let change = Change { value, number: self.unsaved.count, error: None };
+        match &place {
+            Place::Notes(id) => self.unsaved.outdates(id),
+            _ => self.unsaved.count += 1,
+        }
+        let change = Change { value, number: self.unsaved.count, done: Arc::default(), error: None };
         self.unsaved.changes.insert(place.clone(), change);
         self.write_then(place, |_| Ok(()));
     }
@@ -88,16 +128,16 @@ impl State {
     pub fn write_then(&mut self, place: Place, then: impl FnOnce(&mut Connection) -> Result<()> + Send + 'static) {
         let Some(back) = &self.back else { return };
         let app = back.app.clone();
-        let change = self.unsaved.changes.get(&place).map(|c| (c.number, c.value.clone()));
+        let change = self.unsaved.changes.get(&place).cloned();
         // A second write from behind could undo what `then` does.
         self.unsaved.retry_at = None;
         back.store.run(move |conn| {
-            let saved = change.as_ref().map_or(Ok(()), |(_, value)| write(conn, &place, value.as_deref()));
+            let saved = change.as_ref().map_or(Ok(()), |c| c.write(conn, &place));
             let (saved, rest) = match saved {
                 Ok(()) => (None, then(conn).err().map(|e| e.to_string())),
                 Err(e) => (Some(e.to_string()), None),
             };
-            let number = change.map(|(number, _)| number);
+            let number = change.map(|c| c.number);
             app.update(move |s: &mut State, tx: &mut Tx| {
                 s.written(&place, number, saved, tx);
                 if let Some(e) = rest {
@@ -105,6 +145,22 @@ impl State {
                 }
             });
         });
+    }
+
+    /// The notes for an event go above those of its recording, on the writer, as only it knows what both have by then.
+    /// If something can’t be written, they stay apart and nothing is lost.
+    pub fn adopt_event(&mut self, notes: &str, recording: &str) {
+        let own = Place::Notes(recording.to_owned());
+        let change = self.unsaved.changes.get(&own).cloned();
+        self.unsaved.outdates(recording);
+        let (from, to) = (notes.to_owned(), recording.to_owned());
+        self.write_then(Place::Notes(notes.to_owned()), move |conn| {
+            change.map_or(Ok(()), |c| c.write(conn, &own))?;
+            live::adopt_draft(conn, &from, &to).map(|_| ())
+        });
+        if let Some(change) = self.unsaved.changes.remove(&Place::Title(notes.to_owned())) {
+            self.keep(Place::Title(recording.to_owned()), change.value);
+        }
     }
 
     /// The notes and the title written for `from` now belong to `to`.
@@ -156,11 +212,11 @@ impl State {
         self.save();
         self.save_template();
         let Some(back) = &self.back else { return true };
-        let open: Vec<_> = self.unsaved.changes.iter().map(|(place, c)| (place.clone(), c.value.clone())).collect();
+        let open: Vec<_> = self.unsaved.changes.iter().map(|(place, c)| (place.clone(), c.clone())).collect();
         let (tx, rx) = channel();
         back.store.run(move |conn| {
-            for (place, value) in open {
-                let _ = tx.send((write(conn, &place, value.as_deref()).map_err(|e| e.to_string()), place));
+            for (place, change) in open {
+                let _ = tx.send((change.write(conn, &place).map_err(|e| e.to_string()), place));
             }
         });
         // Ends once the job is done; also waits for everything the writer had to do before.
