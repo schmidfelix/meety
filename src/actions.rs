@@ -101,6 +101,9 @@ pub enum Draft {
         /// The user chose the time, so nothing moves it, not even another event.
         #[serde(default)]
         by_hand: bool,
+        /// The day the user chose, `YYYY-MM-DD`: only this one counts, whether it is late, a weekend or a holiday.
+        #[serde(default)]
+        day: Option<String>,
         minutes: i64,
         /// Id of one of `Planner::targets`. `None`: the user has to choose.
         calendar: Option<String>,
@@ -111,6 +114,9 @@ pub enum Draft {
     Reminder {
         title: String,
         due_ms: Option<i64>,
+        /// As for a block.
+        #[serde(default)]
+        day: Option<String>,
         from: Option<String>,
         until: Option<String>,
     },
@@ -427,9 +433,9 @@ fn parse(conn: &Connection, answer: &str, m: &Meeting, lines: &[db::Segment], no
             Some("block") => title.map(|title| {
                 let minutes = e["minutes"].as_f64().unwrap_or(60.0).clamp(15.0, 240.0);
                 let minutes = (minutes / 15.0).ceil() as i64 * 15;
-                Draft::Block { title, start_ms: None, by_hand: false, minutes, calendar: None, from, until }
+                Draft::Block { title, start_ms: None, by_hand: false, day: None, minutes, calendar: None, from, until }
             }),
-            Some("reminder") => title.map(|title| Draft::Reminder { title, due_ms: None, from, until }),
+            Some("reminder") => title.map(|title| Draft::Reminder { title, due_ms: None, day: None, from, until }),
             Some("mail") => text(&e["subject"], 150).zip(text(&e["body"], 3000)).map(|(subject, body)| {
                 let mut to: Vec<Recipient> = Vec::new();
                 for name in numbers(&e["to"]).unwrap_or_default().into_iter().filter_map(|i| invited(m).get(i)) {
@@ -509,6 +515,8 @@ struct Times<'a> {
     work: WorkHours,
     busy: Vec<(i64, i64)>,
     now: i64,
+    /// The only day to look at, by choice of the user.
+    chosen: Option<String>,
 }
 
 impl Times<'_> {
@@ -518,13 +526,17 @@ impl Times<'_> {
 
     /// The first free stretch of this length on this day, during work and not before `earliest`.
     fn on(&self, day: &str, minutes: i64, earliest: i64) -> Result<Option<i64>> {
-        if !self.work.works_on(plus(self.conn, day, 0)?.1) {
+        let chosen = self.chosen.as_deref() == Some(day);
+        if !chosen && !self.work.works_on(plus(self.conn, day, 0)?.1) {
             return Ok(None);
         }
+        // What takes the whole day, such as a holiday, is no surprise on a day the user chose. The card still says so.
+        let (first, last) = (at(self.conn, day, 0)?, at(self.conn, day, 24 * 60 - 1)?);
+        let counts = |(a, b): &(i64, i64)| !(chosen && *a <= first && *b >= last);
         let close = at(self.conn, day, self.work.end)?;
         let mut start = at(self.conn, day, self.work.start)?.max(earliest);
         while start + minutes * MINUTE <= close {
-            let taken = self.busy.iter().find(|(a, b)| *a < start + minutes * MINUTE && *b > start);
+            let taken = self.busy.iter().find(|e| counts(e) && e.0 < start + minutes * MINUTE && e.1 > start);
             match taken {
                 Some((_, end)) => start = quarter(*end),
                 None => return Ok(Some(start)),
@@ -540,6 +552,9 @@ impl Times<'_> {
 
     /// The days that come into question, never past ones.
     fn days(&self, from: Option<&str>, until: Option<&str>) -> Result<Vec<String>> {
+        if let Some(day) = &self.chosen {
+            return Ok(vec![day.clone()]);
+        }
         let today = date(self.conn, self.now)?;
         let first = from.filter(|f| **f > *today).unwrap_or(&today);
         let mut days = Vec::new();
@@ -585,6 +600,14 @@ impl Times<'_> {
     /// On this day when work begins, but never in the past.
     fn due_on(&self, day: &str) -> Result<i64> {
         Ok(at(self.conn, day, self.work.start)?.max(quarter(self.now + 60 * MINUTE)))
+    }
+
+    /// On the day the user chose: when work begins, in the middle of it and when it ends.
+    fn dues_on(&self, day: &str, chosen: Option<i64>) -> Result<Vec<i64>> {
+        let WorkHours { start, end, .. } = self.work;
+        let found = [start, (start + end) / 2, end].map(|minutes| at(self.conn, day, minutes).map(quarter));
+        let found = found.into_iter().collect::<Result<Vec<_>>>()?;
+        Ok(found.into_iter().filter(|f| *f >= self.now && Some(*f) != chosen).collect())
     }
 
     /// The first day of work from this one on, or going back.
@@ -645,7 +668,7 @@ fn busy(planner: &Planner, now: i64, last: i64) -> Option<Vec<(i64, i64)>> {
 pub enum Change {
     /// How long a block takes.
     Minutes(i64),
-    /// `YYYY-MM-DD`. For a block the next free time from this day on.
+    /// `YYYY-MM-DD`. For a block the first free time on exactly this day, none if there is none.
     Day(String),
     /// Exactly then, start of a block or due time of a reminder.
     Time(i64),
@@ -663,7 +686,8 @@ pub struct Adjusted {
     pub alternatives: Vec<i64>,
 }
 
-/// Changes one value of a suggestion as it is shown and finds a new time if the old one no longer fits. Without a
+/// Changes one value of a suggestion as it is shown and finds a new time if the old one no longer fits, only on the
+/// same day if the user chose it. Without a
 /// change only tells about overlaps and alternatives. `others`: the open drafts next to it, whose times are taken as
 /// well. Saves nothing. Every error is one to show.
 pub fn adjust(
@@ -675,24 +699,28 @@ pub fn adjust(
     now: i64,
 ) -> Result<Adjusted> {
     let mut draft = draft.clone();
-    let day = match &change {
-        Some(Change::Day(day)) => {
+    match &change {
+        Some(Change::Day(new)) => {
             let sql = "SELECT date(?1) IS ?1 AND ?1 >= ?2";
-            if !conn.query_row(sql, [day, &date(conn, now)?], |r| r.get::<_, bool>(0))? {
+            if !conn.query_row(sql, [new, &date(conn, now)?], |r| r.get::<_, bool>(0))? {
                 return Err("Please choose a day from today on.".into());
             }
-            Some(day.clone())
+            if let Draft::Block { day, .. } | Draft::Reminder { day, .. } = &mut draft {
+                *day = Some(new.clone());
+            }
         }
         Some(Change::Time(ms)) if *ms < now => return Err(PAST.into()),
-        _ => None,
-    };
-    let is_late = |ms: Option<i64>, until: &Option<String>| -> Result<bool> {
-        let day = ms.map(|ms| date(conn, ms)).transpose()?;
+        _ => {}
+    }
+    let is_late = |ms: Option<i64>, day: &Option<String>, until: &Option<String>| -> Result<bool> {
+        let day = ms.map(|ms| date(conn, ms)).transpose()?.or(day.clone());
         Ok(day.zip(until.as_ref()).is_some_and(|(day, until)| day > *until))
     };
-    let mut times = Times { conn, work: WorkHours::load(conn)?, busy: Vec::new(), now };
+    let mut times = Times { conn, work: WorkHours::load(conn)?, busy: Vec::new(), now, chosen: None };
     match &mut draft {
-        Draft::Block { start_ms, by_hand, minutes, from, until, .. } => {
+        Draft::Block { start_ms, by_hand, day, minutes, from, until, .. } => {
+            times.chosen.clone_from(day);
+            let new_day = matches!(change, Some(Change::Day(_)));
             match change {
                 Some(Change::Minutes(new)) if !(1..=24 * 60).contains(&new) => return Err(LENGTH.into()),
                 Some(Change::Minutes(new)) => *minutes = new,
@@ -704,7 +732,10 @@ pub fn adjust(
             let first = day.as_deref().or(from).map(|d| at(conn, d, 0)).transpose()?;
             let Some(taken) = busy(planner, now, first.max(*start_ms).unwrap_or(now)) else {
                 // Without the calendar nobody knows what is free. A time that is there stays.
-                let late = is_late(*start_ms, until)?;
+                if new_day {
+                    return Err("Meety can’t read your calendar right now, so it doesn’t know what is free.".into());
+                }
+                let late = is_late(*start_ms, day, until)?;
                 return Ok(Adjusted { draft, overlaps: false, late, alternatives: Vec::new() });
             };
             times.busy = taken;
@@ -715,28 +746,38 @@ pub fn adjust(
             // The time before stays if it still fits, else another one on that day, else any.
             if let (false, Some(start)) = (*by_hand, *start_ms) {
                 let before = date(conn, start)?;
-                let in_time = start >= now && until_day.is_none_or(|u| before.as_str() <= u);
+                let in_time = start >= now && (day.is_some() || until_day.is_none_or(|u| before.as_str() <= u));
                 if !in_time || times.on(&before, minutes, start)? != Some(start) {
                     let later = times.free(Some(&before), until_day, minutes)?;
                     *start_ms = later.map_or_else(|| times.free(from, until_day, minutes), |s| Ok(Some(s)))?;
                 }
             } else if !*by_hand {
-                *start_ms = times.free(day.as_deref().or(from), until_day, minutes)?;
+                *start_ms = times.free(from, until_day, minutes)?;
             }
             let overlaps = start_ms.is_some_and(|s| !times.is_free(s, minutes));
-            let alternatives = times.alternatives((day.as_deref().or(from), until_day, *start_ms, minutes))?;
-            let late = is_late(*start_ms, until)?;
+            let alternatives = times.alternatives((from, until_day, *start_ms, minutes))?;
+            let late = is_late(*start_ms, day, until)?;
             Ok(Adjusted { overlaps, late, alternatives, draft })
         }
-        Draft::Reminder { due_ms, until, .. } => {
-            match (change, &day) {
-                (Some(Change::Time(ms)), _) => *due_ms = Some(ms),
-                (_, Some(day)) => *due_ms = Some(times.due_on(day)?),
-                (Some(_), None) => return Err("A reminder has no duration.".into()),
-                (None, None) => {}
+        Draft::Reminder { due_ms, day, until, .. } => {
+            match change {
+                Some(Change::Time(ms)) => *due_ms = Some(ms),
+                Some(Change::Day(day)) => {
+                    // Late in the evening an hour from now is no longer today.
+                    let due = times.due_on(&day)?.min(at(conn, &day, 24 * 60 - 15)?);
+                    if due < now {
+                        return Err("Today is almost over. Please choose another day.".into());
+                    }
+                    *due_ms = Some(due);
+                }
+                Some(Change::Minutes(_)) => return Err("A reminder has no duration.".into()),
+                None => {}
             }
-            let alternatives = times.other_dues(until.as_deref(), *due_ms)?;
-            let late = is_late(*due_ms, until)?;
+            let alternatives = match day {
+                Some(day) => times.dues_on(day, *due_ms)?,
+                None => times.other_dues(until.as_deref(), *due_ms)?,
+            };
+            let late = is_late(*due_ms, day, until)?;
             Ok(Adjusted { overlaps: false, late, alternatives, draft })
         }
         Draft::Mail { .. } => Ok(Adjusted { draft, overlaps: false, late: false, alternatives: Vec::new() }),
@@ -790,24 +831,25 @@ fn fill_in(conn: &Connection, planner: &Planner, m: &Meeting, actions: &mut [Act
     let taken = if blocks { busy(planner, now, last) } else { None };
     let has_calendar = taken.is_some();
     let target_now = if blocks { preselected(conn, planner) } else { None };
-    let mut times = Times { conn, work: WorkHours::load(conn)?, busy: taken.unwrap_or_default(), now };
+    let mut times = Times { conn, work: WorkHours::load(conn)?, busy: taken.unwrap_or_default(), now, chosen: None };
     let mut event: Option<Option<Event>> = None;
     for action in actions.iter_mut().filter(|a| !a.done) {
         match &mut action.draft {
-            Draft::Block { start_ms, by_hand, minutes, calendar, from, until, .. } => {
+            Draft::Block { start_ms, by_hand, day, minutes, calendar, from, until, .. } => {
                 if calendar.is_none() {
                     calendar.clone_from(&target_now);
                 }
                 // One from before an undo stays, unless it has passed.
                 if has_calendar && start_ms.is_none_or(|s| s < now) {
                     *start_ms = times.free(from.as_deref(), until.as_deref(), *minutes)?;
-                    *by_hand = false;
+                    (*by_hand, *day) = (false, None);
                 }
                 // Not the same time for the next one.
                 times.busy.extend(start_ms.map(|s| (s, s + *minutes * MINUTE)));
             }
-            Draft::Reminder { due_ms, from, until, .. } if due_ms.is_none_or(|d| d < now) => {
+            Draft::Reminder { due_ms, day, from, until, .. } if due_ms.is_none_or(|d| d < now) => {
                 *due_ms = Some(times.due(from.as_deref(), until.as_deref())?);
+                *day = None;
             }
             Draft::Mail { to, .. } => {
                 // The meeting may belong to another event by now, so only its guests, with addresses from there. What
@@ -1088,6 +1130,7 @@ mod tests {
             // The colleague’s event at noon does not count.
             start_ms: Some(s.at("2026-05-06", "12:00")),
             by_hand: false,
+            day: None,
             minutes: 60,
             calendar: Some("Work".into()),
             from: None,
@@ -1111,7 +1154,13 @@ mod tests {
     fn free_time_is_during_work_before_the_deadline_and_never_past() {
         let s = setup("actions-free");
         let busy = s.planner.busy(s.now, s.now + 60 * DAY).unwrap();
-        let times = |busy: &[_], now| Times { conn: &s.conn, work: WorkHours::default(), busy: busy.to_vec(), now };
+        let times = |busy: &[_], now| Times {
+            conn: &s.conn,
+            work: WorkHours::default(),
+            busy: busy.to_vec(),
+            now,
+            chosen: None,
+        };
         let free = |busy: &[_], (from, until), minutes, now| times(busy, now).free(from, until, minutes).unwrap();
         let (none, wednesday) = ((None, None), (None, Some("2026-05-06")));
         assert_eq!(free(&busy, none, 60, s.now), Some(s.at("2026-05-06", "12:00")));
@@ -1219,9 +1268,17 @@ mod tests {
         let friday = adjust(block, day("2026-05-08")).unwrap();
         assert_eq!(start(&friday), "2026-05-08 09:00");
         assert_eq!(start(&adjust(&friday.draft, Some(Change::Minutes(240))).unwrap()), "2026-05-08 09:00");
-        // After the deadline there is only a time chosen by hand.
+        // The day the user chose counts, after the deadline and on a weekend as well.
         let monday = adjust(block, day("2026-05-11")).unwrap();
-        assert_eq!((start(&monday).as_str(), monday.alternatives.len()), ("-", 0));
+        assert_eq!((start(&monday).as_str(), monday.late), ("2026-05-11 09:00", true));
+        assert!(monday.alternatives.iter().all(|a| date(&s.conn, *a).unwrap() == "2026-05-11"));
+        assert_eq!(start(&adjust(block, day("2026-05-09")).unwrap()), "2026-05-09 09:00");
+        // Four hours are too much for Wednesday: no other day instead, and shorter fits again.
+        let four = adjust(&monday.draft, Some(Change::Minutes(240))).unwrap();
+        assert_eq!(start(&four), "2026-05-11 09:00");
+        let full = adjust(&four.draft, day("2026-05-06")).unwrap();
+        assert_eq!((start(&full).as_str(), full.late, full.alternatives.len()), ("-", false, 0));
+        assert_eq!(start(&adjust(&full.draft, Some(Change::Minutes(120))).unwrap()), "2026-05-06 15:00");
         for bad in ["2026-05-05", "2026-02-30", "Friday"] {
             assert!(adjust(block, day(bad)).is_err(), "{bad}");
         }
@@ -1259,6 +1316,21 @@ mod tests {
         let late = adjust(reminder, Some(Change::Time(s.at("2026-05-16", "18:20")))).unwrap();
         assert_eq!((start(&late).as_str(), late.late), ("2026-05-16 18:20", true));
         assert!(adjust(reminder, Some(Change::Minutes(5))).is_err());
+        let sunday = adjust(reminder, day("2026-05-17")).unwrap();
+        assert_eq!((start(&sunday).as_str(), sunday.late), ("2026-05-17 09:00", true));
+        assert_eq!(sunday.alternatives, [s.at("2026-05-17", "13:00"), s.at("2026-05-17", "17:00")]);
+        let night =
+            |time| super::adjust(&s.conn, &s.planner, reminder, &[], day("2026-05-06"), s.at("2026-05-06", time));
+        assert_eq!(start(&night("23:20").unwrap()), "2026-05-06 23:45", "still today");
+        assert!(night("23:50").is_err());
+        assert!(super::adjust(&s.conn, &blind, block, &[], day("2026-05-07"), s.now).is_err(), "says why");
+
+        // On a holiday the user chose there is time as well, with a word about what is in the calendar.
+        let mut off = event("x", s.at("2026-05-14", "00:00"), s.at("2026-05-14", "23:59"), &[]);
+        (off["all_day"], off["title"]) = (true.into(), "Urlaub".into());
+        std::fs::write(&s.calendar, serde_json::json!([off]).to_string()).unwrap();
+        let holiday = super::adjust(&s.conn, &s.planner, block, &[], day("2026-05-14"), s.now).unwrap();
+        assert_eq!((start(&holiday).as_str(), holiday.overlaps), ("2026-05-14 09:00", true));
         assert_eq!(&adjust(mail, None).unwrap().draft, mail);
     }
 

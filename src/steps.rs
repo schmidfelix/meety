@@ -77,6 +77,8 @@ pub enum Value {
 pub struct Editing {
     id: i64,
     value: Value,
+    /// Why this comes first.
+    hint: Option<&'static str>,
     field: TextEdit,
     cursor: usize,
     error: Option<String>,
@@ -119,7 +121,12 @@ fn shown(
     };
     let when = |ms: i64| -> Result<(String, String)> { Ok((short_day(&db::day_of(conn, ms)?, true), time(conn, ms)?)) };
     let ms = start(&new.draft);
-    let (day, mut hours) = ms.map(when).transpose()?.unwrap_or_default();
+    let mut date = ms.map(|ms| actions::date(conn, ms)).transpose()?;
+    let (mut day, mut hours) = ms.map(when).transpose()?.unwrap_or_default();
+    if let (None, Draft::Block { day: Some(chosen), .. }) = (ms, &new.draft) {
+        day = when(actions::at(conn, chosen, 12 * 60)?)?.0;
+        date = Some(chosen.clone());
+    }
     if let (Draft::Block { minutes, .. }, Some(ms)) = (&new.draft, ms) {
         hours = format!("{hours}–{}", time(conn, ms + minutes * 60_000)?);
     }
@@ -129,7 +136,7 @@ fn shown(
         overlaps: new.overlaps,
         late: new.late,
         alternatives: new.alternatives.into_iter().map(alternative).collect::<Result<_>>()?,
-        date: ms.map(|ms| actions::date(conn, ms)).transpose()?,
+        date,
         day,
         time: hours,
         draft: new.draft,
@@ -169,19 +176,68 @@ pub fn parse_time(s: &str) -> Option<i64> {
     (minutes < 60 && hours * 60 + minutes <= 24 * 60).then_some(hours * 60 + minutes)
 }
 
-/// "2026-12-24", "24.12.", "24.12.2026" or "Dec 24" as `YYYY-MM-DD`; without a year the next one from `today` on.
-fn parse_day(s: &str, today: &str) -> Option<String> {
-    const MONTHS: [&str; 12] = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"];
-    let s = s.trim().to_lowercase();
-    let parts: Vec<&str> = s.split(|c: char| !c.is_alphanumeric()).filter(|p| !p.is_empty()).collect();
+/// "2026-12-24", "24.12.", "24.12.2026", "Dec 24", "Friday" or "tomorrow" as `YYYY-MM-DD`, in English or German and
+/// with names as short as they are clear. Without a year the next one from today on, which is the first of `days`.
+fn parse_day(s: &str, days: &[(String, String)]) -> Option<String> {
+    const MONTHS: [&str; 12] = [
+        "january januar",
+        "february februar",
+        "march märz maerz mrz",
+        "april",
+        "may mai",
+        "june juni",
+        "july juli",
+        "august",
+        "september",
+        "october oktober",
+        "november",
+        "december dezember",
+    ];
+    const WEEKDAYS: [&str; 7] = [
+        "sunday sonntag",
+        "monday montag",
+        "tuesday dienstag",
+        "wednesday mittwoch",
+        "thursday donnerstag",
+        "friday freitag",
+        "saturday samstag sonnabend",
+    ];
+    let named = |names: &[&str], s: &str, min: usize| {
+        let fits = |names: &&str| names.split(' ').any(|n| n.starts_with(s));
+        names.iter().position(fits).filter(|_| s.chars().count() >= min)
+    };
     let number = |s: &str| s.parse::<u32>().ok();
-    let month = |s: &str| MONTHS.iter().position(|m| s.starts_with(m)).map(|i| i as u32 + 1);
+    let month = |s: &str| named(&MONTHS, s, 3).map(|i| i as u32 + 1);
+    let today = &*days.first()?.0;
+    let weekday = {
+        let [y, m, d] = today.split('-').map(number).collect::<Option<Vec<_>>>()?[..] else { return None };
+        let y = if m < 3 { y - 1 } else { y };
+        (y + y / 4 - y / 100 + y / 400 + [0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4][m as usize - 1] + d) % 7
+    };
+    let s = s.trim().to_lowercase();
+    let mut parts: Vec<&str> = s.split(|c: char| !c.is_alphanumeric()).filter(|p| !p.is_empty()).collect();
+    if let [word] = parts[..] {
+        let ahead = match word {
+            "today" | "heute" => 0,
+            "tomorrow" | "morgen" => 1,
+            "übermorgen" | "uebermorgen" => 2,
+            _ => (named(&WEEKDAYS, word, 2)? + 7 - weekday as usize) % 7,
+        };
+        return days.get(ahead).map(|d| d.0.clone());
+    }
+    // "Thu, Jan 14", as the card has it.
+    if parts.len() > 2 && named(&WEEKDAYS, parts[0], 2).is_some() {
+        parts.remove(0);
+    }
     let (year, month, day) = match parts[..] {
         [y, m, d] if y.len() == 4 => (number(y), number(m)?, number(d)?),
         [m, d, ref y @ ..] if month(m).is_some() => (y.first().and_then(|y| number(y)), month(m)?, number(d)?),
         [d, m, ref y @ ..] => (y.first().and_then(|y| number(y)), number(m).or(month(m))?, number(d)?),
         _ => return None,
     };
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
     let of = |year: u32| format!("{year:04}-{month:02}-{day:02}");
     let this = number(today.get(..4)?)?;
     Some(match year {
@@ -266,14 +322,13 @@ impl Steps {
                 Ok(Choice::Change(Change::Minutes(minutes)))
             }
             Value::Day => {
-                let today = self.days.first().map_or("", |(d, _)| d);
-                let day = parse_day(typed, today).ok_or("Please enter a day such as Dec 24.")?;
+                let day = parse_day(typed, &self.days).ok_or("Please enter a day such as Dec 24 or Friday.")?;
                 Ok(Choice::Change(Change::Day(day)))
             }
             Value::Time => {
                 let time = parse_time(typed).filter(|t| *t < 24 * 60).ok_or("Please enter a time such as 14:30.")?;
                 let day = self.card(editing.id).and_then(|c| c.shown.date.clone());
-                Ok(Choice::At(day.or(self.days.first().map(|d| d.0.clone())).unwrap_or_default(), time))
+                Ok(Choice::At(day.ok_or("Please choose the day first.")?, time))
             }
             Value::Calendar => Err("Please choose a calendar."),
         }
@@ -378,6 +433,10 @@ impl State {
     fn edit_step(&mut self, id: i64, value: Value, tx: &mut Tx) {
         let Some(open) = &self.open else { return };
         let Some(card) = open.steps.card(id).filter(|c| !c.busy) else { return };
+        // Never quietly today.
+        let day_first = value == Value::Time && card.shown.date.is_none();
+        let value = if day_first { Value::Day } else { value };
+        let hint = day_first.then_some("The day first, then the time.");
         let field = TextEdit::new(if value == Value::Title { title(&card.shown.draft) } else { "" });
         let current = match &card.shown.draft {
             Draft::Block { minutes, calendar, .. } => match value {
@@ -388,7 +447,7 @@ impl State {
             },
             _ => open.steps.days.iter().position(|(d, _)| Some(d) == card.shown.date.as_ref()),
         };
-        let editing = Editing { id, value, field, cursor: current.unwrap_or(0), error: None };
+        let editing = Editing { id, value, hint, field, cursor: current.unwrap_or(0), error: None };
         tx.focus_when_shown(FIELD, false);
         self.show(Overlay::Step(editing), tx);
     }
@@ -457,7 +516,8 @@ impl State {
                     Ok(new) => {
                         let start = |time: &str| time.split('–').next().map(str::to_owned);
                         let same = card.shown.date == new.date && start(&card.shown.time) == start(&new.time);
-                        card.shown = Shown { moved: !expected && !same && new.date.is_some(), ..new };
+                        let both = !card.shown.time.is_empty() && !new.time.is_empty();
+                        card.shown = Shown { moved: !expected && !same && both, ..new };
                     }
                     Err(e) => card.error = Some(e),
                 }
@@ -686,17 +746,18 @@ fn step(s: &State, steps: &Steps, c: &Card, k: &Kit) -> El {
         chip.key(key(value.name())).help(help).on_press(move |s: &mut State, tx: &mut Tx| s.edit_step(id, value, tx))
     };
     let mut values = row().w_full().flex_wrap().gap(6.0).center_y().pt(6.0);
-    let mut hints: Vec<&str> = Vec::new();
+    let mut hints: Vec<String> = Vec::new();
     let glyph =
         match &shown.draft {
             Draft::Block { minutes, calendar, .. } => {
                 if steps.targets.is_empty() && s.manage.access != Some(Access::Granted) {
                     let denied = s.manage.access == Some(Access::Denied);
-                    hints.push(if denied {
+                    let ask = if denied {
                         "Meety needs access to your calendar to find a free time."
                     } else {
                         "Connect your calendar to find a free time."
-                    });
+                    };
+                    hints.push(ask.into());
                     let connect = Button::new("Calendar settings…").variant(ButtonVariant::Neutral);
                     let connect = connect
                         .control_size(ControlSize::Small)
@@ -714,9 +775,13 @@ fn step(s: &State, steps: &Steps, c: &Card, k: &Kit) -> El {
                         .child(value(&length(*minutes), "", Value::Minutes, false, "Change the duration"))
                         .child(value(calendar, "Choose calendar", Value::Calendar, false, "Change the calendar"));
                     if steps.targets.is_empty() {
-                        hints.push("There is no calendar Meety can add something to.");
+                        hints.push("There is no calendar Meety can add something to.".into());
                     } else if shown.date.is_none() {
-                        hints.push("There is no free time for this before it is due.");
+                        hints.push("There is no free time for this before it is due.".into());
+                    } else if shown.time.is_empty() {
+                        let day = if shown.day == "Today" { "today".into() } else { format!("on {}", shown.day) };
+                        let length = length(*minutes);
+                        hints.push(format!("No free {length} {day}. Choose a time or make it shorter."));
                     }
                 }
                 &glyphs::CALENDAR
@@ -735,9 +800,9 @@ fn step(s: &State, steps: &Steps, c: &Card, k: &Kit) -> El {
                 &MAIL
             }
         };
-    hints.extend(shown.moved.then_some("Moved to the next free time that is long enough."));
-    hints.extend(shown.overlaps.then_some("Something else is in your calendar at that time."));
-    hints.extend(shown.late.then_some("Later than mentioned in the meeting."));
+    hints.extend(shown.moved.then(|| "Moved to the next free time that is long enough.".into()));
+    hints.extend(shown.overlaps.then(|| "Something else is in your calendar at that time.".into()));
+    hints.extend(shown.late.then(|| "Later than mentioned in the meeting.".into()));
     let said = c.sources.iter().take(2).enumerate().map(|(i, (link, ms))| {
         let link = link.clone();
         let label = row().child(text(clock(*ms)).font(k.ty.small).color(k.c.text_muted));
@@ -774,7 +839,7 @@ fn step(s: &State, steps: &Steps, c: &Card, k: &Kit) -> El {
         .min_w(0.0)
         .child(head)
         .child(values)
-        .children(hints.into_iter().map(hint))
+        .children(hints.iter().map(|h| hint(h)))
         .children(c.error.as_ref().map(|e| hint(e).color(k.c.danger.fg).key(key("error"))));
     row()
         .w_full()
@@ -862,6 +927,9 @@ pub fn value_view(open: &Open, e: &Editing, k: &Kit, glass: bool, layer: &mut Ve
         .focus_return_key(anchor)
         .placement(Placement::BottomStart)
         .width(if e.value == Value::Title { 380.0 } else { 240.0 })
+        .child(col().w_full().children(
+            e.hint.map(|h| text(h).font(k.ty.ui).color(k.c.text_muted).wrap().px(8.0).pb(6.0).key("step-field-hint")),
+        ))
         .child(field)
         .child(col().w_full().children(e.error.as_ref().map(|e| error(e, k).key("step-field-error"))))
         .build_overlay(k, layer);
@@ -1045,6 +1113,83 @@ mod tests {
         assert!(cards(&rt.state)[0].shown.is_complete());
     }
 
+    /// As the user does it: a click on the value, then what is typed and Return.
+    fn enter(rt: &mut Runtime<State>, key: &str, typed: &str) {
+        click(rt, key);
+        press(rt, Key::Text(typed.into()), false);
+        press(rt, Key::Enter, false);
+        wait(rt, |s| cards(s).iter().all(|c| !c.busy));
+        rt.frame(1.0 / 60.0);
+    }
+
+    #[test]
+    fn the_day_the_user_chooses_is_the_day_on_the_card() {
+        let (mut rt, dir, _say) = setup("steps-day");
+        let conn = db::open(&dir).unwrap();
+        let day = |modifiers: &str| -> String {
+            let sql = format!("SELECT date('now', 'localtime', {modifiers})");
+            conn.query_row(&sql, [], |r| r.get(0)).unwrap()
+        };
+        // Four hours due yesterday, so nothing fits. A Thursday in some weeks is taken until two.
+        let (due, thursday, saturday) =
+            (day("'-1 day'"), day("'+21 days', 'weekday 4'"), day("'+21 days', 'weekday 6'"));
+        let at = |minutes: i64| actions::at(&conn, &thursday, minutes).unwrap();
+        let event = serde_json::json!([{ "id": "x", "series": null, "title": "Workshop", "start_ms": at(9 * 60),
+            "end_ms": at(14 * 60), "all_day": false, "canceled": false, "link": null, "calendar": "Work",
+            "attendees": [] }]);
+        std::fs::write(dir.join("calendar.json"), event.to_string()).unwrap();
+        let sql = "UPDATE actions SET content = json_set(content, '$.minutes', 240, '$.until', ?1) WHERE id = 1";
+        conn.execute(sql, [&due]).unwrap();
+        rt.update(|s, _| s.steps_changed("m1"));
+        wait(&mut rt, |s| cards(s)[0].shown.date.is_none());
+        let shown = |rt: &Runtime<State>| cards(&rt.state)[0].shown.clone();
+        let time = |rt: &Runtime<State>| shown(rt).time;
+
+        // A time needs a day, so that comes first and is never quietly today.
+        click(&mut rt, "step-1-time");
+        assert!(rt.find("step-field-hint").is_some());
+        press(&mut rt, Key::Text("someday".into()), false);
+        press(&mut rt, Key::Enter, false);
+        assert!(rt.find("step-field-error").is_some());
+        press(&mut rt, Key::Escape, false);
+
+        // A full day stays, without a time and nothing to add, until it is shorter.
+        enter(&mut rt, "step-1-day", &thursday);
+        assert_eq!(shown(&rt).date.as_ref(), Some(&thursday));
+        assert!(shown(&rt).day.starts_with("Thu") && time(&rt).is_empty() && shown(&rt).late);
+        assert!(!shown(&rt).is_complete() && cards(&rt.state)[0].error.is_none());
+        enter(&mut rt, "step-1-minutes", "3 h");
+        assert_eq!((shown(&rt).date.as_ref(), &*time(&rt)), (Some(&thursday), "14:00–17:00"));
+        assert!(!shown(&rt).moved);
+        // Too long again: still that day.
+        enter(&mut rt, "step-1-minutes", "4 h");
+        assert_eq!((shown(&rt).date.as_ref(), &*time(&rt)), (Some(&thursday), ""));
+        // By hand on that day, on top of something else.
+        enter(&mut rt, "step-1-time", "11:00");
+        assert_eq!((shown(&rt).date.as_ref(), &*time(&rt)), (Some(&thursday), "11:00–15:00"));
+        assert!(shown(&rt).overlaps && shown(&rt).is_complete());
+
+        // A weekend after the deadline.
+        enter(&mut rt, "step-1-day", &saturday);
+        assert_eq!((shown(&rt).date.as_ref(), &*time(&rt)), (Some(&saturday), "09:00–13:00"));
+        assert!(shown(&rt).late && !shown(&rt).overlaps);
+        click(&mut rt, "step-1-time");
+        let options = rt.state.open.as_ref().unwrap().steps.options(1, Value::Time);
+        assert!(!options.is_empty() && options.iter().all(|(name, _)| name.starts_with("Sat")), "that day only");
+        press(&mut rt, Key::Escape, false);
+        // What can’t be says so.
+        enter(&mut rt, "step-1-day", &due);
+        assert!(cards(&rt.state)[0].error.is_some() && shown(&rt).date.as_ref() == Some(&saturday));
+
+        enter(&mut rt, "step-2-day", &saturday);
+        let reminder = &cards(&rt.state)[1].shown;
+        assert_eq!((reminder.date.as_ref(), &*reminder.time), (Some(&saturday), "09:00"));
+
+        click(&mut rt, "step-1-add");
+        wait(&mut rt, |s| cards(s).len() == 2);
+        assert!(created(&dir).contains(&actions::at(&conn, &saturday, 9 * 60).unwrap().to_string()));
+    }
+
     #[test]
     fn a_mail_opens_as_edited_and_a_reminder_explains_what_is_not_allowed() {
         let (mut rt, dir, _say) = setup("steps-mail");
@@ -1113,9 +1258,42 @@ mod tests {
             Some(990),
         ];
         assert_eq!(all.map(parse_time), times);
+        // A Tuesday.
+        let week = [22, 23, 24, 25, 26, 27, 28].map(|d| (format!("2026-12-{d}"), String::new()));
+        let day = |s: &str| parse_day(s, &week).map_or_else(|| "-".to_owned(), |d| d[2..].to_owned());
+        for (typed, expected) in [
+            ("14. Jan", "27-01-14"),
+            ("14. Januar", "27-01-14"),
+            ("Jan 14", "27-01-14"),
+            ("Thu, Jan 14", "27-01-14"),
+            ("Do, 14. Jan. 2027", "27-01-14"),
+            ("1. Mär", "27-03-01"),
+            ("1 März", "27-03-01"),
+            ("Mai 3", "27-05-03"),
+            ("3. Okt.", "27-10-03"),
+            ("24. Dez", "26-12-24"),
+            ("heute", "26-12-22"),
+            ("Morgen", "26-12-23"),
+            ("tomorrow", "26-12-23"),
+            ("übermorgen", "26-12-24"),
+            ("Tuesday", "26-12-22"),
+            ("Mi", "26-12-23"),
+            ("do.", "26-12-24"),
+            ("fri", "26-12-25"),
+            ("Samstag", "26-12-26"),
+            ("So", "26-12-27"),
+            ("Mo", "26-12-28"),
+            ("m", "-"),
+            ("ja 14", "-"),
+            ("32.1.", "-"),
+            ("14.13.", "-"),
+            ("", "-"),
+        ] {
+            assert_eq!(day(typed), expected, "{typed}");
+        }
         let all = ["24.12.", "Dec 24", "24 December", "2027-01-05", "3.1.27", "3.1.", "24", "abc"];
         let days = ["2026-12-24", "2026-12-24", "2026-12-24", "2027-01-05", "2027-01-03", "2027-01-03"].map(Some);
         let days: Vec<_> = days.into_iter().chain([None, None]).map(|d| d.map(str::to_owned)).collect();
-        assert_eq!(all.map(|d| parse_day(d, "2026-12-22")).to_vec(), days);
+        assert_eq!(all.map(|d| parse_day(d, &week)).to_vec(), days);
     }
 }
