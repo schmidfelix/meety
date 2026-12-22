@@ -468,4 +468,23 @@ pub mod tests {
         scan(&hex, &mut conn);
         assert!(voices::offer(&conn, "m1").unwrap().is_empty());
     }
+
+    #[test]
+    fn a_name_given_in_hex_after_the_import_stays() {
+        let (hex, mut conn) = setup("meet-later");
+        // Hex may not call the voice anything.
+        write(&hex, "m1", &MANIFEST.replace("\"name\":\"Speaker 1\",", ""), LINES);
+        let heard = voices::Heard { voice: 1, start_ms: 1_767_260_004_000, end_ms: 1_767_260_005_000 };
+        let named = voices::Named { voice: 1, name: "Anna".into(), sure: 0.8 };
+        voices::keep(&mut conn, "m1", &[heard], &[named]).unwrap();
+        scan(&hex, &mut conn);
+        assert_eq!(voices::offer(&conn, "m1").unwrap(), ["Anna"]);
+        for (name, offered) in [("Speaker 12", true), ("Speaker 2 Mia", false), ("Mia", false)] {
+            write(&hex, "m1", &MANIFEST.replace("Speaker 1", name), LINES);
+            scan(&hex, &mut conn);
+            assert_eq!(!voices::offer(&conn, "m1").unwrap().is_empty(), offered, "{name}");
+        }
+        voices::take(&conn, "m1").unwrap();
+        assert_eq!(db::transcript(&conn, "m1").unwrap().lines[1].speaker, "Mia");
+    }
 }

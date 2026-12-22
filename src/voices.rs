@@ -8,7 +8,7 @@ use serde_json::json;
 
 use crate::db::Result;
 use crate::live::micros;
-use crate::{names, trash};
+use crate::trash;
 
 /// One voice was audible, in Unix time.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -50,7 +50,7 @@ pub fn keep(conn: &mut Connection, recording: &str, heard: &[Heard], named: &[Na
 const MAX_AGE_MS: i64 = 3 * 24 * 3_600_000;
 
 /// Finds out who said which line of a meeting that was just imported, and drops what the browser heard. `start_ms`:
-/// when its transcript begins, in Unix time. Lines of people Hex knows by name are left alone.
+/// when its transcript begins, in Unix time.
 // ponytail: only once and by the times of the lines. If Hex cuts them anew later, those have no name from Meet anymore.
 pub fn settle(conn: &mut Connection, id: &str, start_ms: i64) -> Result<()> {
     let heard: Vec<Heard> = conn
@@ -64,21 +64,17 @@ pub fn settle(conn: &mut Connection, id: &str, start_ms: i64) -> Result<()> {
         .prepare("SELECT voice, name, sure FROM heard_names WHERE recording_id = ?1")?
         .query_map([id], |r| Ok(Named { voice: r.get(0)?, name: r.get(1)?, sure: r.get(2)? }))?
         .collect::<rusqlite::Result<_>>()?;
-    let rows: Vec<(i64, i64, Option<String>, Option<String>)> = conn
-        .prepare(
-            "SELECT start_ms, end_ms, speaker, name FROM segments s
-             LEFT JOIN speakers p ON p.meeting_id = s.meeting_id AND p.key = s.speaker
-             WHERE s.meeting_id = ?1 AND source = 'system'",
-        )?
-        .query_map([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+    let rows: Vec<(i64, i64, Option<String>)> = conn
+        .prepare("SELECT start_ms, end_ms, speaker FROM segments WHERE meeting_id = ?1 AND source = 'system'")?
+        .query_map([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
         .collect::<rusqlite::Result<_>>()?;
     let lines =
-        rows.iter().map(|(start_ms, end_ms, v, _)| Line { start_ms: *start_ms, end_ms: *end_ms, voice: v.as_deref() });
+        rows.iter().map(|(start_ms, end_ms, v)| Line { start_ms: *start_ms, end_ms: *end_ms, voice: v.as_deref() });
     let said = assign(&lines.collect::<Vec<_>>(), heard, &named);
 
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    for ((start_ms, end_ms, _, known), said) in rows.iter().zip(said) {
-        let Some((voice, name)) = said.filter(|_| known.as_ref().is_none_or(|n| names::unnamed(n))) else { continue };
+    for ((start_ms, end_ms, _), said) in rows.iter().zip(said) {
+        let Some((voice, name)) = said else { continue };
         let sql = "INSERT OR REPLACE INTO meet_lines (meeting_id, start_ms, end_ms, voice, name)
                    SELECT id, ?2, ?3, ?4, ?5 FROM meetings WHERE id = ?1";
         tx.execute(sql, params![id, start_ms, end_ms, voice, name])?;
@@ -106,10 +102,13 @@ pub fn forget_old(tx: &Transaction) -> Result<()> {
     Ok(())
 }
 
-/// A line that has a name from Meet, unless the user has named that voice. `?1` is the meeting.
+/// A line that has a name from Meet, unless the user has named that voice or Hex knows it by a real name, maybe only
+/// since the import. `?1` is the meeting.
 const OPEN: &str = "meeting_id = ?1 AND NOT taken AND EXISTS (SELECT 1 FROM segments s
     WHERE s.meeting_id = ?1 AND s.source = 'system' AND s.start_ms = meet_lines.start_ms AND s.end_ms = meet_lines.end_ms
-        AND NOT EXISTS (SELECT 1 FROM speaker_names n WHERE n.meeting_id = ?1 AND n.key = coalesce(s.speaker, 'system')))";
+        AND NOT EXISTS (SELECT 1 FROM speaker_names n WHERE n.meeting_id = ?1 AND n.key = coalesce(s.speaker, 'system'))
+        AND NOT EXISTS (SELECT 1 FROM speakers p WHERE p.meeting_id = ?1 AND p.key = s.speaker AND p.name <> p.key
+            AND NOT (p.name GLOB 'Speaker [0-9]*' AND substr(p.name, 9) NOT GLOB '*[^0-9]*')))";
 
 /// The names to suggest, in the order they speak.
 pub fn offer(conn: &Connection, id: &str) -> Result<Vec<String>> {
