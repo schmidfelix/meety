@@ -93,7 +93,11 @@ pub fn access() -> Access {
             _ => Access::Granted,
         };
     }
-    match unsafe { EKEventStore::authorizationStatusForEntityType(EKEntityType::Event) } {
+    // EventKit answers from any connection to the calendar service that is still alive, and each one keeps
+    // its first answer. On a thread without a pool that connection never dies, and the app would not see
+    // the user's permission until a restart.
+    let status = autoreleasepool(|_| unsafe { EKEventStore::authorizationStatusForEntityType(EKEntityType::Event) });
+    match status {
         EKAuthorizationStatus::NotDetermined => Access::NotAsked,
         EKAuthorizationStatus::FullAccess => Access::Granted,
         _ => Access::Denied,
@@ -110,13 +114,24 @@ pub fn request_access(done: impl Fn(Access) + Send + 'static) {
     if access() != Access::NotAsked {
         return done(access());
     }
-    let store = unsafe { EKEventStore::new() };
-    let keep_alive = store.clone();
-    let block = RcBlock::new(move |_granted: Bool, _error: *mut NSError| {
-        let _ = &keep_alive;
-        done(access());
+    autoreleasepool(|_| {
+        let store = unsafe { EKEventStore::new() };
+        let keep_alive = store.clone();
+        let block = RcBlock::new(move |granted: Bool, _error: *mut NSError| {
+            let _ = &keep_alive;
+            done(answered(granted.as_bool(), access()));
+        });
+        unsafe { store.requestFullAccessToEventsWithCompletion(RcBlock::as_ptr(&block)) };
     });
-    unsafe { store.requestFullAccessToEventsWithCompletion(RcBlock::as_ptr(&block)) };
+}
+
+/// The state after the macOS dialog. The answer itself counts more than a status that lags behind.
+fn answered(granted: bool, status: Access) -> Access {
+    match status {
+        _ if granted => Access::Granted,
+        Access::NotAsked => Access::Denied,
+        status => status,
+    }
 }
 
 /// All events touching the period, sorted by start. Without access an error, never a dialog.
@@ -541,6 +556,14 @@ mod tests {
         ] {
             assert_eq!(meeting_link(text).as_deref(), link, "{text}");
         }
+    }
+
+    #[test]
+    fn the_answer_beats_a_stale_status() {
+        assert_eq!(answered(true, Access::NotAsked), Access::Granted);
+        assert_eq!(answered(false, Access::NotAsked), Access::Denied);
+        assert_eq!(answered(false, Access::Denied), Access::Denied);
+        assert_eq!(answered(false, Access::Granted), Access::Granted, "turned on in System Settings meanwhile");
     }
 
     #[test]

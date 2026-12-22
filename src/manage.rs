@@ -57,8 +57,18 @@ pub struct Manage {
     /// Folder that dragged meetings are hovering over.
     drop_on: Option<i64>,
     /// `None`: not known yet.
-    pub access: Option<Access>,
+    access: Option<Access>,
+    /// The explanation next to "Connect calendar" is open.
     connecting: bool,
+    /// The macOS dialog is waiting for an answer.
+    asking: bool,
+}
+
+impl Manage {
+    pub fn set_access(&mut self, access: Access) {
+        self.access = Some(access);
+        self.connecting &= access != Access::Granted;
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -507,11 +517,12 @@ impl State {
     fn connect(&mut self) {
         let Some(back) = &self.back else { return };
         let app = back.app.clone();
-        // The import notices the permission by itself and then assigns events.
+        self.manage.asking = true;
+        // The import notices the permission by itself within seconds and then assigns events.
         calendar::request_access(move |access| {
             app.update(move |s: &mut State, _: &mut Tx| {
-                s.manage.access = Some(access);
-                s.manage.connecting &= access == Access::Denied;
+                s.manage.asking = false;
+                s.manage.set_access(access);
             });
         });
     }
@@ -866,7 +877,7 @@ pub fn overlays(s: &State, k: &Rc<Kit>, left: f32, glass: bool, layer: &mut Vec<
         picker_view(s, picker, k, glass, layer);
     }
     if m.connecting {
-        connect_view(m.access == Some(Access::Denied), k, glass, layer);
+        connect_view(m.access == Some(Access::Denied), m.asking, k, glass, layer);
     }
 }
 
@@ -1075,7 +1086,7 @@ fn picker_view(s: &State, p: &Picker, k: &Rc<Kit>, glass: bool, layer: &mut Vec<
     popover.build_overlay(k, layer);
 }
 
-fn connect_view(denied: bool, k: &Rc<Kit>, glass: bool, layer: &mut Vec<El>) {
+fn connect_view(denied: bool, asking: bool, k: &Rc<Kit>, glass: bool, layer: &mut Vec<El>) {
     let (body, label) = if denied {
         (
             "Meety isn’t allowed to read your calendar. Turn it on in System Settings under Privacy & Security, \
@@ -1087,11 +1098,12 @@ fn connect_view(denied: bool, k: &Rc<Kit>, glass: bool, layer: &mut Vec<El>) {
             "With your calendar, meetings get the title, guests and series of their event. Meety only reads, changes \
              nothing, and macOS asks for permission once you click here. Event titles and guest names help the AI \
              summarize and are sent to Anthropic along with the transcript.",
-            "Connect calendar",
+            if asking { "Waiting for macOS…" } else { "Connect calendar" },
         )
     };
     let go = Button::new(label)
         .variant(ButtonVariant::Contrast)
+        .disabled(asking)
         .on_press(move |s: &mut State, _: &mut Tx| {
             if !denied {
                 return s.connect();
@@ -1116,4 +1128,13 @@ fn connect_view(denied: bool, k: &Rc<Kit>, glass: bool, layer: &mut Vec<El>) {
         .child(text(body).font(k.ty.ui).color(k.c.text_base).wrap().px(8.0).py(6.0))
         .child(row().w_full().justify_end().pt(6.0).child(go))
         .build_overlay(k, layer);
+}
+
+#[test]
+fn permission_closes_the_explanation_and_denial_keeps_it() {
+    let mut m = Manage { connecting: true, ..Default::default() };
+    for (access, open) in [(Access::NotAsked, true), (Access::Denied, true), (Access::Granted, false)] {
+        m.set_access(access);
+        assert_eq!(m.connecting, open, "{access:?}");
+    }
 }

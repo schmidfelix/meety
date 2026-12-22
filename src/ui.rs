@@ -181,7 +181,7 @@ impl State {
         if let Some(library) = library {
             self.set_library(library);
         }
-        self.manage.access = Some(access);
+        self.manage.set_access(access);
         self.scanned = true;
         self.problems = problems;
         if changed {
