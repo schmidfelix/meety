@@ -459,6 +459,10 @@ pub struct Summary<'a> {
 pub fn split_summary(text: &str) -> Summary<'_> {
     let (title, rest) = head_line(text, "TITLE:");
     let (keywords, markdown) = head_line(rest, "SEARCH:");
+    // The AI sometimes notices only after the head that it is in the wrong language, and begins again.
+    if markdown.starts_with("TITLE:") {
+        return split_summary(markdown);
+    }
     Summary { title, keywords: keywords.unwrap_or(""), markdown }
 }
 
@@ -653,6 +657,8 @@ mod tests {
     fn title_and_notes() {
         let full = split_summary("TITLE: Relaunch\nSEARCH: Website, Launch\n\n### A\n- b");
         assert_eq!(full, Summary { title: Some("Relaunch"), keywords: "Website, Launch", markdown: "### A\n- b" });
+        let again = "TITLE: Tarif\nSEARCH: Preis\n\nTITLE: Rate\nSEARCH: price\n\n- b";
+        assert_eq!(split_summary(again), Summary { title: Some("Rate"), keywords: "price", markdown: "- b" });
         assert_eq!(split_summary("TITLE: X\n\n### A"), Summary { title: Some("X"), keywords: "", markdown: "### A" });
         assert_eq!(split_summary("### A"), Summary { markdown: "### A", ..Default::default() });
         for partial in ["", "TIT", "TITLE: X\nSE", "TITLE: X\nSEARCH: a, b"] {
