@@ -11,7 +11,8 @@ Write the notes an attentive participant would want afterwards: someone who was 
 - First the topics, then one section with the decisions, then one with the to-dos, each headed by that word in the language of the meeting. Leave out a section that would be empty.
 - Topic headings name the content ("Move to new server"), not the kind ("Discussion", "Miscellaneous"). Arrange by topic, not by order of conversation.
 - Bullet points are brief and concrete: numbers, names, dates, reasons, open questions. One thought per bullet point, one line if possible, indented details only where needed.
-- A short meeting needs one to three topics. Even a long one gets at most six topics with at most four bullet points each: choose what will still matter in two weeks and leave out side issues, interim states and small talk. Do not squeeze what you left out into other bullet points.
+- A short meeting needs one to three topics. Even a long one gets at most six topics with at most four bullet points each, about 200 words in all. These are limits, not goals: choose what will still matter in two weeks and leave out side issues, interim states, small talk, and stories or complaints nothing followed from. Do not squeeze what you left out into other bullet points.
+- Say everything once. What stands under the decisions or to-dos is not repeated in a topic; there, only the reasons, numbers and open questions behind it. A topic with nothing beyond that is left out.
 
 ## Decisions
 
