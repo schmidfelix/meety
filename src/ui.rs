@@ -287,18 +287,23 @@ impl State {
         !self.query.text.trim().is_empty()
     }
 
-    /// Builds the home page: when searching, all meetings whose title contains every search word, below them those
-    /// with the words in them; otherwise those of the chosen folder and tag.
+    /// Builds the home page: when searching, all meetings of that time whose title contains every search word, below
+    /// them those with the words in them; otherwise those of the chosen folder and tag.
     pub fn filter(&mut self) {
-        let words: Vec<String> = search::terms(&self.query.text).iter().map(|t| fold(t)).collect();
+        let words: Vec<String> = self.inside.terms.iter().map(|t| fold(t)).collect();
+        let period = self.inside.period.as_ref().map(|p| p.range.clone());
+        let all = words.is_empty() && period.is_none();
+        let fits_words = |title: &str, at_ms: i64| {
+            words.iter().all(|w| title.contains(w)) && period.as_ref().is_none_or(|p| p.contains(&at_ms))
+        };
         self.home.clear();
         let mut day = None;
         let everywhere = self.manage.place == Place::All && self.manage.tag.is_none();
         let loose = self.record.loose.iter().filter(|l| {
             let title = fold(&record::loose_title(l));
-            let fits = if words.is_empty() { everywhere } else { words.iter().all(|w| title.contains(w)) };
+            let fits = if all { everywhere } else { fits_words(&title, l.at_ms) };
             // The current recording is in the toolbar, and notes for an event in the block above are with it.
-            let in_today = words.is_empty()
+            let in_today = all
                 && live::is_event(&l.id)
                 && l.event.as_ref().is_some_and(|e| self.today.list.iter().any(|u| u.event.is(&e.id)));
             fits && !self.record.is_open(&l.id) && !in_today
@@ -306,14 +311,14 @@ impl State {
         let mut loose = loose.peekable();
         for m in &self.meetings {
             let title = fold(&format!("{} {}", m.title, m.planned.as_deref().unwrap_or_default()));
-            let fits = if words.is_empty() {
+            let fits = if all {
                 let folder = match self.manage.place {
                     Place::All => true,
                     Place::Folder(id) => m.folder == Some(id),
                 };
                 folder && self.manage.tag.as_ref().is_none_or(|t| m.tags.contains(t))
             } else {
-                words.iter().all(|w| title.contains(w))
+                fits_words(&title, m.started_at_ms)
             };
             if !fits {
                 continue;
@@ -444,6 +449,16 @@ impl State {
         }
     }
 
+    pub fn focus_search(&mut self, tx: &mut Tx) {
+        if self.wide.get() {
+            self.sidebar.set_open(true);
+            tx.focus_when_shown(SEARCH_FIELD, false);
+        } else {
+            self.search_here = true;
+            tx.focus_when_shown(SEARCH_HERE, false);
+        }
+    }
+
     pub fn query_changed(&mut self, tx: &mut Tx) {
         tx.instant();
         self.save_template();
@@ -571,14 +586,10 @@ fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if shell::is_sidebar_toggle(ev) {
         s.sidebar.toggle();
     } else if ev.is_command('k') || ev.is_command('f') && (s.open.is_none() || s.settings.is_some()) {
-        if s.wide.get() {
-            s.sidebar.set_open(true);
-            tx.focus_when_shown(SEARCH_FIELD, false);
-        } else {
+        if !s.wide.get() {
             s.query_changed(tx);
-            s.search_here = true;
-            tx.focus_when_shown(SEARCH_HERE, false);
         }
+        s.focus_search(tx);
     } else if ev.is_command(',') {
         // Without a window menu, as in tests.
         s.open_settings(tx);
@@ -848,15 +859,19 @@ fn home(s: &State, k: &Rc<Kit>, (width, height): (f32, f32), glass: bool) -> El 
         nothing = Some(first.key("nothing"));
     }
     if s.home.is_empty() && s.searching() && !s.inside.looking {
-        let query = s.query.text.trim();
-        let inside = search::terms(query).iter().any(|t| search::is_long(t));
-        let body = if inside {
-            format!("No title matches “{query}”, and it isn’t in any summary, note or transcript.")
+        let (terms, period) = (&s.inside.terms, &s.inside.period);
+        let query = if period.is_some() { terms.join(" ") } else { s.query.text.trim().to_owned() };
+        let from = period.as_ref().map_or(String::new(), |p| format!(" from {}", p.named()));
+        let body = if query.is_empty() {
+            format!("There is none{from}.")
+        } else if terms.iter().any(|t| search::is_long(t)) {
+            format!("No title{from} matches “{query}”, and no guest, summary, note or transcript does.")
         } else {
-            format!("No title matches “{query}”. From three letters on, Meety also looks inside the meetings.")
+            format!("No title{from} matches “{query}”. From three letters on, Meety also looks inside the meetings.")
         };
         let message = message(k, "No meetings found", &body);
-        if !s.searches_here() {
+        // The time has to stay in reach.
+        if !s.searches_here() && period.is_none() {
             return message;
         }
         nothing = Some(message.key("nothing"));
@@ -907,9 +922,15 @@ fn home(s: &State, k: &Rc<Kit>, (width, height): (f32, f32), glass: bool) -> El 
         Place::All => "Meetings".to_owned(),
     };
     let head = if s.searches_here() {
-        col().w_full().h(32.0).justify_center().child(search_field(s, k).key(SEARCH_HERE)).key("search")
+        let field = col().grow(1.0).min_w(0.0).child(search_field(s, k).key(SEARCH_HERE)).key("field");
+        row().w_full().h(32.0).gap(8.0).center_y().child(field).children(search::chip(s, k)).key("search")
     } else {
-        manage::home_head(s, text(title.clone()).font(TITLE).color(k.c.text_base).truncate().role("heading"), k)
+        let name = text(title.clone()).font(TITLE).color(k.c.text_base).truncate().role("heading");
+        let name = match search::chip(s, k) {
+            Some(chip) => row().gap(12.0).center_y().child(name).child(chip),
+            None => name,
+        };
+        manage::home_head(s, name, k)
     };
     let content = col()
         .child(head)

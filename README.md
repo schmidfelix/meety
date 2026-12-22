@@ -138,6 +138,10 @@ A meeting is in one folder at most and can have several tags; the home page offe
 
 ⌘K finds meetings by title as you type. In a narrow window, the field is on the page instead of in the sidebar. From three letters on, "In meetings" below them lists others in which the words occur in the summary, your notes or the transcript, each with the best line and, for the transcript, who said it and when. Return or a click opens that very place. All words have to occur in the meeting; "quotes" keep words together, parts of words count, and case and accents do not matter. The search always covers all folders and stays on this Mac.
 
+Guests of the event and speakers you gave a name count as well, together with other words or alone: "anna price" finds the meeting Anna was invited to in which the price came up, and the row says who matches. Names match from the start of a word.
+
+Months ("October", "Oktober 2025"), years, "yesterday" and "last week" limit the search to that time, in English and German; without a year it is the last such month. The limit stands next to the field or the heading. Click it to look for the word itself, for example if May is a person; words in quotes are never a time.
+
 ### Searching a transcript and correcting names
 
 ⌘F searches the transcript of the open meeting, also while it is recorded. Case and accents do not matter. The pencil next to the number of hits (⌥Return) corrects the spelling of the word everywhere in the meeting. You can also select a misheard name in the transcript and choose "Correct spelling…".
@@ -152,7 +156,7 @@ The six to remember:
 
 | Keys | Where | What |
 | --- | --- | --- |
-| ⌘K | everywhere | search meetings: titles, also the one from the calendar, then what was said and written |
+| ⌘K | everywhere | search meetings: titles, also the one from the calendar, then people and what was said and written |
 | ⌘J | everywhere | ask a question, or bring the chat back |
 | ⌘N | everywhere | record, or show the running recording |
 | ⇧⌘S | everywhere | stop the recording |

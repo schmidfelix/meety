@@ -87,12 +87,15 @@ fn speaker(conn: &Connection, id: &str, guests: &[String], lines: &[Segment]) ->
     }
     let now = lines.iter().find(|l| l.key == *key).map(|l| l.speaker.clone()).unwrap_or_default();
     // Hex may know the voice by its real name.
-    let unnamed = now == "Others" || now.strip_prefix("Speaker ").is_some_and(|n| n.parse::<u32>().is_ok());
-    Ok(unnamed.then(|| Speaker { key: (*key).to_owned(), now, name }))
+    Ok(unnamed(&now).then(|| Speaker { key: (*key).to_owned(), now, name }))
+}
+
+pub fn unnamed(speaker: &str) -> bool {
+    speaker == "Others" || speaker.strip_prefix("Speaker ").is_some_and(|n| n.parse::<u32>().is_ok())
 }
 
 /// Somebody's name as the calendar has it, `None` for a shared mailbox.
-fn person(guest: &str) -> Option<String> {
+pub fn person(guest: &str) -> Option<String> {
     let name = filing::guest(guest).0;
     let name = name.split_whitespace().filter(|w| !w.contains('@')).collect::<Vec<_>>().join(" ");
     let shared = [

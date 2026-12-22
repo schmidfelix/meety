@@ -1,20 +1,22 @@
 //! Looks for the words of the search field in what was said and written: summaries, own notes and transcripts. Titles
-//! are matched at once in `ui.rs` and stay on top; this runs beside it and adds the meetings below them.
+//! are matched at once in `ui.rs` and stay on top; this runs beside it and adds the meetings below them. Guests and named
+//! speakers count as well, and words such as "October" or "gestern" say when it was.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use rune::{El, Latest, TextHighlight, Tx, row, text};
-use rune_kit::Kit;
+use rune::{El, Latest, TextHighlight, Tx, icon, row, text};
+use rune_kit::{Kit, glyphs};
 use rusqlite::Connection;
 
 use crate::db::{self, Result};
 use crate::detail::{NOTES, QUOTE};
 use crate::find;
-use crate::manage::{self, short_day};
+use crate::manage::{self, pressed_chip, short_day};
+use crate::names;
 use crate::record;
 use crate::summary;
 use crate::ui::{Answer, State, clock, list_row, pressable};
@@ -23,6 +25,7 @@ use crate::ui::{Answer, State, clock, list_row, pressable};
 pub const SHOWN: usize = 5;
 /// Id of the row that shows the rest.
 pub const ALL: &str = "show-all";
+const PERIOD: &str = "period";
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Spot {
@@ -34,6 +37,8 @@ pub enum Spot {
         speaker: String,
         start_ms: i64,
     },
+    /// Nothing was found but the people.
+    People,
 }
 
 /// The best place in a meeting, or in notes without one.
@@ -44,6 +49,26 @@ pub struct Found {
     pub line: String,
     /// How many lines are as good.
     pub count: usize,
+    /// Guests and speakers whose names match.
+    pub people: Vec<String>,
+    pub at_ms: i64,
+}
+
+/// What the words for a time in the field stand for.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Period {
+    pub label: String,
+    /// From the first moment to the one after the last.
+    pub range: Range<i64>,
+    /// Those words, folded. They are not looked for.
+    words: Vec<String>,
+}
+
+impl Period {
+    /// For the middle of a sentence.
+    pub fn named(&self) -> String {
+        if self.label.ends_with(|c: char| c.is_ascii_digit()) { self.label.clone() } else { self.label.to_lowercase() }
+    }
 }
 
 #[derive(Default)]
@@ -53,6 +78,11 @@ pub struct Inside {
     pub all: bool,
     /// The answer for what is in the field has not come yet.
     pub looking: bool,
+    /// What the field asks for.
+    pub terms: Vec<String>,
+    pub period: Option<Period>,
+    /// Words that could be a time, but the user wants them looked for.
+    plain: Vec<String>,
     answers: Latest<(String, Answer<Vec<Found>>)>,
     /// Counts the questions, so that a search nobody waits for any more ends early.
     turn: Arc<AtomicU64>,
@@ -64,21 +94,101 @@ impl Inside {
     }
 }
 
-/// The words, and what is in quotes as one piece. All of them have to occur.
-pub fn terms(query: &str) -> Vec<String> {
-    let mut terms = Vec::<String>::new();
+/// The words, and what is in quotes as one piece (`true`).
+fn pieces(query: &str) -> Vec<(String, bool)> {
+    let mut pieces = Vec::new();
     for (i, part) in query.split(['"', '“', '”', '„', '«', '»']).enumerate() {
         let words = part.split_whitespace();
         // A quote that is still open counts as well.
         let found =
             if i % 2 == 1 { vec![words.collect::<Vec<_>>().join(" ")] } else { words.map(str::to_owned).collect() };
-        for term in found.into_iter().filter(|t| !find::folded(t).is_empty()) {
-            if !terms.contains(&term) && terms.len() < 16 {
-                terms.push(term);
-            }
+        let found = found.into_iter().filter(|t| !find::folded(t).is_empty());
+        pieces.extend(found.map(|t| (t, i % 2 == 1)));
+    }
+    pieces
+}
+
+/// All of them have to occur.
+fn terms(pieces: Vec<(String, bool)>) -> Vec<String> {
+    let mut terms = Vec::new();
+    for (term, _) in pieces {
+        if !terms.contains(&term) && terms.len() < 16 {
+            terms.push(term);
         }
     }
     terms
+}
+
+/// Takes the words for a time out of `pieces`, unless they are in quotes or `plain`.
+fn period(pieces: &mut Vec<(String, bool)>, plain: &[String]) -> Result<Option<Period>> {
+    // German and English, folded.
+    const MONTHS: [&[&str]; 12] = [
+        &["januar", "janner", "january"],
+        &["februar", "february"],
+        &["marz", "march"],
+        &["april"],
+        &["mai", "may"],
+        &["juni", "june"],
+        &["juli", "july"],
+        &["august"],
+        &["september"],
+        &["oktober", "october"],
+        &["november"],
+        &["dezember", "december"],
+    ];
+    const LAST: [&str; 7] = ["letzte", "letzten", "letzter", "vergangene", "vergangenen", "vorige", "last"];
+    let words: Vec<String> = pieces
+        .iter()
+        .map(|(word, quoted)| {
+            let word = word.trim_matches(|c: char| !c.is_alphanumeric());
+            let word: String = find::folded(word).into_iter().map(|c| c.0).collect();
+            if *quoted || plain.contains(&word) { String::new() } else { word }
+        })
+        .collect();
+    let find = |fits: &dyn Fn(&str) -> bool| words.iter().position(|w| fits(w));
+    let month = find(&|w| MONTHS.iter().any(|m| m.contains(&w)));
+    let year = find(&|w| w.len() == 4 && w.starts_with("20") && w.bytes().all(|c| c.is_ascii_digit()));
+    let yesterday = find(&|w| ["gestern", "yesterday"].contains(&w));
+    let week = (1..words.len()).find(|i| ["woche", "week"].contains(&&*words[*i]) && LAST.contains(&&*words[i - 1]));
+    if month.or(year).or(yesterday).or(week).is_none() {
+        return Ok(None);
+    }
+    // Only for the local time.
+    let conn = Connection::open_in_memory()?;
+    let now = "SELECT CAST(strftime('%Y', 'now', 'localtime') AS INTEGER), strftime('%m', 'now', 'localtime') + 0";
+    let (this_year, this_month): (i32, usize) = conn.query_row(now, [], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    // "Budget 2030" is not about when the meeting was.
+    let year = year.and_then(|at| Some((at, words[at].parse().ok().filter(|y| *y <= this_year)?)));
+    let (mut taken, label, from, length) = if let Some(at) = month {
+        let month = MONTHS.iter().position(|m| m.contains(&&*words[at])).unwrap_or_default() + 1;
+        // Without a year the last one there was, which can be the one that is not over yet.
+        let past = this_year - i32::from(month > this_month);
+        let of = year.map_or(past, |(_, year)| year);
+        let taken = [Some(at), year.map(|y| y.0)].into_iter().flatten().collect();
+        (taken, format!("{} {of}", db::MONTHS[month - 1]), format!("'{of}-{month:02}-01'"), "+1 month")
+    } else if let Some((at, year)) = year {
+        (vec![at], year.to_string(), format!("'{year}-01-01'"), "+1 year")
+    } else if let Some(at) = yesterday {
+        (vec![at], "Yesterday".into(), "'now', 'localtime', 'start of day', '-1 day'".into(), "+1 day")
+    } else if let Some(at) = week {
+        // From Monday to Sunday.
+        let from = "'now', 'localtime', 'start of day', 'weekday 0', '-13 days'";
+        (vec![at - 1, at], "Last week".into(), from.into(), "+7 days")
+    } else {
+        return Ok(None);
+    };
+    let sql = format!("SELECT unixepoch({from}, 'utc') * 1000, unixepoch({from}, '{length}', 'utc') * 1000");
+    let range = conn.query_row(&sql, [], |r| Ok(r.get(0)?..r.get(1)?))?;
+    let named = taken.iter().map(|at| words[*at].clone()).collect();
+    // "im Oktober", "last October"
+    if let Some(before) = month.and_then(|at| at.checked_sub(1))
+        && (["im", "in"].contains(&&*words[before]) || LAST.contains(&&*words[before]))
+    {
+        taken.push(before);
+    }
+    let mut at = 0..;
+    pieces.retain(|_| !at.next().is_some_and(|at| taken.contains(&at)));
+    Ok(Some(Period { label, range, words: named }))
 }
 
 /// The index knows words from three letters on. Shorter ones only narrow down what the others find.
@@ -109,33 +219,67 @@ fn mask(text: &str, terms: &[Vec<(char, Range<usize>)>]) -> u16 {
     terms.iter().enumerate().map(|(i, t)| u16::from(has(t)) << i).sum()
 }
 
+/// Where a term is in a name: at the start of a word, as "Anna" is not Johanna, and as all of it if it is short.
+fn in_name(name: &str, term: &[(char, Range<usize>)]) -> Option<Range<usize>> {
+    let name = find::folded(name);
+    let ends = |at: usize| name.get(at).is_none_or(|c| !c.0.is_alphanumeric());
+    let at = name.windows(term.len().max(1)).enumerate().position(|(at, part)| {
+        (at == 0 || ends(at - 1))
+            && (term.len() >= 3 || ends(at + term.len()))
+            && part.iter().zip(term).all(|(a, b)| a.0 == b.0)
+    })?;
+    Some(name[at].1.start..name.get(at + term.len() - 1)?.1.end)
+}
+
 #[derive(Default)]
 struct Candidate {
     id: String,
     at_ms: i64,
     /// Terms in the title, which the row shows as well.
     title: u16,
+    /// Terms in the names of guests and speakers, and those names.
+    people: u16,
+    names: Vec<String>,
     notes: String,
     /// Rows of the index: number, line of the transcript, terms.
     said: Vec<(i64, i64, u16)>,
     summary: Option<i64>,
 }
 
-/// Meetings with all terms in them, or in their title, and at least one in what was said or written. First those with
-/// the most terms in one line, then the newest. `stop`: nobody waits for the answer any more.
-pub fn run(conn: &Connection, terms: &[String], stop: impl Fn() -> bool) -> Result<Vec<Found>> {
+impl Candidate {
+    /// The terms the name has. It is known from now on if there are any.
+    fn person(&mut self, name: String, terms: &[Vec<(char, Range<usize>)>]) -> u16 {
+        let has = terms.iter().enumerate().map(|(i, t)| u16::from(in_name(&name, t).is_some()) << i).sum();
+        self.people |= has;
+        if has != 0 && !self.names.contains(&name) {
+            self.names.push(name);
+        }
+        has
+    }
+}
+
+/// Meetings with all terms in them, their title or the names of the people, and at least one of them not in the title.
+/// First those with the most terms in one line and the people, then the newest. `stop`: nobody waits for the answer any
+/// more.
+pub fn run(
+    conn: &Connection,
+    terms: &[String],
+    within: Option<Range<i64>>,
+    stop: impl Fn() -> bool,
+) -> Result<Vec<Found>> {
     // All queries on the same state, even if the import comes in between.
     let conn = conn.unchecked_transaction()?;
     let folded: Vec<_> = terms.iter().map(|t| find::folded(t)).collect();
     let mut all: Vec<Candidate> = Vec::new();
     let sql = format!(
-        "SELECT m.id, m.started_at_ms, {}, coalesce(n.html, '') FROM meetings m LEFT JOIN notes n ON n.id = m.id
-         UNION ALL SELECT id, coalesce(event_start_ms, created_at_ms), coalesce(title, event_title, ''), html FROM notes
-         WHERE id NOT IN (SELECT id FROM meetings)",
+        "SELECT * FROM (SELECT m.id, m.started_at_ms AS at, {}, coalesce(n.html, ''), m.attendees
+         FROM meetings m LEFT JOIN notes n ON n.id = m.id
+         UNION ALL SELECT id, coalesce(event_start_ms, created_at_ms), coalesce(title, event_title, ''), html, NULL
+         FROM notes WHERE id NOT IN (SELECT id FROM meetings)) WHERE ?1 IS NULL OR at >= ?1 AND at < ?2",
         "coalesce(m.user_title, m.ai_title, m.event_title, m.title)"
     );
     let mut q = conn.prepare(&sql)?;
-    let mut rows = q.query([])?;
+    let mut rows = q.query([within.as_ref().map(|w| w.start), within.as_ref().map(|w| w.end)])?;
     while let Some(r) = rows.next()? {
         let (title, html): (String, String) = (r.get(2)?, r.get(3)?);
         let notes = if html.is_empty() { html } else { summary::plain(&html) };
@@ -146,6 +290,9 @@ pub fn run(conn: &Connection, terms: &[String], stop: impl Fn() -> bool) -> Resu
             notes,
             ..Default::default()
         });
+        let guests = db::split_lines(r.get(4)?);
+        let candidate = all.last_mut().into_iter();
+        candidate.for_each(|c| guests.iter().filter_map(|g| names::person(g)).for_each(|n| _ = c.person(n, &folded)));
     }
     let index: HashMap<String, usize> = all.iter().enumerate().map(|(i, c)| (c.id.clone(), i)).collect();
 
@@ -178,6 +325,29 @@ pub fn run(conn: &Connection, terms: &[String], stop: impl Fn() -> bool) -> Resu
             }
         }
     }
+    let mut q = conn.prepare(
+        "SELECT meeting_id, key, name FROM speaker_names UNION ALL SELECT meeting_id, key, name FROM speakers p
+         WHERE NOT EXISTS (SELECT 1 FROM speaker_names WHERE meeting_id = p.meeting_id AND key = p.key)",
+    )?;
+    let mut rows = q.query([])?;
+    while let Some(r) = rows.next()? {
+        let Some(c) = index.get(r.get_ref(0)?.as_str()?).map(|i| &mut all[*i]) else { continue };
+        let (key, name): (String, String) = (r.get(1)?, r.get(2)?);
+        if key == db::ME || names::unnamed(&name) || !folded.iter().any(|t| in_name(&name, t).is_some()) {
+            continue;
+        }
+        // Without those of whom everything was removed.
+        let mut q = conn.prepare_cached(
+            "SELECT seq FROM segments
+             WHERE meeting_id = ?1 AND source = 'system' AND coalesce(speaker, 'system') = ?2",
+        )?;
+        let lines: HashSet<i64> = q.query_map([&c.id, &key], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+        if !lines.is_empty() {
+            let has = c.person(name, &folded);
+            // Their own words come first.
+            c.said.iter_mut().filter(|l| lines.contains(&l.1)).for_each(|l| l.2 |= has);
+        }
+    }
     let short: Vec<usize> = (0..terms.len()).filter(|i| !is_long(&terms[*i])).collect();
     // Said somewhere in the meeting, by the short terms.
     let mut elsewhere: HashMap<usize, u16> = HashMap::new();
@@ -197,7 +367,8 @@ pub fn run(conn: &Connection, terms: &[String], stop: impl Fn() -> bool) -> Resu
             let c = &mut all[*i];
             let hit = known.get(&rowid);
             let has = elsewhere.entry(*i).or_default();
-            if hit.is_none() && (*has == wanted || c.said.is_empty() && c.summary.is_none() && c.notes.is_empty()) {
+            let nothing = c.people == 0 && c.said.is_empty() && c.summary.is_none() && c.notes.is_empty();
+            if hit.is_none() && (*has == wanted || nothing) {
                 continue;
             }
             let m = mask(r.get_ref(2)?.as_str()?, &words);
@@ -233,14 +404,16 @@ pub fn run(conn: &Connection, terms: &[String], stop: impl Fn() -> bool) -> Resu
         let notes: Vec<_> = lines(&c.notes).collect();
         let masks = || summary.iter().chain(&notes).map(|l| l.1).chain(c.said.iter().map(|l| l.2));
         let here = masks().fold(0, |a, b| a | b);
-        let everywhere = here | c.title | elsewhere.get(&i).copied().unwrap_or_default();
-        if here == 0 || everywhere.count_ones() as usize != terms.len() {
+        let everywhere = here | c.title | c.people | elsewhere.get(&i).copied().unwrap_or_default();
+        if here | c.people == 0 || everywhere.count_ones() as usize != terms.len() {
             continue;
         }
         let best = masks().map(u16::count_ones).max().unwrap_or_default();
         let count = masks().filter(|m| m.count_ones() == best).count();
         let text = |lines: &[(&str, u16)]| Some(lines.iter().find(|l| l.1.count_ones() == best)?.0.trim().to_owned());
-        let (spot, line) = if let Some(line) = text(&summary) {
+        let (spot, line) = if here == 0 {
+            (Spot::People, String::new())
+        } else if let Some(line) = text(&summary) {
             (Spot::Summary, line)
         } else if let Some(line) = text(&notes) {
             (Spot::Notes, line)
@@ -251,7 +424,9 @@ pub fn run(conn: &Connection, terms: &[String], stop: impl Fn() -> bool) -> Resu
             };
             (Spot::Said { seq: line.seq, speaker: line.speaker, start_ms: line.start_ms }, line.text)
         };
-        found.push((best, c.at_ms, Found { id: c.id.clone(), spot, line, count }));
+        let best = masks().map(|m| (m | c.people).count_ones()).max().unwrap_or(c.people.count_ones());
+        let people = c.names.clone();
+        found.push((best, c.at_ms, Found { id: c.id.clone(), spot, line, count, people, at_ms: c.at_ms }));
     }
     found.sort_by_key(|(best, at, _)| std::cmp::Reverse((*best, *at)));
     Ok(found.into_iter().map(|(_, _, f)| f).collect())
@@ -268,7 +443,8 @@ impl State {
     /// Asks for what is in the field now. What is shown stays until the answer is there.
     pub fn look_inside(&mut self) {
         let turn = self.inside.turn.fetch_add(1, Ordering::Relaxed) + 1;
-        let terms = terms(&self.query.text);
+        let terms = self.inside.terms.clone();
+        let within = self.inside.period.as_ref().map(|p| p.range.clone());
         let dir = self.back.as_ref().map(|b| b.dir.clone()).filter(|_| terms.iter().any(|t| is_long(t)));
         self.inside.looking = dir.is_some();
         let Some(dir) = dir else {
@@ -280,7 +456,7 @@ impl State {
         self.inside.answers.request(self.query.text.clone(), move |query| {
             let search = |dir: &Path| {
                 // Its own connection: opening a meeting must not wait for this.
-                run(&db::open_read_only(dir)?, &terms, || now.load(Ordering::Relaxed) != turn)
+                run(&db::open_read_only(dir)?, &terms, within, || now.load(Ordering::Relaxed) != turn)
             };
             (query, search(&dir).map_err(|e| e.to_string()))
         });
@@ -288,9 +464,29 @@ impl State {
 
     /// The field changed. What no longer fits goes at once, the rest is shown right away with the new marks.
     pub fn narrow(&mut self) {
-        let terms = terms(&self.query.text);
-        self.inside.all = false;
-        self.inside.found.retain(|f| terms.iter().all(|t| !find::hits(&f.line, &find::folded(t)).is_empty()));
+        let mut pieces = pieces(&self.query.text);
+        let inside = &mut self.inside;
+        let there =
+            |word: &String| find::folded(&self.query.text).iter().map(|c| c.0).collect::<String>().contains(word);
+        inside.plain.retain(there);
+        // Without a date the words are words.
+        inside.period = period(&mut pieces, &inside.plain).unwrap_or_default();
+        inside.terms = terms(pieces);
+        inside.all = false;
+        let terms: Vec<_> = inside.terms.iter().map(|t| find::folded(t)).collect();
+        let has = |f: &Found, t: &[_]| {
+            !find::hits(&f.line, t).is_empty() || f.people.iter().any(|name| in_name(name, t).is_some())
+        };
+        let within = inside.period.as_ref().map(|p| &p.range);
+        inside.found.retain(|f| within.is_none_or(|w| w.contains(&f.at_ms)) && terms.iter().all(|t| has(f, t)));
+    }
+
+    /// The words for a time are looked for like any others.
+    fn drop_period(&mut self, tx: &mut Tx) {
+        let Some(period) = self.inside.period.take() else { return };
+        self.inside.plain.extend(period.words);
+        self.query_changed(tx);
+        self.focus_search(tx);
     }
 
     /// Takes the answer in. Titles and the row chosen stay where they are.
@@ -321,11 +517,14 @@ impl State {
         let found = self.searching().then(|| self.shown_inside().find(|f| f.id == id).cloned()).flatten();
         self.open(id, None, tx);
         let (Some(found), Some(open)) = (found, &mut self.open) else { return };
+        if found.spot == Spot::People {
+            return;
+        }
         let said = matches!(found.spot, Spot::Said { .. });
         if !said {
             open.wanted = Some(found.spot == Spot::Notes);
         }
-        open.seek = Some(Seek { spot: found.spot, line: found.line, terms: terms(&self.query.text) });
+        open.seek = Some(Seek { spot: found.spot, line: found.line, terms: self.inside.terms.clone() });
         if said || !self.roomy() {
             self.transcript_open = said;
         }
@@ -370,18 +569,47 @@ fn excerpt(line: &str, terms: &[String]) -> String {
 
 /// A meeting in which something was found: title, date and the line.
 pub fn result(s: &State, found: &Found, chosen: bool, k: &Kit) -> El {
-    let terms = terms(&s.query.text);
-    let line = excerpt(&found.line, &terms);
-    let marked = marks(&line, &terms);
+    let terms = &s.inside.terms;
+    let line = excerpt(&found.line, terms);
     let color = k.c.text_accent.alpha(0.22);
+    let marked = marks(&line, terms).into_iter().map(|r| TextHighlight::new(r, color));
+    let folded: Vec<_> = terms.iter().map(|t| find::folded(t)).collect();
+    let speaker = match &found.spot {
+        Spot::Said { speaker, .. } => speaker.as_str(),
+        _ => "",
+    };
+    // Who says the line stands before it already.
+    let others: Vec<&str> = found.people.iter().map(String::as_str).filter(|n| *n != speaker).collect();
+    let alone = found.spot == Spot::People;
+    let people = (!others.is_empty()).then(|| {
+        let mut label = String::from("with ");
+        let mut marked = Vec::new();
+        for (i, name) in others.iter().enumerate() {
+            label += if i > 0 { ", " } else { "" };
+            let at = label.len();
+            marked.extend(folded.iter().filter_map(|t| in_name(name, t)).map(|r| r.start + at..r.end + at));
+            label += name;
+        }
+        marked.sort_by_key(|r| r.start);
+        // The line gives way, not the name.
+        let whole = label.chars().count() <= 24;
+        let label = text(label).font(k.ty.ui_medium).color(k.c.text_muted);
+        let label = match alone {
+            true => label.truncate().shrink(),
+            false if whole => label,
+            false => label.truncate().min_w(100.0).max_w(180.0),
+        };
+        label.text_highlights(marked.into_iter().map(|r| TextHighlight::new(r, color))).key("people")
+    });
     let who = match &found.spot {
         Spot::Said { speaker, start_ms, .. } => Some(format!("{speaker} {}", clock(*start_ms))),
         _ => None,
     };
     let glyph = match found.spot {
         Spot::Said { .. } => &QUOTE,
-        Spot::Summary => &rune_kit::glyphs::FILE_TEXT,
+        Spot::Summary => &glyphs::FILE_TEXT,
         Spot::Notes => &NOTES,
+        Spot::People => &manage::PEOPLE,
     };
     let said = text(line).font(k.ty.ui).color(k.c.text_muted).truncate().shrink();
     let more = (found.count > 1).then(|| {
@@ -396,8 +624,13 @@ pub fn result(s: &State, found: &Found, chosen: bool, k: &Kit) -> El {
         .min_w(0.0)
         .gap(6.0)
         .center_y()
-        .children(who.map(|who| text(who).font(k.ty.ui_medium).color(k.c.text_muted).key("who")))
-        .child(said.text_highlights(marked.into_iter().map(|r| TextHighlight::new(r, color))).key("line"))
+        .children(who.map(|who| {
+            let marked: Vec<_> = folded.iter().filter_map(|t| in_name(speaker, t)).collect();
+            let who = text(who).font(k.ty.ui_medium).color(k.c.text_muted).key("who");
+            who.text_highlights(marked.into_iter().map(|r| TextHighlight::new(r, color)))
+        }))
+        .children((!alone).then(|| said.text_highlights(marked).key("line")))
+        .children(people)
         .children(more);
     let id = found.id.clone();
     let press = move |s: &mut State, tx: &mut Tx| s.row_pressed(id.clone(), tx);
@@ -407,6 +640,16 @@ pub fn result(s: &State, found: &Found, chosen: bool, k: &Kit) -> El {
     }
     let Some(l) = s.record.loose.iter().find(|l| l.id == found.id) else { return row() };
     list_row(glyph, record::loose_title(l), Some(facts), None, &short_day(&l.day, false), chosen, k).on_press(press)
+}
+
+/// The time the field stands for. A click makes the words for it ordinary ones.
+pub fn chip(s: &State, k: &Kit) -> Option<El> {
+    let label = &s.inside.period.as_ref()?.label;
+    let content = row()
+        .child(text(label.clone()).font(k.ty.ui).color(k.c.text_base))
+        .child(icon(&glyphs::CLOSE, 12.0).color(k.c.icon_muted));
+    let chip = pressed_chip(content, true, k).label(format!("Only {label}, remove")).key(PERIOD);
+    Some(chip.on_press(|s: &mut State, tx: &mut Tx| s.drop_period(tx)))
 }
 
 /// The row that shows the results that are left out.
@@ -447,7 +690,7 @@ mod tests {
 
     /// Meeting, line and number of places.
     fn search(conn: &Connection, query: &str) -> Vec<(String, String, usize)> {
-        let found = run(conn, &terms(query), || false).unwrap();
+        let found = run(conn, &terms(pieces(query)), None, || false).unwrap();
         found.into_iter().map(|f| (f.id, f.line, f.count)).collect()
     }
 
@@ -457,7 +700,7 @@ mod tests {
 
     #[test]
     fn a_word_of_nothing_but_an_accent_is_none() {
-        assert_eq!(terms("pumpe \u{301} \"\u{301}\""), ["pumpe"]);
+        assert_eq!(terms(pieces("pumpe \u{301} \"\u{301}\"")), ["pumpe"]);
     }
 
     #[test]
@@ -511,6 +754,140 @@ mod tests {
         assert!(ids(&conn, "kürbis").is_empty(), "nor what the summary made of it");
         trash::delete(&mut conn, &["well".into(), "draft-1".into()], 2).unwrap();
         assert!(ids(&conn, "hang").is_empty());
+    }
+
+    #[test]
+    fn people_count_along_with_the_words() {
+        let dir = crate::hex::tests::temp_dir("inside-people");
+        let mut conn = db::open(&dir).unwrap();
+        let guests = |conn: &Connection, id: &str, guests: &str| {
+            conn.execute("UPDATE meetings SET attendees = ?2 WHERE id = ?1", [id, guests]).unwrap();
+        };
+        meeting(&mut conn, "guest", "Angebot", 4_000, &["Der Preis steht", "KI kommt später"]);
+        guests(&conn, "guest", "Johanna Lind\nanna.berg@nordwind.example");
+        let lines = ["Der Preis ist hoch", "Gut", "Welcher Preis", "Der Preis bleibt"];
+        meeting(&mut conn, "speaker", "Runde", 3_000, &lines);
+        db::rename_speaker(&conn, "speaker", db::OTHERS, "Anna").unwrap();
+        meeting(&mut conn, "said", "Plan", 2_000, &["Anna will den Preis wissen"]);
+        meeting(&mut conn, "neither", "Preis", 1_000, &["Der Preis steht", "Johanna"]);
+        guests(&conn, "neither", "Johanna Lind");
+
+        let look = |query: &str| run(&conn, &terms(pieces(query)), None, || false).unwrap();
+        let found = look("anna preis");
+        let of = |id: &str| found.iter().find(|f| f.id == id).unwrap();
+        assert_eq!(ids(&conn, "anna preis"), ["guest", "speaker", "said", "neither"]);
+        assert_eq!((&*of("guest").line, &of("guest").people), ("Der Preis steht", &vec!["Anna Berg".to_owned()]));
+        assert_eq!((&*of("speaker").line, of("speaker").count), ("Der Preis bleibt", 1), "Anna's own words first");
+        assert_eq!(of("speaker").spot, Spot::Said { seq: 3, speaker: "Anna".into(), start_ms: 27_000 });
+        assert!(of("said").people.is_empty() && of("neither").people.is_empty(), "Johanna is not Anna");
+        // On their own and with the title.
+        for query in ["berg", "berg angebot", "\"anna berg\""] {
+            let found = look(query);
+            assert_eq!((&*found[0].id, &found[0].spot, found.len()), ("guest", &Spot::People, 1), "{query}");
+        }
+        assert_eq!(ids(&conn, "berg ki"), ["guest"]);
+        assert!(ids(&conn, "berg jo").is_empty(), "short ones only as a whole name");
+        assert!(ids(&conn, "nordwind").is_empty() && ids(&conn, "others preis").is_empty());
+
+        // Nobody is left who said something.
+        let version = db::transcript(&conn, "speaker").unwrap().version;
+        trash::remove_lines(&mut conn, "speaker", version, &[1, 3], 1).unwrap();
+        assert_eq!(ids(&conn, "anna preis"), ["guest", "said", "neither"]);
+        trash::delete(&mut conn, &["guest".into()], 2).unwrap();
+        assert!(ids(&conn, "berg").is_empty());
+    }
+
+    #[test]
+    fn words_say_when_it_was() {
+        let conn = Connection::open_in_memory().unwrap();
+        let sql = |sql: &str| conn.query_row(&format!("SELECT {sql}"), [], |r| r.get::<_, String>(0)).unwrap();
+        let read = |query: &str, plain: &[&str]| {
+            let mut pieces = pieces(query);
+            let plain: Vec<String> = plain.iter().map(|w| (*w).to_owned()).collect();
+            let period = period(&mut pieces, &plain).unwrap();
+            let day = |ms: i64| sql(&format!("datetime({ms} / 1000, 'unixepoch', 'localtime')"));
+            (terms(pieces).join(" "), period.map(|p| (p.label, day(p.range.start), day(p.range.end))))
+        };
+        let of = |rest: &str, label: &str, from: &str, to: &str| {
+            (rest.to_owned(), Some((label.to_owned(), format!("{from} 00:00:00"), format!("{to} 00:00:00"))))
+        };
+        let october = of("anna preis", "October 2025", "2025-10-01", "2025-11-01");
+        for query in ["anna Oktober 2025 preis", "2025 anna im october, preis", "anna letzten OKTOBER preis 2025"] {
+            assert_eq!(read(query, &[]), october, "{query}");
+        }
+        assert_eq!(read("märz 2024", &[]), of("", "March 2024", "2024-03-01", "2024-04-01"));
+        assert_eq!(read("2025?", &[]), of("", "2025", "2025-01-01", "2026-01-01"));
+        let [today, yesterday] = ["0", "-1"].map(|n| sql(&format!("date('now', 'localtime', '{n} days')")));
+        for query in ["gestern", "Yesterday"] {
+            assert_eq!(read(query, &[]), of("", "Yesterday", &yesterday, &today));
+        }
+        for query in ["preis letzte Woche", "last week preis"] {
+            let (rest, period) = read(query, &[]);
+            let (label, from, to) = period.unwrap();
+            assert_eq!((&*rest, &*label), ("preis", "Last week"));
+            let week = format!("strftime('%w', '{from}') = '1' AND julianday('{to}') - julianday('{from}') = 7");
+            assert_eq!(sql(&format!("iif({week}, 'whole', '{from} {to}')")), "whole");
+            assert!(*to <= *today && sql(&format!("date('{to}', '+7 days')")) > today, "{from} {to}");
+        }
+        // Without a year it is the last one, this month included.
+        let (_, period) = read("august", &[]);
+        let (_, from, _) = period.unwrap();
+        assert!(*from <= *today && sql(&format!("date('{from}', '+1 year')")) > today);
+        for (query, plain) in [
+            ("\"oktober\" maier", &[][..]),
+            ("mai preis", &["mai"]),
+            ("budget 2999", &[]),
+            ("version 20255 nächste woche", &[]),
+        ] {
+            assert_eq!(read(query, plain), (query.replace('"', ""), None));
+        }
+        assert_eq!(read("mai 2025", &["mai"]).0, "mai", "the rest still counts");
+    }
+
+    #[test]
+    fn the_time_can_be_taken_away() {
+        let (mut rt, dir, _say) = opened("inside-when", "Pumpe");
+        let mut conn = db::open(&dir).unwrap();
+        // Noon in UTC on October 5, 2025 and September 5, 2025.
+        let [october, september] = [1_759_665_600_000, 1_757_073_600_000];
+        meeting(&mut conn, "o1", "Pumpe Hof", october, &["Gut"]);
+        meeting(&mut conn, "o2", "Hof", october + 1, &["Die Pumpe"]);
+        meeting(&mut conn, "s1", "Pumpe Beet", september, &["Pumpe seit Oktober 2025"]);
+        rt.update(|s, tx| {
+            s.back(tx);
+            s.reload();
+        });
+        wait(&mut rt, |s| s.meetings.len() == 5);
+        let look = |rt: &mut Runtime<State>, query: &str| {
+            rt.update(|s, tx| {
+                s.query = rune::TextEdit::new(query);
+                s.query_changed(tx);
+            });
+            rt.frame(1.0 / 60.0);
+        };
+        let list = |s: &State| s.ids().map(str::to_owned).collect::<Vec<_>>();
+        look(&mut rt, "pumpe oktober 2025");
+        assert_eq!((list(&rt.state), rt.state.inside.looking), (vec!["o1".into()], true), "titles at once");
+        wait(&mut rt, |s| !s.inside.looking);
+        assert_eq!(list(&rt.state), ["o1", "o2"]);
+        assert!(rt.find(PERIOD).is_some());
+        // Only the time: all of it, without waiting.
+        look(&mut rt, "oktober 2025");
+        assert_eq!((list(&rt.state), rt.state.inside.looking), (vec!["o2".into(), "o1".into()], false));
+        // Nothing there, but the way back is.
+        look(&mut rt, "beet oktober 2025");
+        wait(&mut rt, |s| !s.inside.looking);
+        assert!(list(&rt.state).is_empty() && rt.find(PERIOD).is_some());
+
+        look(&mut rt, "pumpe oktober 2025");
+        rt.update(|s, tx| s.drop_period(tx));
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find(PERIOD).is_none() && rt.state.query.text == "pumpe oktober 2025");
+        wait(&mut rt, |s| !s.inside.looking);
+        assert_eq!(list(&rt.state), ["s1"], "it is a word now");
+        look(&mut rt, "pumpe");
+        look(&mut rt, "pumpe oktober 2025");
+        assert!(rt.find(PERIOD).is_some(), "only as long as it was there");
     }
 
     #[test]
@@ -675,14 +1052,30 @@ mod tests {
                 crate::live::save_notes(&conn, &id, &notes).unwrap();
             }
         }
-        for query in
-            ["the", "meeting", "transcript", "nowhere", "meeting transcript", "\"in the settings\"", "the of", "hex cl"]
-        {
+        let people = "UPDATE meetings SET attendees = 'Carla Lind' || char(10) || 'anna.berg@nordwind.example';
+             INSERT OR IGNORE INTO speaker_names SELECT id, 'system', 'Anna' FROM meetings";
+        conn.execute_batch(people).unwrap();
+        for query in [
+            "the",
+            "meeting",
+            "transcript",
+            "nowhere",
+            "meeting transcript",
+            "\"in the settings\"",
+            "the of",
+            "hex cl",
+            "anna",
+            "anna transcript",
+            "transcript november 2023",
+        ] {
             let mut found = 0;
             let mut times: Vec<_> = (0..7)
                 .map(|_| {
                     let t = Instant::now();
-                    found = run(&db::open_read_only(&dir).unwrap(), &terms(query), || false).unwrap().len();
+                    let mut pieces = pieces(query);
+                    let within = period(&mut pieces, &[]).unwrap().map(|p| p.range);
+                    let conn = db::open_read_only(&dir).unwrap();
+                    found = run(&conn, &terms(pieces), within, || false).unwrap().len();
                     t.elapsed()
                 })
                 .collect();
