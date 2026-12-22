@@ -963,4 +963,23 @@ mod tests {
         chat(&conn, &dir, "meeting", Some("r1"), None, &*ask);
         assert_eq!(sent.lock().unwrap().len(), 0);
     }
+
+    #[test]
+    fn a_late_recording_is_without_ai_like_the_meeting_from_the_notes() {
+        let mut conn = db::open(&temp_dir("gate-late")).unwrap();
+        let e = event("e", NOW - 3 * HOUR);
+        live::save_notes(&conn, "event-e", "<p>Notes</p>").unwrap();
+        live::plan(&conn, "event-e", &e).unwrap();
+        crate::from_notes::make(&mut conn, "event-e", "notes-1", NOW, |_, _| Ok(vec![e.clone()])).unwrap();
+        set_meeting(&conn, "notes-1", true).unwrap();
+        add(&mut conn, "r1", 3, RARE, false);
+        filing::link(&mut conn, "r1", Some(&e), false).unwrap();
+        let (sent, ask) = listener();
+        summarize(&mut conn, &[], &*ask);
+        assert!(sent.lock().unwrap().is_empty());
+        // Turned on for this one, it stays on when its guests change.
+        set_meeting(&conn, "r1", false).unwrap();
+        filing::link(&mut conn, "r1", Some(&e), false).unwrap();
+        assert!(!is_off(&conn, "r1").unwrap());
+    }
 }

@@ -412,6 +412,8 @@ pub fn link_in(tx: &Transaction, id: &str, event: Option<&Event>, by_user: bool)
         let names = here.filter_map(|a| a.name.as_ref().or(a.email.as_ref())).map(|n| clean(n));
         names.filter(|n| !n.is_empty()).take(50).collect::<Vec<_>>().join("\n")
     });
+    let sql = "SELECT event_id FROM meetings WHERE id = ?1";
+    let before: Option<String> = tx.query_row(sql, [id], |r| r.get(0)).optional()?.flatten();
     tx.execute(
         "UPDATE meetings SET event_id = ?2, event_title = ?3, attendees = ?4, series = ?5, event_by_user = ?6,
              companies = ?7
@@ -430,6 +432,17 @@ pub fn link_in(tx: &Transaction, id: &str, event: Option<&Event>, by_user: bool)
         let known: Option<String> = tx.query_row(sql, [id], |r| r.get(0)).optional()?.flatten();
         if !known.is_some_and(|e| event.is(&e)) {
             gate::hand_over(tx, &notes, id)?;
+        }
+    }
+    // And about the meeting made from their notes. Once, as AI may be turned on for this one alone.
+    if let Some(event) = event.filter(|e| !before.is_some_and(|b| e.is(&b))) {
+        let sql = "SELECT id, event_id FROM meetings WHERE from_notes AND id <> ?1 AND event_id <> ''
+                       AND id IN (SELECT id FROM no_ai)";
+        let mut q = tx.prepare(sql)?;
+        let off: Vec<(String, String)> =
+            q.query_map([id], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
+        if let Some((notes, _)) = off.iter().find(|(_, of)| event.is(of)) {
+            gate::hand_over(tx, notes, id)?;
         }
     }
     db::index_title(tx, id)
