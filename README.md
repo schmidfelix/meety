@@ -6,7 +6,7 @@ Record (⌘N) starts a recording in Hex and opens a page for notes; from a folde
 
 Closing the window leaves Meety running, so imports, summaries and answers go on. The Dock icon brings the window back, ⌘Q quits. "New Meeting" and "Stop Recording" are also in the File menu, so they work without the window.
 
-Meety summarizes every new meeting through the signed-in `claude` CLI, which sends the transcript to Anthropic, along with the event title and the names of the people invited if a calendar is connected. Summary, title and speaker names can be changed in the app; every bullet point carries its references from the transcript. ⇧⌘C copies the summary, formatted for mail and documents and as Markdown for the rest, without references; a selection and the answers in a chat can be copied the same way. Meetings are kept in folders and tags, and a series stays in its folder by itself.
+Meety summarizes every new meeting through the signed-in `claude` CLI, which sends the transcript to Anthropic, along with the event title and the names of the people invited if a calendar is connected. Summary, title and speaker names can be changed in the app; every bullet point carries its references from the transcript. ⇧⌘C copies the summary, formatted for mail and documents and as Markdown for the rest, without references; a selection and the answers in a chat can be copied the same way. Meetings are kept in folders and tags, and a series stays in its folder by itself. A folder can have an emoji and a color, a few sentences for the AI about the client or project, and its own template for summaries.
 
 Ask questions about one meeting, a folder or all meetings, for example "What is still open from the last call with Nordwind, and how high was the offer?". Answers name the meetings and times they rest on, and a click opens them there. The chat floats above the page; ⇧⌘J makes it large and small again, Esc hides it, ⌘J brings it back. "/" in the empty field offers saved questions such as "Follow-up email"; they are answered in the language of the meeting. For meetings without a folder, the AI suggests one; nothing moves until you accept.
 
@@ -24,7 +24,7 @@ If you turn it on, the chat also looks things up in Missive, Gmail, Google Calen
 
 ### What is sent to Anthropic
 
-Everything goes through the `claude` CLI and its account. Guests are sent by name, never with their email address; if the calendar only knows the address, a name guessed from it and its web domain go instead. What you wrote under "About you" goes along with every request.
+Everything goes through the `claude` CLI and its account. Guests are sent by name, never with their email address; if the calendar only knows the address, a name guessed from it and its web domain go instead. What you wrote under "About you" goes along with every request. What you wrote about a folder goes along, with its name, for summaries of its meetings and for questions about the folder or one of its meetings; never for other meetings, questions about all meetings or folder suggestions.
 
 - **Summary**: transcript with speaker names, date, event title, people invited, your notes from the meeting, your template.
 - **Question about one meeting**: its title, date, transcript and summary, the chat so far, your template. While it is being recorded: the transcript up to that moment and your notes.
@@ -149,6 +149,7 @@ Real meeting content does not belong in the repository, not even as a screenshot
 - `src/summary.rs`: the summary as editor text, references and checkboxes
 - `src/mcp.rs`: MCP server `meety mcp`, search for the AI
 - `src/filing.rs`: folders, tags, assignment to events and series
+- `src/folder.rs`: emoji and color of a folder, its context for the AI and its template
 - `src/suggest.rs`: folder suggestions by the AI. `live_suggestions` checks them with the real AI, only on request
 - `src/trash.rs`: deleting meetings, undo, and erasing them for good
 - `src/unsaved.rs`: what the user wrote and the database does not have yet; retries, and quitting waits for it

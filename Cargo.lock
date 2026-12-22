@@ -157,6 +157,7 @@ dependencies = [
  "rune-kit",
  "rune-markdown",
  "rune-svg",
+ "rune-unicode",
  "rusqlite",
  "serde",
  "serde_json",

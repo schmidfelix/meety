@@ -15,6 +15,7 @@ use crate::chat;
 use crate::db::{self, Meeting};
 use crate::detail::{self, Open, Overlay, line_icon};
 use crate::filing::{self, Folder, Placed, Scope, Undo};
+use crate::folder;
 use crate::questions::{self, Question};
 use crate::ui::{QUICK, State, duration, fold};
 use crate::{live, suggest, trash, unsaved};
@@ -63,6 +64,8 @@ pub struct Manage {
     /// Name being edited: `Some(None)` creates a new folder.
     pub renaming: Option<Option<i64>>,
     folder_name: TextEdit,
+    /// The folder whose look or context is being changed.
+    pub folder: Option<folder::Editing>,
     pub picker: Option<Picker>,
     pub menu: Option<(MenuFor, f32, f32)>,
     note: Option<Note>,
@@ -172,7 +175,7 @@ impl State {
     /// Closes whatever floats above the page. It belongs to the page, so it goes when the page does.
     pub fn dismiss(&mut self) {
         let m = &mut self.manage;
-        (m.picker, m.menu, m.renaming) = (None, None, None);
+        (m.picker, m.menu, m.renaming, m.folder) = (None, None, None, None);
         (m.connecting, m.reviewing) = (false, false);
         if let Some(open) = &mut self.open {
             open.overlay = None;
@@ -967,13 +970,12 @@ pub fn sidebar(s: &State, mut bar: Sidebar, k: &Rc<Kit>) -> Sidebar {
     for id in s.meetings.iter().filter_map(|m| m.folder) {
         *count.entry(id).or_default() += 1;
     }
-    let base = |label: &str, open: bool| {
-        SidebarRow::new(label).icon(if open { &glyphs::FOLDER_OPEN } else { &glyphs::FOLDER }).height(32.0)
-    };
     for f in &m.folders {
         let id = f.id;
         let selected = shown == Some(id);
-        let mut line = base(&f.name, selected).selected(selected);
+        let color = if selected { k.c.icon_base } else { k.c.icon_muted };
+        let mark = folder::mark(f, 16.0, selected, color, k);
+        let mut line = SidebarRow::new(&f.name).avatar(mark).height(32.0).selected(selected);
         if m.renaming == Some(Some(id)) {
             bar = bar.child(editing(line).build(k).radius(16.0).key(format!("folder-{id}")));
             continue;
@@ -1009,7 +1011,9 @@ pub fn sidebar(s: &State, mut bar: Sidebar, k: &Rc<Kit>) -> Sidebar {
         bar = bar.child(line);
     }
     if m.renaming == Some(None) {
-        bar = bar.child(editing(base("", false)).build(k).radius(16.0).key("folder-new"));
+        bar = bar.child(
+            editing(SidebarRow::new("").icon(&glyphs::FOLDER).height(32.0)).build(k).radius(16.0).key("folder-new"),
+        );
     } else if m.folders.is_empty() && !s.meetings.is_empty() {
         bar = bar.child(
             text("Keep meetings together with a folder for each client or project.")
@@ -1053,7 +1057,10 @@ pub fn home_head(s: &State, title: El, k: &Kit) -> El {
             s.manage.menu = Some((MenuFor::Folder(id), x, y));
         })
     });
-    let mut head = row().w_full().gap(8.0).center_y().child(title.shrink()).children(more);
+    let about = folder.map(|id| folder::context_button(id, k));
+    let mark = s.folder(folder).and_then(|f| folder::head_mark(f, k));
+    let mut head =
+        row().w_full().gap(8.0).center_y().children(mark).child(title.shrink()).children(about).children(more);
     let open: usize = s.suggestions().values().map(Vec::len).sum();
     let review = (open > 1 && s.at_all()).then(|| {
         let label = text(format!("{open} suggestions")).font(k.ty.ui).color(k.c.text_muted);
@@ -1110,9 +1117,14 @@ pub fn meta(s: &State, m: &Meeting, open: &Open, width: f32, k: &Kit) -> El {
     let show =
         |chip: El, overlay: fn() -> Overlay| chip.on_press(move |s: &mut State, tx: &mut Tx| s.show(overlay(), tx));
     let date = chip(None, format!("{}, {}", short_day(&m.day, wide), m.time), INFO).help("Details  ⇧⌘I");
-    let folder = s.folder(m.folder).map(|f| f.name.clone());
-    let glyph = if folder.is_some() { &glyphs::FOLDER } else { &glyphs::PLUS };
-    let folder = chip(Some(glyph), folder.unwrap_or_else(|| "Add folder".into()), "pick-folder");
+    let folder = match s.folder(m.folder) {
+        Some(f) => {
+            let name = text(f.name.clone()).font(k.ty.ui).color(k.c.text_muted).truncate().shrink();
+            let mark = folder::mark(f, 14.0, false, k.c.icon_muted, k);
+            pressed_chip(row().child(mark).child(name), false, k).key("pick-folder")
+        }
+        None => chip(Some(&glyphs::PLUS), "Add folder".into(), "pick-folder"),
+    };
     let space = if wide { 230.0 } else { 120.0 };
     let folder = folder.max_w(space).min_w(0.0).shrink().help("Move to folder  ⌘O");
     let folder = match &m.suggested {
@@ -1288,7 +1300,10 @@ fn review_view(s: &State, k: &Rc<Kit>, glass: bool, layer: &mut Vec<El>) {
         let head = row()
             .gap(8.0)
             .center_y()
-            .child(icon(&glyphs::FOLDER, 14.0).color(k.c.icon_muted))
+            .child(match s.manage.folders.iter().find(|f| f.name == **name) {
+                Some(f) => folder::mark(f, 14.0, false, k.c.icon_muted, k),
+                None => icon(&glyphs::FOLDER, 14.0).color(k.c.icon_muted),
+            })
             .child(text(name.to_string()).font(k.ty.ui_medium).color(k.c.text_base).truncate().shrink())
             .children(new.then(|| text("New folder").font(k.ty.ui).color(k.c.text_accent)));
         let names = col()
@@ -1334,11 +1349,12 @@ pub fn folder_of(s: &State, m: &Meeting, chosen: bool, width: f32, k: &Kit) -> E
     if let Some(name) = &m.suggested {
         return row().w(width).child(suggestion(m, name, &key, width, k));
     }
-    let name = s.folder(m.folder).map(|f| f.name.clone());
-    let set = name.is_some();
-    let (glyph, color) = if set { (&glyphs::FOLDER, k.c.text_muted) } else { (&glyphs::PLUS, k.c.text_faint) };
-    let label = text(name.unwrap_or_else(|| "Add folder".into())).font(k.ty.ui).color(color).truncate().shrink();
-    let content = row().child(icon(glyph, 14.0).color(k.c.icon_muted)).child(label);
+    let (mark, name, color) = match s.folder(m.folder) {
+        Some(f) => (folder::mark(f, 14.0, false, k.c.icon_muted, k), f.name.clone(), k.c.text_muted),
+        None => (icon(&glyphs::PLUS, 14.0).color(k.c.icon_muted), "Add folder".into(), k.c.text_faint),
+    };
+    let set = m.folder.is_some();
+    let content = row().child(mark).child(text(name).font(k.ty.ui).color(color).truncate().shrink());
     let mut chip = pressed_chip(content, false, k).max_w(width).key(key.clone()).help("Move to folder  ⌘O").on_press(
         move |s: &mut State, tx: &mut Tx| s.pick(Pick::Folder, vec![id.clone()], Some(Anchor::Key(key.clone())), tx),
     );
@@ -1419,6 +1435,9 @@ pub fn overlays(s: &State, k: &Rc<Kit>, (left, height): (f32, f32), glass: bool,
     }
     if let Some(picker) = &m.picker {
         picker_view(s, picker, k, glass, layer);
+    }
+    if let Some(editing) = &m.folder {
+        folder::view(s, editing, k, (glass, height), layer);
     }
     if m.reviewing && s.at_all() {
         review_view(s, k, glass, layer);
@@ -1508,6 +1527,12 @@ fn menu(s: &State, target: &MenuFor, x: f32, y: f32, k: &Kit, glass: bool, layer
                     MenuItem::new("Rename")
                         .on_select_tx(move |s: &mut State, tx: &mut Tx| s.start_rename(Some(id), tx)),
                 )
+                .item(MenuItem::new("Icon and color…").on_select_tx(move |s: &mut State, tx: &mut Tx| {
+                    s.edit_look(id, Anchor::Point(x, y), tx);
+                }))
+                .item(MenuItem::new("Context and template…").on_select_tx(move |s: &mut State, tx: &mut Tx| {
+                    s.edit_context(id, Anchor::Point(x, y), tx);
+                }))
                 .separator()
                 .item(
                     MenuItem::new("Delete folder")
@@ -1645,7 +1670,12 @@ fn picker_view(s: &State, p: &Picker, k: &Rc<Kit>, glass: bool, layer: &mut Vec<
             // The field keeps focus so that typing can continue.
             .focusable(false)
             .preserve_focus_on_press(true)
-            .child(icon(item.icon, 14.0).color(k.c.icon_muted))
+            .child(match &act {
+                Act::Place(id @ Some(_)) if let Some(f) = s.folder(*id) => {
+                    folder::mark(f, 14.0, false, k.c.icon_muted, k)
+                }
+                _ => icon(item.icon, 14.0).color(k.c.icon_muted),
+            })
             .child(text(item.label).font(k.ty.ui).color(k.c.text_base).truncate().shrink())
             .child(text(item.detail).font(k.ty.ui).color(k.c.text_muted).truncate().grow(1.0).min_w(0.0))
             .children(item.checked.then(|| icon(&glyphs::CHECK, 14.0).color(k.c.text_accent)))

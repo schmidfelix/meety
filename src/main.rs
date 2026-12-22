@@ -8,6 +8,7 @@ mod copy;
 mod db;
 mod detail;
 mod filing;
+mod folder;
 mod hex;
 mod jobs;
 mod live;

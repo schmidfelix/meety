@@ -456,7 +456,7 @@ fn about(edit: &TextEdit, k: &Kit) -> El {
     col().w_full().pt(10.0).child(field).children(too_long(edit, ai::MAX_ABOUT_CHARS, k).map(|t| t.pt(8.0)))
 }
 
-fn too_long(edit: &TextEdit, max: usize, k: &Kit) -> Option<El> {
+pub fn too_long(edit: &TextEdit, max: usize, k: &Kit) -> Option<El> {
     let over = edit.text.trim().chars().count().checked_sub(max).filter(|over| *over > 0)?;
     let note = text(format!("Too long by {over} characters. Shorten it, or it will not be saved."));
     Some(note.font(k.ty.ui).color(k.c.danger.fg).wrap())

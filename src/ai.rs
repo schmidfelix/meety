@@ -400,6 +400,17 @@ pub fn about(text: Option<&str>) -> String {
     }
 }
 
+/// The same for the folder the meetings are in.
+pub fn folder(name: &str, context: Option<&str>) -> String {
+    match context.filter(|t| !t.trim().is_empty()) {
+        Some(text) => {
+            let text = format!("Name of the folder: {}\n{text}", name.replace(['\n', '\r'], " "));
+            argument("folder", &text, MAX_ABOUT_CHARS + 200) + "\n" + include_str!("../prompts/folder.rules.md")
+        }
+        None => String::new(),
+    }
+}
+
 fn argument(tag: &str, text: &str, max: usize) -> String {
     // A NUL would keep the CLI from starting.
     let text: String = text.chars().filter(|c| *c != '\0').take(max).collect();

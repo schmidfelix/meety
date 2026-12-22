@@ -24,7 +24,7 @@ use crate::detail::line_icon;
 use crate::jobs::spoken;
 use crate::manage::{Pick, Place, small};
 use crate::ui::{BODY, State, clock};
-use crate::{connectors, copy, filing, live, mcp, questions, summary, trash};
+use crate::{connectors, copy, filing, folder, live, mcp, questions, summary, trash};
 
 /// Key of the field for questions; every view has one at most.
 pub const FIELD: &str = "ask";
@@ -470,6 +470,13 @@ fn answer(
     let (prompt, input) = input(conn, hex_dir, chat, turn, &scope)?;
     let own = db::setting(conn, prompt.key())?;
     let about = ai::about(db::setting(conn, ai::ABOUT)?.as_deref());
+    // Never for a chat about everything: it would take what holds for one client for the others.
+    let folder = match &scope {
+        Scope::All => None,
+        Scope::Folder(id) => *id,
+        Scope::Meeting(id) => folder::of_meeting(conn, id)?,
+    };
+    let (context, _) = folder::for_ai(conn, folder)?;
     let services = connectors::chosen(db::setting(conn, connectors::KEY)?.as_deref());
     // The chat about one meeting has its transcript in the input, so it needs no server for meetings.
     let (config, mut allowed) = match prompt {
@@ -484,7 +491,7 @@ fn answer(
     let denied: Vec<&str> = denied.iter().map(String::as_str).collect();
     let mcp = ai::Mcp { config: config.as_deref(), tools: &allowed, denied: &denied, only: only.as_deref() };
     let request = ai::Request {
-        system: &(about + &ai::system(&[(prompt, own.as_deref())]) + &connectors::rules(&services)),
+        system: &(about + &context + &ai::system(&[(prompt, own.as_deref())]) + &connectors::rules(&services)),
         input: &input,
         model: "sonnet",
         effort: "low",
@@ -1555,6 +1562,7 @@ mod tests {
     fn a_follow_up_gets_the_chat_so_far_and_the_own_template() {
         let (dir, mut conn, folder) = setup("chat-verlauf");
         db::set_setting(&conn, Prompt::AllMeetingsChat.key(), Some("Talk like a gardener.")).unwrap();
+        filing::set_field(&conn, folder, filing::Field::Context, Some("Ms Mayr grows beans")).unwrap();
         let asked = Mutex::new(Vec::new());
         let ask = move |r: &ai::Request, _: &AtomicBool, on: &mut dyn FnMut(ai::Event)| {
             on(ai::Event::Delta("Let me look".into()));
@@ -1580,6 +1588,7 @@ mod tests {
         };
         let garden = Scope::Folder(Some(folder));
         let (system, input, config) = run(1, 1, &garden, "What about the beds?");
+        assert!(system.starts_with("<folder>\nName of the folder: Garden\nMs Mayr grows beans"));
         assert!(system.contains("Talk like a gardener.") && !input.contains("<history>"));
         assert!(
             input.contains("only about the folder: Garden") && input.ends_with("What about the beds?\n</question>\n")
@@ -1589,7 +1598,10 @@ mod tests {
         let (_, input, _) = run(1, 2, &garden, "And who?");
         assert!(input.contains("<history>\nQuestion: What about the beds?\nAnswer: "), "{input}");
 
+        assert!(!run(2, 4, &Scope::All, "And everywhere?").0.contains("Ms Mayr"), "that holds for one folder only");
+
         let (system, input, config) = run(3, 3, &Scope::Meeting("m1".into()), "How much?");
+        assert!(system.contains("Ms Mayr"), "the meeting is in the folder");
         assert!(!system.contains("gardener") && config.is_none(), "no tools, the transcript is all it needs");
         assert!(input.contains("<transcript>\n[00:00] ") && !input.contains("<history>"), "{input}");
     }
@@ -1699,7 +1711,7 @@ mod tests {
     #[test]
     fn fast_typing_loses_nothing_when_a_question_is_sent() {
         let (mut rt, _dir, _say) = with_ai("chat-tempo");
-        let key = |rt: &mut Runtime<State>, key: Key| _ = rt.key(KeyEvent { key, mods: Mods::default() });
+        let key = |rt: &mut Runtime<State>, key: Key| rt.key(KeyEvent { key, mods: Mods::default() });
         press(&mut rt, Key::Command('j'));
         // All within one frame, also what is typed on while the chat opens.
         for (question, next) in [("What is open?", "And "), ("then?", "more")] {

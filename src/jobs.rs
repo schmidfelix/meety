@@ -11,7 +11,7 @@ use rune::TextEdit;
 use rusqlite::Connection;
 
 use crate::db::{self, Result};
-use crate::{ai, filing, live, summary};
+use crate::{ai, filing, folder, live, summary};
 
 /// How long quitting waits for the writer: two attempts at a database that is locked for its full time limit.
 pub const PATIENCE: Duration = Duration::from_secs(12);
@@ -130,7 +130,8 @@ fn generate(
     };
     let mut so_far = String::new();
     let mut shown = Instant::now();
-    let own = db::setting(conn, ai::Prompt::Summary.key())?;
+    let (context, template) = folder::for_ai(conn, meeting.folder)?;
+    let own = template.or(db::setting(conn, ai::Prompt::Summary.key())?);
     let own_notes = db::setting(conn, ai::Prompt::Notes.key())?;
     let about = ai::about(db::setting(conn, ai::ABOUT)?.as_deref());
     let mut system = vec![(ai::Prompt::Summary, own.as_deref())];
@@ -141,7 +142,7 @@ fn generate(
         input += &ai::block("notes", numbered.trim_end());
     }
     let request = ai::Request {
-        system: &(about + &ai::system(&system)),
+        system: &(about + &context + &ai::system(&system)),
         input: &input,
         model: "sonnet",
         effort: "low",
@@ -309,6 +310,28 @@ mod tests {
         assert!(!marked(&conn, "m1").contains(&"* Preis".into()));
         let after = live::notes(&conn, "m1").unwrap().unwrap();
         assert_eq!((after.html.as_str(), after.original.as_deref()), ("<p>Neu</p>", Some(notes)));
+    }
+
+    #[test]
+    fn the_folder_has_its_say() {
+        let mut conn = db::open(&crate::hex::tests::temp_dir("jobs-folder")).unwrap();
+        let id = filing::create_folder(&conn, "Shop").unwrap();
+        filing::set_field(&conn, id, filing::Field::Context, Some("It is spelled Kiesel")).unwrap();
+        filing::set_field(&conn, id, filing::Field::Template, Some("Only decisions")).unwrap();
+        db::set_setting(&conn, ai::Prompt::Summary.key(), Some("My general one")).unwrap();
+        for (i, own) in [(1, true), (2, false)] {
+            let meeting = format!("m{i}");
+            db::save(&mut conn, &db::tests::meeting(&meeting, i)).unwrap();
+            if own {
+                filing::place(&mut conn, std::slice::from_ref(&meeting), Some(id), filing::Scope::Single).unwrap();
+            }
+            let ask = |r: &ai::Request, _: &AtomicBool, _: &mut dyn FnMut(ai::Event)| {
+                assert_eq!(r.system.contains("It is spelled Kiesel") && r.system.contains("Only decisions"), own);
+                assert_eq!(r.system.contains("My general one"), !own);
+                Ok("- x".to_owned())
+            };
+            generate(&mut conn, &meeting, &ask, &|_, _| {}).unwrap();
+        }
     }
 
     /// Asks the real AI, so it costs one call: `cargo test -- --ignored --nocapture live_notes`

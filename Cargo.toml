@@ -10,6 +10,8 @@ rune = { git = "https://github.com/anomalyco/rune", rev = "853ea709c1686806f5f3b
 rune-kit = { git = "https://github.com/anomalyco/rune", rev = "853ea709c1686806f5f3b7a5880ce0e8cf370fe0", default-features = false, features = ["markdown", "menu", "shell-layout"] }
 # Reads the Markdown of an answer for copying it as HTML (src/copy.rs).
 rune-markdown = { git = "https://github.com/anomalyco/rune", rev = "853ea709c1686806f5f3b7a5880ce0e8cf370fe0" }
+# Knows where an emoji made of several characters ends (src/folder.rs).
+rune-unicode = { git = "https://github.com/anomalyco/rune", rev = "853ea709c1686806f5f3b7a5880ce0e8cf370fe0" }
 # Draws the symbols in the text of the summary (`symbol` in src/detail.rs).
 rune-svg = { git = "https://github.com/anomalyco/rune", rev = "853ea709c1686806f5f3b7a5880ce0e8cf370fe0", features = ["svg"] }
 # EventKit, only the classes in use.

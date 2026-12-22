@@ -25,7 +25,7 @@ use crate::chat;
 use crate::copy;
 use crate::db::{self, Meeting, Transcript};
 use crate::detail::{self, Live, Open, page_key, transcript_key};
-use crate::filing::{self, Library};
+use crate::filing::{self, Field, Library};
 use crate::jobs::Store;
 use crate::live;
 use crate::manage::{self, Manage, Place};
@@ -102,7 +102,7 @@ pub struct State {
     pub sidebar: PaneState,
     /// Forced appearance; `None` follows the system.
     force_dark: Option<bool>,
-    kits: [Rc<Kit>; 2],
+    pub kits: [Rc<Kit>; 2],
 }
 
 enum HomeRow {
@@ -173,7 +173,15 @@ impl State {
         s
     }
 
-    pub fn set_library(&mut self, (meetings, folders): Library) {
+    pub fn set_library(&mut self, (meetings, mut folders): Library) {
+        // What could not be written yet counts, not what the database has.
+        for folder in &mut folders {
+            for field in [Field::Emoji, Field::Color, Field::Context, Field::Template] {
+                if let Some(value) = self.unsaved.value(&unsaved::Place::Folder(folder.id, field)) {
+                    folder.field(field).clone_from(value);
+                }
+            }
+        }
         // The choice belongs to the row, not to its number.
         let chosen = self.chosen().map(|m| m.id.clone());
         self.meetings = meetings;
@@ -382,7 +390,13 @@ impl State {
     pub fn floating(&self) -> bool {
         let m = &self.manage;
         let overlay = self.open.as_ref().is_some_and(|o| o.overlay.is_some());
-        overlay || m.picker.is_some() || m.menu.is_some() || m.connecting || m.reviewing || m.renaming.is_some()
+        overlay
+            || m.picker.is_some()
+            || m.menu.is_some()
+            || m.folder.is_some()
+            || m.connecting
+            || m.reviewing
+            || m.renaming.is_some()
     }
 
     pub fn show_list(&self, tx: &mut Tx) {
@@ -779,7 +793,8 @@ pub fn list_row(
         .child(tile)
         .child(names)
         .children(folder)
-        .child(text(time.to_owned()).font(k.ty.ui).color(k.c.text_muted))
+        // Keyed, or it would be taken for the folder that is missing on the page of a folder.
+        .child(text(time.to_owned()).font(k.ty.ui).color(k.c.text_muted).key("time"))
 }
 
 /// For the title search: case and umlauts do not matter.

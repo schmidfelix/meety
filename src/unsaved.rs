@@ -9,6 +9,7 @@ use rune_kit::{Callout, Kit};
 use rusqlite::Connection;
 
 use crate::db::{self, Result};
+use crate::filing::{self, Field};
 use crate::ui::State;
 use crate::{jobs, live};
 
@@ -23,6 +24,8 @@ pub enum Place {
     Notes(String),
     /// Key of a setting; without a value it returns to the default.
     Setting(&'static str),
+    /// Of the folder with this id.
+    Folder(i64, Field),
 }
 
 struct Change {
@@ -51,7 +54,7 @@ impl Unsaved {
     pub fn about(&self, ids: &[String]) -> Vec<(Place, Option<String>)> {
         let mine = |place: &Place| match place {
             Place::Title(id) | Place::Summary(id) | Place::Notes(id) => ids.contains(id),
-            Place::Setting(_) => false,
+            Place::Setting(_) | Place::Folder(..) => false,
         };
         self.changes.iter().filter(|(place, _)| mine(place)).map(|(p, c)| (p.clone(), c.value.clone())).collect()
     }
@@ -67,6 +70,7 @@ pub fn write(conn: &mut Connection, place: &Place, value: Option<&str>) -> Resul
         Place::Summary(id) => db::save_summary(conn, id, value.unwrap_or_default()),
         Place::Notes(id) => live::save_notes(conn, id, value.unwrap_or_default()),
         Place::Setting(key) => db::set_setting(conn, key, value),
+        Place::Folder(id, field) => filing::set_field(conn, *id, *field, value),
     }
 }
 
@@ -199,6 +203,7 @@ pub fn notice(s: &State, k: &Kit) -> Option<El> {
         Place::Summary(id) => format!("Your text in “{}”", title(id)),
         Place::Notes(_) => "Your notes".into(),
         Place::Setting(_) => "Your settings".into(),
+        Place::Folder(..) => "What you changed about the folder".into(),
     };
     let quit = if s.unsaved.warned { "Quit again to leave without it." } else { "Quitting now would lose it." };
     let callout = Callout::danger()
