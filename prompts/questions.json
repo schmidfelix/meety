@@ -6,7 +6,7 @@
   },
   {
     "name": "Where did I leave off?",
-    "text": "Where did I leave off? Look at the last two weeks in which I had meetings; weeks without any, such as holidays, do not count. One short sentence for every client or folder, or for the person if there is neither, the most recent first: the latest state, and what is still open, from whom and by when. What a later meeting settled or changed is no longer open. Nothing from before these two weeks, no headings and no checkboxes.",
+    "text": "Where did I leave off? Look at the last two weeks in which I had meetings; weeks without any, such as holidays, do not count. One sentence of at most 25 words for every client or folder, or for the person if there is neither, the most recent first: the latest state in a few words, and what is still open, from whom and by when. What is done, ticked off, or settled or changed by a later meeting is not worth a word. Nothing from before these two weeks, no headings and no checkboxes.",
     "only": ["folder", "all"]
   },
   {

@@ -170,16 +170,19 @@ impl Score {
     }
 }
 
+fn use_templates(conn: &Connection) {
+    let Some(templates) = std::env::var_os("MEETY_QUALITY_TEMPLATES").map(PathBuf::from) else { return };
+    for prompt in [ai::Prompt::Summary, ai::Prompt::Notes, ai::Prompt::MeetingChat, ai::Prompt::AllMeetingsChat] {
+        let file = templates.join(prompt.key().replace("prompt.", "") + ".md");
+        db::set_setting(conn, prompt.key(), std::fs::read_to_string(file).ok().as_deref()).unwrap();
+    }
+}
+
 fn setup(name: &str, talks: &[&Talk]) -> (PathBuf, Connection) {
     let dir = crate::hex::tests::temp_dir(&format!("quality-{name}"));
     let mut conn = db::open(&dir).unwrap();
     db::set_setting(&conn, ai::ABOUT, Some(ABOUT)).unwrap();
-    if let Some(templates) = std::env::var_os("MEETY_QUALITY_TEMPLATES").map(PathBuf::from) {
-        for prompt in [ai::Prompt::Summary, ai::Prompt::Notes, ai::Prompt::MeetingChat, ai::Prompt::AllMeetingsChat] {
-            let file = templates.join(prompt.key().replace("prompt.", "") + ".md");
-            db::set_setting(&conn, prompt.key(), std::fs::read_to_string(file).ok().as_deref()).unwrap();
-        }
-    }
+    use_templates(&conn);
     for t in talks {
         let speaker = |who: &str| who.parse::<u8>().ok().map(|n| (format!("s{n}"), format!("Speaker {n}")));
         let mut speakers: Vec<_> = t.lines.iter().filter_map(|(_, who, _)| speaker(who)).collect();
@@ -513,6 +516,7 @@ fn stock(name: &str) -> (PathBuf, Connection) {
     let dir = crate::hex::tests::temp_dir(&format!("quality-stock-{name}"));
     let mut conn = db::open(&dir).unwrap();
     db::set_setting(&conn, ai::ABOUT, Some(ABOUT)).unwrap();
+    use_templates(&conn);
     let mut folders = BTreeMap::<String, i64>::new();
     for (i, text) in include_str!("../test/quality/stock/meetings").split("@ ").skip(1).enumerate() {
         let (head, text) = text.split_once('\n').unwrap();
@@ -552,7 +556,7 @@ fn stock(name: &str) -> (PathBuf, Connection) {
         if *folder != "-" {
             let folder =
                 *folders.entry(folder.to_string()).or_insert_with(|| filing::create_folder(&conn, folder).unwrap());
-            filing::place(&mut conn, &[id.clone()], Some(folder), filing::Scope::Auto).unwrap();
+            filing::place(&mut conn, std::slice::from_ref(&id), Some(folder), filing::Scope::Auto).unwrap();
         }
         if !locked.is_empty() {
             gate::set_meeting(&conn, &id, true).unwrap();
@@ -562,7 +566,7 @@ fn stock(name: &str) -> (PathBuf, Connection) {
     (dir, conn)
 }
 
-/// The saved questions about several meetings, asked at different times. Starts like `live_quality`; about 8 calls.
+/// The saved questions about several meetings, asked at different times. Starts like `live_quality`; about 10 calls.
 #[test]
 #[ignore]
 fn live_stock() {
