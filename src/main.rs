@@ -1,5 +1,7 @@
 #![deny(unsafe_code)] // calendar.rs is the only exception
 
+#[allow(dead_code)] // The interface follows.
+mod actions;
 mod ai;
 mod briefing;
 mod calendar;

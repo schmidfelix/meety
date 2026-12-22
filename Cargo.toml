@@ -17,8 +17,8 @@ rune-svg = { git = "https://github.com/anomalyco/rune", rev = "853ea709c1686806f
 # EventKit, only the classes in use.
 block2 = "0.6"
 objc2 = "0.6"
-objc2-event-kit = { version = "0.3", default-features = false, features = ["std", "block2", "EKCalendar", "EKCalendarItem", "EKEvent", "EKEventStore", "EKObject", "EKParticipant", "EKTypes"] }
-objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSDate", "NSEnumerator", "NSError", "NSPredicate", "NSString", "NSURL"] }
+objc2-event-kit = { version = "0.3", default-features = false, features = ["std", "block2", "EKAlarm", "EKCalendar", "EKCalendarItem", "EKEvent", "EKEventStore", "EKObject", "EKParticipant", "EKReminder", "EKSource", "EKTypes"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSCalendar", "NSDate", "NSEnumerator", "NSError", "NSPredicate", "NSString", "NSTimeZone", "NSURL"] }
 rusqlite = { version = "0.37", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -35,4 +35,5 @@ formats = ["app"]
 sign_identity = "-"
 
 [package.metadata.rune.bundle.usage]
-NSCalendarsFullAccessUsageDescription = "Meety reads your events to match recordings to the right event with its title, guests and series. Meety never changes anything in your calendar."
+NSCalendarsFullAccessUsageDescription = "Meety reads your events to match recordings to the right event with its title, guests and series. It only adds a block of time when you click to add one, and never changes your other events."
+NSRemindersFullAccessUsageDescription = "Meety adds a reminder when you click to add one, and removes it again if you undo that. It never changes your other reminders."

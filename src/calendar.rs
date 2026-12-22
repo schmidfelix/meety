@@ -1,4 +1,5 @@
-//! Reads events from the macOS calendar (EventKit), never writes, and matches them to Hex meetings.
+//! Reads events from the macOS calendar (EventKit) and matches them to Hex meetings. The only things ever written are
+//! blocks of time and reminders the user clicked to add, and only those can be removed again; see `Planner`.
 //! `events` blocks and therefore does not belong on the UI thread.
 #![allow(unsafe_code)] // objc2 marks every EventKit call as unsafe.
 
@@ -9,12 +10,16 @@ use objc2::msg_send;
 use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::Bool;
 use objc2_event_kit::{
-    EKAuthorizationStatus, EKCalendar, EKEntityType, EKEvent, EKEventStatus, EKEventStore, EKParticipant,
-    EKParticipantStatus, EKParticipantType,
+    EKAlarm, EKAuthorizationStatus, EKCalendar, EKCalendarItem, EKEntityType, EKEvent, EKEventAvailability,
+    EKEventStatus, EKEventStore, EKParticipant, EKParticipantStatus, EKParticipantType, EKReminder, EKSpan,
 };
-use objc2_foundation::{NSDate, NSError, NSString, NSURL};
+use objc2_foundation::{
+    NSCalendar, NSCalendarIdentifierGregorian, NSCalendarUnit, NSDate, NSError, NSString, NSTimeZone, NSURL,
+};
+use serde::{Deserialize, Serialize};
 
 use crate::db::Result;
+use crate::summary;
 
 const MINUTE: i64 = 60_000;
 
@@ -110,10 +115,29 @@ pub fn access() -> Access {
             _ => Access::Granted,
         };
     }
+    status(EKEntityType::Event)
+}
+
+/// The same for Reminders, a permission of its own.
+#[allow(dead_code)] // The interface follows.
+pub fn reminders_access() -> Access {
+    #[cfg(debug_assertions)]
+    if invented().is_some() {
+        // For trying out the interface: `not-asked` or `denied`.
+        return match std::env::var("MEETY_TEST_REMINDERS").as_deref() {
+            Ok("not-asked") => Access::NotAsked,
+            Ok("denied") => Access::Denied,
+            _ => Access::Granted,
+        };
+    }
+    status(EKEntityType::Reminder)
+}
+
+fn status(of: EKEntityType) -> Access {
     // EventKit answers from any connection to the calendar service that is still alive, and each one keeps
     // its first answer. On a thread without a pool that connection never dies, and the app would not see
     // the user's permission until a restart.
-    let status = autoreleasepool(|_| unsafe { EKEventStore::authorizationStatusForEntityType(EKEntityType::Event) });
+    let status = autoreleasepool(|_| unsafe { EKEventStore::authorizationStatusForEntityType(of) });
     match status {
         EKAuthorizationStatus::NotDetermined => Access::NotAsked,
         EKAuthorizationStatus::FullAccess => Access::Granted,
@@ -128,17 +152,36 @@ pub fn request_access(done: impl Fn(Access) + Send + 'static) {
     if invented().is_some() {
         return done(Access::Denied);
     }
-    if access() != Access::NotAsked {
-        return done(access());
+    request(EKEntityType::Event, done);
+}
+
+/// The same for Reminders.
+#[allow(dead_code)] // The interface follows.
+pub fn request_reminders(done: impl Fn(Access) + Send + 'static) {
+    #[cfg(debug_assertions)]
+    if invented().is_some() {
+        return done(Access::Denied);
+    }
+    request(EKEntityType::Reminder, done);
+}
+
+fn request(what: EKEntityType, done: impl Fn(Access) + Send + 'static) {
+    if status(what) != Access::NotAsked {
+        return done(status(what));
     }
     autoreleasepool(|_| {
         let store = unsafe { EKEventStore::new() };
         let keep_alive = store.clone();
         let block = RcBlock::new(move |granted: Bool, _error: *mut NSError| {
             let _ = &keep_alive;
-            done(answered(granted.as_bool(), access()));
+            done(answered(granted.as_bool(), status(what)));
         });
-        unsafe { store.requestFullAccessToEventsWithCompletion(RcBlock::as_ptr(&block)) };
+        let block = RcBlock::as_ptr(&block);
+        if what == EKEntityType::Event {
+            unsafe { store.requestFullAccessToEventsWithCompletion(block) }
+        } else {
+            unsafe { store.requestFullAccessToRemindersWithCompletion(block) }
+        }
     });
 }
 
@@ -164,9 +207,7 @@ pub fn events(from_ms: i64, to_ms: i64) -> Result<Vec<Event>> {
     }
     #[cfg(debug_assertions)]
     if let Some(path) = invented() {
-        let mut events: Vec<Event> = serde_json::from_slice(&std::fs::read(path)?)?;
-        events.retain(|e| e.end_ms > from_ms && e.start_ms < to_ms);
-        return Ok(distinct(events));
+        return invented_events(std::path::Path::new(&path), from_ms, to_ms);
     }
     let date = |ms: i64| NSDate::dateWithTimeIntervalSince1970(ms as f64 / 1000.0);
     let events: Vec<Event> = autoreleasepool(|_| unsafe {
@@ -174,6 +215,13 @@ pub fn events(from_ms: i64, to_ms: i64) -> Result<Vec<Event>> {
         let range = store.predicateForEventsWithStartDate_endDate_calendars(&date(from_ms), &date(to_ms), None);
         store.eventsMatchingPredicate(&range).iter().filter_map(|e| convert(&e)).collect()
     });
+    Ok(distinct(events))
+}
+
+#[cfg(debug_assertions)]
+fn invented_events(path: &std::path::Path, from_ms: i64, to_ms: i64) -> Result<Vec<Event>> {
+    let mut events: Vec<Event> = serde_json::from_slice(&std::fs::read(path)?)?;
+    events.retain(|e| e.end_ms > from_ms && e.start_ms < to_ms);
     Ok(distinct(events))
 }
 
@@ -493,6 +541,367 @@ pub fn my_reply(e: &Event) -> Option<Reply> {
 pub fn words(s: &str) -> String {
     let lower = s.to_lowercase();
     lower.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" ")
+}
+
+/// A calendar that can take a block of time.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Target {
+    pub id: String,
+    pub title: String,
+    /// Account it belongs to, such as "Google". A colleague's calendar can be among those of an account.
+    pub account: String,
+}
+
+/// What to add. Never has guests, so nobody gets an invitation.
+#[derive(Debug)]
+pub enum New<'a> {
+    /// `calendar`: id of a [`Target`].
+    Block {
+        title: &'a str,
+        start_ms: i64,
+        end_ms: i64,
+        calendar: &'a str,
+    },
+    Reminder {
+        title: &'a str,
+        due_ms: i64,
+    },
+}
+
+/// Something Meety added, enough to find it again and to notice changes.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Created {
+    id: String,
+    /// Survives if an account is synced anew.
+    external: Option<String>,
+    /// Checksum of how it was right after saving.
+    seen: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Removal {
+    Removed,
+    /// Somebody deleted it already.
+    Gone,
+    /// Somebody changed it, so it stays.
+    Changed,
+}
+
+/// Where blocks and reminders go. Blocks the thread, like `events`.
+pub enum Planner {
+    #[cfg_attr(test, allow(dead_code))]
+    Mac,
+    /// Made-up events from a JSON file; what is added goes into a file next to it.
+    #[cfg(debug_assertions)]
+    Invented(std::path::PathBuf),
+}
+
+impl Planner {
+    /// Like `events`, the invented calendar if there is one.
+    #[allow(dead_code)] // The interface follows.
+    pub fn current() -> Self {
+        #[cfg(debug_assertions)]
+        if let Some(path) = invented() {
+            return Planner::Invented(path.into());
+        }
+        // A test must never write to the real calendar. Without one of its own, everything fails.
+        #[cfg(test)]
+        return Planner::Invented("/nowhere/calendar.json".into());
+        #[cfg(not(test))]
+        Planner::Mac
+    }
+
+    pub fn events(&self, from_ms: i64, to_ms: i64) -> Result<Vec<Event>> {
+        match self {
+            Planner::Mac => events(from_ms, to_ms),
+            #[cfg(debug_assertions)]
+            Planner::Invented(path) => invented_events(path, from_ms, to_ms),
+        }
+    }
+
+    /// Times that are taken, in no order.
+    pub fn busy(&self, from_ms: i64, to_ms: i64) -> Result<Vec<(i64, i64)>> {
+        match self {
+            Planner::Mac => mac::busy(from_ms, to_ms),
+            #[cfg(debug_assertions)]
+            Planner::Invented(path) => {
+                let events = invented_events(path, from_ms, to_ms)?;
+                let mut busy: Vec<_> =
+                    events.iter().filter(|e| takes_time(e, true, None)).map(|e| (e.start_ms, e.end_ms)).collect();
+                busy.extend(file::load(path)?.iter().filter(|i| !i.reminder).map(|i| (i.start_ms, i.end_ms)));
+                Ok(busy)
+            }
+        }
+    }
+
+    /// Calendars that can be written to and the id of the one macOS uses for new events, if it is among them.
+    pub fn targets(&self) -> Result<(Vec<Target>, Option<String>)> {
+        match self {
+            Planner::Mac => mac::targets(),
+            #[cfg(debug_assertions)]
+            Planner::Invented(_) => {
+                let target =
+                    |id: &str, account: &str| Target { id: id.into(), title: id.into(), account: account.into() };
+                Ok((vec![target("Work", "Google"), target("Private", "iCloud")], Some("Work".into())))
+            }
+        }
+    }
+
+    pub fn add(&self, new: &New) -> Result<Created> {
+        match self {
+            Planner::Mac => mac::add(new),
+            #[cfg(debug_assertions)]
+            Planner::Invented(path) => file::add(path, new),
+        }
+    }
+
+    /// Only what Meety added itself, and only if it is unchanged.
+    pub fn remove(&self, created: &Created) -> Result<Removal> {
+        match self {
+            Planner::Mac => mac::remove(created),
+            #[cfg(debug_assertions)]
+            Planner::Invented(path) => file::remove(path, created),
+        }
+    }
+}
+
+/// Whether nothing else fits next to this event. `mine`: it is in a calendar I can write to; `busy`: as the event
+/// says itself, if it does.
+// ponytail: public holidays are all-day events in a calendar nobody can write to, like a colleague's holidays, and so
+// take no time. The user sees the day before adding a block.
+fn takes_time(e: &Event, mine: bool, busy: Option<bool>) -> bool {
+    let me = my_reply(e);
+    !e.canceled
+        && me != Some(Reply::Declined)
+        && busy != Some(false)
+        && (!e.all_day || busy == Some(true))
+        && if e.attendees.is_empty() { mine } else { me.is_some() }
+}
+
+mod mac {
+    use super::*;
+
+    const NO_ACCESS: &str = "Meety is not allowed to add anything there. You can change that in System Settings under \
+                             Privacy & Security.";
+
+    fn store(what: EKEntityType) -> Result<Retained<EKEventStore>> {
+        // Never a dialog, that is up to `request_access` and `request_reminders`.
+        if status(what) != Access::Granted {
+            return Err(NO_ACCESS.into());
+        }
+        Ok(unsafe { EKEventStore::new() })
+    }
+
+    fn date(ms: i64) -> Retained<NSDate> {
+        NSDate::dateWithTimeIntervalSince1970(ms as f64 / 1000.0)
+    }
+
+    fn failed(e: Retained<NSError>) -> Box<dyn std::error::Error + Send + Sync> {
+        e.localizedDescription().to_string().into()
+    }
+
+    pub fn busy(from_ms: i64, to_ms: i64) -> Result<Vec<(i64, i64)>> {
+        autoreleasepool(|_| unsafe {
+            let store = store(EKEntityType::Event)?;
+            let range = store.predicateForEventsWithStartDate_endDate_calendars(&date(from_ms), &date(to_ms), None);
+            let taken = |e: Retained<EKEvent>| {
+                let mine = e.calendar().is_some_and(|c| c.allowsContentModifications());
+                let busy = match e.availability() {
+                    EKEventAvailability::Free => Some(false),
+                    EKEventAvailability::Busy | EKEventAvailability::Unavailable => Some(true),
+                    _ => None,
+                };
+                convert(&e).filter(|e| takes_time(e, mine, busy)).map(|e| (e.start_ms, e.end_ms))
+            };
+            Ok(store.eventsMatchingPredicate(&range).iter().filter_map(taken).collect())
+        })
+    }
+
+    /// Not those of an account somebody else shared as a whole, nor subscribed ones.
+    fn usable(c: &EKCalendar) -> bool {
+        unsafe { c.allowsContentModifications() && !c.isSubscribed() && !c.source().is_some_and(|s| s.isDelegate()) }
+    }
+
+    pub fn targets() -> Result<(Vec<Target>, Option<String>)> {
+        autoreleasepool(|_| unsafe {
+            let store = store(EKEntityType::Event)?;
+            let list = store.calendarsForEntityType(EKEntityType::Event);
+            let list = list.iter().filter(|c| usable(c)).map(|c| Target {
+                id: c.calendarIdentifier().to_string(),
+                title: c.title().to_string(),
+                account: c.source().map(|s| s.title().to_string()).unwrap_or_default(),
+            });
+            let default = store.defaultCalendarForNewEvents().filter(|c| usable(c));
+            Ok((list.collect(), default.map(|c| c.calendarIdentifier().to_string())))
+        })
+    }
+
+    pub fn add(new: &New) -> Result<Created> {
+        autoreleasepool(|_| unsafe {
+            // Has to outlive the item, which only knows it weakly.
+            let store = store(match new {
+                New::Block { .. } => EKEntityType::Event,
+                New::Reminder { .. } => EKEntityType::Reminder,
+            })?;
+            let item: Retained<EKCalendarItem> = match *new {
+                New::Block { title, start_ms, end_ms, calendar } => {
+                    let calendar = store.calendarWithIdentifier(&NSString::from_str(calendar)).filter(|c| usable(c));
+                    let calendar = calendar.ok_or("This calendar can’t be written to. Please choose another one.")?;
+                    let event = EKEvent::eventWithEventStore(&store);
+                    event.setTitle(Some(&NSString::from_str(title)));
+                    event.setTimeZone(Some(&NSTimeZone::systemTimeZone()));
+                    event.setStartDate(Some(&date(start_ms)));
+                    event.setEndDate(Some(&date(end_ms)));
+                    event.setCalendar(Some(&calendar));
+                    store.saveEvent_span_commit_error(&event, EKSpan::ThisEvent, true).map_err(failed)?;
+                    Retained::into_super(event)
+                }
+                New::Reminder { title, due_ms } => {
+                    let list = store.defaultCalendarForNewReminders().ok_or("There is no list for reminders yet.")?;
+                    let gregorian = NSCalendar::calendarWithIdentifier(NSCalendarIdentifierGregorian)
+                        .ok_or("There is no calendar for the date.")?;
+                    let units = NSCalendarUnit::Year
+                        | NSCalendarUnit::Month
+                        | NSCalendarUnit::Day
+                        | NSCalendarUnit::Hour
+                        | NSCalendarUnit::Minute;
+                    let reminder = EKReminder::reminderWithEventStore(&store);
+                    reminder.setTitle(Some(&NSString::from_str(title)));
+                    reminder.setDueDateComponents(Some(&gregorian.components_fromDate(units, &date(due_ms))));
+                    // Without an alarm there is no notification.
+                    reminder.addAlarm(&EKAlarm::alarmWithAbsoluteDate(&date(due_ms)));
+                    reminder.setCalendar(Some(&list));
+                    store.saveReminder_commit_error(&reminder, true).map_err(failed)?;
+                    Retained::into_super(reminder)
+                }
+            };
+            Ok(Created {
+                id: item.calendarItemIdentifier().to_string(),
+                external: item.calendarItemExternalIdentifier().map(|s| s.to_string()),
+                seen: seen(&item),
+            })
+        })
+    }
+
+    pub fn remove(created: &Created) -> Result<Removal> {
+        autoreleasepool(|_| unsafe {
+            // Either permission may be there, and an identifier says nothing about the kind.
+            if status(EKEntityType::Event) != Access::Granted && status(EKEntityType::Reminder) != Access::Granted {
+                return Err(NO_ACCESS.into());
+            }
+            let store = EKEventStore::new();
+            let item = store.calendarItemWithIdentifier(&NSString::from_str(&created.id)).or_else(|| {
+                let external = NSString::from_str(created.external.as_ref()?);
+                store.calendarItemsWithExternalIdentifier(&external).iter().next()
+            });
+            let Some(item) = item else { return Ok(Removal::Gone) };
+            if seen(&item) != created.seen {
+                return Ok(Removal::Changed);
+            }
+            match item.downcast::<EKEvent>() {
+                Ok(event) => store.removeEvent_span_commit_error(&event, EKSpan::ThisEvent, true),
+                Err(item) => match item.downcast::<EKReminder>() {
+                    Ok(reminder) => store.removeReminder_commit_error(&reminder, true),
+                    Err(_) => return Ok(Removal::Gone),
+                },
+            }
+            .map_err(failed)?;
+            Ok(Removal::Removed)
+        })
+    }
+
+    /// Checksum of what a user would change, without what an account adds on its own.
+    unsafe fn seen(item: &EKCalendarItem) -> u32 {
+        unsafe {
+            let ms = |d: Option<Retained<NSDate>>| d.map(|d| (d.timeIntervalSince1970() * 1000.0).round() as i64);
+            let text = |s: Option<Retained<NSString>>| s.map(|s| s.to_string()).unwrap_or_default();
+            let common = (
+                text(msg_send![item, title]),
+                text(item.notes()),
+                text(item.location()),
+                item.calendar().map(|c| c.calendarIdentifier().to_string()),
+                item.attendees().map_or(0, |a| a.len()),
+                item.hasRecurrenceRules(),
+            );
+            let own = if let Some(e) = item.downcast_ref::<EKEvent>() {
+                format!("{:?}", (ms(msg_send![e, startDate]), ms(msg_send![e, endDate]), e.isAllDay()))
+            } else if let Some(r) = item.downcast_ref::<EKReminder>() {
+                let due = r.dueDateComponents();
+                let due = due.map(|d| (d.year(), d.month(), d.day(), d.hour(), d.minute()));
+                format!("{:?}", (due, r.isCompleted()))
+            } else {
+                String::new()
+            };
+            summary::hash(&format!("{common:?} {own}"))
+        }
+    }
+}
+
+/// The stand-in for tests and for trying out the interface.
+#[cfg(debug_assertions)]
+mod file {
+    use super::*;
+    use std::path::{Path, PathBuf};
+
+    #[derive(Debug, Serialize, Deserialize)]
+    pub struct Item {
+        pub id: String,
+        pub reminder: bool,
+        pub title: String,
+        pub start_ms: i64,
+        pub end_ms: i64,
+        pub calendar: String,
+    }
+
+    fn path(calendar: &Path) -> PathBuf {
+        calendar.with_extension("created.json")
+    }
+
+    pub fn load(calendar: &Path) -> Result<Vec<Item>> {
+        let path = path(calendar);
+        Ok(if path.exists() { serde_json::from_slice(&std::fs::read(path)?)? } else { Vec::new() })
+    }
+
+    fn save(calendar: &Path, items: &[Item]) -> Result<()> {
+        Ok(std::fs::write(path(calendar), serde_json::to_vec_pretty(items)?)?)
+    }
+
+    fn seen(item: &Item) -> u32 {
+        summary::hash(&format!("{item:?}"))
+    }
+
+    pub fn add(calendar: &Path, new: &New) -> Result<Created> {
+        let mut items = load(calendar)?;
+        let id = format!("created-{}", items.len() + 1);
+        let item = match *new {
+            New::Block { title, start_ms, end_ms, calendar } => {
+                Item { id, reminder: false, title: title.into(), start_ms, end_ms, calendar: calendar.into() }
+            }
+            New::Reminder { title, due_ms } => Item {
+                id,
+                reminder: true,
+                title: title.into(),
+                start_ms: due_ms,
+                end_ms: due_ms,
+                calendar: "Reminders".into(),
+            },
+        };
+        let created = Created { id: item.id.clone(), external: None, seen: seen(&item) };
+        items.push(item);
+        save(calendar, &items)?;
+        Ok(created)
+    }
+
+    pub fn remove(calendar: &Path, created: &Created) -> Result<Removal> {
+        let mut items = load(calendar)?;
+        let Some(i) = items.iter().position(|i| i.id == created.id) else { return Ok(Removal::Gone) };
+        if seen(&items[i]) != created.seen {
+            return Ok(Removal::Changed);
+        }
+        items.remove(i);
+        save(calendar, &items)?;
+        Ok(Removal::Removed)
+    }
 }
 
 /// `meety calendar [request]`: access and events from yesterday until seven days from now, without a window.

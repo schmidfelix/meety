@@ -42,6 +42,11 @@ Everything goes through the `claude` CLI and its account. Guests are sent by nam
 - **Other services**, off by default and only for questions: what Claude finds in the services you turned on. Its search terms go to the service.
 - **Folder suggestion**, once per meeting without a folder: its title, event title, people invited and their web domains, tags, search terms and the start of the summary; besides that the names of your folders with up to five meeting titles each, the folder names already suggested and the web domain of your own company. No transcript.
 - **Briefing**, for events of the next three hours that have earlier meetings: title and guests of the event, and the summaries of its last three meetings with the transcript lines they refer to. Once per event, at most three times if those meetings change.
+- **Suggested actions**, once after the summary of a new meeting and otherwise on request: transcript and summary, names of the people invited, about you, the folder's context, and the titles of suggestions already dealt with. Free time, calendars and addresses are looked up on this Mac and never sent.
+
+### What Meety changes elsewhere
+
+Only what you click to add, after you have seen all of it: a block of time in a calendar you choose, without guests, or a reminder. Undo removes it again unless it has been changed since. Mails open as a draft in your mail program; Meety never sends any.
 
 ## Install with Homebrew
 
@@ -172,6 +177,7 @@ Real meeting content does not belong in the repository, not even as a screenshot
 - `src/today.rs`: the next events above the list, with their briefing
 - `src/trash.rs`: deleting meetings and passages of a transcript, undo, and erasing them for good
 - `src/passage.rs`: what one can do with selected text in the transcript, and cleaning up after a removed passage
+- `src/actions.rs`: suggestions for what to do after a meeting. `live_actions` checks them with the real AI, only on request
 - `src/unsaved.rs`: what the user wrote and the database does not have yet; retries, and quitting waits for it
 - `src/chat.rs`: questions and answers, references to meetings
 - `src/questions.rs`: saved questions, their defaults are in `prompts/questions.json`
@@ -182,5 +188,5 @@ Real meeting content does not belong in the repository, not even as a screenshot
 - `src/detail.rs`: page of a meeting
 - `src/manage.rs`: sidebar folders, pickers, menus and notices for filing
 - `src/settings.rs`: settings
-- `src/calendar.rs`: read events from macOS and match meetings
+- `src/calendar.rs`: read events from macOS and match meetings, add blocks and reminders. With `MEETY_TEST_CALENDAR`, a debug build reads made-up events from that file and writes to `….created.json` next to it; `MEETY_TEST_REMINDERS` is `not-asked` or `denied`
 - `DESIGN.md`: design rules
