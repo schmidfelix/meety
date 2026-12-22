@@ -84,7 +84,7 @@ pub enum Who {
 
 /// Runs as long as the app and says which events to remind of whenever that changes.
 pub fn watch(conn: &Connection, hex: &Hex, synced: impl Fn(), show: impl Fn(Vec<Event>, Option<Trouble>)) {
-    let (mut due, mut events, mut read) = (Vec::new(), Vec::new(), None::<Instant>);
+    let (mut due, mut events, mut read) = (Vec::new(), Vec::new(), None::<i64>);
     let (mut tried, mut trouble) = (None::<Instant>, None);
     loop {
         let before = due.clone();
@@ -101,8 +101,9 @@ pub fn watch(conn: &Connection, hex: &Hex, synced: impl Fn(), show: impl Fn(Vec<
                 due.clear();
                 return Ok(());
             }
-            if read.is_none_or(|at| at.elapsed() >= READ) {
-                (events, read) = (nearby(now())?, Some(Instant::now()));
+            // By the clock on the wall, as an `Instant` stands still while the Mac is asleep.
+            if read.is_none_or(|at| !(0..READ.as_millis() as i64).contains(&(now() - at))) {
+                (events, read) = (nearby(now())?, Some(now()));
             }
             let mut seen: Vec<(String, i64)> =
                 db::setting(conn, REMINDED)?.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
@@ -111,7 +112,7 @@ pub fn watch(conn: &Connection, hex: &Hex, synced: impl Fn(), show: impl Fn(Vec<
                 return Ok(());
             }
             // It may have been moved or canceled just now.
-            (events, read) = (nearby(now())?, Some(Instant::now()));
+            (events, read) = (nearby(now())?, Some(now()));
             let new = fresh(&events, &seen, lead, now());
             // In doubt, it is up to Hex.
             if new.is_empty() || reminds(hex).unwrap_or(true) {

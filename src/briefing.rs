@@ -32,6 +32,8 @@ const DAYS: i64 = 7;
 /// Per event, including failures and the calls after its meetings have changed.
 const MAX_CALLS: i64 = 3;
 const POLL: Duration = Duration::from_secs(60);
+/// How often it looks whether the Mac was asleep.
+const LOOK: Duration = Duration::from_secs(5);
 /// After an error. One of the network or the account does not count as a call.
 const REST: Duration = Duration::from_secs(15 * 60);
 /// Of a summary the user has written a lot into.
@@ -147,7 +149,7 @@ pub fn watch(conn: &mut Connection, ask: &Ask, changed: &Receiver<Option<String>
         if its_turn && !again {
             next = Instant::now() + POLL;
         }
-        match changed.recv_timeout(next.saturating_duration_since(Instant::now())) {
+        match wait(changed, next, LOOK, now) {
             Ok(first) => {
                 let opened: Vec<String> = std::iter::once(first).chain(changed.try_iter()).flatten().collect();
                 if !opened.is_empty() {
@@ -160,6 +162,24 @@ pub fn watch(conn: &mut Connection, ask: &Ask, changed: &Receiver<Option<String>
             }
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => return,
+        }
+    }
+}
+
+/// Until something changes or it is time. After sleep it is, although an `Instant` stood still meanwhile: the list would
+/// still be the one of last night.
+fn wait<T>(
+    changed: &Receiver<T>,
+    until: Instant,
+    look: Duration,
+    now: impl Fn() -> i64,
+) -> std::result::Result<T, RecvTimeoutError> {
+    loop {
+        let (left, before) = (until.saturating_duration_since(Instant::now()), now());
+        let result = changed.recv_timeout(left.min(look));
+        let slept = now() - before > 3 * look.as_millis() as i64;
+        if left <= look || slept || !matches!(result, Err(RecvTimeoutError::Timeout)) {
+            return result;
         }
     }
 }
@@ -584,6 +604,25 @@ mod tests {
 
     const HOUR: i64 = 60 * 60 * 1000;
     const NOW: i64 = 1_780_272_000_000 + 30 * 24 * HOUR;
+
+    #[test]
+    fn looks_again_at_once_after_sleep() {
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let (start, clock) = (Instant::now(), std::cell::Cell::new(0));
+        let look = Duration::from_millis(5);
+        // The Mac falls asleep during the third look.
+        let now = || {
+            clock.set(clock.get() + 1);
+            if clock.get() > 5 { 13 * HOUR } else { 0 }
+        };
+        assert_eq!(wait(&rx, start + Duration::from_secs(60), look, now), Err(RecvTimeoutError::Timeout));
+        assert!(start.elapsed() < Duration::from_secs(30) && clock.get() == 6);
+        let soon = Instant::now() + 4 * look;
+        assert_eq!(wait(&rx, soon, look, || 0), Err(RecvTimeoutError::Timeout));
+        assert!(Instant::now() >= soon, "not before its time");
+        tx.send(()).unwrap();
+        assert_eq!(wait(&rx, start + Duration::from_secs(60), look, || 0), Ok(()));
+    }
 
     fn guest(name: &str, email: &str) -> Attendee {
         let is_me = email.starts_with("me@");
