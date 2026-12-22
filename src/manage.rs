@@ -22,7 +22,7 @@ use crate::questions::Question;
 use crate::settings::Area;
 use crate::summary::TaskKey;
 use crate::ui::{BODY, QUICK, State, duration, fold, pressable};
-use crate::{from_notes, live, names, search, spelling, steps, suggest, trash, unsaved, voices};
+use crate::{from_notes, live, names, record, search, spelling, steps, suggest, trash, unsaved, voices};
 
 const FOLDER_FIELD: &str = "folder-name";
 const PICKER_FIELD: &str = "picker-field";
@@ -151,6 +151,8 @@ pub enum Anchor {
 
 #[derive(Clone)]
 pub enum MenuFor {
+    /// What the button to record can do.
+    Record,
     Meetings(Vec<String>),
     Folder(i64),
 }
@@ -1729,7 +1731,7 @@ pub fn row_actions(line: El, m: &Meeting) -> El {
 }
 
 /// Below the button, also when it was pressed with the keyboard, and with the same right edge.
-fn open_below(key: &'static str, menu: MenuFor, tx: &mut Tx) {
+pub fn open_below(key: &'static str, menu: MenuFor, tx: &mut Tx) {
     tx.read_layout(key, move |s: &mut State, at, tx| {
         let Some([x, y, w, h]) = at else { return };
         tx.instant();
@@ -1905,6 +1907,21 @@ fn menu(s: &State, target: &MenuFor, x: f32, y: f32, k: &Kit, glass: bool, layer
         menu = menu.backdrop_blur(28.0).surface_fill(k.c.layer_01.alpha(if k.dark { 0.72 } else { 0.78 }));
     }
     match target {
+        MenuFor::Record => {
+            menu = menu
+                .item(
+                    MenuItem::new("Record")
+                        .icon(&record::RECORD)
+                        .shortcut("⌘N")
+                        .on_select_tx(|s: &mut State, tx: &mut Tx| s.record(tx)),
+                )
+                .item(
+                    MenuItem::new("Notes only")
+                        .icon(&detail::NOTES)
+                        .shortcut("⌥⌘N")
+                        .on_select_tx(|s: &mut State, tx: &mut Tx| s.take_notes(tx)),
+                );
+        }
         MenuFor::Folder(id) => {
             let id = *id;
             menu = menu

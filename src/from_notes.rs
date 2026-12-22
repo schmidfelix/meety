@@ -869,6 +869,18 @@ mod tests {
         rt.frame(1.0 / 60.0);
         let id = rt.state.open.as_ref().unwrap().id.clone();
         assert!(live::is_draft(&id) && rt.state.record.idle(), "nothing records");
+
+        // Also where one sees it: at the button to record.
+        rt.update(|s, tx| s.back(tx));
+        rt.frame(1.0 / 60.0);
+        rt.click("record-more");
+        rt.frame(1.0 / 60.0);
+        rt.key(rune::KeyEvent { key: rune::Key::Down, mods: Default::default() });
+        rt.key(rune::KeyEvent { key: rune::Key::Down, mods: Default::default() });
+        rt.key(rune::KeyEvent { key: rune::Key::Enter, mods: Default::default() });
+        rt.frame(1.0 / 60.0);
+        let id = rt.state.open.as_ref().unwrap().id.clone();
+        assert!(live::is_draft(&id) && rt.state.record.idle(), "nothing records");
         rt.frame(1.0 / 60.0);
         write(&mut rt, "Phone with Anna");
         rt.frame(1.0 / 60.0);

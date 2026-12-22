@@ -4,8 +4,8 @@
 use std::collections::HashMap;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use rune::{El, Icon, KeyEvent, MenuItem, TextEdit, Tx, WakeKey, col, el, row, text};
-use rune_kit::{Button, ButtonVariant, Callout, ControlSize, Kit, Spinner};
+use rune::{El, Icon, KeyEvent, MenuItem, TextEdit, Tx, WakeKey, col, el, icon, row, text};
+use rune_kit::{Button, ButtonVariant, Callout, ControlSize, Kit, Spinner, glyphs};
 
 use crate::calendar;
 use crate::call;
@@ -454,6 +454,18 @@ fn chip(k: &Kit, content: Vec<El>) -> El {
     k.focus_ring(k.interactive(chip.role("button").focusable(true)), 2.0, 0.0)
 }
 
+/// The other half of the button on the home page: what else can begin here.
+fn more(k: &Kit) -> El {
+    const KEY: &str = "record-more";
+    let arrow = icon(&glyphs::CHEVRON_DOWN, 12.0).color(k.c.icon_muted);
+    // As high as its neighbor with a line of text.
+    let arrow = row().h(k.ty.ui_medium.line_height).center_y().child(arrow);
+    let chip = chip(k, vec![arrow]).px(7.0).corners([4.0, 14.0, 14.0, 4.0]).key(KEY);
+    chip.label("More ways to begin")
+        .help("Notes without a recording")
+        .on_press(|_: &mut State, tx: &mut Tx| manage::open_below(KEY, manage::MenuFor::Record, tx))
+}
+
 /// Always at the same place in the toolbar: what is being recorded, or the button to begin.
 pub fn toolbar(s: &State, k: &Kit) -> Option<El> {
     let small = |label: &str| Button::new(label).variant(ButtonVariant::Neutral).control_size(ControlSize::Small);
@@ -465,6 +477,12 @@ pub fn toolbar(s: &State, k: &Kit) -> Option<El> {
     let here = |id: &str| s.settings.is_none() && s.open.as_ref().is_some_and(|o| o.id == id);
     // Hex is not done with the last one, which is no reason not to begin the next.
     let last = s.record.current.as_ref().filter(|r| s.record.is_finishing() && !here(&r.id));
+    let transcribing = |r: &Recording| {
+        let id = r.id.clone();
+        let words = text("Transcribing…").font(k.ty.ui).color(k.c.text_muted);
+        let chip = chip(k, vec![words]).key("recording").label("Show the last recording");
+        chip.on_press(move |s: &mut State, tx: &mut Tx| s.open_recording(id.clone(), tx))
+    };
     if last.is_some() && s.is_next(None) {
         let words = text("Not recording yet").font(k.ty.ui_medium).color(k.c.text_base);
         let chip = chip(k, vec![words]).key("next").label("Not recording yet. Show the next recording");
@@ -472,12 +490,7 @@ pub fn toolbar(s: &State, k: &Kit) -> Option<El> {
         return Some(beside(chip.on_press(|s: &mut State, tx: &mut Tx| _ = s.record_next(None, None, tx))));
     }
     let Some(r) = s.record.current.as_ref().filter(|_| last.is_none()) else {
-        let last = last.map(|r| {
-            let id = r.id.clone();
-            let words = text("Transcribing…").font(k.ty.ui).color(k.c.text_muted);
-            let chip = chip(k, vec![words]).key("recording").label("Show the last recording");
-            chip.on_press(move |s: &mut State, tx: &mut Tx| s.open_recording(id.clone(), tx))
-        });
+        let last = last.map(transcribing);
         // On a page of its own it would only distract; ⌘N works there as well.
         let home = s.open.is_none() && s.settings.is_none();
         // Notes nobody records yet. After an error, "Try again" is above them.
@@ -496,11 +509,15 @@ pub fn toolbar(s: &State, k: &Kit) -> Option<El> {
             };
             let label = text(label).font(k.ty.ui_medium).color(k.c.text_base).truncate().shrink();
             let chip = chip(k, vec![dot(k), label]).max_w(240.0).key("record");
-            if let Some(event) = due {
-                return chip
-                    .label(format!("Record “{}”", event.title))
-                    .help("Record this meeting  ⌘N")
-                    .on_press(|s: &mut State, tx: &mut Tx| s.record(tx));
+            if home {
+                let chip = match due {
+                    Some(event) => {
+                        chip.label(format!("Record “{}”", event.title)).help("Record this meeting  ⌘N").max_w(214.0)
+                    }
+                    None => chip.help("Record a meeting and take notes  ⌘N"),
+                };
+                let chip = chip.on_press(|s: &mut State, tx: &mut Tx| s.record(tx));
+                return row().gap(1.0).center_y().child(chip.corners([14.0, 4.0, 4.0, 14.0])).child(more(k));
             }
             match event {
                 Some(event) if call => beside(
@@ -517,9 +534,8 @@ pub fn toolbar(s: &State, k: &Kit) -> Option<El> {
                             s.start(id.clone(), None, None);
                         })
                     }
-                    None => chip
-                        .help("Record a meeting and take notes  ⌘N")
-                        .on_press(|s: &mut State, tx: &mut Tx| s.record(tx)),
+                    // Elsewhere there is nothing to record along with.
+                    None => chip,
                 },
             }
         });
