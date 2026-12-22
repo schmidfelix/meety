@@ -14,7 +14,7 @@ use crate::chat::Ask;
 use crate::db::{self, Meeting, Result};
 use crate::gate::{self, About};
 use crate::ui::fold;
-use crate::{ai, filing, folder, from_notes, jobs, suggest, summary, trash};
+use crate::{ai, filing, from_notes, jobs, suggest, summary, trash};
 
 const MAX_ACTIONS: usize = 3;
 const MINUTE: i64 = 60_000;
@@ -404,8 +404,8 @@ fn prompt(
 ) -> Result<(String, String)> {
     let about = ai::about(db::setting(conn, ai::ABOUT)?.as_deref());
     let notes = if m.from_notes { include_str!("../prompts/actions-notes.rules.md") } else { "" };
-    let system =
-        about + &folder::for_ai(conn, m.folder)?.0 + include_str!("../prompts/actions.md") + ai::MAIL_RULES + notes;
+    // Without what the user wrote about the folder: the same answer has the mails, and it is not for their recipients.
+    let system = about + include_str!("../prompts/actions.md") + ai::MAIL_RULES + notes;
 
     let (met, today) = (date(conn, m.started_at_ms)?, date(conn, now)?);
     let mut days = format!("Today is {today}, the meeting was on {met}.\n");
@@ -1972,5 +1972,16 @@ mod tests {
         assert!(undo(&s.conn, &s.planner, block.id).is_err(), "nobody knows what to remove");
         assert!(s.accept(&block).is_err());
         assert_eq!(s.created().matches("Write offer").count(), 1);
+    }
+
+    #[test]
+    fn mails_know_nothing_of_the_folder() {
+        let mut s = setup("actions-folder");
+        s.conn.execute("INSERT INTO folders (id, name, context) VALUES (9, 'Difficult', 'Limit 9000')", []).unwrap();
+        filing::place(&mut s.conn, &["m".into()], Some(9), filing::Scope::Single).unwrap();
+        let m = db::meetings(&s.conn).unwrap().remove(0);
+        assert_eq!(m.folder, Some(9));
+        let (system, input) = prompt(&s.conn, &m, &[], &[], s.now).unwrap();
+        assert!(!(system + &input).contains("9000"));
     }
 }
