@@ -341,13 +341,23 @@ impl<'a> Links<'a> {
 
     /// The text as the AI wrote it, without references that no longer lead anywhere: it would repeat them.
     fn without_outdated(&mut self, text: &str) -> String {
+        let old = format!("/{OLD}");
+        self.without(text, |marks| marks.iter().any(|m| m.contains(&old) || m == DELETED))
+    }
+
+    /// Without invented references. They do not show now, and once there is another transcript nobody could tell them
+    /// from those that were right.
+    fn without_invented(&mut self, text: &str) -> String {
+        self.without(text, |marks| marks.is_empty())
+    }
+
+    fn without(&mut self, text: &str, drop: impl Fn(&[String]) -> bool) -> String {
         let (mut out, mut rest) = (String::new(), text);
         while let Some((before, body)) = rest.split_once('[') {
             out += before;
             let inside = body.find(['[', ']', '\n']).filter(|e| body[*e..].starts_with(']')).map(|e| &body[..e]);
-            let marks = inside.and_then(|inside| self.marks(inside)).unwrap_or_default();
-            let old = format!("/{OLD}");
-            rest = match inside.filter(|_| marks.iter().any(|m| m.contains(&old) || m == DELETED)) {
+            let marks = inside.and_then(|inside| self.marks(inside));
+            rest = match inside.filter(|_| marks.is_some_and(|marks| drop(&marks))) {
                 Some(inside) => {
                     out.truncate(out.trim_end_matches(' ').len());
                     &body[inside.len() + 1..]
@@ -431,19 +441,24 @@ impl<'a> Links<'a> {
                 }
                 continue;
             };
+            // Asked during the recording. The final transcript is of the same recording, so if a line starts in that very
+            // second, it is the one. Otherwise Hex has divided it anew.
+            let live = read == Some(Some(0)) && known.version == 1;
+            let moved = live && second.is_some_and(|s| !known.lines.contains_key(&s));
+            let found = if moved { second.and_then(|s| self.found_again(id, s)) } else { None };
+            let second = found.or(second);
+            let Some(known) = self.place(id) else { continue };
             let current = match read {
                 // Unknown: only a transcript that was never replaced is certain to be the one.
                 None => known.version == 1,
-                // Asked during the recording. The final transcript is of the same recording, so if a line starts in
-                // that very second, it is the one.
-                Some(Some(0)) if known.version == 1 => second.is_none_or(|s| known.lines.contains_key(&s)),
+                Some(_) if live => second.is_none_or(|s| known.lines.contains_key(&s)),
                 Some(read) => read == Some(known.version),
             };
             let (label, seq) = match second {
                 None => (short(&known.title), String::new()),
                 Some(second) => {
                     let (note, seq) = match known.lines.get(&second) {
-                        _ if !current => (" · outdated", format!("{OLD}{second}")),
+                        _ if !current => (" · older transcript", format!("{OLD}{second}")),
                         Some(_) if known.version == 0 => ("", format!("{AT}{second}")),
                         Some(seq) => ("", seq.to_string()),
                         None => continue,
@@ -461,6 +476,18 @@ impl<'a> Links<'a> {
             self.last = Some(id.to_owned());
         }
         Some(marks)
+    }
+
+    /// The second at which the final transcript has the line that began at `second` during the recording, by its words
+    /// and as near as possible. Hex keeps what it wrote meanwhile for as long as it keeps the recording.
+    fn found_again(&self, id: &str, second: i64) -> Option<i64> {
+        const NEAR: i64 = 30;
+        let live = live::transcript(self.hex_dir, id).lines;
+        let old = live.iter().find(|l| l.start_ms.max(0) / 1000 == second)?;
+        let lines = db::transcript(self.conn, id).ok()?.lines;
+        let seconds = lines.iter().map(|l| (l.start_ms.max(0) / 1000, summary::shared(&l.text, &old.text)));
+        let near = seconds.filter(|(at, shared)| (at - second).abs() <= NEAR && *shared >= summary::SAME_PLACE);
+        near.min_by(|a, b| b.1.total_cmp(&a.1).then((a.0 - second).abs().cmp(&(b.0 - second).abs()))).map(|(at, _)| at)
     }
 
     fn place(&mut self, id: &str) -> Option<&Known> {
@@ -668,6 +695,8 @@ pub fn answer(
     };
     // Against the transcripts as they are now.
     links.known.clear();
+    let live = only_meeting(&scope).is_some_and(|id| versions.get(id) == Some(&0));
+    let text = if live { links.without_invented(&text) } else { text };
     let resolved = links.resolve(&text, true);
     let used: HashMap<_, _> = versions.into_iter().filter(|(id, _)| links.known.contains_key(id)).collect();
     // Together with the check, so that nothing can go in between.
@@ -2039,7 +2068,7 @@ mod tests {
         meeting.segments = vec![seg(5_000, "Good morning everybody."), seg(9_000, "The offer is 40,000 euros.")];
         db::save(&mut conn, &meeting).unwrap();
         for turn in 0..2 {
-            assert_eq!(shown(&conn, turn), "Is. [0:05 · outdated](<meety:v/old-5>)");
+            assert_eq!(shown(&conn, turn), "Is. [0:05 · older transcript](<meety:v/old-5>)");
         }
         // The AI does not get to see the old times again, but a new answer may use the new ones.
         save_question(&mut conn, 1, &Scope::Meeting("v".into()), &new_turn(3, "Also this?")).unwrap();
@@ -2061,7 +2090,10 @@ mod tests {
         };
         save_question(&mut conn, 1, &Scope::Meeting("v".into()), &new_turn(4, "Now?")).unwrap();
         let reply = answer(&conn, (&dir, NOWHERE.as_ref()), (1, 4), &ask, &AtomicBool::new(false), |_, _| {}).unwrap();
-        assert_eq!(reply, Reply::Answer(format!("Is. {}", copy::mark("0:09 · outdated", "meety:v/old-9")).into()));
+        assert_eq!(
+            reply,
+            Reply::Answer(format!("Is. {}", copy::mark("0:09 · older transcript", "meety:v/old-9")).into())
+        );
     }
 
     #[test]
@@ -2302,24 +2334,33 @@ mod tests {
         let (dir, mut conn, _) = setup("chat-aufnahme");
         let hex_dir = dir.join("hex");
         std::fs::create_dir_all(hex_dir.join("r1")).unwrap();
-        let line = |start: i64| {
-            format!("{{\"source\":\"system\",\"start_ms\":{start},\"end_ms\":{start},\"text\":\"Satz\"}}\n")
+        let line = |start: i64, text: &str| {
+            format!("{{\"source\":\"system\",\"start_ms\":{start},\"end_ms\":{start},\"text\":\"{text}\"}}\n")
         };
-        std::fs::write(hex_dir.join("r1/transcript.rolling.ndjson"), line(2_000) + &line(9_000)).unwrap();
+        let (budget, others) = ("The budget is 500 euros for now.", "Nobody ever says this again.");
+        let lines = line(2_000, "Satz") + &line(9_000, budget) + &line(11_000, others);
+        std::fs::write(hex_dir.join("r1/transcript.rolling.ndjson"), lines).unwrap();
         live::save_notes(&conn, "r1", "<p>max 42k</p>").unwrap();
         let scope = Scope::Meeting("r1".into());
         let question = Turn { as_of: Some(12_000), ..new_turn(1, "Now?") };
         save_question(&mut conn, 1, &scope, &question).unwrap();
         let ask = |r: &Checked, _: &AtomicBool, _: &mut dyn FnMut(ai::Event)| {
             assert!(r.input.contains("still going on, 0:12 so far") && r.input.contains("max 42k"), "{}", r.input);
-            Ok("One [00:02], two [00:09], none [00:30].".into())
+            Ok("One [00:02], two [00:09], three [00:11], none [00:30].".into())
         };
         let answer = answer(&conn, (&dir, &hex_dir), (1, 1), &ask, &AtomicBool::new(false), |_, _| {}).unwrap();
         let Reply::Answer(text) = answer else { panic!("{answer:?}") };
         assert!(text.contains("r1/at-2>") && text.contains("r1/at-9>") && !text.contains("0:30"), "{text}");
 
         let mut meeting = db::tests::meeting("r1", 5);
-        meeting.segments[0].start_ms = 2_400;
+        let first = |text: &str, start_ms| {
+            let first = &db::tests::meeting("r1", 5).segments[0];
+            db::NewSegment { source: first.source, speaker: None, start_ms, end_ms: start_ms, text: text.into() }
+        };
+        // Divided anew at the end, with another number not far away.
+        let other = budget.replace("500", "600");
+        meeting.segments =
+            vec![first("Whatever", 2_400), first(&other, 10_000), first("So the budget is 500 euros for now.", 14_000)];
         db::save(&mut conn, &meeting).unwrap();
         let shown = |conn: &Connection| {
             let (_, turns) = load(conn, &hex_dir, 1).unwrap();
@@ -2328,7 +2369,9 @@ mod tests {
             text.to_string()
         };
         let text = shown(&conn);
-        assert!(text.contains("r1/0>") && text.contains("r1/old-9>"), "{text}");
+        assert!(text.contains("r1/0>") && text.contains("0:14") && text.contains("r1/2>"), "{text}");
+        assert!(text.contains("0:11 · older transcript") && text.contains("r1/old-11>"), "{text}");
+        assert!(!text.contains("0:30"), "invented, then as now: {text}");
         // Another transcript after that: nothing is certain anymore.
         meeting.segments[0].text = "Something else.".into();
         db::save(&mut conn, &meeting).unwrap();
@@ -2344,7 +2387,7 @@ mod tests {
         meeting.segments[0].text = "Something else.".into();
         db::save(&mut db::open(&dir).unwrap(), &meeting).unwrap();
         rt.update(|s, tx| s.imported(None, crate::calendar::Access::Denied, true, vec![], tx));
-        wait(&mut rt, |s| matches!(reply(s), Reply::Answer(a) if a.contains("outdated")));
+        wait(&mut rt, |s| matches!(reply(s), Reply::Answer(a) if a.contains("older transcript")));
         // Within the meeting: the transcript opens, but at no particular line.
         rt.update(|s, tx| s.open_reference("meety:m1/old-0", tx));
         wait(&mut rt, |s| s.open.as_ref().is_some_and(|o| o.transcript.is_some()));

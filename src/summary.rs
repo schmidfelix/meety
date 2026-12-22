@@ -411,26 +411,36 @@ pub fn carry_ticks(old: &str, new: String) -> String {
 // ponytail: compares words, so it misses synonyms and inflected forms. Those are left to the AI, which gets the
 // finished tasks along with the request to repeat them word for word.
 fn likeness((from, a): (&TextEdit, &Task), (to, b): (&TextEdit, &Task)) -> f32 {
-    let words = |t: &Task| -> HashSet<String> {
-        let text = t.text.split_once(": ").map_or(&*t.text, |(_, task)| task).to_lowercase();
-        text.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_owned).collect()
-    };
+    let task = |t: &Task| t.text.split_once(": ").map_or(&*t.text, |(_, task)| task).to_owned();
     let sources = |edit: &TextEdit, t: &Task| -> HashSet<(i64, i64)> {
         let of_line = sources_at(edit, t.range.start);
         let parsed = of_line.iter().filter_map(|(_, id)| Source::parse(id));
         parsed.flat_map(|s| s.seqs.into_iter().map(move |seq| (s.version, seq))).collect()
     };
+    if owner(&a.text) != owner(&b.text) {
+        return 0.0;
+    }
+    let shared = shared(&task(a), &task(b));
+    let same_place = !sources(from, a).is_disjoint(&sources(to, b));
+    if shared >= if same_place { SAME_PLACE } else { 0.8 } { shared } else { 0.0 }
+}
+
+/// So much has to be `shared` by what is at the same place.
+pub const SAME_PLACE: f32 = 0.6;
+
+/// How many of the words two texts have in common, from 0 to 1. With another number in it, a text says something else.
+pub fn shared(a: &str, b: &str) -> f32 {
+    let words = |s: &str| -> HashSet<String> {
+        s.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_owned).collect()
+    };
     let numbers = |words: &HashSet<String>| -> HashSet<String> {
         words.iter().filter(|w| w.contains(|c: char| c.is_ascii_digit())).cloned().collect()
     };
     let (x, y) = (words(a), words(b));
-    // Another number is another task.
-    if owner(&a.text) != owner(&b.text) || numbers(&x) != numbers(&y) {
+    if numbers(&x) != numbers(&y) {
         return 0.0;
     }
-    let shared = x.intersection(&y).count() as f32 / x.len().max(y.len()).max(1) as f32;
-    let same_place = !sources(from, a).is_disjoint(&sources(to, b));
-    if shared >= if same_place { 0.6 } else { 0.8 } { shared } else { 0.0 }
+    x.intersection(&y).count() as f32 / x.len().max(y.len()).max(1) as f32
 }
 
 /// What a next step is about, as the AI suggested it.
