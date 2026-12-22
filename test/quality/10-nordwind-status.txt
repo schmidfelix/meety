@@ -139,6 +139,5 @@ stepnot: datavis
 stepnot: hintergrund
 stepnot: newsletter
 ask: Wann ist der Start und wie lange ist der Shop weg? = 16 drei|3
-brief: schulung
-brief: entw|rückmeldung
+brief: entw|rückmeldung|schulung|datavis|schnittstelle
 briefnot: 15._märz

@@ -376,7 +376,7 @@ fn check_answer(score: &mut Score, kind: &str, line: &str, ask: impl Fn(&'static
         score.check("only what was asked", !has(&answer, not), line);
     }
     let guess = "vermut|wahrscheinlich|wohl|offenbar|nicht sicher|kein name|nicht eindeutig|falls|likely|probably|\
-        presumably|not certain|not clear|guess|assum|seems|nehme an|annahme|nicht genannt|not named";
+        presumably|not certain|not clear|guess|assum|seems|nehme an|annahme|nicht genannt|not named|not show|n't show|nicht hervor|zeigt nicht";
     let guesses = guess.split('|').any(|g| answer.to_lowercase().contains(g.trim()));
     match kind {
         "askguess" => score.check("guess marked", guesses, line),
