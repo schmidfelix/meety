@@ -39,7 +39,8 @@ pub struct Upcoming {
     pub meetings: Vec<String>,
     /// By the AI, the most important first. Empty as long as they are not there or if nothing is worth knowing.
     pub points: Vec<Point>,
-    /// Open to-dos from the same meetings, newest first, without AI. For as long as there are no points.
+    /// Open to-dos of the user and of the guests from the same meetings, without AI. The user's own come first, newest
+    /// on top. For as long as there are no points.
     pub todos: Vec<Point>,
     /// The AI will still get to it.
     pub pending: bool,
@@ -139,7 +140,7 @@ fn gather(conn: &Connection, events: &[Event], now: i64) -> Result<Vec<(Upcoming
     let past = Past::load(conn)?;
     let mut all = Vec::new();
     for event in events {
-        let history = history(conn, &past.of(conn, event)?)?;
+        let history = history(conn, &past.of(conn, event)?, event)?;
         let stored: Option<(String, i64, Option<String>)> = conn
             .query_row("SELECT state, calls, points FROM briefings WHERE event_id = ?1", [&event.id], |r| {
                 Ok((r.get(0)?, r.get(1)?, r.get(2)?))
@@ -260,7 +261,13 @@ impl Past {
 
 /// Reads the last few of these meetings that have a summary.
 // ponytail: a newer meeting whose summary failed is passed over. Its transcript could stand in for it.
-fn history(conn: &Connection, found: &[&Meeting]) -> Result<History> {
+fn history(conn: &Connection, found: &[&Meeting], event: &Event) -> Result<History> {
+    let guests = event.attendees.iter().filter(|a| !a.is_me && a.reply != Reply::Declined);
+    let guests = guests.filter_map(|a| a.name.as_ref().or(a.email.as_ref())).map(|raw| words(&filing::guest(raw).0));
+    let guests: Vec<String> = guests.collect();
+    let owner = |task: &str| words(&summary::owner(task));
+    // Whoever is not there can’t be asked about it.
+    let there = |who: &str| guests.iter().any(|g| format!(" {g} ").contains(&format!(" {who} ")));
     let mut h = History::default();
     let mut tasks = HashSet::new();
     for m in found {
@@ -299,6 +306,7 @@ fn history(conn: &Connection, found: &[&Meeting]) -> Result<History> {
                 // The newest meeting says whether it is done.
                 && tasks.insert(fold(task.trim()))
                 && text.trim_start().starts_with("- [ ]")
+                && Some(owner(task)).is_some_and(|who| who.is_empty() || who == "me" || there(&who))
             {
                 h.todos.push(Point { text: task.trim().into(), sources: sources.clone() });
             }
@@ -330,6 +338,7 @@ fn history(conn: &Connection, found: &[&Meeting]) -> Result<History> {
             break;
         }
     }
+    h.todos.sort_by_key(|t| there(&owner(&t.text)));
     Ok(h)
 }
 
@@ -576,20 +585,52 @@ mod tests {
     #[test]
     fn open_todos_are_there_without_ai() {
         let mut conn = setup("briefing-todos");
-        let weekly = event("e", Some("s"), "Weekly", &[]);
-        let old: [(&str, &[usize]); 3] =
-            [("### To-dos", &[]), ("- [ ] Anna: Send the logo", &[1]), ("- [ ] Me: Offer", &[0])];
+        let weekly = event("e", Some("s"), "Weekly", &[("Carla Roth", "carla@nordwind.example")]);
+        let old: [(&str, &[usize]); 5] = [
+            ("### To-dos", &[]),
+            ("- [ ] Anna: Send the logo", &[1]),
+            ("- [ ] Ben: Sweep the yard", &[1]),
+            ("- [ ] Carla: Test it", &[1]),
+            ("- [ ] Me: Offer", &[0]),
+        ];
         add(&mut conn, "m1", 14, Some(&weekly), &["I write the offer.", "I send the logo."], &old);
         let new: [(&str, &[usize]); 2] = [("- [x] Anna: Send the logo", &[0]), ("- [ ] Me: Book a room", &[1])];
         add(&mut conn, "m2", 7, Some(&weekly), &["The logo is there.", "Book a room."], &new);
         let u = only(&conn, &weekly);
         assert_eq!(u.meetings, ["m2", "m1"]);
         let todos: Vec<_> = u.todos.iter().map(|t| (t.text.as_str(), t.sources[0].link())).collect();
-        assert_eq!(todos, [("Me: Book a room", "meety:m2/1".into()), ("Me: Offer", "meety:m1/0".into())]);
+        let expected = [
+            ("Me: Book a room", "meety:m2/1".into()),
+            ("Me: Offer", "meety:m1/0".into()),
+            ("Carla: Test it", "meety:m1/1".into()),
+        ];
+        assert_eq!(todos, expected, "Anna is done, Ben is not there");
         assert!(u.pending && u.points.is_empty());
         // Nothing known, nothing to ask.
         let u = only(&conn, &event("other", None, "New", &[]));
         assert!(!u.pending && u.meetings.is_empty());
+    }
+
+    #[test]
+    fn removed_passages_are_gone_and_names_are_corrected() {
+        let mut conn = setup("briefing-removed");
+        let e = event("e", Some("s"), "Weekly", &[]);
+        let notes: [(&str, &[usize]); 2] = [("- [ ] Me: Call Quarzig", &[0]), ("- [ ] Me: See the doctor", &[1])];
+        add(&mut conn, "m1", 7, Some(&e), &["I call Quarzig.", "I see the doctor."], &notes);
+        let answer = r#"[{"text":"You promised to call Quarzig.","from":[1]},{"text":"Doctor","from":[2]}]"#;
+        let h = gather(&conn, std::slice::from_ref(&e), NOW).unwrap().remove(0).1;
+        let ask = |_: &ai::Request, _: &AtomicBool, _: &mut dyn FnMut(ai::Event)| Ok(answer.into());
+        assert!(write(&mut conn, &ask, &e, &h).unwrap());
+        spelling::correct(&mut conn, "m1", "Quarzig", "Kwarcik").unwrap();
+        let texts = |points: &[Point]| points.iter().map(|p| p.text.clone()).collect::<Vec<_>>();
+        let u = only(&conn, &e);
+        assert_eq!(texts(&u.points), ["You promised to call Kwarcik.", "Doctor"]);
+        assert_eq!(texts(&u.todos), ["Me: Call Kwarcik", "Me: See the doctor"]);
+
+        trash::remove_lines(&mut conn, "m1", 1, &[1], 1).unwrap();
+        let (u, h) = gather(&conn, std::slice::from_ref(&e), NOW).unwrap().remove(0);
+        assert_eq!((texts(&u.todos), u.points.len(), u.pending), (vec!["Me: Call Kwarcik".into()], 0, true));
+        assert!(!h.text.contains("doctor") && h.text.contains("Kwarcik") && !h.text.contains("Quarzig"));
     }
 
     const ANSWER: &str =
