@@ -1,24 +1,26 @@
 //! Opens Meety when the user logs in, in the background: reminders, the capsule and stopping after a call only work
 //! while it runs. macOS keeps the entry (System Settings, General, Login Items) by the identity of the app, so it
 //! stays through an update.
+#![allow(unsafe_code)] // The event that starts the app, which objc2 only knows in part.
 
 use std::path::PathBuf;
-use std::process::Command;
+use std::ptr::NonNull;
 use std::rc::Rc;
 
+use block2::RcBlock;
+use objc2::msg_send;
+use objc2::rc::Retained;
+use objc2_foundation::{NSAppleEventDescriptor, NSAppleEventManager, NSNotification, NSNotificationCenter, NSString};
 use rune::login_item::{self, LoginItemStatus as Status};
 use rune::{El, Tx, col, row, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, Kit};
 
 use crate::db;
-use crate::record::now;
 use crate::ui::{BODY, State};
 use crate::unsaved::Place;
 
 /// Setting: the user has been offered this, or has decided it in the settings.
 const OFFERED: &str = "open_at_login_offered";
-/// macOS does not say why it opens an app. What it opens this soon after the login is not the user yet.
-const LOGIN: i64 = 3 * 60_000;
 
 #[derive(Default)]
 pub struct Login {
@@ -58,32 +60,43 @@ fn set(on: bool) -> Result<Status, String> {
     }
 }
 
-/// macOS has just opened Meety along with everything else, so its window would only be in the way.
-pub fn is_opening() -> bool {
-    stand_in().is_none() && status() == Status::Enabled && logged_in_at().is_some_and(|at| is_soon_after(at, now()))
+/// macOS may be opening Meety because of the login. Whether it is, only `unless_at_login` can tell.
+pub fn may_be_opening() -> bool {
+    stand_in().is_none() && status() == Status::Enabled
 }
 
-fn is_soon_after(login: i64, now: i64) -> bool {
-    (0..=LOGIN).contains(&(now - login))
+/// Runs `open` on the main thread once the app has started, unless macOS has started it as a login item. If macOS says
+/// nothing, it was the user: a window too many is better than none.
+pub fn unless_at_login(open: impl Fn() + 'static) {
+    let launched = RcBlock::new(move |_: NonNull<NSNotification>| {
+        // It is there only until this returns.
+        let event = NSAppleEventManager::sharedAppleEventManager().currentAppleEvent();
+        if !event.is_some_and(|e| is_login(&e)) {
+            open();
+        }
+    });
+    let name = NSString::from_str("NSApplicationDidFinishLaunchingNotification");
+    // SAFETY: AppKit posts it on the main thread, where this was made, and without a queue the block runs right there.
+    // The center keeps the block.
+    unsafe {
+        NSNotificationCenter::defaultCenter().addObserverForName_object_queue_usingBlock(
+            Some(&name),
+            None,
+            None,
+            &launched,
+        );
+    }
 }
 
-/// To the minute, which is all macOS notes.
-fn logged_in_at() -> Option<i64> {
-    let say = |command: &mut Command| {
-        let output = command.env("LC_ALL", "C").output().ok().filter(|o| o.status.success())?;
-        String::from_utf8(output.stdout).ok()
-    };
-    let who = say(&mut Command::new("/usr/bin/who"))?;
-    let date = console(&who)?;
-    // Without a year it is this one. Right after New Year's Eve the window opens, which does no harm.
-    let args = ["-j", "-f", "%b %d %H:%M %S", &format!("{date} 00"), "+%s"];
-    Some(say(Command::new("/bin/date").args(args))?.trim().parse::<i64>().ok()? * 1000)
-}
-
-/// "Dec 15 01:11", as the last one to log in at the screen.
-fn console(who: &str) -> Option<String> {
-    let mut words = who.lines().map(|l| l.split_whitespace().collect::<Vec<_>>());
-    words.rfind(|w| w.len() >= 5 && w[1] == "console").map(|w| w[2..5].join(" "))
+/// `keyAELaunchedAsLogInItem` in the event that starts an app.
+fn is_login(event: &NSAppleEventDescriptor) -> bool {
+    let [oapp, prdt, lgit] = [b"oapp", b"prdt", b"lgit"].map(|code| u32::from_be_bytes(*code));
+    // SAFETY: the signatures of NSAppleEventDescriptor.h, which objc2 leaves out for the types of the codes.
+    unsafe {
+        let why: Option<Retained<NSAppleEventDescriptor>> = msg_send![event, paramDescriptorForKeyword: prdt];
+        let (id, why): (u32, Option<u32>) = (msg_send![event, eventID], why.map(|why| msg_send![&*why, enumCodeValue]));
+        (id, why) == (oapp, Some(lgit))
+    }
 }
 
 impl State {
@@ -175,30 +188,34 @@ pub fn setting(s: &State, k: &Rc<Kit>) -> Option<(El, El)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use objc2::class;
 
     #[test]
-    fn knows_when_the_user_logged_in() {
-        let who = "mia              ttys000      Dec 22 15:11 \nmia              console      Dec  5 01:11 \n";
-        assert_eq!(console(who).as_deref(), Some("Dec 5 01:11"));
-        assert_eq!(console("mia ttys000 Dec 22 15:11"), None, "over SSH");
-        assert_eq!(console(""), None);
-        assert!(is_soon_after(0, 0) && is_soon_after(0, LOGIN));
-        assert!(!is_soon_after(0, LOGIN + 1) && !is_soon_after(1, 0));
+    fn knows_a_start_at_login() {
+        let code = |code: &[u8; 4]| u32::from_be_bytes(*code);
+        let event = |id: &[u8; 4], why: Option<&[u8; 4]>| {
+            let (class, target) = (class!(NSAppleEventDescriptor), None::<&NSAppleEventDescriptor>);
+            // SAFETY: as in `is_login`; -1 and 0 are "any" and "none".
+            unsafe {
+                let event: Retained<NSAppleEventDescriptor> = msg_send![class,
+                    appleEventWithEventClass: code(b"aevt"), eventID: code(id), targetDescriptor: target,
+                    returnID: -1i16, transactionID: 0i32];
+                if let Some(why) = why {
+                    let why: Retained<NSAppleEventDescriptor> = msg_send![class, descriptorWithEnumCode: code(why)];
+                    let () = msg_send![&*event, setParamDescriptor: &*why, forKeyword: code(b"prdt")];
+                }
+                is_login(&event)
+            }
+        };
+        assert!(event(b"oapp", Some(b"lgit")));
+        assert!(!event(b"oapp", None), "the user");
+        assert!(!event(b"oapp", Some(b"svit")) && !event(b"rapp", Some(b"lgit")));
     }
 
     #[test]
     fn a_debug_build_never_touches_the_login_items() {
-        assert!(stand_in().is_some() && !is_opening());
+        assert!(stand_in().is_some() && !may_be_opening());
         assert_eq!(status(), Status::Unsupported);
         assert_eq!(set(true), Ok(Status::Unsupported));
-    }
-
-    /// The commands of this Mac: `cargo test live_login -- --ignored --nocapture`.
-    #[test]
-    #[ignore]
-    fn live_login() {
-        let at = logged_in_at().expect("somebody is logged in");
-        println!("{} min ago", (now() - at) / 60_000);
-        assert!(at < now());
     }
 }

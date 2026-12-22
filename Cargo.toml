@@ -15,11 +15,11 @@ rune-markdown = { git = "https://github.com/anomalyco/rune", rev = "853ea709c168
 rune-unicode = { git = "https://github.com/anomalyco/rune", rev = "853ea709c1686806f5f3b7a5880ce0e8cf370fe0" }
 # Draws the symbols in the text of the summary (`symbol` in src/detail.rs).
 rune-svg = { git = "https://github.com/anomalyco/rune", rev = "853ea709c1686806f5f3b7a5880ce0e8cf370fe0", features = ["svg"] }
-# EventKit, only the classes in use.
+# EventKit and Foundation, only the classes in use.
 block2 = "0.6"
 objc2 = "0.6"
 objc2-event-kit = { version = "0.3", default-features = false, features = ["std", "block2", "EKAlarm", "EKCalendar", "EKCalendarItem", "EKEvent", "EKEventStore", "EKObject", "EKParticipant", "EKReminder", "EKSource", "EKTypes"] }
-objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSCalendar", "NSDate", "NSEnumerator", "NSError", "NSPredicate", "NSString", "NSTimeZone", "NSURL"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "block2", "NSAppleEventDescriptor", "NSAppleEventManager", "NSArray", "NSCalendar", "NSDate", "NSEnumerator", "NSError", "NSNotification", "NSOperation", "NSPredicate", "NSString", "NSTimeZone", "NSURL"] }
 rusqlite = { version = "0.37", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

@@ -1,4 +1,4 @@
-#![deny(unsafe_code)] // audio.rs, calendar.rs and language.rs are the only exceptions
+#![deny(unsafe_code)] // audio.rs, calendar.rs, language.rs and login.rs are the only exceptions
 
 mod actions;
 mod ai;
@@ -143,6 +143,7 @@ fn main() {
         s.record.hud = overlay;
         s
     };
+    let shown = handle.clone();
     // Everything below runs whether there is a window or not. It would wait for the first one.
     let mut start = move || {
         if !can_import {
@@ -215,8 +216,9 @@ fn main() {
             });
         });
     };
-    let app = if command.is_none() && login::is_opening() {
+    let app = if command.is_none() && login::may_be_opening() {
         start();
+        login::unless_at_login(move || shown.open());
         app.windowless()
     } else {
         app
