@@ -335,7 +335,10 @@ impl State {
         self.open_recording(draft.clone(), tx);
         if let (Some(back), manage::Place::Folder(folder)) = (&self.back, folder) {
             back.store.run(move |conn| {
-                if let Err(e) = live::begin(conn, &draft, Some(folder), None) {
+                let sql = "INSERT INTO notes (id, folder_id) VALUES (?1, ?2)
+                           ON CONFLICT (id) DO UPDATE SET folder_id = excluded.folder_id";
+                let noted = conn.execute(sql, rusqlite::params![draft, folder]).map_err(Into::into);
+                if let Err(e) = noted.and_then(|_| gate::follow(conn)) {
                     eprintln!("Cannot note the folder: {e}");
                 }
             });
@@ -814,6 +817,7 @@ mod tests {
                     day: String::new(),
                     time: String::new(),
                     at_ms: 0,
+                    tried_at_ms: None,
                     html: String::new(),
                     event: Some(planned(start)),
                 }];
@@ -900,5 +904,41 @@ mod tests {
         wait(&mut rt, |s| s.meetings.iter().any(|m| m.id == "notes-1"));
         assert_eq!(live::notes(&conn, "7-1").unwrap(), None);
         assert_eq!(live::notes(&conn, "notes-1").unwrap().unwrap().html, NOTES);
+    }
+
+    #[test]
+    fn notes_for_no_recording_never_join_one() {
+        for (name, open, folder) in [("open", true, false), ("closed", false, false), ("folder", false, true)] {
+            let (mut rt, dir, _say) = opened(&format!("made-foreign-{name}"), "Text");
+            let conn = db::open(&dir).unwrap();
+            let folder = folder.then(|| filing::create_folder(&conn, "Private").unwrap());
+            rt.update(|s, tx| s.back(tx));
+            rt.state.manage.place = folder.map_or(manage::Place::All, manage::Place::Folder);
+            rt.update(|s, tx| s.take_notes(tx));
+            rt.frame(1.0 / 60.0);
+            rt.frame(1.0 / 60.0);
+            let draft = rt.state.open.as_ref().unwrap().id.clone();
+            write(&mut rt, "Phone with my doctor");
+            rt.update(|s, _| {
+                s.save();
+                s.reload();
+            });
+            wait(&mut rt, |s| !s.record.loose.is_empty());
+            if !open {
+                rt.update(|s, tx| s.back(tx));
+            }
+            // Begun in Hex, for something else.
+            let (started_at_ms, status) = (crate::record::now() + 20_000, live::Status::Recording);
+            let r = live::Recording { id: "7-1".into(), title: None, started_at_ms, status };
+            rt.update(|s, tx| s.recorded(live::Event::Changed(r), tx));
+            rt.state.back.as_ref().unwrap().store.flush();
+            rt.frame(1.0 / 60.0);
+            assert_eq!(rt.state.open.as_ref().map(|o| &o.id), open.then_some(&draft), "{name}");
+            assert!(live::notes(&conn, "7-1").unwrap().is_none(), "{name}");
+            assert_eq!(live::loose_notes(&conn).unwrap()[0].id, draft);
+            let filed: Option<i64> =
+                conn.query_row("SELECT folder_id FROM notes WHERE id = ?1", [&draft], |r| r.get(0)).unwrap();
+            assert_eq!(filed, folder);
+        }
     }
 }

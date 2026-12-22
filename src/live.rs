@@ -677,6 +677,8 @@ pub struct Loose {
     /// `HH:MM`
     pub time: String,
     pub at_ms: i64,
+    /// When Hex was last asked to record for them.
+    pub tried_at_ms: Option<i64>,
     pub html: String,
     pub event: Option<Planned>,
 }
@@ -824,8 +826,9 @@ pub fn set_not_for(conn: &Connection, notes: &str, recording: &str) -> Result<()
 /// Prepares the notes for a recording about to start, or tried again; it is to land in `folder` and belong to `event`.
 pub fn begin(conn: &Connection, draft: &str, folder: Option<i64>, event: Option<&str>) -> Result<()> {
     conn.execute(
-        "INSERT INTO notes (id, folder_id, event_id) VALUES (?1, ?2, ?3) ON CONFLICT (id) DO UPDATE
-         SET created_at_ms = CAST(unixepoch('subsec') * 1000 AS INTEGER),
+        "INSERT INTO notes (id, folder_id, event_id, tried_at_ms)
+             VALUES (?1, ?2, ?3, CAST(unixepoch('subsec') * 1000 AS INTEGER))
+         ON CONFLICT (id) DO UPDATE SET created_at_ms = excluded.tried_at_ms, tried_at_ms = excluded.tried_at_ms,
              event_id = coalesce(event_id, excluded.event_id)",
         params![draft, folder, event],
     )?;
@@ -837,10 +840,10 @@ pub fn begin(conn: &Connection, draft: &str, folder: Option<i64>, event: Option<
 pub const RECENT_MS: i64 = 60_000;
 
 /// For a recording that turned up without Meety knowing whose it is, for example because it quit while Hex was still
-/// starting: takes the draft from right before, if there is one.
+/// starting: takes the draft it was asked to record for right before, if there is one.
 pub fn adopt_recent(conn: &Connection, id: &str, started_at_ms: i64) -> Result<bool> {
-    let sql = "SELECT id FROM notes WHERE id LIKE 'draft-%' AND abs(created_at_ms - ?1) < ?2
-               ORDER BY abs(created_at_ms - ?1) LIMIT 1";
+    let sql = "SELECT id FROM notes WHERE id LIKE 'draft-%' AND abs(tried_at_ms - ?1) < ?2
+               ORDER BY abs(tried_at_ms - ?1) LIMIT 1";
     let draft: Option<String> = conn.query_row(sql, [started_at_ms, RECENT_MS], |r| r.get(0)).optional()?;
     draft.map_or(Ok(false), |draft| adopt_draft(conn, &draft, id))
 }
@@ -861,7 +864,7 @@ pub fn notes_used(conn: &Connection, id: &str, html: &str) -> Result<()> {
 pub fn loose_notes(conn: &Connection) -> Result<Vec<Loose>> {
     let mut q = conn.prepare(
         "SELECT id, title, at, html, strftime('%H:%M', at / 1000, 'unixepoch', 'localtime'),
-             event_id, event_title, event_start_ms, event_end_ms, not_for
+             event_id, event_title, event_start_ms, event_end_ms, not_for, tried_at_ms
          FROM (SELECT *, CASE WHEN id LIKE 'event-%' THEN coalesce(event_start_ms, created_at_ms)
                    ELSE created_at_ms END AS at FROM notes)
          WHERE id NOT IN (SELECT id FROM meetings) ORDER BY at DESC, id DESC",
@@ -878,6 +881,7 @@ pub fn loose_notes(conn: &Connection) -> Result<Vec<Loose>> {
                 day: db::day_of(conn, at_ms)?,
                 time: r.get(4)?,
                 at_ms,
+                tried_at_ms: r.get(10)?,
                 html,
                 event: match (r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?) {
                     (Some(id), Some(title), Some(start_ms), Some(end_ms)) => {

@@ -99,7 +99,7 @@ impl Recorder {
     fn just_tried(&self, draft: &str, started_at_ms: i64) -> bool {
         let tried = self.tried.as_ref().filter(|(id, _)| id == draft).map(|(_, at)| *at);
         // From before the app was last quit.
-        let tried = tried.or_else(|| Some(self.loose.iter().find(|l| l.id == draft)?.at_ms));
+        let tried = tried.or_else(|| self.loose.iter().find(|l| l.id == draft)?.tried_at_ms);
         tried.is_some_and(|at| (started_at_ms - at).abs().min((now() - at).abs()) < live::RECENT_MS)
     }
 
@@ -836,7 +836,11 @@ pub mod tests {
         live::begin(&conn, "draft-1", Some(a), None).unwrap();
         live::save_notes(&conn, "draft-1", "<p>Kunde A: Budget 42</p>").unwrap();
         db::rename_meeting(&mut db::open(&dir).unwrap(), "draft-1", "Kunde A").unwrap();
-        conn.execute("UPDATE notes SET created_at_ms = created_at_ms - 604800000", []).unwrap();
+        conn.execute(
+            "UPDATE notes SET created_at_ms = created_at_ms - 604800000, tried_at_ms = tried_at_ms - 604800000",
+            [],
+        )
+        .unwrap();
         rt.update(|s, _| s.reload());
         wait(&mut rt, |s| s.record.loose.len() == 1);
         // Read again, while Hex begins to record a call with client B by itself.
@@ -960,6 +964,8 @@ pub mod tests {
         let draft = live::draft_id();
         live::begin(&conn, &draft, None, None).unwrap();
         live::save_notes(&conn, &draft, "<p>vor dem Absturz</p>").unwrap();
+        // Written at the same time, but Hex was not asked for these.
+        live::save_notes(&conn, "draft-9", "<p>etwas anderes</p>").unwrap();
         let r =
             Recording { id: "r1".into(), title: Some("Beet".into()), started_at_ms: now, status: Status::Recording };
         rt.update(|s, tx| s.recorded(Event::Changed(r), tx));

@@ -421,6 +421,10 @@ const MIGRATIONS: &[&str] = &[
         PRIMARY KEY (meeting_id, start_ms, end_ms)
     ) WITHOUT ROWID;
 ",
+    "
+    -- When Hex was last asked to record for these notes. NULL: never, so no recording takes them by itself.
+    ALTER TABLE notes ADD COLUMN tried_at_ms INTEGER;
+",
 ];
 
 /// A meeting as it comes from the source.
