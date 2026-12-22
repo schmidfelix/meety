@@ -1,0 +1,44 @@
+event: Abstimmung Hofladen Brandt
+date: 2026-12-09 09:30
+guests: Imke Brandt
+---
+0:03 me: Guten Morgen, Imke. Hast du schon Kaffee?
+0:07 others: Den dritten. Bei uns fängt der Tag um fünf an.
+0:13 me: Respekt. Gut, wir haben den Bestellschluss, die Etiketten und die Rechnung.
+0:22 others: Fang mit dem Bestellschluss an, da rufen mich die Leute jeden Tag an. #cutoff
+0:30 me: Im Moment kann man bis Mitternacht bestellen, und du packst um sechs. Mein Vorschlag, Schluss um achtzehn Uhr. #cutoff
+0:41 others: Achtzehn Uhr, ja. Das machen wir. #cutoff
+0:46 me: Ich stelle das um und zeige es dir bis zum sechzehnten Dezember. #cutofftask
+0:53 others: Gut, weil ich es dann in den Weihnachtsbrief schreibe. #cutofftask
+1:00 me: Dann die Abrechnung. Du hattest die Kosten für den Fotografen doppelt auf der Rechnung. #credit
+1:09 others: Ja, sechshundertvierzig Euro, das ist für mich viel Geld. #credit
+1:15 me: Das tut mir leid. Du bekommst die Gutschrift bis Freitag, den elften. #credit
+1:23 others: Danke. Meine Steuerberaterin fragt schon danach. #credit
+1:30 others: Und wie ist das mit dem neuen Zahlungsanbieter? Meine Bank will wissen, was der im Monat kostet. #pay
+1:40 me: Das weiß ich nicht auswendig. Ich hole drei Angebote ein und schicke sie dir bis zum achtzehnten Dezember. #pay
+1:51 others: Ohne das kann ich den Kredit nicht unterschreiben, also bitte wirklich bis dahin. #pay
+1:59 me: Versprochen. #pay
+2:04 others: Die Etiketten sind übrigens schön geworden, das Grün ist ein bisschen dunkler als auf dem Bildschirm. #label
+2:13 me: Das ist beim Drucken immer so. #label
+2:17 others: Mich stört es nicht. #label
+2:22 me: Auf der Startseite ist noch ein Tippfehler, Kartofeln mit einem f. Mache ich nebenbei weg. #typo
+2:31 others: Das hat mein Mann auch gesagt, und er liest sonst nichts.
+2:37 me: Dann ist es wichtig.
+2:41 others: Wir hatten gestern ein Reh im Laden. Es stand vor den Äpfeln.
+2:48 me: Hat es etwas gekauft?
+2:50 others: Es hat anprobiert.
+2:55 me: Sehr gut. Wir hören uns in zwei Wochen, tschüss Imke!
+3:00 others: Tschüss!
+---
+title: brandt|hofladen|bestellschluss
+decision: 18|achtzehn @cutoff
+task Ich: bestellschluss | 16|sechzehn @cutofftask
+task Ich: gutschrift | freitag|11|elf @credit
+task Ich: zahlungsanbieter|angebote | 18|achtzehn @pay
+not: reh
+brief: gutschrift
+brief: zahlungsanbieter|angebote
+brief: bestellschluss|18_uhr
+briefnot: tippfehler|kartoffeln
+briefnot: etikett
+briefmax: 3

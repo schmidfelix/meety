@@ -1,0 +1,34 @@
+event: Abstimmung Musikschule Tonleiter
+date: 2026-12-10 16:00
+guests: Volker Assmann
+---
+0:02 me: Hallo Volker, ich höre im Hintergrund Geigen.
+0:06 others: Das ist die Anfängergruppe. Ich mache mal die Tür zu.
+0:12 me: Danke. Wie läuft die neue Anmeldung?
+0:16 others: Sehr gut. Einundsechzig Anmeldungen seit November, letztes Jahr waren es um die Zeit vierzig. #signup
+0:26 me: Das ist ja die Hälfte mehr. #signup
+0:29 others: Es liegt daran, dass die Eltern es jetzt abends auf dem Sofa machen können. #signup
+0:38 me: Genau so war es gedacht. #signup
+0:42 others: Der Kalender mit den Räumen funktioniert auch, da haben wir nichts mehr offen. #rooms
+0:50 me: Schön, dann hake ich den ab. #rooms
+0:54 others: Eins ist komisch, die Bestätigungsmail landet bei manchen im Spam. #spam
+1:02 me: Bei wem, bei allen Anbietern? #spam
+1:05 others: Vor allem bei den Leuten mit GMX. Drei Eltern haben deshalb gedacht, sie haben keinen Platz. #spam
+1:15 me: Das liegt an einem Eintrag bei der Domain. Das repariere ich bis Montag, den vierzehnten. #spam
+1:24 others: Sehr gut, weil am fünfzehnten die nächsten Kurse aufgehen. #spam
+1:32 me: Dann ist es rechtzeitig. #spam
+1:36 others: Mehr habe ich nicht. Willst du nicht doch mal Cello lernen?
+1:42 me: Meine Nachbarn haben mich gebeten, es nicht zu tun.
+1:47 others: Das sagen sie alle. Am Anfang klingt es wie eine Säge, nach zwei Jahren wie eine gute Säge.
+1:56 me: Ich überlege es mir. Bis bald, Volker!
+2:01 others: Mach es gut.
+---
+title: tonleiter|musikschule|anmeld|spam
+task Ich: mail|spam|domain | montag|14|vierzehn @spam
+fact: 61 @signup
+not: cello
+notask: cello
+brief: mail|spam
+briefmax: 1
+briefnot: cello
+briefnot: 61
