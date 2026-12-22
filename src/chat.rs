@@ -659,10 +659,13 @@ fn input(
                 input += &ai::block("summary", &summary);
             }
             let (notes, prep) = notes.map(|n| (n.html, n.prep.unwrap_or_default())).unwrap_or_default();
-            for (tag, html) in [("notes", notes), ("prepared", prep)] {
-                let text = summary::markdown(&html);
+            let (notes, prep) = (summary::markdown(&notes), summary::markdown(&prep));
+            // What was deleted since then is not sent anymore.
+            let left = ai::note_lines(&notes);
+            let prep: Vec<_> = ai::note_lines(&prep).into_iter().filter(|l| left.contains(l)).collect();
+            for (tag, text) in [("notes", notes.as_str()), ("prepared", &prep.join("\n"))] {
                 if !text.trim().is_empty() {
-                    input += &ai::block(tag, &text);
+                    input += &ai::block(tag, text);
                 }
             }
             Prompt::MeetingChat
@@ -1981,5 +1984,18 @@ mod tests {
         press(&mut rt, Key::Escape);
         press(&mut rt, Key::Command('z'));
         wait(&mut rt, |s| s.chat.list.len() == 1);
+    }
+
+    #[test]
+    fn deleted_preparation_is_not_sent() {
+        let (_, mut conn, _) = setup("chat-prep");
+        live::save_notes(&conn, "event-e1", "<p>They pay late</p><p>Ask for the price</p>").unwrap();
+        live::adopt_draft(&conn, "event-e1", "m1").unwrap();
+        live::save_notes(&conn, "m1", "<p>Ask for the price</p><p>Only this</p>").unwrap();
+        let scope = Scope::Meeting("m1".into());
+        save_question(&mut conn, 1, &scope, &new_turn(1, "?")).unwrap();
+        let (_, input) = input(&conn, NOWHERE.as_ref(), 1, 1, &scope, None).unwrap();
+        assert!(!input.contains("pay late"), "{input}");
+        assert!(input.contains(&ai::block("prepared", "Ask for the price")), "{input}");
     }
 }
