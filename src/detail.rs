@@ -1313,7 +1313,7 @@ fn doc_input(doc: &TextEdit, open: &Open, read_only: bool, k: &Kit) -> El {
         let Some(p) = paragraphs.iter().find(|p| p.range.contains(&range.start)) else { continue };
         layouts[p.index].wrap_x = SYMBOL_WIDTH;
         if id == summary::DONE {
-            spans.push(Span::new(p.range.start, p.range.end).color(k.c.text_faint));
+            spans.push(Span::new(p.range.start, p.range.end).color(k.c.text_muted));
         }
     }
     // A reference only wraps together with the word before it: alone it would look like an empty line.
@@ -1527,7 +1527,7 @@ fn quote(open: &Open, l: &Segment, k: &Kit) -> El {
         .gap(8.0)
         .center_y()
         .child(text(l.speaker.clone()).font(k.ty.ui_medium).color(color_of(open, l, k)))
-        .child(text(clock(l.start_ms)).font(TIME).color(k.c.text_faint));
+        .child(text(clock(l.start_ms)).font(TIME).color(k.c.text_muted));
     pressable(col(), false, k)
         .mx(0.0)
         .py(7.0)
@@ -1613,7 +1613,7 @@ fn line_row(open: &Open, l: &Segment, first: bool, k: &Kit) -> El {
             .pb(2.0)
             .center_y()
             .child(if live { name } else { renamable(name, anchor, &l.key, k) })
-            .child(text(clock(l.start_ms)).font(TIME).color(k.c.text_faint))
+            .child(text(clock(l.start_ms)).font(TIME).color(k.c.text_muted))
     });
     let mut said = text(l.text.clone())
         .key(passage::text_key(l.seq))

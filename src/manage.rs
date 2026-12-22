@@ -1234,7 +1234,7 @@ pub fn sidebar(s: &State, mut bar: Sidebar, k: &Rc<Kit>) -> Sidebar {
         bar = bar.child(
             text("Keep meetings together with a folder for each client or project.")
                 .font(k.ty.ui)
-                .color(k.c.text_faint)
+                .color(k.c.text_muted)
                 .wrap()
                 .px(8.0)
                 .py(4.0),
@@ -1494,7 +1494,7 @@ pub fn people(m: &Meeting, open: &Open, k: &Kit) -> El {
             .center_y()
             .child(text(name).font(k.ty.ui).color(k.c.text_base).truncate().shrink());
         if let Some(domain) = domain {
-            let from = text(domain.to_owned()).font(k.ty.ui).color(k.c.text_faint).truncate().shrink();
+            let from = text(domain.to_owned()).font(k.ty.ui).color(k.c.text_muted).truncate().shrink();
             line = line.child(from).help(format!("{raw}\nThe name is guessed from the address."));
         }
         list = list.child(line);
@@ -1580,12 +1580,12 @@ pub fn folder_of(s: &State, m: &Meeting, chosen: bool, width: f32, k: &Kit) -> E
     if let Some(name) = &m.suggested {
         return row().w(width).child(suggestion(m, name, &key, width, k));
     }
-    let (mark, name, color) = match s.folder(m.folder) {
-        Some(f) => (folder::mark(f, 14.0, false, k.c.icon_muted, k), f.name.clone(), k.c.text_muted),
-        None => (icon(&glyphs::PLUS, 14.0).color(k.c.icon_muted), "Add folder".into(), k.c.text_faint),
+    let (mark, name) = match s.folder(m.folder) {
+        Some(f) => (folder::mark(f, 14.0, false, k.c.icon_muted, k), f.name.clone()),
+        None => (icon(&glyphs::PLUS, 14.0).color(k.c.icon_muted), "Add folder".into()),
     };
     let set = m.folder.is_some();
-    let content = row().child(mark).child(text(name).font(k.ty.ui).color(color).truncate().shrink());
+    let content = row().child(mark).child(text(name).font(k.ty.ui).color(k.c.text_muted).truncate().shrink());
     let mut chip = pressed_chip(content, false, k).max_w(width).key(key.clone()).help("Move to folder  ⌘O").on_press(
         move |s: &mut State, tx: &mut Tx| s.pick(Pick::Folder, vec![id.clone()], Some(Anchor::Key(key.clone())), tx),
     );

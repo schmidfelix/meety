@@ -1401,7 +1401,7 @@ fn reply(s: &State, turn: &Turn, last: bool, k: &Rc<Kit>) -> El {
                 let label = rune::text(format!("as of {}", clock(at)));
                 label
                     .font(crate::ui::TIME)
-                    .color(k.c.text_faint)
+                    .color(k.c.text_muted)
                     .key("as-of")
                     .help("How far the meeting was when you asked")
             });
