@@ -152,6 +152,8 @@ Months ("October", "Oktober 2025"), years, "yesterday" and "last week" limit the
 
 Meety also notices by itself when a word sounds like a guest, or like a name in "About you" or the folder, but is spelled in another way. Above the transcript it then says "Maier → Mayr, 4 places": "Correct" does it for this meeting, "Teach Hex…" asks before Hex learns it as well, and the cross settles it. The same place asks whether the only other voice is the only guest. This works on your Mac without AI, one suggestion at a time, and changes nothing by itself.
 
+If the browser told Meety who spoke when in a call in Google Meet, it asks there "Name the speakers from Meet?" once the transcript is in. "Name" puts the names on the lines where it is clear who spoke, and undo takes them off again. Where the browser was not there, a voice Hex tells apart gets the name it had in common with the browser for at least five seconds. All other lines stay as they are, and so do voices you or Hex already gave a name. The summary knows the names after "Summarize again". Without the browser, nothing changes: "Speaker 1" if Hex tells the voices apart, else "Others". Who spoke when is only kept on your Mac until the recording is in the list, three days at most if it never gets there; after that, only the suggested or accepted name of each line is left.
+
 That corrects the transcript of this meeting, also after a new import, and leaves the summary to "Summarize again". With "Teach Hex", the name also goes into the vocabulary of Hex, for all future recordings and dictation. That is off at first for ordinary words and for those that occur often, because Hex replaces them every time. Hex has to be running for it; the correction in Meety works without. Undo takes back both.
 
 ## Keyboard shortcuts
@@ -366,6 +368,7 @@ Real meeting content does not belong in the repository, not even as a screenshot
 - `src/moment.rs`: moments marked during the recording, as lines in the notes. `live_marked` in `src/jobs.rs` checks them with the real AI, only on request
 - `src/spelling.rs`: teaches misheard names to Hex and corrects them in existing meetings; the database keeps what Hex wrote
 - `src/names.rs`: finds misheard names of guests and terms on this Mac, one suggestion per meeting, and the name for the only other voice
+- `src/voices.rs`: works out who said which line, from what the browser heard in Google Meet and the voices of Hex
 - `src/gate.rs`: meetings and folders without AI, and the check every request to Claude passes. Whoever adds one adds it to the tests there
 - `src/ai.rs`, `prompts/`: calling the `claude` CLI and taking its answer apart. Each purpose has a template (`*.md`) the user can replace and fixed rules (`*.rules.md`) that are always added; `about.rules.md` says what may become of the lines about the user, `mail.rules.md` what may be in a text for others
 - `src/summary.rs`: the summary as editor text, references and checkboxes
