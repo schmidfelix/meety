@@ -33,6 +33,7 @@ Everything goes through the `claude` CLI and its account. Guests are sent by nam
 - **Question about a folder or all meetings**: the question, the chat so far, your template, and whatever Claude looks up for it: titles, dates, guests, folders, tags, summaries and transcripts.
 - **Other services**, off by default and only for questions: what Claude finds in the services you turned on. Its search terms go to the service.
 - **Folder suggestion**, once per meeting without a folder: its title, event title, people invited and their web domains, tags, search terms and the start of the summary; besides that the names of your folders with up to five meeting titles each, the folder names already suggested and the web domain of your own company. No transcript.
+- **Briefing**, for events of the next three hours that have earlier meetings: title and guests of the event, and the summaries of its last three meetings with the transcript lines they refer to. Once per event, at most three times if those meetings change.
 
 ## Install with Homebrew
 
@@ -154,6 +155,7 @@ Real meeting content does not belong in the repository, not even as a screenshot
 - `src/folder.rs`: emoji and color of a folder, its context for the AI and its template
 - `src/todos.rs`: page with the tasks of all meetings
 - `src/suggest.rs`: folder suggestions by the AI. `live_suggestions` checks them with the real AI, only on request
+- `src/briefing.rs`: what to know before an event, from its earlier meetings. `live_briefing` checks it with the real AI, only on request
 - `src/trash.rs`: deleting meetings, undo, and erasing them for good
 - `src/unsaved.rs`: what the user wrote and the database does not have yet; retries, and quitting waits for it
 - `src/chat.rs`: questions and answers, references to meetings

@@ -42,7 +42,7 @@ impl Source {
 }
 
 /// FNV-1a; unlike the standard library's hasher it is the same across versions.
-fn hash(s: &str) -> u32 {
+pub fn hash(s: &str) -> u32 {
     s.bytes().fold(0x811c_9dc5, |h, b| (h ^ b as u32).wrapping_mul(0x0100_0193))
 }
 
@@ -174,6 +174,18 @@ pub fn plain(html: &str) -> String {
 pub fn markdown(html: &str) -> String {
     let edit = load(html);
     lines(&edit, 0..edit.text.len())
+}
+
+/// The lines as in `markdown`, each with its references. Without blank ones.
+pub fn cited(html: &str) -> Vec<(String, Vec<Source>)> {
+    let edit = load(html);
+    let all =
+        edit.paragraphs().into_iter().filter(|p| !edit.text[p.range.clone()].replace(LABEL, "").trim().is_empty());
+    all.map(|p| {
+        let sources = sources_at(&edit, p.range.start);
+        (lines(&edit, p.range), sources.iter().filter_map(|(_, id)| Source::parse(id)).collect())
+    })
+    .collect()
 }
 
 /// The lines in `range`. Of a line that begins before it, only the text.

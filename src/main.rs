@@ -1,6 +1,8 @@
 #![deny(unsafe_code)] // calendar.rs is the only exception
 
 mod ai;
+#[allow(dead_code)] // Until the home page shows them.
+mod briefing;
 mod calendar;
 mod chat;
 mod connectors;

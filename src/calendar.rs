@@ -35,7 +35,7 @@ pub enum Reply {
     Accepted,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 #[cfg_attr(debug_assertions, derive(serde::Deserialize))]
 pub struct Attendee {
     pub name: Option<String>,
@@ -44,7 +44,7 @@ pub struct Attendee {
     pub reply: Reply,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 #[cfg_attr(debug_assertions, derive(serde::Deserialize))]
 pub struct Event {
     /// Identifies this one occurrence. Survives rescheduling and is the same in every calendar.
@@ -454,7 +454,7 @@ fn same_person(a: &Attendee, b: &Attendee) -> bool {
 }
 
 /// Blocks time in one calendar for an event in another, without saying which.
-fn is_placeholder(e: &Event) -> bool {
+pub fn is_placeholder(e: &Event) -> bool {
     const TITLES: &[&str] = &[
         "busy",
         "beschäftigt",
@@ -485,12 +485,12 @@ fn is_placeholder(e: &Event) -> bool {
         && e.attendees.iter().all(|a| a.is_me)
 }
 
-fn my_reply(e: &Event) -> Option<Reply> {
+pub fn my_reply(e: &Event) -> Option<Reply> {
     e.attendees.iter().find(|a| a.is_me).map(|a| a.reply)
 }
 
 /// Only words, lowercase and separated by one space each.
-fn words(s: &str) -> String {
+pub fn words(s: &str) -> String {
     let lower = s.to_lowercase();
     lower.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" ")
 }

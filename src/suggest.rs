@@ -241,7 +241,7 @@ const OWN: &str = "own-domains";
 
 /// Known from the event itself. If the calendar never says who the user is, a domain found in more than half of the
 /// meetings with guests counts, as colleagues are invited most often.
-fn own_domains(conn: &Connection) -> Result<Vec<String>> {
+pub fn own_domains(conn: &Connection) -> Result<Vec<String>> {
     let known = split_lines(db::setting(conn, OWN)?);
     if !known.is_empty() {
         return Ok(known);

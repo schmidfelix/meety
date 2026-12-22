@@ -493,7 +493,7 @@ fn move_to_series(conn: &Connection, meeting: &str, series: &str) -> Result<()> 
 }
 
 /// Domains of the guests' companies, without the user's own.
-fn companies(event: &Event) -> String {
+pub fn companies(event: &Event) -> String {
     let domain = |a: &calendar::Attendee| suggest::company(a.email.as_deref()?);
     let own: Vec<_> = event.attendees.iter().filter(|a| a.is_me).filter_map(domain).collect();
     let mut all: Vec<_> = event.attendees.iter().filter_map(domain).filter(|d| !own.contains(d)).collect();
