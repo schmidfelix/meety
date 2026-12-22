@@ -50,6 +50,8 @@ pub struct Steps {
     asked: bool,
     /// The mail to open once it is loaded.
     review: Option<i64>,
+    /// Counts what shows before it is saved. Anything loaded that was requested before is outdated.
+    edits: u64,
 }
 
 struct Card {
@@ -350,7 +352,7 @@ impl Steps {
         (self.cards, self.added) = (cards, added);
         self.done.retain(|d| self.cards.iter().all(|c| c.id != d.id));
         for card in &mut self.cards {
-            if let Some(i) = old.iter().position(|o| o.id == card.id && (o.changed || o.busy)) {
+            if let Some(i) = old.iter().position(|o| o.id == card.id && (o.changed || o.busy || o.error.is_some())) {
                 let new = std::mem::replace(card, old.swap_remove(i)).shown.draft;
                 if !card.busy {
                     let there = if matches!(new, Draft::Reminder { .. }) { &lists } else { &targets };
@@ -471,10 +473,14 @@ impl State {
     /// Reads the suggestions for the open meeting. What the user has changed on a card stays.
     pub fn load_steps(&self) {
         let (Some(open), Some(back)) = (&self.open, &self.back) else { return };
-        let (id, app, planner) = (open.id.clone(), back.app.clone(), back.planner.clone());
+        let (id, edits) = (open.id.clone(), open.steps.edits);
+        let (app, planner) = (back.app.clone(), back.planner.clone());
         back.store.run(move |conn| match load(conn, &planner, &id) {
             Ok(new) => app.update(move |s: &mut State, tx: &mut Tx| {
                 let Some(open) = s.open.as_mut().filter(|o| o.id == id) else { return };
+                if open.steps.edits != edits {
+                    return s.load_steps();
+                }
                 let asked = open.steps.asked;
                 let other_event = open.steps.event != new.event;
                 open.steps.set(new);
@@ -536,6 +542,7 @@ impl State {
         let Some(open) = &mut self.open else { return };
         tx.instant();
         open.steps.asked = true;
+        open.steps.edits += 1;
         let id = open.id.clone();
         self.change(move |conn| actions::request(conn, &id), |s, (), _| s.load_steps());
     }
@@ -770,6 +777,7 @@ impl State {
             open.steps.done.iter_mut().filter(|d| d.at > at).for_each(|d| d.at -= 1);
         }
         open.steps.cards.remove(i);
+        open.steps.edits += 1;
         // The keyboard goes on with the next one.
         let next = shown.iter().skip_while(|c| **c != id).nth(1).or(shown.iter().rfind(|c| **c != id));
         if let Some(next) = next {
@@ -1431,6 +1439,71 @@ pub mod tests {
             rt.frame(1.0 / 60.0);
             assert_eq!(rt.find("go-to-steps").is_some(), left > 0);
         }
+    }
+
+    /// Reads the suggestions, and what `then` does comes after that but before the answer is here.
+    fn overtake(rt: &mut Runtime<State>, then: impl FnOnce(&mut State, &mut Tx) + 'static) {
+        rt.update(|s, tx| {
+            s.load_steps();
+            s.back.as_ref().unwrap().store.flush();
+            then(s, tx);
+        });
+        rt.frame(1.0 / 60.0);
+    }
+
+    /// Everything asked for so far has arrived.
+    fn settle(rt: &mut Runtime<State>) {
+        for _ in 0..4 {
+            rt.state.back.as_ref().unwrap().store.flush();
+            rt.frame(1.0 / 60.0);
+        }
+    }
+
+    #[test]
+    fn an_older_answer_brings_no_card_back() {
+        let (mut rt, _dir, _say) = setup("steps-dismiss-race");
+        let ids = |rt: &Runtime<State>| cards(&rt.state).iter().map(|c| c.id).collect::<Vec<_>>();
+        overtake(&mut rt, |s, tx| s.dismiss_step(1, tx));
+        assert_eq!(ids(&rt), [2, 3]);
+        settle(&mut rt);
+        assert_eq!(ids(&rt), [2, 3]);
+        overtake(&mut rt, |s, _| s.undo_step(1, false));
+        settle(&mut rt);
+        assert_eq!(ids(&rt), [1, 2, 3]);
+        overtake(&mut rt, |s, tx| s.add_step(1, tx));
+        settle(&mut rt);
+        assert_eq!((ids(&rt), rt.state.open.as_ref().unwrap().steps.done.len()), (vec![2, 3], 1));
+        overtake(&mut rt, |s, _| s.undo_step(1, true));
+        settle(&mut rt);
+        assert_eq!((ids(&rt), rt.state.open.as_ref().unwrap().steps.done.len()), (vec![1, 2, 3], 0));
+    }
+
+    #[test]
+    fn loading_again_keeps_what_was_written_and_why_it_failed() {
+        let (mut rt, _dir, _say) = setup("steps-error-race");
+        overtake(&mut rt, |s, tx| {
+            s.step_card(2).unwrap().error = Some(REMINDERS.into());
+            s.review_mail(3, tx);
+            let Some(Overlay::Mail(m)) = &mut s.open.as_mut().unwrap().overlay else { panic!() };
+            m.body = TextEdit::new("Hello");
+            s.mail_changed();
+        });
+        for _ in 0..2 {
+            settle(&mut rt);
+            let cards = cards(&rt.state);
+            assert!(cards[1].error.is_some());
+            assert!(matches!(&cards[2].shown.draft, Draft::Mail { body, .. } if body == "Hello"));
+            rt.update(|s, _| s.load_steps());
+        }
+    }
+
+    #[test]
+    fn an_older_answer_does_not_end_the_search_for_more() {
+        let (mut rt, _dir, _say) = setup("steps-ask-race");
+        overtake(&mut rt, |s, tx| s.suggest_steps(tx));
+        settle(&mut rt);
+        let steps = &rt.state.open.as_ref().unwrap().steps;
+        assert!(steps.asked && steps.state == Some(actions::State::Waiting));
     }
 
     #[test]
