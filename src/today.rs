@@ -6,6 +6,7 @@ use rune::{El, TextStyle, Tx, col, icon, row, text};
 use rune_kit::{Kit, glyphs};
 
 use crate::briefing::{Point, Upcoming};
+use crate::detail::NOTES;
 use crate::ui::{BODY, State, clock};
 use crate::{manage, record, summary};
 
@@ -17,20 +18,25 @@ const HOURS: f32 = 92.0;
 
 #[derive(Default)]
 pub struct Today {
-    list: Vec<Upcoming>,
+    pub list: Vec<Upcoming>,
     all: bool,
     /// Events the user folded (`false`) or unfolded.
     unfolded: HashMap<String, bool>,
+    /// Recordings made for an event, by its identifier, until the import knows them.
+    pub recorded: HashMap<String, String>,
 }
 
 impl State {
     pub fn set_today(&mut self, list: Vec<Upcoming>) {
         self.today.list = list;
+        self.refresh_event();
+        self.filter();
     }
 
     /// Hides at once what rests on these meetings; `watch` brings back what is still true.
     pub fn forget_points(&mut self, ids: &[String]) {
-        for u in self.today.list.iter_mut().filter(|u| u.meetings.iter().any(|m| ids.contains(m))) {
+        let open = self.open.iter_mut().filter_map(|o| o.event.as_deref_mut());
+        for u in self.today.list.iter_mut().chain(open).filter(|u| u.meetings.iter().any(|m| ids.contains(m))) {
             (u.points, u.todos) = Default::default();
         }
     }
@@ -74,7 +80,7 @@ pub fn block(s: &State, width: f32, height: f32, k: &Kit) -> Option<El> {
     Some(block.child(head).children(events).children(more).key("today"))
 }
 
-fn points(u: &Upcoming) -> &[Point] {
+pub fn points(u: &Upcoming) -> &[Point] {
     if u.points.is_empty() { &u.todos } else { &u.points }
 }
 
@@ -84,31 +90,44 @@ fn event(s: &State, u: &Upcoming, open: bool, width: f32, k: &Kit) -> El {
     let hours = if u.running { format!("until {}", &u.when[u.when.len() - 5..]) } else { u.when.clone() };
     let hours = text(hours).font(k.ty.ui).color(if u.running { k.c.text_accent } else { k.c.text_muted });
     let title = text(u.event.title.clone()).font(TextStyle::new(14.0, 500.0).lh(20.0)).color(k.c.text_base).truncate();
-    let mut line = row().grow(1.0).min_w(0.0).min_h(30.0).center_y().radius(8.0);
-    line = line.child(row().w(HOURS).child(hours)).child(title.shrink());
-    if foldable {
+    let noted = s.notes_for(&u.event).is_some();
+    let noted = noted.then(|| icon(&NOTES, 13.0).color(k.c.icon_muted).ml(6.0).label("With your notes"));
+    let line = row().grow(1.0).min_w(0.0).min_h(30.0).center_y().radius(8.0);
+    let line = line.child(row().w(HOURS).child(hours)).child(title.shrink()).children(noted);
+    let of = u.event.clone();
+    let line = k
+        .focus_ring(k.interactive(line.role("button").focusable(true)), 2.0, 0.0)
+        .key(format!("event-{id}"))
+        .on_press(move |s: &mut State, tx: &mut Tx| s.open_event(&of, tx));
+    let fold = foldable.then(|| {
         let arrow = if open { &glyphs::CHEVRON_DOWN } else { &glyphs::CHEVRON_RIGHT };
         let key = id.clone();
-        line = line.child(icon(arrow, 12.0).color(k.c.icon_muted).ml(6.0));
-        line = k.focus_ring(line.role("button").focusable(true), 2.0, 0.0).expanded(open).on_press(
+        let label = if open { "Hide what to know" } else { "Show what to know" };
+        manage::small(arrow, label, &format!("fold-{id}"), k).expanded(open).on_press(
             move |s: &mut State, tx: &mut Tx| {
                 tx.instant();
                 s.today.unfolded.insert(key.clone(), !open);
             },
-        );
-    }
-    let (event, title) = (id.clone(), u.event.title.clone());
+        )
+    });
+    let of = u.event.clone();
     let record = s.record.idle().then(|| {
         manage::small(&record::RECORD, "Record this meeting", &format!("record-{id}"), k)
-            .on_press(move |s: &mut State, tx: &mut Tx| s.record_event(&event, &title, tx))
+            .on_press(move |s: &mut State, tx: &mut Tx| s.record_event(&of, tx))
     });
-    let line = row().w_full().gap(4.0).center_y().child(line.key(format!("event-{id}"))).children(record);
-    let points = points(u).iter().enumerate().filter(|_| open).map(|(i, p)| point(s, u, i, p, width, k));
+    let line = row().w_full().gap(4.0).center_y().child(line).children(fold).children(record);
+    let points = points(u).iter().enumerate().filter(|_| open);
+    let points = points.map(|(i, p)| point(s, u, i, p, width, k).pl(HOURS));
     col().w_full().child(line).children(points).key(format!("today-{id}"))
 }
 
+/// An own to-do needs no name.
+pub fn wording(p: &Point) -> &str {
+    p.text.split_once(':').filter(|_| summary::owner(&p.text) == "me").map_or(&*p.text, |(_, task)| task.trim())
+}
+
 /// The text leads to where it was said; next to it is when that was.
-fn point(s: &State, u: &Upcoming, i: usize, p: &Point, width: f32, k: &Kit) -> El {
+pub fn point(s: &State, u: &Upcoming, i: usize, p: &Point, width: f32, k: &Kit) -> El {
     let key = format!("point-{}-{i}", u.event.id);
     let said = p.sources.iter().take(if width < ROOMY { 1 } else { 3 }).enumerate().map(|(n, source)| {
         let day = s.meetings.iter().find(|m| m.id == source.meeting).map(|m| manage::short_day(&m.day, false));
@@ -125,10 +144,7 @@ fn point(s: &State, u: &Upcoming, i: usize, p: &Point, width: f32, k: &Kit) -> E
     });
     let said = row().children(said.collect::<Vec<_>>());
     let link = p.sources.first().map(|source| source.link());
-    // An own to-do needs no name.
-    let words =
-        p.text.split_once(':').filter(|_| summary::owner(&p.text) == "me").map_or(&*p.text, |(_, task)| task.trim());
-    let content = text(words.to_owned()).font(BODY).color(k.c.text_base).wrap().max_lines(2);
+    let content = text(wording(p).to_owned()).font(BODY).color(k.c.text_base).wrap().max_lines(2);
     let line = col().grow(1.0).min_w(0.0).radius(8.0).child(content);
     let line = k.focus_ring(line.role("button").focusable(true), 2.0, 0.0).key(key).on_press(
         move |s: &mut State, tx: &mut Tx| {
@@ -137,11 +153,11 @@ fn point(s: &State, u: &Upcoming, i: usize, p: &Point, width: f32, k: &Kit) -> E
             }
         },
     );
-    row().w_full().pl(HOURS).py(3.0).gap(8.0).items_start().child(line).child(said)
+    row().w_full().py(3.0).gap(8.0).items_start().child(line).child(said)
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use crate::briefing::Source;
     use crate::calendar::Event;
@@ -149,7 +165,7 @@ mod tests {
     use crate::ui::tests::{opened, wait};
     use crate::{db, manage::Place};
 
-    fn upcoming(id: &str, text: &str) -> Upcoming {
+    pub fn upcoming(id: &str, text: &str) -> Upcoming {
         let event = Event {
             id: id.into(),
             series: None,
@@ -169,6 +185,7 @@ mod tests {
             event,
             when: "14:00–14:30".into(),
             running: false,
+            folder: None,
             meetings: vec!["m1".into()],
             points: points.into_iter().collect(),
             todos: vec![],
@@ -192,8 +209,8 @@ mod tests {
             |rt: &rune::Runtime<State>| ["a", "b", "c", "d"].map(|e| rt.find(&format!("point-{e}-0")).is_some());
         assert_eq!(points(&rt), [false, true, false, false], "the first with something to say");
         assert!(rt.find("event-d").is_none());
-        tap(&mut rt, "event-c");
-        tap(&mut rt, "event-b");
+        tap(&mut rt, "fold-c");
+        tap(&mut rt, "fold-b");
         tap(&mut rt, "today-more");
         assert_eq!(points(&rt), [false, false, true, false]);
         assert!(rt.find("event-d").is_some());

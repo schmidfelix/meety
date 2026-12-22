@@ -141,7 +141,8 @@ fn generate(
     notify(id, Progress::Started(run.clone()));
 
     let seqs: Vec<i64> = transcript.lines.iter().map(|l| l.seq).collect();
-    let written = live::notes(conn, id)?.map(|n| n.html).unwrap_or_default();
+    let written = live::notes(conn, id)?;
+    let (written, prep) = written.map(|n| (n.html, n.prep.unwrap_or_default())).unwrap_or_default();
     let notes = summary::markdown(&written);
     let document = |text: &str, done| {
         let lines = ai::lines(ai::split_summary(text).markdown, &notes, seqs.len(), done);
@@ -160,7 +161,7 @@ fn generate(
     let gone = |t: &summary::Task| rest.as_ref().is_some_and(|r| summary::rests_on_removed(&current, t.range.start, r));
     let done = summary::tasks(&current).into_iter().filter(|t| t.done && !gone(t));
     let done: Vec<_> = done.map(|t| t.text).collect();
-    let numbered = ai::numbered(&notes);
+    let numbered = ai::numbered(&notes, &summary::markdown(&prep));
     if !numbered.is_empty() {
         system.push((ai::Prompt::Notes, own_notes.as_deref()));
         input += &ai::block("notes", numbered.trim_end());
@@ -440,19 +441,30 @@ mod tests {
             db::NewSegment { source, speaker: None, start_ms: i * 9000, end_ms: i * 9000 + 8000, text: text.into() }
         });
         let meeting = db::NewMeeting { segments: segments.collect(), ..db::tests::meeting("m1", 1) };
+        // Written before the meeting: the first came up, the others did not.
+        let prep = "<p>Wer liefert die Bilder?</p><p>Newsletter-Anbindung vorschlagen</p>\
+                    <p>Vertrag bis Montag an Anwalt schicken</p>";
         let notes = "<h3>Geld</h3><ul><li>max 42k!!</li><li>schulung -&gt; später</li></ul>\
                      <p>Start 1. März</p><p>winkler bilder</p><p>#1 Hund heißt Bruno</p>";
+        live::save_notes(&conn, "event-e1", prep).unwrap();
         live::save_notes(&conn, "m1", notes).unwrap();
+        live::adopt_draft(&conn, "event-e1", "m1").unwrap();
         db::save(&mut conn, &meeting).unwrap();
         assert!(generate(&mut conn, "m1", &ask_claude, &|_, _| {}).unwrap());
         let lines = marked(&conn, "m1");
         println!("{}\n{}", db::meetings(&conn).unwrap()[0].title, lines.join("\n"));
-        for note in
-            ["Geld", "max 42k!!", "schulung -> später", "Start 1. März", "winkler bilder", "#1 Hund heißt Bruno"]
-        {
+        let own = ["Geld", "max 42k!!", "schulung -> später", "Start 1. März", "winkler bilder", "#1 Hund heißt Bruno"];
+        let open = ["Newsletter-Anbindung vorschlagen", "Vertrag bis Montag an Anwalt schicken"];
+        for note in own.iter().chain(&open).chain(&["Wer liefert die Bilder?"]) {
             assert_eq!(lines.iter().filter(|l| **l == format!("* {note}")).count(), 1, "{note}");
         }
-        assert_eq!(lines.iter().filter(|l| l.starts_with("* ")).count(), 6, "nothing else counts as the user's");
+        assert_eq!(lines.iter().filter(|l| l.starts_with("* ")).count(), 9, "nothing else counts as the user's");
+        let apart = lines.iter().position(|l| l.contains("Nicht besprochen")).expect("a section of its own");
+        for note in open {
+            assert!(lines[apart..].contains(&format!("* {note}")), "{note}");
+        }
+        let ai = lines.iter().filter(|l| !l.starts_with("* ")).cloned().collect::<String>().to_lowercase();
+        assert!(!ai.contains("newsletter") && !ai.contains("anwalt"), "nobody said that");
     }
 
     /// Asks the real AI, so it costs one call. Summarizes the made-up meeting in `MEETY_LIVE_HEX`, a folder

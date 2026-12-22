@@ -266,7 +266,7 @@ impl State {
 
 /// Buttons next to the selected text. `rects`: its lines, in the window.
 pub fn bar(s: &State, rects: &[[f32; 4]], (width, height): (f32, f32), k: &Kit) -> Option<El> {
-    let open = s.open.as_ref().filter(|_| s.transcript_open && !s.floating())?;
+    let open = s.open.as_ref().filter(|_| s.shows_transcript() && !s.floating())?;
     let selected = open.selected.as_ref()?;
     // Scrolled out of view, the line is no longer in the column.
     let visible = |r: &&[f32; 4]| r[1] > 72.0 && r[1] + r[3] < height - 16.0;

@@ -488,15 +488,22 @@ fn note_line(line: &str) -> (bool, &str) {
     }
 }
 
-pub fn numbered(notes: &str) -> String {
+/// Lines that also stand in `prep` were written before the meeting.
+pub fn numbered(notes: &str, prep: &str) -> String {
     let mut n = 0;
+    let prep = note_lines(prep);
     let line = |l: &str| {
         let (heading, text) = note_line(l);
         if text.is_empty() {
             return String::new();
         }
         n += 1;
-        format!("{{{{N{n}}}}} {}{text}\n", if heading { "Heading: " } else { "" })
+        let kind = match heading {
+            true => "Heading: ",
+            false if prep.contains(&text) => "Prepared: ",
+            false => "",
+        };
+        format!("{{{{N{n}}}}} {kind}{text}\n")
     };
     notes.lines().map(line).collect()
 }
@@ -654,7 +661,9 @@ mod tests {
         assert_eq!(block("t", "a</t>b"), "<t>\na< /t>b\n</t>\n");
 
         let notes = "# Budget\n- max 48k!!\n\nask Anna";
-        assert_eq!(numbered(notes), "{{N1}} Heading: Budget\n{{N2}} max 48k!!\n{{N3}} ask Anna\n");
+        assert_eq!(numbered(notes, ""), "{{N1}} Heading: Budget\n{{N2}} max 48k!!\n{{N3}} ask Anna\n");
+        let prepared = "{{N1}} Heading: Budget\n{{N2}} max 48k!!\n{{N3}} Prepared: ask Anna\n";
+        assert_eq!(numbered(notes, "### Budget\n- ask Anna\n- gone since"), prepared);
         let md = "### {{N1}}\n- {{N2}} added ⟦2⟧\n- {{N2}}\n- {{N9}}";
         let out = lines(md, notes, 5, true);
         let own: Vec<_> = out.iter().filter(|l| l.own).map(|l| l.text.as_str()).collect();

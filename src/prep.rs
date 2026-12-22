@@ -1,0 +1,475 @@
+//! The page of an event that has not been recorded yet: what to know from earlier meetings, and the user's notes to
+//! prepare it. The notes belong to the event and never join a recording that is not certain to be its own.
+
+use std::rc::Rc;
+
+use rune::{Block, El, Tx, col, icon, row, text};
+
+use rune_kit::{Button, ButtonVariant, ControlSize, Kit, glyphs};
+use rusqlite::{Connection, OptionalExtension};
+
+use crate::briefing::{self, Upcoming};
+use crate::calendar::{self, Assignment, Event, Reply};
+use crate::chat::Scope;
+use crate::db::{Meeting, Result};
+use crate::detail::{DOC, Open};
+use crate::live::{self, Loose, Status};
+use crate::ui::{BODY, State};
+use crate::{ai, filing, folder, manage, summary, today};
+
+/// A recording that starts this much earlier than planned may still be the one of the event.
+const EARLY: i64 = 15 * 60 * 1000;
+
+// For the AI
+
+/// The event these notes are for, as long as it is not over.
+pub fn upcoming(conn: &Connection, notes: &str) -> Result<Option<Upcoming>> {
+    let sql = "SELECT event_id FROM notes WHERE id = ?1";
+    let event: Option<String> = conn.query_row(sql, [notes], |r| r.get(0)).optional()?.flatten();
+    briefing::of_event(conn, event.as_deref().or(live::event_of(notes)).unwrap_or_default())
+}
+
+pub fn for_ai(event: Option<&Upcoming>, notes: Option<&live::Notes>) -> String {
+    let about = event.map(|u| format!("{}\nToday, {}", briefing::about_event(&u.event), u.when));
+    let mut input = "This chat helps to prepare one event.\n".to_owned();
+    input += &ai::block("event", about.as_deref().unwrap_or("(over)"));
+    if event.is_none_or(|u| u.meetings.is_empty()) {
+        input += "It has no earlier meetings to look into.\n";
+    }
+    let notes = notes.map(|n| summary::markdown(&n.html)).filter(|n| !n.trim().is_empty());
+    input + &notes.map_or(String::new(), |n| ai::block("notes", &n))
+}
+
+// State
+
+impl State {
+    /// Notes written for this event, no matter whether it is being recorded by now.
+    pub fn notes_for(&self, event: &Event) -> Option<&Loose> {
+        self.record.loose.iter().find(|l| !live::is_draft(&l.id) && l.event.as_ref().is_some_and(|e| event.is(&e.id)))
+    }
+
+    /// What a click on the event opens: its meeting, else its recording, else its notes, which may not exist yet.
+    fn page_of(&self, event: &Event) -> String {
+        let meeting = self.meetings.iter().find(|m| m.event.as_ref().is_some_and(|e| event.is(e)));
+        let recorded = self.today.recorded.iter().find(|(e, id)| event.is(e) && self.record.is_busy(id));
+        meeting
+            .map(|m| &m.id)
+            .or(recorded.map(|(_, id)| id))
+            .or(self.notes_for(event).map(|l| &l.id))
+            .cloned()
+            .unwrap_or_else(|| live::event_notes(&event.id))
+    }
+
+    /// The event of today this page is about.
+    pub fn event_of(&self, page: &str) -> Option<&Upcoming> {
+        let own = |u: &&Upcoming| live::event_of(page).is_some_and(|e| u.event.is(e));
+        let mut list = self.today.list.iter();
+        list.clone().find(own).or_else(|| list.find(|u| self.page_of(&u.event) == page))
+    }
+
+    /// The column with the transcript is open. Before the recording there is none to show.
+    pub fn shows_transcript(&self) -> bool {
+        self.transcript_open && self.open.as_ref().is_some_and(|o| !live::is_event(&o.id))
+    }
+
+    pub fn open_event(&mut self, event: &Event, tx: &mut Tx) {
+        let page = self.page_of(event);
+        self.open_recording(page, tx);
+    }
+
+    /// The page follows the calendar and the briefing. An event that is over or gone stays on it as it was.
+    pub fn refresh_event(&mut self) {
+        let Some(open) = &self.open else { return };
+        let now = match &open.event {
+            Some(old) => self.today.list.iter().find(|u| u.event.is(&old.event.id)),
+            None => self.event_of(&open.id),
+        };
+        if let Some(now) = now.cloned()
+            && let Some(open) = &mut self.open
+        {
+            open.event = Some(Box::new(now));
+        }
+    }
+
+    /// Notes just saved for an event also say which one it is, for when it is over.
+    pub fn plan_notes(&self) {
+        let (Some(open), Some(back)) = (&self.open, &self.back) else { return };
+        let Some(event) = open.event.as_ref().map(|u| u.event.clone()).filter(|_| live::is_event(&open.id)) else {
+            return;
+        };
+        let id = open.id.clone();
+        back.store.run(move |conn| {
+            // `briefing::watch` does it as well, up to a minute later.
+            if let Err(e) = live::plan(conn, &id, &event) {
+                eprintln!("Cannot record the event of the notes: {e}");
+            }
+        });
+    }
+
+    /// The notes of an event now are those of a recording. The page and its chat stay.
+    pub fn adopted(&mut self, notes: &str, recording: &str) {
+        let Some(event) = live::event_of(notes) else { return };
+        self.today.recorded.insert(event.to_owned(), recording.to_owned());
+        self.record.loose.retain(|l| l.id != notes);
+        let event = self.event_of(notes).cloned().map(Box::new);
+        if let Some(open) = self.open.as_mut().filter(|o| o.id == notes || o.id == recording) {
+            open.event = open.event.take().or(event);
+        }
+        self.move_chats(&Scope::Meeting(notes.to_owned()), Scope::Meeting(recording.to_owned()));
+    }
+
+    /// Hex began to record by itself. Only if the recording has the name of an event as well as its time, the notes
+    /// for it join without asking.
+    pub fn join_event(&mut self, tx: &mut Tx) {
+        let Some(r) = self.record.current.as_ref().filter(|r| r.status == Status::Recording) else { return };
+        let (Some(title), true) = (&r.title, self.record.starting.is_none()) else { return };
+        let events: Vec<Event> = self.today.list.iter().map(|u| u.event.clone()).collect();
+        let recording = calendar::Recording { start_ms: r.started_at_ms, duration_ms: None, title, app: None };
+        let Assignment::Sure(event) = calendar::assign(&recording, &events) else { return };
+        if !calendar::names(title, &event.title) {
+            return;
+        }
+        let waiting = |l: &&Loose| live::is_event(&l.id) && l.event.as_ref().is_some_and(|e| allowed(e, &r.id));
+        if let Some(notes) = self.notes_for(event).filter(waiting).map(|l| l.id.clone()) {
+            let id = r.id.clone();
+            self.adopt(&notes, id, tx);
+        }
+    }
+
+    /// The user said so.
+    fn use_notes(&mut self, notes: &str, recording: String, tx: &mut Tx) {
+        self.adopt(notes, recording.clone(), tx);
+        let over = self.meetings.iter().any(|m| m.id == recording);
+        if let Some(open) = self.open.as_mut().filter(|_| over) {
+            open.wanted = Some(true);
+        }
+    }
+
+    fn leave_notes(&mut self, notes: String, recording: String, tx: &mut Tx) {
+        tx.instant();
+        let of = self.record.loose.iter_mut().find(|l| l.id == notes);
+        if let Some(event) = of.and_then(|l| l.event.as_mut()) {
+            event.not_for = Some(recording.clone());
+        }
+        self.change(move |conn| live::set_not_for(conn, &notes, &recording), |_, (), _| {});
+    }
+
+    /// Puts a point of the briefing below the notes. From then on, it is the user's text.
+    fn take_point(&mut self, point: &str, tx: &mut Tx) {
+        let Some(open) = &mut self.open else { return };
+        let doc = &mut open.doc;
+        doc.set_caret(doc.text.len());
+        if !doc.text.is_empty() && !doc.text.ends_with('\n') {
+            doc.insert("\n");
+        }
+        if !matches!(doc.current_block(), Block::Bullet(_)) {
+            doc.toggle_block(Block::Bullet(0));
+        }
+        doc.insert(point);
+        self.doc_edited(tx);
+        tx.focus(DOC, false);
+    }
+}
+
+fn allowed(event: &live::Planned, recording: &str) -> bool {
+    event.not_for.as_deref() != Some(recording)
+}
+
+/// Notes and the recording on this page or going on that may belong together, but nobody can be sure.
+fn maybe<'a>(s: &'a State, open: &Open, m: Option<&Meeting>) -> Option<(&'a Loose, String)> {
+    let current = s.record.current.as_ref().filter(|r| r.status != Status::Transcribing);
+    let (id, start) = match m {
+        Some(m) => (&m.id, m.started_at_ms),
+        None => current.filter(|r| r.id == open.id || live::is_event(&open.id)).map(|r| (&r.id, r.started_at_ms))?,
+    };
+    let fits = |l: &&Loose| {
+        let Some(e) = l.event.as_ref().filter(|e| live::is_event(&l.id) && allowed(e, id)) else { return false };
+        match m.and_then(|m| m.event.as_ref()) {
+            Some(event) => *event == e.id,
+            None => !m.is_some_and(|m| m.event_by_user) && start >= e.start_ms - EARLY && start < e.end_ms,
+        }
+    };
+    let own = |l: &&Loose| !live::is_event(&open.id) || l.id == open.id;
+    let distance = |l: &&Loose| l.event.as_ref().map(|e| e.start_ms.abs_diff(start));
+    let notes = s.record.loose.iter().filter(own).filter(fits).min_by_key(distance)?;
+    Some((notes, id.clone()))
+}
+
+// Views
+
+pub fn ask_hint(open: &Open) -> &'static str {
+    match &open.event {
+        Some(u) if live::is_event(&open.id) && !u.meetings.is_empty() => "Ask about the earlier meetings…",
+        _ => "Ask about this meeting…",
+    }
+}
+
+/// The line below the title: when, folder and people.
+pub fn meta(s: &State, open: &Open, width: f32, k: &Kit) -> Option<El> {
+    let u = open.event.as_ref()?;
+    let label = |words: String| text(words).font(k.ty.ui).color(k.c.text_muted);
+    let folder = s.folder(u.folder).map(|f| {
+        let mark = folder::mark(f, 14.0, false, k.c.icon_muted, k);
+        row().gap(6.0).center_y().min_w(0.0).max_w(200.0).child(mark).child(label(f.name.clone()).truncate().shrink())
+    });
+    let guests = u.event.attendees.iter().filter(|a| !a.is_me && a.reply != Reply::Declined);
+    let guests: Vec<String> =
+        guests.filter_map(|a| a.name.as_ref().or(a.email.as_ref())).map(|raw| filing::guest(raw).0).collect();
+    let named = if width < 420.0 { 1 } else { 3 };
+    let more = guests.len().saturating_sub(named);
+    let mut names = guests[..guests.len().min(named)].join(", ");
+    if more > 0 {
+        names += &format!(" +{more}");
+    }
+    let people = (!names.is_empty()).then(|| label(names).truncate().shrink().min_w(0.0));
+    let line = row().key("meta").w_full().gap(14.0).py(5.0).center_y().child(label(u.when.clone()).nowrap());
+    Some(line.children(folder).children(people))
+}
+
+/// What is known from earlier meetings. Never part of the notes: it may change until the event begins.
+pub fn briefing(s: &State, open: &Open, width: f32, k: &Rc<Kit>) -> Option<El> {
+    let u = open.event.as_ref()?;
+    let points = today::points(u).iter().enumerate().map(|(i, p)| {
+        let words = today::wording(p).to_owned();
+        let taken = open.doc.text.contains(&words);
+        let (glyph, label) =
+            if taken { (&glyphs::CHECK, "In your notes") } else { (&glyphs::PLUS, "Add to your notes") };
+        let add = manage::small(glyph, label, &format!("take-{i}"), k);
+        let add = match taken {
+            true => add.focusable(false),
+            false => add.on_press(move |s: &mut State, tx: &mut Tx| s.take_point(&words, tx)),
+        };
+        let line = today::point(s, u, i, p, width, k).grow(1.0).min_w(0.0);
+        row().w_full().gap(6.0).items_start().child(line).child(add).key(format!("known-{i}"))
+    });
+    let points: Vec<El> = points.collect();
+    let earlier = u.meetings.iter().filter_map(|id| s.meetings.iter().find(|m| m.id == *id));
+    let earlier = earlier.take(if width < 420.0 { 1 } else { 3 }).map(|m| {
+        let id = m.id.clone();
+        let day = text(manage::short_day(&m.day, false)).font(k.ty.ui).color(k.c.text_muted).nowrap();
+        let title = text(m.title.clone()).font(k.ty.ui).color(k.c.text_base).truncate().shrink();
+        manage::pressed_chip(row().child(title).child(day), false, k)
+            .max_w(240.0)
+            .min_w(0.0)
+            .shrink()
+            .key(format!("earlier-{id}"))
+            .help("Open this earlier meeting")
+            .on_press(move |s: &mut State, tx: &mut Tx| s.open(id.clone(), None, tx))
+    });
+    let earlier: Vec<El> = earlier.collect();
+    if points.is_empty() && earlier.is_empty() {
+        return None;
+    }
+    let head = text("From earlier meetings").font(k.ty.ui_medium).color(k.c.text_muted).role("heading");
+    let links = (!earlier.is_empty()).then(|| row().w_full().ml(-8.0).gap(2.0).children(earlier));
+    let block = col().key("briefing").w_full().gap(2.0).px(14.0).py(10.0).mb(16.0).radius(14.0).fill(k.c.layer_01);
+    Some(block.child(head).children(points).children(links))
+}
+
+/// Asks quietly where the notes for an event belong.
+pub fn offer(s: &State, open: &Open, m: Option<&Meeting>, k: &Kit) -> Option<El> {
+    let (notes, recording) = maybe(s, open, m)?;
+    let button = |label: &str, key: &str, variant| {
+        Button::new(label).variant(variant).control_size(ControlSize::Regular).build(k).key(key.to_owned())
+    };
+    let words = match live::is_event(&open.id) {
+        true => "Hex is recording. Do these notes belong to it?".to_owned(),
+        false => format!("Use your notes for “{}”?", crate::record::loose_title(notes)),
+    };
+    let (id, of) = (notes.id.clone(), recording.clone());
+    let accept = button("Use notes", "use-notes", ButtonVariant::Neutral)
+        .on_press(move |s: &mut State, tx: &mut Tx| s.use_notes(&id, of.clone(), tx));
+    let id = notes.id.clone();
+    let decline = button("No", "leave-notes", ButtonVariant::GhostMuted)
+        .on_press(move |s: &mut State, tx: &mut Tx| s.leave_notes(id.clone(), recording.clone(), tx));
+    let words = text(words).font(BODY).color(k.c.text_muted).wrap().shrink();
+    let mark = icon(&crate::detail::NOTES, 14.0).color(k.c.icon_muted);
+    let line = row().key("offer").w_full().gap(10.0).center_y().pb(16.0).child(mark).child(words);
+    Some(line.child(accept).child(decline))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db;
+    use crate::live::Recording;
+    use crate::manage::Place;
+    use crate::record::{now, tests::cli};
+    use crate::ui::tests::{opened, wait, write};
+    use rune::Runtime;
+    use std::path::Path;
+
+    /// Two events, the first with a point from an earlier meeting: one is on, the other begins in three hours.
+    fn events() -> Vec<Upcoming> {
+        let mut list = vec![today::tests::upcoming("a", "One thing"), today::tests::upcoming("b", "")];
+        for (u, (title, hours)) in list.iter_mut().zip([("Nordwind weekly", 0), ("Kiesel offer", 3)]) {
+            u.event.title = title.into();
+            u.event.start_ms = now() + hours * 3_600_000 - 60_000;
+            u.event.end_ms = u.event.start_ms + 1_800_000;
+            u.event.link = Some("https://meet.google.com/x".into());
+        }
+        list
+    }
+
+    fn start(name: &str) -> (Runtime<State>, std::path::PathBuf) {
+        let (mut rt, dir, _say) = opened(name, "Text");
+        cli(&dir, r#"{"status":"done","changed":true,"id":"r1"}"#);
+        rt.update(|s, tx| {
+            s.go(Place::All, tx);
+            s.set_today(events());
+        });
+        rt.frame(1.0 / 60.0);
+        (rt, dir)
+    }
+
+    fn tap(rt: &mut Runtime<State>, key: &str) {
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find(key).is_some(), "{key} is not there");
+        rt.click(key);
+        rt.frame(1.0 / 60.0);
+    }
+
+    /// Notes for the first event, saved, and back to the home page.
+    fn prepared(rt: &mut Runtime<State>) {
+        tap(rt, "event-a");
+        write(rt, "Ask for the price");
+        rt.update(|s, tx| s.back(tx));
+        wait(rt, |s| s.record.loose.len() == 1 && s.record.loose[0].event.is_some());
+    }
+
+    fn hex(rt: &mut Runtime<State>, id: &str, title: Option<&str>, status: Status) {
+        let r = Recording { id: id.into(), title: title.map(Into::into), started_at_ms: now(), status };
+        rt.update(|s, tx| s.recorded(live::Event::Changed(r), tx));
+        rt.frame(1.0 / 60.0);
+        rt.state.back.as_ref().unwrap().store.flush();
+        rt.frame(1.0 / 60.0);
+    }
+
+    fn page(s: &State) -> (&str, &str) {
+        s.open.as_ref().map_or(("", ""), |o| (&o.id, &o.doc.text))
+    }
+
+    fn rows(dir: &Path) -> Vec<(String, String, Option<String>)> {
+        let conn = db::open(dir).unwrap();
+        let mut q = conn.prepare("SELECT id, html, prep FROM notes ORDER BY id").unwrap();
+        q.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap().map(rusqlite::Result::unwrap).collect()
+    }
+
+    #[test]
+    fn prepares_an_event_and_records_it_on_the_same_page() {
+        let (mut rt, dir) = start("prep-record");
+        tap(&mut rt, "event-a");
+        assert_eq!(page(&rt.state), ("event-a", ""));
+        assert_eq!(rt.state.open.as_ref().unwrap().title(), "Nordwind weekly");
+        assert!(rt.find("point-a-0").is_some() && rt.find("offer").is_none());
+        rt.update(|s, tx| s.back(tx));
+        rt.state.back.as_ref().unwrap().store.flush();
+        assert!(rows(&dir).is_empty(), "only opened");
+
+        prepared(&mut rt);
+        assert!(rt.find("notes/event-a").is_none(), "with its event, not in the list as well");
+        tap(&mut rt, "event-a");
+        wait(&mut rt, |s| page(s).1 == "Ask for the price");
+        tap(&mut rt, "take-0");
+        assert_eq!(page(&rt.state).1, "Ask for the price\nOne thing");
+        // The briefing changes, the notes do not.
+        rt.update(|s, _| {
+            let mut list = events();
+            list[0].points[0].text = "Another thing".into();
+            s.set_today(list);
+        });
+        assert_eq!(page(&rt.state).1, "Ask for the price\nOne thing");
+        assert_eq!(rt.state.open.as_ref().unwrap().event.as_ref().unwrap().points[0].text, "Another thing");
+
+        rt.update(|s, tx| _ = s.ask_for("What was open?".into(), tx));
+        tap(&mut rt, "record");
+        wait(&mut rt, |s| page(s).0 == "r1");
+        rt.state.back.as_ref().unwrap().store.flush();
+        write(&mut rt, "!");
+        rt.update(|s, _| s.save());
+        rt.state.back.as_ref().unwrap().store.flush();
+        let rows = rows(&dir);
+        assert_eq!((rows.len(), &*rows[0].0), (1, "r1"));
+        assert!(rows[0].1.contains("One thing!") && rows[0].2.as_ref().unwrap().contains("One thing<"), "{rows:?}");
+        let conn = db::open(&dir).unwrap();
+        let chat: String = conn.query_row("SELECT meeting_id FROM chats", [], |r| r.get(0)).unwrap();
+        assert_eq!(chat, "r1");
+        rt.update(|s, tx| s.back(tx));
+        rt.frame(1.0 / 60.0);
+        tap(&mut rt, "event-a");
+        assert_eq!(page(&rt.state).0, "r1", "the event leads to its recording");
+    }
+
+    #[test]
+    fn notes_never_join_a_recording_that_may_be_another() {
+        let (mut rt, dir) = start("prep-foreign");
+        cli(&dir, r#"{"status":"error","code":"busy","message":"x"}"#);
+        prepared(&mut rt);
+        // Hex begins with something else while it is asked to record the event, with the page open.
+        tap(&mut rt, "record-a");
+        hex(&mut rt, "x1", Some("Call with somebody"), Status::Recording);
+        wait(&mut rt, |s| s.record.starting.is_none());
+        assert_eq!(page(&rt.state).0, "event-a");
+        assert_eq!(rows(&dir)[0].0, "event-a");
+        assert!(rt.find("offer").is_some(), "it is the time of the event");
+        tap(&mut rt, "leave-notes");
+        assert!(rt.find("offer").is_none());
+        rt.state.back.as_ref().unwrap().store.flush();
+        rt.update(|s, _| s.reload());
+        hex(&mut rt, "x1", Some("Nordwind weekly"), Status::Recording);
+        assert_eq!(rows(&dir)[0].0, "event-a", "the user said no");
+        assert!(rt.find("offer").is_none());
+
+        // The other event is hours away.
+        hex(&mut rt, "x1", None, Status::Finished);
+        hex(&mut rt, "x2", Some("Kiesel offer"), Status::Recording);
+        rt.update(|s, tx| s.open("x2".into(), None, tx));
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rows(&dir)[0].0, "event-a");
+        tap(&mut rt, "use-notes");
+        wait(&mut rt, |s| page(s) == ("x2", "Ask for the price"));
+        assert_eq!(rows(&dir)[0].0, "x2");
+    }
+
+    #[test]
+    fn notes_join_a_recording_with_the_name_and_time_of_the_event() {
+        let (mut rt, dir) = start("prep-sure");
+        prepared(&mut rt);
+        hex(&mut rt, "x1", None, Status::Recording);
+        assert_eq!(rows(&dir)[0].0, "event-a", "the time alone proves nothing");
+        // Something was written before the title came.
+        rt.update(|s, tx| s.open("x1".into(), None, tx));
+        write(&mut rt, "Late");
+        rt.update(|s, _| s.save());
+        hex(&mut rt, "x1", Some("Google Meet – Nordwind weekly"), Status::Recording);
+        wait(&mut rt, |s| page(s).1 == "Ask for the price\nLate");
+        let rows = rows(&dir);
+        assert_eq!((rows.len(), &*rows[0].0), (1, "x1"));
+        assert!(!rows[0].2.as_ref().unwrap().contains("Late"));
+    }
+
+    #[test]
+    fn notes_follow_their_event_and_outlive_it() {
+        let (mut rt, dir) = start("prep-moved");
+        prepared(&mut rt);
+        let conn = db::open(&dir).unwrap();
+        let mut event = events().remove(0).event;
+        // Seen through another calendar by now, an hour later.
+        event.copies = vec![(std::mem::replace(&mut event.id, "copy".into()), None)];
+        (event.title, event.start_ms) = ("Moved".into(), event.start_ms + 3_600_000);
+        let notes = live::waiting_for(&conn, &event).unwrap().unwrap();
+        live::plan(&conn, &notes, &event).unwrap();
+        // Over or canceled: no longer among the events of today.
+        rt.update(|s, _| {
+            s.set_today(vec![]);
+            s.reload();
+        });
+        wait(&mut rt, |s| s.record.loose[0].event.as_ref().is_some_and(|e| e.title == "Moved"));
+        let l = &rt.state.record.loose[0];
+        assert_eq!((crate::record::loose_title(l), l.at_ms), ("Moved".into(), event.start_ms));
+        rt.frame(1.0 / 60.0);
+        tap(&mut rt, "notes/event-a");
+        wait(&mut rt, |s| page(s).1 == "Ask for the price");
+        assert!(rt.find("status").is_none(), "nothing has failed");
+    }
+}

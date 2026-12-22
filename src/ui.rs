@@ -233,7 +233,7 @@ impl State {
 
     /// Builds the home page: when searching, all meetings whose title contains every search word, otherwise
     /// those of the chosen folder and tag.
-    fn filter(&mut self) {
+    pub fn filter(&mut self) {
         let query = fold(&self.query.text);
         let words: Vec<&str> = query.split_whitespace().collect();
         self.home.clear();
@@ -242,8 +242,11 @@ impl State {
         let loose = self.record.loose.iter().enumerate().filter(|(_, l)| {
             let title = fold(&record::loose_title(l));
             let fits = if words.is_empty() { everywhere } else { words.iter().all(|w| title.contains(w)) };
-            // The current recording is in the toolbar.
-            fits && !self.record.is_open(&l.id)
+            // The current recording is in the toolbar, and notes for an event of today are with it.
+            let in_today = words.is_empty()
+                && live::is_event(&l.id)
+                && l.event.as_ref().is_some_and(|e| self.today.list.iter().any(|u| u.event.is(&e.id)));
+            fits && !self.record.is_open(&l.id) && !in_today
         });
         let mut loose = loose.peekable();
         for (i, m) in self.meetings.iter().enumerate() {
@@ -325,8 +328,9 @@ impl State {
         });
     }
 
-    pub fn set_loose(&mut self, loose: Vec<live::Loose>) {
+    pub fn set_loose(&mut self, loose: Vec<live::Loose>, tx: &mut Tx) {
         self.record.loose = loose;
+        self.join_event(tx);
         self.filter();
     }
 
@@ -476,7 +480,7 @@ fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
             _ => return false,
         }
     } else if let Some(open) = &s.open {
-        let key = if s.transcript_open { transcript_key(&open.page) } else { page_key(&open.page) };
+        let key = if s.shows_transcript() { transcript_key(&open.page) } else { page_key(&open.page) };
         match ev.key {
             Key::Escape => s.back(tx),
             _ if ev.is_command('[') => s.back(tx),

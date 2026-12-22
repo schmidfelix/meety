@@ -7,6 +7,7 @@ use rune_kit::{Kit, TextInput, glyphs};
 
 use crate::db::Segment;
 use crate::detail::{self, Open, line_icon, line_key, transcript_key};
+use crate::live;
 use crate::manage::small;
 use crate::passage;
 use crate::spelling;
@@ -111,7 +112,7 @@ fn hits(text: &str, query: &[(char, Range<usize>)]) -> Vec<Range<usize>> {
 impl State {
     /// Shows the field, with the selected text if there is any.
     fn find(&mut self, tx: &mut Tx) {
-        let Some(open) = &mut self.open else { return };
+        let Some(open) = self.open.as_mut().filter(|o| !live::is_event(&o.id)) else { return };
         tx.instant();
         let line = open.selected.as_ref().and_then(|s| s.part.clone());
         let chosen = line.and_then(|(seq, range)| {

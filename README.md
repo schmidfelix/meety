@@ -4,6 +4,8 @@ Turns the meeting transcripts from Hex into a searchable Mac app. Built in Rust 
 
 Record (⌘N) starts a recording in Hex and opens a page for notes; from a folder, the meeting ends up in that folder. A recording started in Hex shows up by itself, as a red dot with the time that leads to it. During the meeting the transcript runs along in a column (⌘T), a few seconds behind, and ⌘J asks about what was said so far. Stop (⇧⌘S) ends the recording, and the summary then builds on the notes: your lines stay word for word, the AI adds to them in gray. The notes themselves remain (⇧⌘M) and can be changed to summarize again. If nothing comes of a recording, its notes stay in the list.
 
+With a calendar, the next events of today are above the list. A click opens the page of an event before it begins, with what is known from earlier meetings and room for notes to prepare it; ⌘J asks about those meetings. Record on this page keeps the notes, and the summary sets apart what you had noted but nobody brought up. If Hex begins to record by itself, the notes only join on their own if the recording carries the name of the event at its time; otherwise Meety asks. Notes for an event that was never recorded stay in the list, under its title and date.
+
 While Hex records, a small capsule with the time stays above all windows, also with the window closed and no matter where the recording was started. A click on the time opens the meeting, everything around it drags the capsule. Under the pointer it offers Stop, which asks once more. "Leave me out" keeps your own microphone out of the recording, for a word with someone in the room; it does not mute you in the call, the others still hear you. That button needs a version of Hex with `hex meetings mute` and, in Hex under Labs, "Mute the microphone while recording". The capsule takes the place of Hex's own indicator: Meety turns that off once and puts it back when "Recording overlay" in the settings is turned off. While Meety is not running, neither shows. The capsule asks macOS to stay out of screen sharing, which not every app respects, so it never shows a title.
 
 Closing the window leaves Meety running, so imports, summaries and answers go on. The Dock icon brings the window back, ⌘Q quits. "New Meeting" and "Stop Recording" are also in the File menu, so they work without the window.
@@ -42,6 +44,7 @@ Everything goes through the `claude` CLI and its account. Guests are sent by nam
 
 - **Summary**: transcript with speaker names, date, event title, people invited, your notes from the meeting, your template, and the tasks you ticked off if there was a summary before.
 - **Question about one meeting**: its title, date, transcript and summary, the chat so far, your template. While it is being recorded: the transcript up to that moment and your notes.
+- **Question before an event**: its title, time and guests, your notes for it, the chat so far, your template, and what Claude looks up in its last three meetings.
 - **Question about a folder or all meetings**: the question, the chat so far, your template, and whatever Claude looks up for it: titles, dates, guests, folders, tags, summaries and transcripts.
 - **Other services**, off by default and only for questions: what Claude finds in the services you turned on. Its search terms go to the service.
 - **Folder suggestion**, once per meeting without a folder: its title, event title, people invited and their web domains, tags, search terms and the start of the summary; besides that the names of your folders with up to five meeting titles each, the folder names already suggested and the web domain of your own company. No transcript.
@@ -122,7 +125,7 @@ open -W --stdout /tmp/calendar.txt target/bundle/Meety.app --args calendar reque
 
 ## Meetings in Claude Code (MCP)
 
-`meety mcp` is an MCP server over stdin and stdout. It only reads, opens no window and runs next to the app. The settings show the command that registers it. `--folder <id>` limits it to one folder, which is how questions about a folder work.
+`meety mcp` is an MCP server over stdin and stdout. It only reads, opens no window and runs next to the app. The settings show the command that registers it. `--folder <id>` limits it to one folder, which is how questions about a folder work, and `--meetings <id>...` to these meetings, for questions before an event.
 
 | Tool | Parameters |
 | --- | --- |
@@ -181,6 +184,7 @@ Real meeting content does not belong in the repository, not even as a screenshot
 - `src/suggest.rs`: folder suggestions by the AI. `live_suggestions` checks them with the real AI, only on request
 - `src/briefing.rs`: what to know before an event, from its earlier meetings. `live_briefing` checks it with the real AI, only on request
 - `src/today.rs`: the next events above the list, with their briefing
+- `src/prep.rs`: the page of an event before its recording, and which recording its notes belong to
 - `src/trash.rs`: deleting meetings and passages of a transcript, undo, and erasing them for good
 - `src/find.rs`: search in the transcript of the open meeting
 - `src/passage.rs`: what one can do with selected text in the transcript, and cleaning up after a removed passage

@@ -31,11 +31,19 @@ const SNIPPETS: usize = 4;
 /// Longer transcripts come in parts. Claude Code accepts at most 25,000 tokens per answer.
 const TRANSCRIPT_CHARS: usize = 40_000;
 
-/// What the server may show. With `folder`, everything else does not exist for it.
+/// What the server may show; everything else does not exist for it.
+#[derive(Clone, Copy)]
+pub enum Only<'a> {
+    All,
+    Folder(i64),
+    /// These meetings, without the names of folders.
+    Meetings(&'a [String]),
+}
+
 #[derive(Clone, Copy)]
 pub struct Source<'a> {
     pub dir: &'a Path,
-    pub folder: Option<i64>,
+    pub only: Only<'a>,
 }
 
 pub fn run(source: Source) {
@@ -238,16 +246,20 @@ fn brief(m: &Brief) -> Value {
 }
 
 /// The only way to meetings in here, so that none outside the folder gets through.
-fn visible(conn: &Connection, only: Option<i64>, from: &str, to: &str) -> Result<Vec<Brief>> {
+fn visible(conn: &Connection, only: Only, from: &str, to: &str) -> Result<Vec<Brief>> {
     let mut meetings = db::briefs(conn, from, to)?;
-    if only.is_some() {
-        let name = folders(conn, only)?.pop();
-        meetings.retain(|m| m.folder == name);
+    match only {
+        Only::All => {}
+        Only::Folder(_) => {
+            let name = folders(conn, only)?.pop();
+            meetings.retain(|m| m.folder == name);
+        }
+        Only::Meetings(ids) => meetings.retain(|m| ids.contains(&m.id)),
     }
     Ok(meetings)
 }
 
-fn find(conn: &Connection, only: Option<i64>, id: &str) -> Result<Brief> {
+fn find(conn: &Connection, only: Only, id: &str) -> Result<Brief> {
     let found = visible(conn, only, "", "~")?.into_iter().find(|m| m.id == id);
     Ok(found.ok_or("Unknown meeting ID. search_meetings and list_meetings return valid IDs.")?)
 }
@@ -255,7 +267,7 @@ fn find(conn: &Connection, only: Option<i64>, id: &str) -> Result<Brief> {
 /// Meetings of a folder in a period; open ends are allowed.
 fn period(
     conn: &Connection,
-    only: Option<i64>,
+    only: Only,
     folder: Option<&str>,
     from: Option<&str>,
     to: Option<&str>,
@@ -284,10 +296,13 @@ fn period(
     Ok(meetings)
 }
 
-fn folders(conn: &Connection, only: Option<i64>) -> Result<Vec<String>> {
+fn folders(conn: &Connection, only: Only) -> Result<Vec<String>> {
     let mut folders = filing::folders(conn)?;
-    if only.is_some() {
-        folders.retain(|f| Some(f.id) == only);
+    if let Only::Meetings(_) = only {
+        folders.clear();
+    }
+    if let Only::Folder(id) = only {
+        folders.retain(|f| f.id == id);
         if folders.is_empty() {
             return Err("This folder no longer exists.".into());
         }
@@ -334,7 +349,7 @@ fn search_meetings(source: Source, arguments: Value) -> Result<Value> {
     let conn = db::open_read_only(source.dir)?;
     // All queries on the same state, even if the import comes in between.
     let conn = conn.unchecked_transaction()?;
-    let meetings = period(&conn, source.folder, a.folder.as_deref(), a.from.as_deref(), a.to.as_deref())?;
+    let meetings = period(&conn, source.only, a.folder.as_deref(), a.from.as_deref(), a.to.as_deref())?;
     let index: HashMap<&str, usize> = meetings.iter().enumerate().map(|(i, m)| (m.id.as_str(), i)).collect();
     // The best line per meeting and term. bm25 is negative, smaller is better.
     let mut hits: HashMap<usize, Vec<(f64, usize, i64)>> = HashMap::new();
@@ -483,10 +498,10 @@ struct List {
 fn list_meetings(source: Source, arguments: Value) -> Result<Value> {
     let a: List = serde_json::from_value(arguments)?;
     let conn = db::open_read_only(source.dir)?;
-    let meetings = period(&conn, source.folder, a.folder.as_deref(), a.from.as_deref(), a.to.as_deref())?;
+    let meetings = period(&conn, source.only, a.folder.as_deref(), a.from.as_deref(), a.to.as_deref())?;
     let page = meetings.iter().skip(a.offset.unwrap_or(0)).take(a.limit.unwrap_or(50).clamp(1, 100));
     Ok(json!({ "total": meetings.len(), "meetings": page.map(brief).collect::<Vec<_>>(),
-               "folders": folders(&conn, source.folder)? }))
+               "folders": folders(&conn, source.only)? }))
 }
 
 #[derive(Deserialize)]
@@ -502,7 +517,7 @@ fn get_transcript(source: Source, arguments: Value) -> Result<Value> {
     let start = a.start.as_deref().map(seconds).transpose()?.unwrap_or(0);
     let end = a.end.as_deref().map(seconds).transpose()?.unwrap_or(i64::MAX);
     let conn = db::open_read_only(source.dir)?;
-    let mut result = brief(&find(&conn, source.folder, &a.id)?);
+    let mut result = brief(&find(&conn, source.only, &a.id)?);
     let (mut text, mut size, mut last) = (String::new(), 0, None);
     for l in db::transcript(&conn, &a.id)?.lines {
         let second = l.start_ms.max(0) / 1000;
@@ -531,7 +546,7 @@ struct Id {
 
 fn get_summary(source: Source, arguments: Value) -> Result<Value> {
     let a: Id = serde_json::from_value(arguments)?;
-    let m = find(&db::open_read_only(source.dir)?, source.folder, &a.id)?;
+    let m = find(&db::open_read_only(source.dir)?, source.only, &a.id)?;
     let text = summary::markdown(m.html.as_deref().unwrap_or_default());
     if text.trim().is_empty() {
         return Err("This meeting has no summary yet. Read it with get_transcript.".into());
@@ -609,13 +624,13 @@ mod tests {
     }
 
     fn call(dir: &Path, name: &str, arguments: Value) -> std::result::Result<Value, String> {
-        call_in(dir, None, name, arguments)
+        call_in(dir, Only::All, name, arguments)
     }
 
-    fn call_in(dir: &Path, folder: Option<i64>, name: &str, arguments: Value) -> std::result::Result<Value, String> {
+    fn call_in(dir: &Path, only: Only, name: &str, arguments: Value) -> std::result::Result<Value, String> {
         let line = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call",
                            "params": { "name": name, "arguments": arguments } });
-        let answer = answer(Source { dir, folder }, line.to_string().as_bytes()).unwrap();
+        let answer = answer(Source { dir, only }, line.to_string().as_bytes()).unwrap();
         let text = answer["result"]["content"][0]["text"].as_str().unwrap().to_owned();
         if answer["result"]["isError"] == true { Err(text) } else { Ok(serde_json::from_str(&text).unwrap()) }
     }
@@ -625,12 +640,24 @@ mod tests {
     }
 
     #[test]
+    fn a_chat_about_an_event_sees_nothing_but_its_meetings() {
+        let (dir, _conn) = setup("mcp-termin");
+        let only = ["m-garten".to_owned()];
+        let ask = |name: &str, arguments| call_in(&dir, Only::Meetings(&only), name, arguments);
+        let list = ask("list_meetings", json!({})).unwrap();
+        assert_eq!((ids(&list), &list["folders"]), (vec!["m-garten"], &json!([])));
+        assert!(ask("get_transcript", json!({ "id": "m-rabatt" })).unwrap_err().starts_with("Unknown meeting ID"));
+        let none = call_in(&dir, Only::Meetings(&[]), "list_meetings", json!({})).unwrap();
+        assert_eq!(none["total"], 0);
+    }
+
+    #[test]
     fn a_folder_chat_sees_nothing_but_its_folder() {
         let (dir, mut conn) = setup("mcp-grenze");
         let folder = filing::create_folder(&conn, "Garten").unwrap();
         filing::create_folder(&conn, "Geheim").unwrap();
         filing::place(&mut conn, &["m-garten".into()], Some(folder), filing::Scope::Auto).unwrap();
-        let ask = |name: &str, arguments| call_in(&dir, Some(folder), name, arguments);
+        let ask = |name: &str, arguments| call_in(&dir, Only::Folder(folder), name, arguments);
         let found = ask("search_meetings", json!({ "queries": ["nachlass", "kürbis", "geheim"] })).unwrap();
         assert_eq!((ids(&found), &found["total"]), (vec!["m-garten"], &json!(1)));
         assert_eq!(found["without_hits"], json!(["nachlass", "geheim"]));
@@ -862,7 +889,7 @@ mod tests {
         ]
         .join("\n");
         let mut output = Vec::new();
-        serve(Source { dir: &dir, folder: None }, input.as_bytes(), &mut output).unwrap();
+        serve(Source { dir: &dir, only: Only::All }, input.as_bytes(), &mut output).unwrap();
         let output = String::from_utf8(output).unwrap();
         let out: Vec<Value> = output.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
         assert_eq!(out.len(), 12);

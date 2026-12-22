@@ -7,6 +7,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use rune::{El, Icon, KeyEvent, MenuItem, TextEdit, Tx, WakeKey, col, el, row, text};
 use rune_kit::{Button, ButtonVariant, Callout, ControlSize, Kit, Spinner};
 
+use crate::calendar;
 use crate::db::{Segment, Transcript};
 use crate::detail::{DOC, NOTES, Open, line_icon};
 use crate::hud;
@@ -29,7 +30,7 @@ pub struct Recorder {
     /// Its transcript so far.
     lines: Vec<Segment>,
     /// Draft for which Hex is being asked to start.
-    starting: Option<String>,
+    pub starting: Option<String>,
     /// The last draft for which Hex was asked to start, and when.
     tried: Option<(String, i64)>,
     /// Hex was asked to stop the current recording.
@@ -113,16 +114,15 @@ impl State {
     }
 
     /// Records right from an event: it has its title, and it gets assigned to it even if it starts at another time.
-    pub fn record_event(&mut self, event: &str, title: &str, tx: &mut Tx) {
+    pub fn record_event(&mut self, event: &calendar::Event, tx: &mut Tx) {
         if !self.record.idle() {
             return self.record(tx);
         }
-        let draft = live::draft_id();
-        self.open_recording(draft.clone(), tx);
-        if let Some(open) = &mut self.open {
-            open.title = TextEdit::new(title);
-        }
-        self.start(draft, None, Some(event.to_owned()));
+        let waiting = self.notes_for(event).map(|l| l.id.clone()).filter(|id| live::is_event(id));
+        let notes = waiting.unwrap_or_else(|| live::event_notes(&event.id));
+        self.open_recording(notes.clone(), tx);
+        self.save();
+        self.start(notes, None, Some(event.id.clone()));
     }
 
     /// The title on the page goes along to Hex.
@@ -150,6 +150,15 @@ impl State {
                 s.record.starting = None;
                 match result {
                     // Right away instead of with the next look at Hex, which then brings the exact time.
+                    // The only recording that is certain to be the one for the notes of an event.
+                    Ok(Some(id)) if live::is_event(&draft) => {
+                        s.adopt(&draft, id.clone(), tx);
+                        if !s.record.is_current(&id) {
+                            let started_at_ms = now();
+                            let r = Recording { id, title: None, started_at_ms, status: Status::Recording };
+                            s.recorded(Event::Changed(r), tx);
+                        }
+                    }
                     Ok(Some(id)) => {
                         s.record.starting = Some(draft);
                         let started_at_ms = now();
@@ -201,7 +210,12 @@ impl State {
     }
 
     /// The draft was written for the recording that now has an id. The page stays as it is, with cursor and undo.
-    fn adopt(&mut self, draft: &str, id: String) {
+    pub fn adopt(&mut self, draft: &str, id: String, tx: &mut Tx) {
+        if live::is_event(draft) {
+            // Under the old id, as it was written before the recording.
+            self.save();
+            self.adopted(draft, &id);
+        }
         if let Some(open) = self.open.as_mut().filter(|o| o.id == draft) {
             open.id = id.clone();
         }
@@ -217,6 +231,9 @@ impl State {
         self.record.failed.remove(draft);
         self.save();
         self.reload();
+        if self.open.as_ref().is_some_and(|o| o.id == id) {
+            self.load_transcript(tx);
+        }
     }
 
     /// News from Hex.
@@ -244,8 +261,10 @@ impl State {
                     // Older notes are about something else, even if they are open right now.
                     let open = open.filter(|id| self.record.just_tried(id, r.started_at_ms));
                     let (id, started) = (r.id.clone(), r.started_at_ms);
-                    if let Some(draft) = self.record.starting.take().or(open) {
-                        self.adopt(&draft, id);
+                    // Notes for an event wait for the answer to `start`: this may be another recording.
+                    let waiting = self.record.starting.take_if(|d| !live::is_event(d));
+                    if let Some(draft) = waiting.or(open) {
+                        self.adopt(&draft, id, tx);
                     } else if let Some(back) = &self.back {
                         back.store.run(move |conn| {
                             if let Err(e) = live::adopt_recent(conn, &id, started) {
@@ -257,6 +276,7 @@ impl State {
                 self.record.failed.remove(&r.id);
                 self.record.ended = None;
                 self.record.current = Some(r);
+                self.join_event(tx);
                 self.reload();
             }
             Event::Changed(r) => {
@@ -358,12 +378,19 @@ pub fn toolbar(s: &State, k: &Kit) -> Option<El> {
         // On a page of its own it would only distract; ⌘N works there as well.
         let home = s.open.is_none() && s.settings.is_none();
         let starting = s.record.starting.is_some();
-        return (home && s.back.is_some()).then(|| {
+        let event = s.open.as_ref().filter(|o| live::is_event(&o.id) && s.settings.is_none());
+        let event = event.and_then(|o| Some(o.event.as_ref()?.event.clone()));
+        return ((home || event.is_some()) && s.back.is_some()).then(|| {
             let label = text(if starting { "Starting…" } else { "Record" }).font(k.ty.ui_medium).color(k.c.text_base);
-            chip(k, vec![dot(k), label])
-                .key("record")
-                .help("Record a meeting and take notes  ⌘N")
-                .on_press(|s: &mut State, tx: &mut Tx| s.record(tx))
+            let chip = chip(k, vec![dot(k), label]).key("record");
+            match event {
+                Some(event) => chip
+                    .help("Record this meeting")
+                    .on_press(move |s: &mut State, tx: &mut Tx| s.record_event(&event, tx)),
+                None => {
+                    chip.help("Record a meeting and take notes  ⌘N").on_press(|s: &mut State, tx: &mut Tx| s.record(tx))
+                }
+            }
         });
     };
     let here = s.settings.is_none() && s.open.as_ref().is_some_and(|o| o.id == r.id);
@@ -421,6 +448,9 @@ pub fn status(s: &State, open: &Open, k: &Kit) -> Option<El> {
     if r.ended.as_deref() == Some(&open.id) {
         return busy("The recording is on its way into Meety. Your notes stay here.");
     }
+    if live::is_event(&open.id) && !r.failed.contains_key(&open.id) {
+        return None;
+    }
     let button = |label: &str, key: &str| {
         Button::new(label)
             .variant(ButtonVariant::Neutral)
@@ -428,7 +458,7 @@ pub fn status(s: &State, open: &Open, k: &Kit) -> Option<El> {
             .build(k)
             .key(key.to_owned())
     };
-    let draft = live::is_draft(&open.id);
+    let draft = live::is_draft(&open.id) || live::is_event(&open.id);
     let again = (draft && r.current.is_none() && r.starting.is_none()).then(|| {
         let id = open.id.clone();
         button("Try again", "record-again").on_press(move |s: &mut State, _: &mut Tx| {
@@ -465,18 +495,21 @@ pub fn loose_title(l: &Loose) -> String {
         let text = crate::summary::plain(&l.html);
         text.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("Notes").chars().take(80).collect()
     };
-    l.title.clone().filter(|t| !t.is_empty()).unwrap_or_else(first)
+    let event = || l.event.as_ref().map(|e| e.title.clone());
+    l.title.clone().or_else(event).filter(|t| !t.is_empty()).unwrap_or_else(first)
 }
 
 /// The title a page starts with before there is a meeting.
 pub fn title(s: &State, id: &str) -> TextEdit {
-    let own = s.record.loose.iter().find(|l| l.id == id).and_then(|l| l.title.clone());
+    let own = s.record.loose.iter().find(|l| l.id == id);
+    let own = own.and_then(|l| l.title.clone().or_else(|| Some(l.event.as_ref()?.title.clone())));
+    let own = own.or_else(|| Some(s.event_of(id)?.event.title.clone()));
     let unsaved = s.unsaved.value(&Place::Title(id.to_owned())).cloned().flatten();
     TextEdit::new(unsaved.or(own).or(s.record.title(id)).unwrap_or_default())
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use crate::db::{self, Segment};
     use crate::ui::tests::{opened, wait};
@@ -487,7 +520,7 @@ mod tests {
     use std::path::Path;
 
     /// A stand-in for the `hex` CLI that notes its arguments.
-    fn cli(dir: &Path, reply: &str) {
+    pub fn cli(dir: &Path, reply: &str) {
         let script = format!("#!/bin/sh\necho \"$@\" >> \"$(dirname \"$0\")/args\"\necho '{reply}'\n");
         // Never in place: a script being written can’t be run.
         fs::write(dir.join("new"), script).unwrap();

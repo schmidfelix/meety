@@ -19,6 +19,7 @@ mod live;
 mod manage;
 mod mcp;
 mod passage;
+mod prep;
 mod questions;
 mod record;
 mod settings;
@@ -55,16 +56,21 @@ fn main() {
         // Check calendar access, also without a window.
         Some("calendar") => return calendar::diagnose(args.get(1).is_some_and(|a| a == "request")),
         // Read access for Claude over stdin and stdout, without a window and without importing.
-        Some("mcp") if args.len() == 1 => return mcp::run(mcp::Source { dir: &data_dir, folder: None }),
+        Some("mcp") if args.len() == 1 => return mcp::run(mcp::Source { dir: &data_dir, only: mcp::Only::All }),
         // The same for a chat about one folder. Anything unclear must not widen it to all meetings.
         Some("mcp") if args.len() == 3 && args[1] == "--folder" && args[2].parse::<i64>().is_ok() => {
-            return mcp::run(mcp::Source { dir: &data_dir, folder: args[2].parse().ok() });
+            let only = mcp::Only::Folder(args[2].parse().expect("checked above"));
+            return mcp::run(mcp::Source { dir: &data_dir, only });
+        }
+        // Or about the earlier meetings of an event.
+        Some("mcp") if args.len() > 2 && args[1] == "--meetings" => {
+            return mcp::run(mcp::Source { dir: &data_dir, only: mcp::Only::Meetings(&args[2..]) });
         }
         _ if starts_app(command, env::var_os("MEETY_DATA_DIR").is_some()) => {}
         _ => {
             let arg = command.unwrap_or_default();
             eprintln!(
-                "Unknown command \"{arg}\". Available: import, calendar [request], mcp [--folder ID]. Without a command, the app starts."
+                "Unknown command \"{arg}\". Available: import, calendar [request], mcp [--folder ID | --meetings ID...]. Without a command, the app starts."
             );
             std::process::exit(2);
         }

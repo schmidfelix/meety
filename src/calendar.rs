@@ -344,6 +344,12 @@ fn meeting_link(text: &str) -> Option<String> {
         .map(|word| word.trim_end_matches(['.', ',', ';']).replace("&amp;", "&"))
 }
 
+/// Whether the title of a recording has that of the event in it. Single words such as "Meeting" prove nothing.
+pub fn names(recording: &str, event: &str) -> bool {
+    let event = words(event);
+    event.contains(' ') && format!(" {} ", words(recording)).contains(&format!(" {event} "))
+}
+
 /// Matches a recording to its event. When in doubt `Open`, because a wrong match is worse than none.
 /// `events` should cover one day before and after the recording and contain no duplicates.
 pub fn assign<'a>(rec: &Recording, events: &'a [Event]) -> Assignment<'a> {
@@ -370,9 +376,8 @@ pub fn assign<'a>(rec: &Recording, events: &'a [Event]) -> Assignment<'a> {
             return None;
         }
         let title = words(&event.title);
-        // Single words such as "Meeting" or "Call" prove nothing.
         let telling = title.contains(' ');
-        let titled = telling && format!(" {rec_title} ").contains(&format!(" {title} "));
+        let titled = names(rec.title, &event.title);
         let service = event.link.as_deref().and_then(service_of_link);
         let other_service = app.is_some() && service.is_some() && app != service;
         // Has guests, but not me: the event comes from a colleague's calendar.

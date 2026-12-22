@@ -14,7 +14,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use crate::db::{self, Result, Segment, Transcript};
-use crate::{ai, hex, summary, trash};
+use crate::{ai, calendar, hex, summary, trash};
 
 const POLL: Duration = Duration::from_secs(1);
 /// If a recording writes nothing for this long, ask Hex whether it still exists.
@@ -438,6 +438,8 @@ pub struct Notes {
     pub changed: bool,
     /// Set by the user before there was a meeting.
     pub title: Option<String>,
+    /// What they were when the recording began, if they were written for its event.
+    pub prep: Option<String>,
 }
 
 /// Notes without a meeting, because the recording failed, was discarded, never started or is still running.
@@ -450,6 +452,35 @@ pub struct Loose {
     pub time: String,
     pub at_ms: i64,
     pub html: String,
+    pub event: Option<Planned>,
+}
+
+/// The event notes were written for.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Planned {
+    pub id: String,
+    pub title: String,
+    pub start_ms: i64,
+    pub end_ms: i64,
+    /// The recording they do not belong to, as the user said.
+    pub not_for: Option<String>,
+}
+
+const EVENT: &str = "event-";
+
+/// The id of the notes for an event as long as no recording has taken them along.
+pub fn event_notes(event: &str) -> String {
+    format!("{EVENT}{event}")
+}
+
+/// These notes wait for the recording of an event. Unlike a draft, they only join one that is certain to be it.
+pub fn is_event(id: &str) -> bool {
+    event_of(id).is_some()
+}
+
+/// The event these notes wait for.
+pub fn event_of(notes: &str) -> Option<&str> {
+    notes.strip_prefix(EVENT)
 }
 
 /// A new id for notes that begin before Hex has given the recording one.
@@ -467,9 +498,10 @@ pub fn is_draft(id: &str) -> bool {
 }
 
 pub fn notes(conn: &Connection, id: &str) -> Result<Option<Notes>> {
-    let sql = "SELECT html, original, html <> coalesce(used, ''), title FROM notes WHERE id = ?1";
-    let notes =
-        |r: &rusqlite::Row| Ok(Notes { html: r.get(0)?, original: r.get(1)?, changed: r.get(2)?, title: r.get(3)? });
+    let sql = "SELECT html, original, html <> coalesce(used, ''), title, prep FROM notes WHERE id = ?1";
+    let notes = |r: &rusqlite::Row| {
+        Ok(Notes { html: r.get(0)?, original: r.get(1)?, changed: r.get(2)?, title: r.get(3)?, prep: r.get(4)? })
+    };
     Ok(conn.query_row(sql, [id], notes).optional()?)
 }
 
@@ -491,14 +523,69 @@ pub fn save_notes(conn: &Connection, id: &str, html: &str) -> Result<()> {
 /// Assigns a draft, along with its title, to the recording it was written for. `false`: there is no such draft, or
 /// the recording already has notes; the draft then stays among the loose ones.
 pub fn adopt_draft(conn: &Connection, draft: &str, id: &str) -> Result<bool> {
+    if is_event(draft) {
+        return adopt_event(conn, draft, id);
+    }
     Ok(conn.execute("UPDATE OR IGNORE notes SET id = ?2 WHERE id = ?1", [draft, id])? > 0)
+}
+
+/// The same for the notes of an event, whose chats come along. They go above what the recording has already.
+fn adopt_event(conn: &Connection, notes: &str, id: &str) -> Result<bool> {
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    let text = |id: &str| -> Result<Option<String>> {
+        Ok(tx.query_row("SELECT html FROM notes WHERE id = ?1", [id], |r| r.get(0)).optional()?)
+    };
+    let prep = text(notes)?;
+    let found = prep.is_some();
+    if let Some(prep) = prep {
+        let html = text(id)?.filter(|own| !own.is_empty()).map(|own| summary::text_of(&prep).to_owned() + &own);
+        let html = html.as_ref().unwrap_or(&prep);
+        tx.execute("UPDATE notes SET prep = ?2, html = ?3 WHERE id = ?1", [notes, &prep, html])?;
+        tx.execute(
+            "UPDATE notes SET original = old.original, used = old.used,
+                 title = coalesce(old.title, notes.title), folder_id = coalesce(old.folder_id, notes.folder_id)
+             FROM notes AS old WHERE notes.id = ?1 AND old.id = ?2",
+            [notes, id],
+        )?;
+        trash::replaced(&tx, id)?;
+        tx.execute("DELETE FROM notes WHERE id = ?1", [id])?;
+        tx.execute("UPDATE notes SET id = ?2 WHERE id = ?1", [notes, id])?;
+    }
+    tx.execute("UPDATE chats SET meeting_id = ?2 WHERE meeting_id = ?1", [notes, id])?;
+    tx.commit()?;
+    Ok(found)
+}
+
+/// Records what these notes were written for, as it is in the calendar now. Without notes, nothing happens.
+pub fn plan(conn: &Connection, notes: &str, event: &calendar::Event) -> Result<()> {
+    conn.execute(
+        "UPDATE notes SET event_id = ?2, event_title = ?3, event_start_ms = ?4, event_end_ms = ?5
+         WHERE id = ?1 AND (event_id, event_title, event_start_ms, event_end_ms) IS NOT (?2, ?3, ?4, ?5)",
+        params![notes, event.id, event.title, event.start_ms, event.end_ms],
+    )?;
+    Ok(())
+}
+
+/// The notes waiting for an event, whichever of its copies they were written for.
+pub fn waiting_for(conn: &Connection, event: &calendar::Event) -> Result<Option<String>> {
+    let mut q = conn.prepare("SELECT id, coalesce(event_id, substr(id, 7)) FROM notes WHERE id LIKE 'event-%'")?;
+    let all = q.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    let all: Vec<(String, String)> = all.collect::<rusqlite::Result<_>>()?;
+    Ok(all.into_iter().find(|(_, of)| event.is(of)).map(|(id, _)| id))
+}
+
+/// The user said that these notes do not belong to this recording.
+pub fn set_not_for(conn: &Connection, notes: &str, recording: &str) -> Result<()> {
+    conn.execute("UPDATE notes SET not_for = ?2 WHERE id = ?1", [notes, recording])?;
+    Ok(())
 }
 
 /// Prepares the notes for a recording about to start, or tried again; it is to land in `folder` and belong to `event`.
 pub fn begin(conn: &Connection, draft: &str, folder: Option<i64>, event: Option<&str>) -> Result<()> {
     conn.execute(
         "INSERT INTO notes (id, folder_id, event_id) VALUES (?1, ?2, ?3) ON CONFLICT (id) DO UPDATE
-         SET created_at_ms = CAST(unixepoch('subsec') * 1000 AS INTEGER)",
+         SET created_at_ms = CAST(unixepoch('subsec') * 1000 AS INTEGER),
+             event_id = coalesce(event_id, excluded.event_id)",
         params![draft, folder, event],
     )?;
     Ok(())
@@ -531,9 +618,11 @@ pub fn notes_used(conn: &Connection, id: &str, html: &str) -> Result<()> {
 /// Newest first.
 pub fn loose_notes(conn: &Connection) -> Result<Vec<Loose>> {
     let mut q = conn.prepare(
-        "SELECT id, title, created_at_ms, html, strftime('%H:%M', created_at_ms / 1000, 'unixepoch', 'localtime')
-         FROM notes WHERE id NOT IN (SELECT id FROM meetings)
-         ORDER BY created_at_ms DESC, id DESC",
+        "SELECT id, title, at, html, strftime('%H:%M', at / 1000, 'unixepoch', 'localtime'),
+             event_id, event_title, event_start_ms, event_end_ms, not_for
+         FROM (SELECT *, CASE WHEN id LIKE 'event-%' THEN coalesce(event_start_ms, created_at_ms)
+                   ELSE created_at_ms END AS at FROM notes)
+         WHERE id NOT IN (SELECT id FROM meetings) ORDER BY at DESC, id DESC",
     )?;
     let mut rows = q.query([])?;
     let mut loose = Vec::new();
@@ -548,6 +637,12 @@ pub fn loose_notes(conn: &Connection) -> Result<Vec<Loose>> {
                 time: r.get(4)?,
                 at_ms,
                 html,
+                event: match (r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?) {
+                    (Some(id), Some(title), Some(start_ms), Some(end_ms)) => {
+                        Some(Planned { id, title, start_ms, end_ms, not_for: r.get(9)? })
+                    }
+                    _ => None,
+                },
             });
         }
     }
@@ -799,12 +894,18 @@ pub mod tests {
         db::save(&mut conn, &db::tests::meeting("m1", 1)).unwrap();
         assert_eq!(db::meetings(&conn).unwrap()[0].title, "Mein Titel");
         let get = |c: &Connection| notes(c, "m1").unwrap().unwrap();
-        assert_eq!(get(&conn), Notes { html: "<p>eins zwei</p>".into(), original: None, changed: true, title: None });
+        assert_eq!(
+            get(&conn),
+            Notes { html: "<p>eins zwei</p>".into(), original: None, changed: true, title: None, prep: None }
+        );
         for html in ["<p>eins zwei</p>", "<p>später</p>", "<p>noch später</p>"] {
             save_notes(&conn, "m1", html).unwrap();
         }
         let original = Some("<p>eins zwei</p>".to_owned());
-        assert_eq!(get(&conn), Notes { html: "<p>noch später</p>".into(), original, changed: true, title: None });
+        assert_eq!(
+            get(&conn),
+            Notes { html: "<p>noch später</p>".into(), original, changed: true, title: None, prep: None }
+        );
         // A title removed later does not come back with the next import.
         db::rename_meeting(&mut conn, "m1", "").unwrap();
         db::save(&mut conn, &db::tests::meeting("m1", 1)).unwrap();

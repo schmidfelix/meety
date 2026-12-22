@@ -16,6 +16,7 @@ use rune_kit::{
 };
 
 use crate::ai;
+use crate::briefing::Upcoming;
 use crate::chat;
 use crate::copy;
 use crate::db::{self, Meeting, Segment, Transcript};
@@ -25,7 +26,7 @@ use crate::manage::{self, Tick};
 use crate::summary::{self, Source, TaskKey};
 use crate::ui::{Answer, BODY, QUICK, State, TIME, TITLE, clock, fold, pressable, rows, scroller};
 use crate::unsaved::{self, Place};
-use crate::{find, live, passage, record, steps, trash};
+use crate::{find, live, passage, prep, record, steps, trash};
 
 /// How long a transcript line stays highlighted after jumping to it.
 const MARK_SECONDS: f64 = 2.5;
@@ -106,7 +107,7 @@ pub struct Open {
     /// `doc` holds the notes.
     pub notes: bool,
     /// Which of them the user asked for; otherwise the notes give way once there is a summary.
-    wanted: Option<bool>,
+    pub wanted: Option<bool>,
     /// Notes were written after the recording had ended, so they stay until the user is done.
     pub wrote: bool,
     /// The notes as saved.
@@ -126,6 +127,8 @@ pub struct Open {
     pub choices: Vec<Choice>,
     /// A new AI version arrived while the user was writing.
     fresh_version: bool,
+    /// The event this page prepares or records, as it was last in the calendar.
+    pub event: Option<Box<Upcoming>>,
     /// Chat about this meeting.
     pub talk: Option<chat::Talk>,
     /// Question being written.
@@ -203,6 +206,7 @@ impl Open {
             overlay: None,
             choices: Vec::new(),
             fresh_version: false,
+            event: None,
             talk: None,
             draft: TextEdit::new(""),
         }
@@ -261,6 +265,7 @@ impl State {
             None => Open { notes: true, title: record::title(self, &id), ..Open::new(id, target, "") },
         };
         open.slides = false;
+        open.event = self.event_of(&open.id).cloned().map(Box::new);
         self.open = Some(open);
         self.load_transcript(tx);
         self.reload();
@@ -346,7 +351,7 @@ impl State {
             });
             app.update(move |s, tx| {
                 if let Some(loose) = loose {
-                    s.set_loose(loose);
+                    s.set_loose(loose, tx);
                 }
                 if let Some(library) = library {
                     s.set_library(library);
@@ -387,8 +392,8 @@ impl State {
         };
         if let Some(html) = unsaved(Place::Notes(id.to_owned())) {
             let old = notes.take();
-            let (original, title) = old.map_or((None, None), |n| (n.original, n.title));
-            notes = Some(live::Notes { html, original, title, changed: true });
+            let (original, title, prep) = old.map_or((None, None, None), |n| (n.original, n.title, n.prep));
+            notes = Some(live::Notes { html, original, title, prep, changed: true });
         }
         // Until the first pass of the import, a meeting that just ended is not in the list.
         let title = title.or(notes.as_ref().and_then(|n| n.title.clone())).or_else(|| self.record.title(id));
@@ -427,7 +432,7 @@ impl State {
         }
     }
 
-    fn doc_edited(&mut self, tx: &mut Tx) {
+    pub fn doc_edited(&mut self, tx: &mut Tx) {
         let Some(open) = &mut self.open else { return };
         open.doc_changed = true;
         (open.overlay, open.hover) = (None, None);
@@ -460,6 +465,7 @@ impl State {
         let id = open.id.clone();
         if html.is_some() && open.notes {
             self.keep(Place::Notes(id.clone()), html);
+            self.plan_notes();
             // Whether the summary knows them, and the list of notes without a meeting.
             self.reload();
         } else if html.is_some() {
@@ -470,6 +476,7 @@ impl State {
         }
         if title.is_some() {
             self.keep(Place::Title(id), title);
+            self.plan_notes();
             self.reload();
         }
     }
@@ -619,7 +626,7 @@ impl State {
 
     fn toggle_transcript(&mut self, tx: &mut Tx) {
         tx.instant();
-        let Some(open) = &mut self.open else { return };
+        let Some(open) = self.open.as_mut().filter(|o| !live::is_event(&o.id)) else { return };
         // The chat gives its place to the transcript.
         // Next to a large chat there is no transcript, next to a floating one there is.
         let large = open.talk.as_mut().filter(|t| t.shown && t.full);
@@ -716,7 +723,7 @@ pub fn view(s: &State, open: &Open, k: &Rc<Kit>, (width, height): (f32, f32), gl
     }
     let panel = || s.floating_talk().map(|talk| chat::panel(s, talk, height, 40.0, glass, k));
     let ask = || {
-        let field = chat::field(s, "Ask about this meeting…", k);
+        let field = chat::field(s, prep::ask_hint(open), k);
         chat::docked(col().w_full().children(chat::quick(s, k)).child(field), 40.0)
     };
     // The field for questions has its own space below the text.
@@ -724,14 +731,14 @@ pub fn view(s: &State, open: &Open, k: &Rc<Kit>, (width, height): (f32, f32), gl
         let main = col().key("text").w_full().grow(1.0).min_h(0.0).child(main).children(panel());
         col().w_full().h_full().child(main).child(ask())
     };
-    let split = (s.transcript_open && width >= SPLIT_MIN).then(|| (width * 0.42).clamp(300.0, 440.0));
+    let split = (s.shows_transcript() && width >= SPLIT_MIN).then(|| (width * 0.42).clamp(300.0, 440.0));
     let page_width = width - split.unwrap_or(0.0);
     // So that a chat above the page never hides its end for good.
     let covered = s.floating_talk().map_or(0.0, |_| chat::panel_height(height));
     let below = 64.0 + covered;
     let main = scroller(page_key(&open.page), summary_page(s, open, m, page_width, k).pb(below));
     let main = k.scroll_bar(main.scroll_margin(covered + 28.0));
-    if !s.transcript_open {
+    if !s.shows_transcript() {
         return above(main).key("page");
     }
     let column = |width: Option<f32>| {
@@ -840,7 +847,7 @@ pub fn toolbar(s: &State, k: &Kit) -> El {
     }
     let on = s.transcript_open;
     let label = if on { "Hide transcript  ⌘T" } else { "Show transcript  ⌘T" };
-    bar.child(
+    let transcript = (!live::is_event(&open.id)).then(|| {
         IconButton::new(&TRANSCRIPT)
             .variant(IconButtonVariant::GhostMuted)
             .control_size(ControlSize::Large)
@@ -848,9 +855,11 @@ pub fn toolbar(s: &State, k: &Kit) -> El {
             .pressed(on)
             .build(k)
             .key("transcript-button")
-            .on_press(|s: &mut State, tx: &mut Tx| s.toggle_transcript(tx)),
-    )
-    .children(manage::page_menu(s, &open.id, k))
+            .on_press(|s: &mut State, tx: &mut Tx| s.toggle_transcript(tx))
+    });
+    // Without a word written, there is nothing to do with the page of an event.
+    let menu = manage::page_menu(s, &open.id, k).filter(|_| transcript.is_some() || !open.is_blank());
+    bar.children(transcript).children(menu)
 }
 
 /// The title for the toolbar while the heading is out of view.
@@ -898,11 +907,15 @@ fn summary_page(s: &State, open: &Open, m: Option<&Meeting>, width: f32, k: &Rc<
         .child(title)
         .child(match m {
             Some(m) => manage::meta(s, m, open, (width - 80.0).min(680.0), k),
-            None => record::meta(s, open, k),
+            None => prep::meta(s, open, width - 80.0, k).unwrap_or_else(|| record::meta(s, open, k)),
         })
         .child(el().h(10.0));
     if let Some(notice) = unsaved::notice(s, k) {
         page = page.child(notice.mb(16.0));
+    }
+    page = page.children(prep::offer(s, open, m, k));
+    if m.is_none() {
+        page = page.children(prep::briefing(s, open, width - 80.0, k));
     }
     let live = s.live.as_ref().filter(|l| l.id == open.id);
     if open.notes && !matches!(open.summary, Some(Ok(_))) {
@@ -1014,7 +1027,14 @@ fn status(open: &Open, summary: &db::Summary, live: bool, blank: bool, k: &Kit) 
 fn editor(open: &Open, width: f32, k: &Kit) -> El {
     let input = doc_input(&open.doc, open, false, k)
         .key(DOC)
-        .placeholder(if open.notes { "Write notes…" } else { "Your notes" }, k.c.text_faint)
+        .placeholder(
+            match open.notes {
+                true if live::is_event(&open.id) => "Notes to prepare…",
+                true => "Write notes…",
+                false => "Your notes",
+            },
+            k.c.text_faint,
+        )
         .return_inserts_newline(true)
         .line_home_end(true)
         .on_edit_opt(|s: &mut State| s.open.as_mut().map(|o| &mut o.doc))

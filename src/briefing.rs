@@ -14,7 +14,7 @@ use crate::calendar::{self, Access, Event, Reply, words};
 use crate::chat::Ask;
 use crate::db::{self, Meeting, Result, split_lines};
 use crate::ui::fold;
-use crate::{ai, filing, jobs, spelling, suggest, summary};
+use crate::{ai, filing, jobs, live, spelling, suggest, summary};
 
 /// Points, and to-dos as long as there are none.
 const MAX_POINTS: usize = 3;
@@ -38,6 +38,8 @@ pub struct Upcoming {
     pub when: String,
     /// It has begun.
     pub running: bool,
+    /// Where its series is filed.
+    pub folder: Option<i64>,
     /// The earlier meetings it rests on, newest first. Empty: nothing is known, so there is nothing to show.
     pub meetings: Vec<String>,
     /// By the AI, the most important first. Empty as long as they are not there or if nothing is worth knowing.
@@ -98,6 +100,12 @@ pub fn watch(conn: &mut Connection, ask: &Ask, changed: &Receiver<()>, show: imp
         let its_turn = Instant::now() >= next;
         let mut round = || {
             let events = today(conn, now())?;
+            // Moved or renamed in the calendar: the notes go along.
+            for event in &events {
+                if let Some(notes) = live::waiting_for(conn, event)? {
+                    live::plan(conn, &notes, event)?;
+                }
+            }
             let list: Vec<_> = gather(conn, &events, now())?.into_iter().map(|(u, _)| u).collect();
             if shown.as_ref() != Some(&list) {
                 show(list.clone());
@@ -140,6 +148,13 @@ fn today(conn: &Connection, now: i64) -> Result<Vec<Event>> {
     Ok(events)
 }
 
+/// An event of today by the identifier its notes were saved with. `None` once it is over or gone.
+pub fn of_event(conn: &Connection, id: &str) -> Result<Option<Upcoming>> {
+    let events = today(conn, now())?;
+    let event = events.iter().find(|e| e.is(id)).map_or(&[][..], std::slice::from_ref);
+    Ok(gather(conn, event, now())?.pop().map(|(u, _)| u))
+}
+
 fn counts(e: &Event) -> bool {
     !e.all_day && !e.canceled && calendar::my_reply(e) != Some(Reply::Declined) && !calendar::is_placeholder(e)
 }
@@ -178,6 +193,7 @@ fn gather(conn: &Connection, events: &[Event], now: i64) -> Result<Vec<(Upcoming
             event: event.clone(),
             when: conn.query_row(when, [event.start_ms, event.end_ms], |r| r.get(0))?,
             running: event.start_ms <= now,
+            folder: past.filed(conn, event)?,
             meetings: history.meetings.clone(),
             pending: soon && !history.meetings.is_empty() && points.is_none() && calls < MAX_CALLS,
             points: points.unwrap_or_default(),
@@ -218,11 +234,7 @@ impl Past {
         let earlier = |m: &&Meeting| m.started_at_ms < event.start_ms && !m.event.as_ref().is_some_and(|e| event.is(e));
         let earlier: Vec<&Meeting> = self.meetings.iter().filter(earlier).collect();
 
-        let mut rule = conn.prepare("SELECT folder_id FROM series WHERE id = ?1")?;
-        let mut folder: Option<i64> = None;
-        for id in event.all_series() {
-            folder = folder.or(rule.query_row([id], |r| r.get(0)).optional()?);
-        }
+        let folder = self.filed(conn, event)?;
         // A meeting filed apart from its series is about something else.
         let in_series =
             |m: &&Meeting| m.folder == folder && m.series.as_ref().is_some_and(|s| event.all_series().any(|e| e == s));
@@ -265,6 +277,16 @@ impl Past {
         // Guests from elsewhere: then the title only mentions this client.
         let known = |m: &&Meeting| self.companies.get(&m.id).is_some_and(|c| c.iter().any(|c| companies.contains(c)));
         Ok(if companies.is_empty() || found.iter().any(known) { found } else { Vec::new() })
+    }
+
+    /// The folder of its series.
+    fn filed(&self, conn: &Connection, event: &Event) -> Result<Option<i64>> {
+        let mut rule = conn.prepare("SELECT folder_id FROM series WHERE id = ?1")?;
+        let mut folder: Option<i64> = None;
+        for id in event.all_series() {
+            folder = folder.or(rule.query_row([id], |r| r.get(0)).optional()?);
+        }
+        Ok(folder.filter(|id| self.folders.contains_key(id)))
     }
 
     /// Companies of the guests without the user's own. Empty if it is not known which one that is.
@@ -430,7 +452,7 @@ fn write(conn: &mut Connection, ask: &Ask, event: &Event, h: &History) -> Result
 }
 
 /// Written by others: names only, and neither too many nor too long.
-fn about_event(event: &Event) -> String {
+pub fn about_event(event: &Event) -> String {
     let short = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(120).collect::<String>();
     let guests = event.attendees.iter().filter(|a| !a.is_me && a.reply != Reply::Declined);
     let guests = guests.filter_map(|a| a.name.as_ref().or(a.email.as_ref()));

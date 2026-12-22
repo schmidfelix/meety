@@ -19,12 +19,13 @@ use rusqlite::{Connection, Transaction, TransactionBehavior, params};
 use serde_json::json;
 
 use crate::ai::{self, Prompt};
+use crate::briefing::Upcoming;
 use crate::db::{self, Result};
 use crate::detail::line_icon;
 use crate::jobs::spoken;
 use crate::manage::{Pick, Place, small};
 use crate::ui::{BODY, State, clock};
-use crate::{connectors, copy, filing, folder, live, mcp, questions, summary, trash};
+use crate::{connectors, copy, filing, folder, live, mcp, prep, questions, summary, trash};
 
 /// Key of the field for questions; every view has one at most.
 pub const FIELD: &str = "ask";
@@ -171,6 +172,11 @@ fn scope(r: &rusqlite::Row) -> rusqlite::Result<Scope> {
     })
 }
 
+/// The meeting a chat has as a whole in its input. An event has not taken place yet: its chat looks into earlier ones.
+fn only_meeting(scope: &Scope) -> Option<&String> {
+    if let Scope::Meeting(id) = scope { Some(id).filter(|id| !live::is_event(id)) } else { None }
+}
+
 fn load(conn: &Connection, hex_dir: &Path, chat: i64) -> Result<(Scope, Vec<Turn>)> {
     let sql = "SELECT id, scope, meeting_id, folder_id FROM chats WHERE id = ?1";
     let scope = conn.query_row(sql, [chat], scope)?;
@@ -259,7 +265,7 @@ struct Known {
 
 impl<'a> Links<'a> {
     fn new(conn: &'a Connection, hex_dir: &'a Path, scope: &Scope) -> Self {
-        let only = if let Scope::Meeting(id) = scope { Some(id.clone()) } else { None };
+        let only = only_meeting(scope).cloned();
         Links { conn, hex_dir, only, known: HashMap::new(), last: None, read: None }
     }
 
@@ -349,20 +355,23 @@ impl<'a> Links<'a> {
             let second = match part.rsplit_once('@') {
                 Some((meeting, t)) => {
                     let second = time(t)?;
-                    if self.only.is_none() {
+                    // From before the recording, when the chat was about its event.
+                    if self.only.is_none() || self.place(meeting.trim()).is_some() {
                         id = Some(meeting.trim().to_owned());
                     }
                     Some(second)
                 }
                 None if part.contains(':') => Some(time(part)?),
-                None if self.only.is_none() && (self.place(part).is_some() || looks_like_id(part)) => {
+                None if looks_like_id(part) && (self.only.is_none() || self.place(part).is_some())
+                    || self.only.is_none() && self.place(part).is_some() =>
+                {
                     id = Some(part.to_owned());
                     None
                 }
                 None => return None,
             };
             let Some(id) = id.as_deref() else { continue };
-            let whole = self.only.is_none();
+            let whole = self.only.as_deref() != Some(id);
             let named = self.last.as_deref() == Some(id);
             let read = self.read.as_ref().map(|read| read.get(id).copied());
             let Some(known) = self.place(id) else {
@@ -471,24 +480,29 @@ fn answer(
     // Before anything is read: if a transcript is replaced from here on, its references count as outdated.
     let mut versions = db::transcript_versions(conn)?;
     let (known, removed) = (versions.clone(), removed(conn)?);
-    if let Scope::Meeting(id) = &scope {
+    if let Some(id) = only_meeting(&scope) {
         // Still being recorded.
         versions.entry(id.clone()).or_insert(0);
     }
-    let (prompt, input) = input(conn, hex_dir, chat, turn, &scope)?;
+    let event = match &scope {
+        Scope::Meeting(id) if live::is_event(id) => prep::upcoming(conn, id)?,
+        _ => None,
+    };
+    let (prompt, input) = input(conn, hex_dir, chat, turn, &scope, event.as_ref())?;
     let own = db::setting(conn, prompt.key())?;
     let about = ai::about(db::setting(conn, ai::ABOUT)?.as_deref());
     // Never for a chat about everything: it would take what holds for one client for the others.
     let folder = match &scope {
         Scope::All => None,
         Scope::Folder(id) => *id,
+        Scope::Meeting(id) if live::is_event(id) => event.as_ref().and_then(|e| e.folder),
         Scope::Meeting(id) => folder::of_meeting(conn, id)?,
     };
     let (context, _) = folder::for_ai(conn, folder)?;
     let services = connectors::chosen(db::setting(conn, connectors::KEY)?.as_deref());
     // The chat about one meeting has its transcript in the input, so it needs no server for meetings.
     let (config, mut allowed) = match prompt {
-        Prompt::AllMeetingsChat => tools(dir, &scope).map(|(config, tools)| (Some(config), tools))?,
+        Prompt::AllMeetingsChat => tools(dir, &scope, event.as_ref()).map(|(config, tools)| (Some(config), tools))?,
         _ => (None, Vec::new()),
     };
     allowed.extend(connectors::allowed(&services));
@@ -538,7 +552,7 @@ fn answer(
     let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
     let now = db::transcript_versions(&tx)?;
     // The chat about one meeting has only read that one.
-    let read = |id: &String| !matches!(&scope, Scope::Meeting(only) if only != id);
+    let read = |id: &String| only_meeting(&scope).is_none_or(|only| only == id);
     let gone = known.keys().any(|id| read(id) && !now.contains_key(id))
         || self::removed(&tx)?.iter().any(|r| read(&r.0) && !removed.contains(r));
     let reply = if gone {
@@ -573,9 +587,16 @@ fn status(tool: &str) -> &'static str {
     }
 }
 
-/// This program as the server for the AI. A folder chat gets a server that knows nothing but the folder.
-fn tools(dir: &Path, scope: &Scope) -> Result<(serde_json::Value, Vec<String>)> {
+/// This program as the server for the AI. A folder chat gets a server that knows nothing but the folder, one about an
+/// event nothing but its earlier meetings.
+fn tools(dir: &Path, scope: &Scope, event: Option<&Upcoming>) -> Result<(serde_json::Value, Vec<String>)> {
     let mut args = vec!["mcp".to_owned()];
+    if let Scope::Meeting(_) = scope {
+        args.push("--meetings".into());
+        // Without any, a word that is no meeting: never all of them.
+        let earlier = event.map(|e| e.meetings.clone()).filter(|m| !m.is_empty());
+        args.extend(earlier.unwrap_or_else(|| vec!["none".into()]));
+    }
     if let Scope::Folder(id) = scope {
         args.extend(["--folder".into(), id.ok_or("The folder of this chat no longer exists.")?.to_string()]);
     }
@@ -586,7 +607,14 @@ fn tools(dir: &Path, scope: &Scope) -> Result<(serde_json::Value, Vec<String>)> 
 }
 
 /// Everything the AI gets to see besides the rules.
-fn input(conn: &Connection, hex_dir: &Path, chat: i64, turn: i64, scope: &Scope) -> Result<(Prompt, String)> {
+fn input(
+    conn: &Connection,
+    hex_dir: &Path,
+    chat: i64,
+    turn: i64,
+    scope: &Scope,
+    event: Option<&Upcoming>,
+) -> Result<(Prompt, String)> {
     let clean = |s: &str| s.replace(['\n', '\r', '<'], " ");
     let (today, question, as_of): (String, String, Option<i64>) = conn.query_row(
         "SELECT strftime('%Y-%m-%d %H:%M', 'now', 'localtime'), question, as_of_ms FROM turns WHERE id = ?1",
@@ -598,6 +626,11 @@ fn input(conn: &Connection, hex_dir: &Path, chat: i64, turn: i64, scope: &Scope)
         [conn.query_row(weekday, [], |r| r.get::<_, usize>(0))?];
     let mut input = format!("Now: {weekday}, {today}\n");
     let prompt = match scope {
+        Scope::Meeting(id) if live::is_event(id) => {
+            let notes = live::notes(conn, id)?;
+            input += &prep::for_ai(event, notes.as_ref());
+            Prompt::AllMeetingsChat
+        }
         Scope::Meeting(id) => {
             let meeting = db::meetings(conn)?.into_iter().find(|m| m.id == *id);
             let notes = live::notes(conn, id)?;
@@ -625,9 +658,12 @@ fn input(conn: &Connection, hex_dir: &Path, chat: i64, turn: i64, scope: &Scope)
             if !summary.trim().is_empty() {
                 input += &ai::block("summary", &summary);
             }
-            let notes = summary::markdown(&notes.map(|n| n.html).unwrap_or_default());
-            if !notes.trim().is_empty() {
-                input += &ai::block("notes", &notes);
+            let (notes, prep) = notes.map(|n| (n.html, n.prep.unwrap_or_default())).unwrap_or_default();
+            for (tag, html) in [("notes", notes), ("prepared", prep)] {
+                let text = summary::markdown(&html);
+                if !text.trim().is_empty() {
+                    input += &ai::block(tag, &text);
+                }
             }
             Prompt::MeetingChat
         }
@@ -910,6 +946,19 @@ impl State {
     pub fn cancel_answers(&self, ids: &[String]) {
         for run in self.chat.runs.values().filter(|r| r.meeting.as_ref().is_some_and(|m| ids.contains(m))) {
             run.cancel.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// Chats that are about something else from now on; an answer on its way comes along.
+    pub fn move_chats(&mut self, from: &Scope, to: Scope) {
+        let talk = self.open.iter_mut().filter_map(|o| o.talk.as_mut()).map(|t| &mut t.scope);
+        for scope in self.chat.list.iter_mut().map(|c| &mut c.scope).chain(talk).filter(|s| **s == *from) {
+            *scope = to.clone();
+        }
+        if let (Scope::Meeting(from), Scope::Meeting(to)) = (from, &to) {
+            for id in self.chat.runs.values_mut().filter_map(|r| r.meeting.as_mut()).filter(|id| *id == from) {
+                *id = to.clone();
+            }
         }
     }
 
@@ -1450,6 +1499,18 @@ mod tests {
     }
 
     #[test]
+    fn a_chat_before_an_event_only_reaches_its_earlier_meetings() {
+        let scope = Scope::Meeting("event-e1".into());
+        let args = |event: Option<&Upcoming>| {
+            tools("/data".as_ref(), &scope, event).unwrap().0["mcpServers"]["meety"]["args"].clone()
+        };
+        assert_eq!(args(None), json!(["mcp", "--meetings", "none"]), "never all of them");
+        let mut event = crate::today::tests::upcoming("e1", "");
+        event.meetings = vec!["m1".into(), "m2".into()];
+        assert_eq!(args(Some(&event)), json!(["mcp", "--meetings", "m1", "m2"]));
+    }
+
+    #[test]
     fn only_existing_references_become_links() {
         let (_, mut conn, _) = setup("chat-links");
         db::rename_meeting(&mut conn, "m1", "Beds [new] and *plans* for the coming garden season").unwrap();
@@ -1607,7 +1668,7 @@ mod tests {
         }
         // The AI does not get to see the old times again, but a new answer may use the new ones.
         save_question(&mut conn, 1, &Scope::Meeting("v".into()), &new_turn(3, "Also this?")).unwrap();
-        let (_, input) = input(&conn, NOWHERE.as_ref(), 1, 3, &Scope::Meeting("v".into())).unwrap();
+        let (_, input) = input(&conn, NOWHERE.as_ref(), 1, 3, &Scope::Meeting("v".into()), None).unwrap();
         assert!(input.contains("Answer: Is.\n") && !input.contains("Is [00:05]"), "{input}");
         assert_eq!(
             run(&mut conn, 3, "Also this?"),
