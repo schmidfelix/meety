@@ -4,15 +4,15 @@ Turns the meeting transcripts from Hex into a searchable Mac app. Built in Rust 
 
 Record (⌘N) starts a recording in Hex and opens a page for notes; from a folder, the meeting ends up in that folder. A recording started in Hex shows up by itself, as a red dot with the time that leads to it. During the meeting the transcript runs along in a column (⌘T), a few seconds behind, and ⌘J asks about what was said so far. Stop (⇧⌘S) ends the recording, and the summary then builds on the notes: your lines stay word for word, the AI adds to them in gray. The notes themselves remain (⇧⌘M) and can be changed to summarize again. If nothing comes of a recording, its notes stay in the list.
 
-Closing the window leaves Meety running, so imports, summaries and answers go on. The Dock icon brings the window back, ⌘Q quits.
+Closing the window leaves Meety running, so imports, summaries and answers go on. The Dock icon brings the window back, ⌘Q quits. "New Meeting" and "Stop Recording" are also in the File menu, so they work without the window.
 
-Meety summarizes every new meeting through the signed-in `claude` CLI, which sends the transcript to Anthropic, along with the event title and the names of the people invited if a calendar is connected. Summary, title and speaker names can be changed in the app; every bullet point carries its references from the transcript. Meetings are kept in folders and tags, and a series stays in its folder by itself.
+Meety summarizes every new meeting through the signed-in `claude` CLI, which sends the transcript to Anthropic, along with the event title and the names of the people invited if a calendar is connected. Summary, title and speaker names can be changed in the app; every bullet point carries its references from the transcript. ⇧⌘C copies the summary, formatted for mail and documents and as Markdown for the rest, without references; a selection and the answers in a chat can be copied the same way. Meetings are kept in folders and tags, and a series stays in its folder by itself.
 
-Ask questions about one meeting, a folder or all meetings, for example "What is still open from the last call with Nordwind, and how high was the offer?". Answers name the meetings and times they rest on, and a click opens them there. The chat floats above the page; ⇧⌘J makes it large and small again, Esc hides it, ⌘J brings it back. For meetings without a folder, the AI suggests one; nothing moves until you accept.
+Ask questions about one meeting, a folder or all meetings, for example "What is still open from the last call with Nordwind, and how high was the offer?". Answers name the meetings and times they rest on, and a click opens them there. The chat floats above the page; ⇧⌘J makes it large and small again, Esc hides it, ⌘J brings it back. "/" in the empty field offers saved questions such as "Follow-up email"; they are answered in the language of the meeting. For meetings without a folder, the AI suggests one; nothing moves until you accept.
 
 If you turn it on, the chat also looks things up in Missive, Gmail, Google Calendar, Google Drive, Notion and Asana, as far as they are connected to your Claude account: "What did the client write after the call?" It can only read there.
 
-⌘, opens the settings: prompt templates, calendar, other services, the Claude account and the command that connects Claude Code. Templates are saved on this Mac.
+⌘, opens the settings: a few lines about you (name, role, company, spellings), prompt templates, saved questions, calendar, other services, the Claude account and the command that connects Claude Code. All of it is saved on this Mac.
 
 ### Deleting meetings
 
@@ -24,7 +24,7 @@ If you turn it on, the chat also looks things up in Missive, Gmail, Google Calen
 
 ### What is sent to Anthropic
 
-Everything goes through the `claude` CLI and its account. Guests are sent by name, never with their email address; if the calendar only knows the address, a name guessed from it and its web domain go instead.
+Everything goes through the `claude` CLI and its account. Guests are sent by name, never with their email address; if the calendar only knows the address, a name guessed from it and its web domain go instead. What you wrote under "About you" goes along with every request.
 
 - **Summary**: transcript with speaker names, date, event title, people invited, your notes from the meeting, your template.
 - **Question about one meeting**: its title, date, transcript and summary, the chat so far, your template. While it is being recorded: the transcript up to that moment and your notes.
@@ -145,7 +145,7 @@ Real meeting content does not belong in the repository, not even as a screenshot
 - `src/hex.rs`: import from the Hex folder
 - `src/live.rs`: follows, starts and stops the recording in Hex, reads the transcript while it grows, keeps the user's notes. `live_notes` in `src/jobs.rs` checks a summary with notes with the real AI, only on request
 - `src/record.rs`: the recording in the interface: start, stop, notes without a meeting
-- `src/ai.rs`, `prompts/`: calling the `claude` CLI and taking its answer apart. Each purpose has a template (`*.md`) the user can replace and fixed rules (`*.rules.md`) that are always added
+- `src/ai.rs`, `prompts/`: calling the `claude` CLI and taking its answer apart. Each purpose has a template (`*.md`) the user can replace and fixed rules (`*.rules.md`) that are always added; `about.rules.md` says what may become of the lines about the user
 - `src/summary.rs`: the summary as editor text, references and checkboxes
 - `src/mcp.rs`: MCP server `meety mcp`, search for the AI
 - `src/filing.rs`: folders, tags, assignment to events and series
@@ -153,6 +153,8 @@ Real meeting content does not belong in the repository, not even as a screenshot
 - `src/trash.rs`: deleting meetings, undo, and erasing them for good
 - `src/unsaved.rs`: what the user wrote and the database does not have yet; retries, and quitting waits for it
 - `src/chat.rs`: questions and answers, references to meetings
+- `src/questions.rs`: saved questions, their defaults are in `prompts/questions.json`
+- `src/copy.rs`: copying summaries and answers without references
 - `src/connectors.rs`: other services for the chat and which of their tools may run
 - `src/jobs.rs`: writer and summarizing in the background
 - `src/ui.rs`: state, list, search, keys

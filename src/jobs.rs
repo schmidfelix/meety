@@ -361,6 +361,7 @@ mod tests {
         let id = db::next_pending(&conn).unwrap().unwrap();
         let guests = std::env::var("MEETY_LIVE_GUESTS").unwrap_or_default().replace(", ", "\n");
         conn.execute("UPDATE meetings SET attendees = nullif(?1, '')", [guests]).unwrap();
+        db::set_setting(&conn, ai::ABOUT, std::env::var("MEETY_LIVE_ABOUT").ok().as_deref()).unwrap();
         let ask = |request: &ai::Request, cancel: &AtomicBool, on_event: &mut dyn FnMut(ai::Event)| {
             println!("{}\n", request.input.lines().take(5).collect::<Vec<_>>().join("\n"));
             ask_claude(request, cancel, on_event)
