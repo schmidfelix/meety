@@ -15,6 +15,12 @@ nix develop -c ./bundle.sh          # target/bundle/Meety.app, lokal signiert
 
 `cargo run -- import` führt einen Importdurchlauf ohne Fenster aus und zeigt Probleme an.
 
+`meety kalender` zeigt den Stand des Kalenderzugriffs und, falls erlaubt, die Termine der nächsten Tage. Nur mit `meety kalender fragen` erscheint der Dialog von macOS. Die Erlaubnis gilt der App, von der aus gestartet wird, also über das Bundle prüfen (die Datei enthält echte Termine, danach löschen):
+
+```sh
+open -W --stdout /tmp/kalender.txt target/bundle/Meety.app --args kalender fragen
+```
+
 | Variable | Bedeutung | Vorgabe |
 | --- | --- | --- |
 | `MEETY_DATA_DIR` | Ordner von `meety.db` | `~/Library/Application Support/Meety` |
@@ -38,5 +44,6 @@ Echte Meeting-Inhalte gehören nicht ins Repo, auch nicht als Bildschirmfoto ode
 
 - `src/db.rs`: SQLite, Migrationen, Volltextindex
 - `src/hex.rs`: Import aus dem Hex-Ordner
+- `src/calendar.rs`: Termine aus macOS lesen und Meetings zuordnen
 - `src/ui.rs`: Zustand, Ansichten, Tasten
 - `DESIGN.md`: Regeln für die Gestaltung
