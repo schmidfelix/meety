@@ -5,7 +5,7 @@
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 
-use rune::{El, Tx, col, row, text};
+use rune::{El, Tx, row, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, Kit, glyphs};
 use rusqlite::{Connection, OptionalExtension, params};
 
@@ -542,16 +542,10 @@ fn quiet(
         .key("offer-take");
     let no = small(&glyphs::CLOSE, "Dismiss", "offer-dismiss", k)
         .on_press(move |s: &mut State, tx: &mut Tx| s.dismiss_offer(kind, tx));
-    let line = text(line).font(k.ty.ui).color(k.c.text_muted).wrap().grow(1.0).min_w(0.0);
-    let line = row().w_full().gap(8.0).center_y().child(line);
-    // Two buttons do not fit next to the names.
-    match more {
-        Some(more) => {
-            let buttons = row().gap(4.0).child(take).child(more);
-            col().w_full().gap(4.0).child(line.child(no)).child(buttons)
-        }
-        None => line.child(take).child(no).w_full(),
-    }
+    let line = text(line).font(k.ty.ui).color(k.c.text_muted).grow(1.0);
+    let buttons = row().gap(4.0).center_y().child(take).children(more).child(no);
+    // Below the names if there is no room next to them.
+    row().w_full().flex_wrap().gap(4.0).center_y().child(line).child(buttons)
 }
 
 #[cfg(test)]
