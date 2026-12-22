@@ -194,6 +194,22 @@ const MIGRATIONS: &[&str] = &[
     -- leads to the right place while the meeting still has that version. NULL: from before this was recorded.
     ALTER TABLE turns ADD COLUMN versions TEXT;
 ",
+    "
+    -- What the user writes during a meeting, always apart from the summary. id is that of the recording in Hex and
+    -- thus of the later meeting, or a draft's. Deliberately no foreign key: notes come before the meeting and stay
+    -- if there never is one.
+    CREATE TABLE notes (
+        id            TEXT PRIMARY KEY,
+        html          TEXT NOT NULL DEFAULT '',
+        -- As they were before the first change after the import.
+        original      TEXT,
+        -- As the current summary knows them.
+        used          TEXT,
+        -- Set by the user during the recording; moves to the meeting on import.
+        title         TEXT,
+        created_at_ms INTEGER NOT NULL DEFAULT (CAST(unixepoch('subsec') * 1000 AS INTEGER))
+    );
+",
 ];
 
 /// A meeting as it comes from the source.
