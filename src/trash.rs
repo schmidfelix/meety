@@ -357,9 +357,10 @@ mod tests {
             conn.execute("INSERT INTO suggestions (meeting_id, name) VALUES (?1, ?2)", [id, text]).unwrap();
             let sql = "INSERT INTO briefings VALUES ('e-' || ?1, 1, json_array('other', ?1), '', 1, ?2)";
             conn.execute(sql, [id, text]).unwrap();
-            conn.execute("INSERT INTO action_runs (meeting_id, state) VALUES (?1, '1:1')", [id]).unwrap();
+            conn.execute("INSERT INTO action_runs (meeting_id, state) VALUES (?1, '1:1 system5000-6000')", [id])
+                .unwrap();
             let sql = "INSERT INTO actions (meeting_id, state, status, kind, content, sources)
-                       VALUES (?1, '1:1', ?3, 'mail', ?2, '[]')";
+                       VALUES (?1, '1:1 system5000-6000', ?3, 'mail', ?2, '[]')";
             conn.execute(sql, [id, text, "open"]).unwrap();
             conn.execute(sql, [id, text, "done"]).unwrap();
         }

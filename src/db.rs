@@ -701,9 +701,12 @@ pub const PLANNED: &str = "coalesce(event_title, CASE WHEN NOT default_title THE
 pub const FOLDER: &str =
     "CASE WHEN folder_by_user THEN folder_id ELSE (SELECT folder_id FROM series WHERE id = meetings.series) END";
 
-/// For tables with a `meeting_id`: changes with every part of the transcript, see `action_runs`.
+/// For tables with a `meeting_id`: changes with every part of the transcript, see `action_runs`. Names what was
+/// removed, as what is left can have just as many lines without another part.
 pub const TRANSCRIPT_STATE: &str = "(SELECT m.transcript_version || ':' ||
-    (SELECT count(*) FROM segments s WHERE s.meeting_id = m.id) FROM meetings m WHERE m.id = meeting_id)";
+    (SELECT count(*) FROM segments s WHERE s.meeting_id = m.id) ||
+    coalesce((SELECT group_concat(' ' || source || start_ms || '-' || end_ms, '' ORDER BY source, start_ms, end_ms)
+              FROM removed r WHERE r.meeting_id = m.id), '') FROM meetings m WHERE m.id = meeting_id)";
 
 pub fn split_lines(s: Option<String>) -> Vec<String> {
     s.iter().flat_map(|s| s.lines()).map(str::to_owned).collect()

@@ -454,18 +454,30 @@ fn one_line(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// Whether there is an address of a website or person in it, except for bare names of these `domains`.
+/// Whether there is an address of a website or person in it, except for bare names of these `domains`. Strict: rather
+/// a harmless suggestion too few, such as one with "z.Hd." or "24.12./25.12.", than a trap.
 fn has_link(text: &str, domains: &[String]) -> bool {
-    let text = text.to_lowercase();
-    if ["://", "www.", "@", "mailto:"].iter().any(|l| text.contains(l)) {
+    // Browsers take these dots for normal ones, and nobody sees the other characters.
+    let text = text.to_lowercase().replace(['\u{3002}', '\u{ff0e}', '\u{ff61}', '\u{2024}'], ".");
+    let text = text.replace(['\u{ad}', '\u{200b}', '\u{200c}', '\u{200d}', '\u{2060}', '\u{feff}'], "");
+    if ["://", "www.", "@", "mailto:", "xn--", "::", "]/", "]:"].iter().any(|l| text.contains(l)) {
         return true;
     }
-    text.split(|c: char| !c.is_alphanumeric() && c != '.' && c != '-').map(|w| w.trim_matches(['.', '-'])).any(|word| {
-        let labels: Vec<&str> = word.split('.').collect();
-        let [.., name, end] = labels[..] else { return false };
-        let is_domain =
-            !name.is_empty() && end.chars().count() >= 2 && end.chars().all(char::is_alphabetic) && name.len() >= 2;
-        is_domain && !domains.iter().any(|d| word == d || word.ends_with(&format!(".{d}")))
+    text.split(|c: char| !c.is_alphanumeric() && !".-/".contains(c)).any(|word| {
+        let mut parts = word.split('/').peekable();
+        while let Some(part) = parts.next() {
+            let labels: Vec<&str> = part.trim_matches(['.', '-']).split('.').collect();
+            let has_path = parts.peek().is_some();
+            let is_ip = labels.len() == 4 && labels.iter().all(|l| l.parse::<u8>().is_ok());
+            let end = labels[labels.len() - 1];
+            let is_domain = end.chars().count() >= 2 && end.chars().all(char::is_alphabetic);
+            let name = labels.join(".");
+            let known = !has_path && domains.iter().any(|d| name == *d || name.ends_with(&format!(".{d}")));
+            if labels.len() > 1 && (has_path || is_ip || is_domain) && !known {
+                return true;
+            }
+        }
+        false
     })
 }
 
@@ -798,15 +810,16 @@ fn fill_in(conn: &Connection, planner: &Planner, m: &Meeting, actions: &mut [Act
                 *due_ms = Some(times.due(from.as_deref(), until.as_deref())?);
             }
             Draft::Mail { to, .. } => {
+                // The meeting may belong to another event by now, so only its guests, with addresses from there. What
+                // the user typed before an undo goes as well.
+                let guest = |r: &Recipient| m.attendees.iter().find(|g| **g == r.name || filing::guest(g).0 == r.name);
                 let event = event.get_or_insert_with(|| {
                     let id = m.event.as_ref()?;
                     let events = planner.events(m.started_at_ms - DAY, m.started_at_ms + DAY).ok()?;
                     events.into_iter().find(|e| e.is(id))
                 });
-                for r in to.iter_mut().filter(|r| r.email.is_none()) {
-                    r.email = email(&r.name, event.as_ref());
-                    r.name = filing::guest(&r.name).0;
-                }
+                let of = |g: &String| Recipient { name: filing::guest(g).0, email: email(g, event.as_ref()) };
+                *to = to.iter().filter_map(guest).map(of).collect();
             }
             _ => {}
         }
@@ -887,10 +900,17 @@ pub fn accept(conn: &Connection, planner: &Planner, id: i64, draft: &Draft, now:
     let Some(new) = new else { return Ok(link) };
     match planner.add(&new) {
         Ok(created) => {
-            let created = serde_json::to_string(&created)?;
-            conn.execute("UPDATE actions SET created = ?2 WHERE id = ?1", params![id, created])?;
-            if let Draft::Block { calendar, .. } = draft {
-                db::set_setting(conn, CALENDAR, calendar.as_deref())?;
+            // It is there now. An error would invite the user to add it again; this only costs the undo.
+            let keep = || -> Result<()> {
+                let created = serde_json::to_string(&created)?;
+                conn.execute("UPDATE actions SET created = ?2 WHERE id = ?1", params![id, created])?;
+                if let Draft::Block { calendar, .. } = draft {
+                    db::set_setting(conn, CALENDAR, calendar.as_deref())?;
+                }
+                Ok(())
+            };
+            if let Err(e) = keep() {
+                eprintln!("Cannot record what was added: {e}");
             }
             Ok(None)
         }
@@ -903,9 +923,12 @@ pub fn accept(conn: &Connection, planner: &Planner, id: i64, draft: &Draft, now:
 
 /// Takes back `accept`: removes what was added, if nobody has changed it, and opens the suggestion again.
 pub fn undo(conn: &Connection, planner: &Planner, id: i64) -> Result<()> {
-    let sql = "SELECT created FROM actions WHERE id = ?1 AND status = 'done'";
-    let created: Option<Option<String>> = conn.query_row(sql, [id], |r| r.get(0)).optional()?;
-    let Some(created) = created else { return Ok(()) };
+    let sql = "SELECT created, kind = 'mail' FROM actions WHERE id = ?1 AND status = 'done'";
+    let done: Option<(Option<String>, bool)> = conn.query_row(sql, [id], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+    let Some((created, mail)) = done else { return Ok(()) };
+    if created.is_none() && !mail {
+        return Err("Meety can’t find what it added. If it is there, you can delete it yourself.".into());
+    }
     if let Some(created) = created {
         let created: Created = serde_json::from_str(&created)?;
         if planner.remove(&created)? == Removal::Changed {
@@ -1489,5 +1512,90 @@ mod tests {
         println!("{list:#?}");
         assert_eq!(list.state, State::Ready);
         assert!(if want == 0 { list.actions.is_empty() } else { list.actions.len() >= want });
+    }
+
+    #[test]
+    fn a_mail_only_goes_to_guests_of_the_event_as_it_is_now() {
+        let mut s = setup("actions-mail-event");
+        let met = s.at("2026-05-05", "14:00");
+        let me = ("Mia", "me@own.example");
+        let mut wrong = event("wrong", met, met + 60 * MINUTE, &[me, ("x", "anna@nordwind.example")]);
+        wrong["attendees"][1]["name"] = Value::Null;
+        let right = event("right", met, met + 60 * MINUTE, &[me, ("Eva", "eva@kiesel.example")]);
+        std::fs::write(&s.calendar, serde_json::json!([wrong, right]).to_string()).unwrap();
+        let both = s.planner.events(met, met + MINUTE).unwrap();
+        let get = |id: &str| both.iter().find(|e| e.id == id);
+        let mail = |s: &Setup| s.list().actions.into_iter().find(|a| a.draft.kind() == "mail").unwrap();
+        let addresses = |a: &Action| match &a.draft {
+            Draft::Mail { to, .. } => to.iter().filter_map(|r| r.email.clone()).collect::<Vec<_>>(),
+            _ => panic!(),
+        };
+        filing::link(&mut s.conn, "m", get("wrong"), false).unwrap();
+        s.run(&*answer(ANSWER));
+        let old = mail(&s);
+        assert_eq!(addresses(&old), ["anna@nordwind.example"]);
+        filing::link(&mut s.conn, "m", get("right"), true).unwrap();
+        assert!(addresses(&mail(&s)).is_empty());
+        // The undo brings back the text with the old address.
+        s.accept(&old).unwrap();
+        undo(&s.conn, &s.planner, old.id).unwrap();
+        assert!(addresses(&mail(&s)).is_empty());
+    }
+
+    #[test]
+    fn rather_too_much_counts_as_a_link() {
+        let links = [
+            "Details: x.com/abc",
+            "x.com",
+            "evil.com/a",
+            "evil.com:80",
+            "a/evil.com",
+            "evil.xn--p1ai/a",
+            "185.12.3.4/login",
+            "185.12.3.4",
+            "[2001:db8::1]/a",
+            "[2001:db8:0:0:0:0:0:1]:80",
+            "evil\u{3002}com/a",
+            "evil\u{ff0e}com",
+            "ev\u{200b}il.\u{200b}com",
+            "nordwind.example/pay",
+            "nordwind.example.evil.com",
+        ];
+        let known = ["nordwind.example".to_owned()];
+        let through: Vec<_> = links.into_iter().filter(|t| !has_link(t, &known)).collect();
+        assert!(through.is_empty(), "{through:?}");
+        for fine in ["and/or, 1/2, 24/7", "shop.nordwind.example", "On 24.12. from 9.30 to 10.30, z.B. 1.200.000 €"] {
+            assert!(!has_link(fine, &known), "{fine}");
+        }
+    }
+
+    #[test]
+    fn another_removed_line_is_another_transcript() {
+        let mut s = setup("actions-removed");
+        s.run(&*answer("[]"));
+        trash::remove_lines(&mut s.conn, "m", 1, &[0], 1).unwrap();
+        request(&s.conn, "m").unwrap();
+        s.run(&*answer(r#"[{"kind":"reminder","title":"Call Ben","lines":[3]}]"#));
+        assert_eq!(s.list().actions.len(), 1);
+        trash::restore_lines(&mut s.conn, 1).unwrap();
+        // Just as many lines are left, but the one it rests on is gone.
+        trash::remove_lines(&mut s.conn, "m", 1, &[3], 2).unwrap();
+        trash::purge(&mut s.conn, None).unwrap();
+        assert!(s.list().actions.is_empty());
+    }
+
+    #[test]
+    fn what_was_added_is_never_added_again() {
+        let mut s = setup("actions-once");
+        s.run(&*answer(ANSWER));
+        let block = s.list().actions[0].clone();
+        let full = "CREATE TRIGGER full BEFORE UPDATE OF created ON actions WHEN NEW.created IS NOT NULL
+                    BEGIN SELECT RAISE(ABORT, 'disk full'); END";
+        s.conn.execute_batch(full).unwrap();
+        assert_eq!(s.accept(&block).unwrap(), None, "it is in the calendar");
+        s.conn.execute_batch("DROP TRIGGER full").unwrap();
+        assert!(undo(&s.conn, &s.planner, block.id).is_err(), "nobody knows what to remove");
+        assert!(s.accept(&block).is_err());
+        assert_eq!(s.created().matches("Write offer").count(), 1);
     }
 }
