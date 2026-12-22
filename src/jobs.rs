@@ -237,15 +237,20 @@ pub fn spoken(lines: &[db::Segment]) -> Vec<String> {
     lines.iter().map(line).collect()
 }
 
-fn prompt(m: &db::Meeting, lines: &[db::Segment]) -> String {
+/// What the calendar says about a meeting: its title and the guests, a line each as far as there is anything.
+pub fn planned(m: &db::Meeting) -> String {
     let clean = |s: &str| s.replace(['\n', '\r', '<'], " ");
-    let transcript = ai::numbered_transcript(spoken(lines).iter().map(String::as_str));
     let planned = m.planned.as_ref().map_or(String::new(), |p| format!("Calendar title: {}\n", clean(p)));
     // Invitations are written by others: names only, and neither too many nor too long.
     let names: Vec<String> =
         m.attendees.iter().take(30).map(|n| clean(&filing::guest_for_ai(n)).chars().take(90).collect()).collect();
     let invited = if names.is_empty() { String::new() } else { format!("Invited: {}\n", names.join(", ")) };
-    format!("{planned}{invited}Date: {}\n{}", clean(&m.day), ai::block("transcript", &transcript))
+    planned + &invited
+}
+
+fn prompt(m: &db::Meeting, lines: &[db::Segment]) -> String {
+    let transcript = ai::numbered_transcript(spoken(lines).iter().map(String::as_str));
+    format!("{}Date: {}\n{}", planned(m), m.day, ai::block("transcript", &transcript))
 }
 
 /// The real call.

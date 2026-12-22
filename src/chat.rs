@@ -23,7 +23,7 @@ use crate::briefing::Upcoming;
 use crate::db::{self, Result};
 use crate::detail::line_icon;
 use crate::gate::{self, About, Checked};
-use crate::jobs::spoken;
+use crate::jobs::{planned, spoken};
 use crate::manage::{Pick, Place, small};
 use crate::ui::{BODY, State, clock};
 use crate::{connectors, copy, filing, folder, live, mcp, prep, questions, summary, trash};
@@ -664,6 +664,7 @@ fn input(
             let (transcript, summary) = match &meeting {
                 Some(m) => {
                     input += &format!("Meeting: {}, {}, {}\n", clean(&m.title), m.day, m.time);
+                    input += &planned(m);
                     (db::transcript(conn, id)?, db::summary(conn, id)?.html.unwrap_or_default())
                 }
                 None => {
