@@ -1,0 +1,4 @@
+- My own notes show what mattered to me during the meeting. They are the backbone of the result.
+- Below each note, add one to three bullet points with what the transcript has to say about it.
+- Arrange notes without a heading of their own under fitting topic headings.
+- Add important topics missing from my notes as sections after them, at most three. Related things belong in one section.

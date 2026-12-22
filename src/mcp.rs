@@ -809,8 +809,8 @@ mod tests {
         let tools = ["search_meetings", "list_meetings", "get_transcript", "get_summary"];
         let tools = tools.map(|t| format!("mcp__meety__{t}"));
         let request = crate::ai::Request {
-            system: include_str!("../prompts/chat-alle.md"),
-            input: &crate::ai::block("frage", &std::env::var("MEETY_QUESTION").unwrap()),
+            system: &crate::ai::system(&[(crate::ai::Prompt::AllMeetingsChat, None)]),
+            input: &crate::ai::block("question", &std::env::var("MEETY_QUESTION").unwrap()),
             model: "sonnet",
             effort: "low",
             mcp: Some(crate::ai::Mcp { config: &config, tools: &tools.each_ref().map(String::as_str) }),
@@ -831,7 +831,7 @@ mod tests {
     fn tool_times() {
         let dir = PathBuf::from(std::env::var_os("MEETY_MCP_TEST").unwrap());
         let mut conn = db::open(&dir).unwrap();
-        let vocabulary: Vec<&str> = include_str!("../prompts/chat-alle.md").split_whitespace().collect();
+        let vocabulary: Vec<&str> = include_str!("../prompts/chat-all.rules.md").split_whitespace().collect();
         let mut state = 7_u64;
         let mut pick = || {
             state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);

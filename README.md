@@ -97,7 +97,7 @@ Real meeting content does not belong in the repository, not even as a screenshot
 
 - `src/db.rs`: SQLite, migrations, full-text index
 - `src/hex.rs`: import from the Hex folder
-- `src/ai.rs`, `prompts/`: calling the `claude` CLI and taking its answer apart
+- `src/ai.rs`, `prompts/`: calling the `claude` CLI and taking its answer apart. Each purpose has a template (`*.md`) the user can replace and fixed rules (`*.rules.md`) that are always added
 - `src/summary.rs`: the summary as editor text, references and checkboxes
 - `src/mcp.rs`: MCP server `meety mcp`, search for the AI
 - `src/filing.rs`: folders, tags, assignment to events and series

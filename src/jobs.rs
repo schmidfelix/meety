@@ -180,7 +180,7 @@ pub fn ask_claude(
         return answer.strip_prefix("ERROR").map_or(Ok(answer.clone()), |e| Err(e.trim().into()));
     }
     let request = ai::Request {
-        system: include_str!("../prompts/zusammenfassung.md"),
+        system: &ai::system(&[(ai::Prompt::Summary, None)]),
         input,
         model: "sonnet",
         effort: "low",
@@ -213,7 +213,7 @@ mod tests {
         let asked = RefCell::new(Vec::new());
         let ask = |input: &str, _: &AtomicBool, on_text: &mut dyn FnMut(&str)| {
             asked.borrow_mut().push(input.to_owned());
-            on_text("TITEL: Bera");
+            on_text("TITLE: Bera");
             answer.clone()
         };
         summarize(&mut conn, &wanted, ask, |_, _| {});
@@ -222,7 +222,7 @@ mod tests {
 
     #[test]
     fn summarizes_one_after_the_other() {
-        let answer = "TITEL: Beratung\nSUCHE: Rabatt, Angebot\n\n### Preis\n- Nachlass steht ⟦1⟧";
+        let answer = "TITLE: Beratung\nSEARCH: Rabatt, Angebot\n\n### Preis\n- Nachlass steht ⟦1⟧";
         let (conn, asked) = run("reihe", Ok(answer.into()));
         assert_eq!(asked.len(), 3);
         assert!(asked[0].contains("<transcript>\n1 [00:00] Others: Der Preisnachlass"), "{}", asked[0]);
@@ -235,6 +235,26 @@ mod tests {
             assert_eq!((source.version, source.seqs), (1, vec![0]));
         }
         assert_eq!(db::next_pending(&conn).unwrap(), None);
+    }
+
+    /// Asks the real AI, so it costs one call. Summarizes the made-up meeting in `MEETY_LIVE_HEX`, a folder
+    /// like the one of Hex: `MEETY_LIVE_HEX=/tmp/x cargo test -- --ignored --nocapture live_summary`
+    #[test]
+    #[ignore]
+    fn live_summary() {
+        let mut conn = db::open(&crate::hex::tests::temp_dir("live")).unwrap();
+        crate::hex::scan(std::path::Path::new(&std::env::var_os("MEETY_LIVE_HEX").unwrap()), &mut conn);
+        let id = db::next_pending(&conn).unwrap().unwrap();
+        let guests = std::env::var("MEETY_LIVE_GUESTS").unwrap_or_default().replace(", ", "\n");
+        conn.execute("UPDATE meetings SET attendees = nullif(?1, '')", [guests]).unwrap();
+        let ask = |input: &str, cancel: &AtomicBool, on_text: &mut dyn FnMut(&str)| {
+            println!("{}\n", input.lines().take(5).collect::<Vec<_>>().join("\n"));
+            ask_claude(input, cancel, on_text)
+        };
+        let done = generate(&mut conn, &id, &ask, &|_, _| {}).unwrap();
+        let summary = db::summary(&conn, &id).unwrap();
+        println!("{}\n{}", db::meetings(&conn).unwrap()[0].title, summary::markdown(&summary.html.unwrap_or_default()));
+        assert!(done, "{:?}", summary.error);
     }
 
     #[test]

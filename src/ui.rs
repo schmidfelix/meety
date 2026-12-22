@@ -621,7 +621,7 @@ mod tests {
         std::thread::spawn(move || {
             let ask = |_: &str, _: &_, on_text: &mut dyn FnMut(&str)| {
                 std::thread::sleep(Duration::from_millis(70));
-                on_text("TITEL: X\n\n- Entwurf");
+                on_text("TITLE: X\n\n- Entwurf");
                 answers.recv().map(str::to_owned).map_err(|_| "Ende".into())
             };
             crate::jobs::summarize(&mut ai, &requests, ask, |id, progress| {
@@ -644,11 +644,11 @@ mod tests {
     fn a_new_version_never_overwrites_what_is_being_written() {
         let (mut rt, dir, say) = with_ai("schutz");
         rt.update(|s, tx| s.open("m1".into(), None, tx));
-        say.send("TITEL: Beratung\n\n- Nachlass steht ⟦1⟧").unwrap();
+        say.send("TITLE: Beratung\n\n- Nachlass steht ⟦1⟧").unwrap();
         wait(&mut rt, |s| doc(s).starts_with("Nachlass steht"));
         assert_eq!(rt.state.meetings[0].title, "Beratung");
         // The second meeting is next, then the first again on request.
-        say.send("TITEL: Zwei\n\n- Zwei ⟦1⟧").unwrap();
+        say.send("TITLE: Zwei\n\n- Zwei ⟦1⟧").unwrap();
         rt.update(|s, tx| s.regenerate(false, tx));
         wait(&mut rt, |s| s.live.as_ref().is_some_and(|l| l.id == "m1"));
         rt.update(|_, tx| tx.focus("summary", false));
@@ -656,7 +656,7 @@ mod tests {
         rt.key(KeyEvent { key: Key::Text("Mein ".into()), mods: Default::default() });
         rt.frame(1.0 / 60.0);
         assert!(doc(&rt.state).contains("Mein "), "{}", doc(&rt.state));
-        say.send("TITEL: Neu\n\n- Neue Fassung ⟦1⟧").unwrap();
+        say.send("TITLE: Neu\n\n- Neue Fassung ⟦1⟧").unwrap();
         wait(&mut rt, |s| s.live.is_none());
         rt.update(|s, _| s.save());
         wait(&mut rt, |s| matches!(&s.open.as_ref().unwrap().summary, Some(Ok(v)) if v.has_previous));
@@ -676,7 +676,7 @@ mod tests {
     fn the_format_bar_leaves_focus_and_selection_alone() {
         let (mut rt, _, say) = with_ai("format");
         rt.update(|s, tx| s.open("m1".into(), None, tx));
-        say.send("TITEL: Beratung\n\n- Nachlass steht ⟦1⟧").unwrap();
+        say.send("TITLE: Beratung\n\n- Nachlass steht ⟦1⟧").unwrap();
         wait(&mut rt, |s| doc(s).starts_with("Nachlass steht"));
         rt.update(|_, tx| tx.focus("summary", false));
         rt.frame(1.0 / 60.0);
@@ -761,7 +761,7 @@ mod tests {
     fn edits_survive_leaving_and_quitting() {
         let (mut rt, dir, say) = with_ai("speichern");
         rt.update(|s, tx| s.open("m1".into(), None, tx));
-        say.send("TITEL: Beratung\n\n- Nachlass steht ⟦1⟧\n- [ ] Ich: anrufen").unwrap();
+        say.send("TITLE: Beratung\n\n- Nachlass steht ⟦1⟧\n- [ ] Ich: anrufen").unwrap();
         wait(&mut rt, |s| doc(s).starts_with("Nachlass steht"));
         let write = |rt: &mut Runtime<State>, field: &'static str, text: &str| {
             rt.update(move |_, tx| tx.focus(field, true));

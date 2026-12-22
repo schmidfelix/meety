@@ -51,7 +51,7 @@ fn hash(s: &str) -> u32 {
 pub fn document(lines: &[ai::Line], version: i64, seqs: &[i64]) -> (TextEdit, HashSet<u32>) {
     let mut from_ai = HashSet::new();
     let (mut text, mut marks, mut blocks) = (String::new(), Vec::new(), Vec::new());
-    let mut people: Vec<&str> = Vec::new();
+    let mut people: Vec<String> = Vec::new();
     let pill = |text: &mut String, marks: &mut Vec<MarkRange>, id: String| {
         let start = text.len();
         text.push_str(LABEL);
@@ -72,9 +72,11 @@ pub fn document(lines: &[ai::Line], version: i64, seqs: &[i64]) -> (TextEdit, Ha
             (Block::Paragraph, body, None)
         };
         // The AI does not always respect the limit. The most important ones come first, so drop the rest.
+        // The user's own notes always stay.
         if todo.is_some() {
-            let person = body.split_once(':').map_or("", |(who, _)| who.trim());
-            if people.len() == 8 || people.iter().filter(|p| **p == person).count() == 3 {
+            let person = owner(body);
+            let full = people.len() >= 8 || people.iter().filter(|p| **p == person).count() >= 3;
+            if full && !line.own {
                 continue;
             }
             people.push(person);
@@ -105,6 +107,17 @@ pub fn document(lines: &[ai::Line], version: i64, seqs: &[i64]) -> (TextEdit, Ha
         }
     }
     (TextEdit::from_parts(text, marks, blocks), from_ai)
+}
+
+/// Who a to-do like "Anna: call the bank" belongs to, however the AI spells it; "" if it does not say.
+/// Mixed languages must not double the limit for the user.
+fn owner(task: &str) -> String {
+    let who = task.split_once(':').map_or("", |(who, _)| who).trim_matches(['*', '_', ' ']).to_lowercase();
+    match who.as_str() {
+        "i" | "ich" => "me".into(),
+        _ if who.chars().count() > 40 => String::new(),
+        _ => who,
+    }
 }
 
 /// Checksum of the wording, without symbols and surrounding whitespace.
@@ -307,6 +320,13 @@ mod tests {
         assert_eq!(e.pills().count(), 8);
         assert_eq!(e.text.matches("Me:").count(), 3);
         assert!(e.text.contains("Me: Aufgabe 0") && !e.text.contains("Aufgabe 3"));
+    }
+
+    #[test]
+    fn todos_count_per_person_in_any_spelling() {
+        let md = "- [ ] Me: a\n- [ ] Ich: b\n- [ ] **Me:** c\n- [ ] ich: d\n- [ ] no owner\n- [ ] {{N1}}";
+        let (e, _) = document(&ai::lines(md, "Me: my own note", 0, true), 1, &[]);
+        assert_eq!(e.text.replace(LABEL, ""), "Me: a\nIch: b\nMe: c\nno owner\nMe: my own note");
     }
 
     #[test]
