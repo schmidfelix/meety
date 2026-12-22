@@ -8,8 +8,8 @@ use std::time::Duration;
 
 use rune::tok::{Family, TextStyle};
 use rune::{
-    AppSpec, Color, Cx, El, GrowthSpec, Key, KeyEvent, Latest, ScrollSpec, Spring, SystemMaterial, TextEdit, Tx, col,
-    el, hex, icon, row, text,
+    Anim, AppSpec, Color, Curve, Cx, Easing, El, GrowthSpec, Key, KeyEvent, Latest, ScrollSpec, Spring, SystemMaterial,
+    TextEdit, Transition, Tx, col, el, hex, icon, row, text,
 };
 use rune_kit::shell::{
     self, PaneMotion, PaneState, Sidebar, SidebarHeader, SidebarPeek, SidebarRow, SidebarToggle, SplitView, Toolbar,
@@ -31,6 +31,10 @@ const LIST: &str = "startseite";
 const MARK_SECONDS: f64 = 2.5;
 /// Punkte je Druck auf eine Pfeiltaste im Transkript.
 const LINE_STEP: f64 = 66.0;
+/// Dauer der Bewegung, mit der eine Ansicht nach einem Klick erscheint.
+const OPEN_SECONDS: f32 = 0.11;
+/// Für Farbwechsel wie die Auswahl in der Seitenleiste.
+const QUICK: Spring = Spring::new(0.1, 0.0);
 const BODY: TextStyle = TextStyle::new(14.0, 400.0).lh(22.0);
 const TIME: TextStyle = TextStyle::new(13.0, 400.0).lh(20.0).features("\"tnum\"");
 
@@ -225,6 +229,7 @@ impl State {
 
     /// Zurück zur Liste, an dieselbe Stelle.
     fn back(&mut self, tx: &mut Tx) {
+        tx.instant();
         self.open = None;
         tx.scroll_to_y(LIST, self.list_offset.get());
     }
@@ -283,6 +288,7 @@ fn list_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         Key::Up => s.step(-1, tx),
         Key::Enter => {
             let Some(id) = s.chosen().map(|m| m.id.clone()) else { return false };
+            tx.instant();
             s.open(id, None, tx);
             tx.blur();
         }
@@ -318,10 +324,18 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 .help("Zurück")
                 .shortcut("esc")
                 .build(k)
+                .mount_whole()
                 .on_press(|s: &mut State, tx: &mut Tx| s.back(tx))
                 .key("zurueck"),
         );
+    } else {
+        // Hält den Platz des Zurück-Pfeils, damit die Leiste beim Öffnen nicht wächst.
+        toolbar = toolbar.leading(el().size(28.0, 28.0).mount_whole().key("platz"));
     }
+    // Steht ab dem ersten Bild voll da und rückt nur noch kurz nach; die alte Ansicht ist sofort weg.
+    let main = main
+        .transition(Transition::offset(0.0, 6.0))
+        .transition_motion(Curve::tween(OPEN_SECONDS, Easing::EASE_OUT), Anim::INSTANT);
     let ms = Duration::from_millis;
     let shell = SplitView::new(main)
         .sidebar(&s.sidebar, |s: &mut State| &mut s.sidebar, sidebar(s, k))
@@ -379,6 +393,7 @@ fn sidebar(s: &State, k: &Rc<Kit>) -> El {
         .on_select(|s: &mut State, tx: &mut Tx| s.go_home(tx))
         .build(k)
         .radius(16.0)
+        .motion(QUICK)
         .key("start");
     let mut bar = Sidebar::new().label("Navigation").header_gap(8.0).header(search).header(start);
     if !s.meetings.is_empty() {
@@ -394,6 +409,7 @@ fn sidebar(s: &State, k: &Rc<Kit>) -> El {
                 .height(32.0)
                 .build(k)
                 .radius(16.0)
+                .motion(QUICK)
                 .key(format!("zuletzt-{}", m.id)),
         );
     }
@@ -774,6 +790,12 @@ mod tests {
         assert!((0.0..720.0).contains(&before), "und in Sicht: {before}");
         press(&mut rt, Key::Enter);
         assert_eq!(rt.state.open.as_ref().unwrap().id, "m24");
+        rt.key(KeyEvent { key: Key::Escape, mods: Default::default() });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("titel").is_none(), "Zurück ist nach einem Bild fertig");
+        rt.key(KeyEvent { key: Key::Enter, mods: Default::default() });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("titel").is_some() && rt.find("m24").is_none(), "Öffnen per Taste auch");
         press(&mut rt, Key::Escape);
         assert!(rt.state.open.is_none());
         let (_, after) = rt.find("m24").expect("Zeile ist nach dem Zurück wieder da");

@@ -7,7 +7,7 @@ Ruhig, rund, dicht, mit wenig Farbe.
 - **Schrift.** Systemschrift, Seitentitel in Serif (`TITLE`), Fließtext 14/22 (`BODY`), Zeiten mit Tabellenziffern (`TIME`).
 - **Maße.** Lesespalte höchstens 760 breit mit 40 Rand. Radien: Zeilen der Seitenleiste 16 (Kapsel, 32 hoch), Inhaltszeilen 12, Kacheln 10, Markierungen 8. Zeilenflächen ragen seitlich über, der Text fluchtet mit der Spalte (`pressable`).
 - **Bedienung.** Alles geht per Tastatur: ⌘K oder ⌘F sucht Titel, Pfeile wählen, Eingabe öffnet, Esc geht zurück an dieselbe Stelle, ⌘⇧B schaltet die Seitenleiste. Klickbares braucht Hover, Druck und Fokusring (`pressable` oder Kit-Bausteine).
-- **Bewegung.** Kurz und federnd (0,2 bis 0,3 s, ohne Nachschwingen). Tastenaktionen springen sofort (`tx.instant()`). „Bewegung reduzieren“ gilt immer.
+- **Bewegung.** Inhalt ist ab dem ersten Bild voll zu sehen, nie blendet er sich erst ein. Ansichten und Popover bewegen sich höchstens 0,12 s über wenige Punkte, ohne Nachschwingen (`OPEN_SECONDS`). Schließen und Zurück sind sofort da, Tastenaktionen auch (`tx.instant()`). Nur die Seitenleiste federt länger (0,2 bis 0,3 s), weil sie einen großen Weg hat. Runes Standard (0,3 s Überblendung) gilt für Neues also ausdrücklich nicht. „Bewegung reduzieren“ gilt immer.
 - **Zustände.** Leer, lädt, Fehler sind eigene Ansichten mit einem Satz, was los ist. Keine Knöpfe ohne Funktion.
 - **Tempo.** Datenbank und Dateien laufen über `Latest` oder eigene Threads, lange Listen über `rows` (virtuell).
 - **Prüfen.** Nur ohne Fenster, siehe README. Jede Ansicht hell, dunkel und bei 480 × 400 ansehen. Natives Glas nimmt der Nutzer im echten Fenster ab.
