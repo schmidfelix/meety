@@ -109,6 +109,8 @@ Below the summary, "Next steps" suggests at most three things to do, such as tim
 
 Suggestions come by themselves for meetings of the last 24 hours; for older ones, "Suggest next steps" is behind "…". Free time is looked up within your working hours. These are in the settings under "Calendar & next steps", along with the calendar for blocks and the list for reminders. On "Automatic", blocks go to the calendar you added one to last, else to the one macOS uses for new events, and reminders to the default list of macOS. Another calendar chosen on a card is only for that card.
 
+If a card is clearly about a task in the summary, a small symbol at the end of that task leads to it. Once you tick the task off, its card goes, and it comes back as you left it when you take the tick back. What you already added to the calendar or your reminders stays either way, and adding a card does not tick the task.
+
 ### Coming up and preparing a meeting
 
 <picture>
@@ -126,11 +128,11 @@ Ask about one meeting, a folder or all meetings, for example "What is still open
 
 The chat floats above the page: ⇧⌘J makes it large and small again, Esc hides it, ⌘J brings it back. "/" in the empty field offers saved questions such as "Follow-up email"; they are answered in the language of the meeting and can be changed in the settings under "Chat". Two of them are about several meetings and only offered in the chat about a folder or all meetings: "What did I promise today?" and "Where did I leave off?", with one sentence for every client on the last two weeks that had meetings. Nothing asks them for you. Once you have changed the questions, yours stay as they are and new ones of Meety do not appear. The answer to "Follow-up email" has a button "Review as email": it becomes a card under "Next steps" with the guests as recipients, to check and open in your mail program. Your own questions can do that as well, with the check mark below their text.
 
-If you turn it on, the chat also looks things up in Missive, Gmail, Google Calendar, Google Drive, Notion and Asana, as far as they are connected to your Claude account: "What did the client write after the call?" It can only read there, see [Other services in the chat](#other-services-in-the-chat).
+If you turn it on, the chat also looks things up in Missive, Gmail, Google Calendar, Google Drive, Notion and Asana, as far as they are connected to your Claude account; the settings list those and keep the rest behind "More". For example: "What did the client write after the call?" It can only read there, see [Other services in the chat](#other-services-in-the-chat).
 
 ### Folders, tags and series
 
-A meeting is in one folder at most and can have several tags. The first time you file a meeting of a series, the whole series goes along, also its future events; a meeting you move after that is an exception. For meetings without a folder, the AI suggests one; nothing moves until you accept. A folder can have an emoji and a color, a few sentences for the AI about the client or project, and its own template for summaries.
+A meeting is in one folder at most and can have several tags; the home page offers tags as filters once there are any. The first time you file a meeting of a series, the whole series goes along, also its future events; a meeting you move after that is an exception. For meetings without a folder, the AI suggests one; nothing moves until you accept. An open meeting shows one such suggestion at a time: first which event it belongs to if that is unclear, then the folder, then a [name](#searching-a-transcript-and-correcting-names). A folder can have an emoji and a color, a few sentences for the AI about the client or project, and its own template for summaries.
 
 ### Search
 
@@ -146,15 +148,23 @@ That corrects the transcript of this meeting, also after a new import, and leave
 
 ## Keyboard shortcuts
 
+The six to remember:
+
 | Keys | Where | What |
 | --- | --- | --- |
 | ⌘K | everywhere | search meetings: titles, also the one from the calendar, then what was said and written |
 | ⌘J | everywhere | ask a question, or bring the chat back |
-| ⇧⌘J | chat | large or floating |
-| / | empty question field | saved questions |
 | ⌘N | everywhere | record, or show the running recording |
 | ⇧⌘S | everywhere | stop the recording |
 | ⌘D | everywhere | mark this moment of the recording |
+| ⌘T | meeting | show or hide the transcript |
+
+All others:
+
+| Keys | Where | What |
+| --- | --- | --- |
+| ⇧⌘J | chat | large or floating |
+| / | empty question field | saved questions |
 | ⌘O | meeting, list | move to a folder |
 | ⇧⌘T | meeting, list | tags |
 | ⇧⌘N | everywhere | new folder |
@@ -165,7 +175,6 @@ That corrects the transcript of this meeting, also after a new import, and leave
 | ⌘F | meeting | search the transcript; elsewhere like ⌘K |
 | Return, ⇧Return or ⌘G, ⇧⌘G | transcript search | next and previous hit |
 | ⌥Return | transcript search | correct the spelling of the hit |
-| ⌘T | meeting | show or hide the transcript |
 | ⇧⌘M | meeting | your notes or the summary |
 | ⌘R | meeting | summarize again |
 | ⌘E | meeting | references of the line with the cursor, or its marked moment |
@@ -199,7 +208,7 @@ Everything goes through the `claude` CLI and its account. Without a signed-in CL
 - **Briefing**, for events of today within the next three hours that have earlier meetings, and for one of another day only when you open its page: title, date and guests of the event, and the summaries of its last three meetings with their titles, dates and the transcript lines they refer to. Once per event, at most three times if those meetings change.
 - **Suggested actions** (next steps), once per transcript after the summary of a meeting of the last 24 hours and otherwise on request: title, date, transcript and summary, names of the people invited, the folder's context, and the titles of suggestions already dealt with. Free time, calendars and addresses are looked up on this Mac and never sent.
 
-If a request was interrupted or its answer cannot be used, Meety may repeat it by itself, at most three times in all.
+If a request was interrupted or its answer cannot be used, Meety may repeat it by itself, at most three times in all. A summary that failed without network or without a signed-in account is tried again after 15 minutes or with the next start, until it works.
 
 **Only when you ask a question:**
 
@@ -234,7 +243,7 @@ Claude Code sends whatever it reads through the [MCP server](#meetings-in-claude
 
 ### Removing a passage
 
-Select it in the transcript and choose "Remove from transcript" (⌘⌫). That always takes whole lines and has an undo; a thin line with the time stays in the transcript. The text leaves the transcript, search, the chat, the MCP server and every later summary; only when it was said stays, so that the import leaves it out even if Hex cuts the transcript differently. To be safe, it then also leaves out what the same side said within two seconds of the passage.
+Select it in the transcript and choose "Remove line from transcript" (⌘⌫). That always takes whole lines and has an undo; a thin line with the time stays in the transcript. The text leaves the transcript, search, the chat, the MCP server and every later summary; only when it was said stays, so that the import leaves it out even if Hex cuts the transcript differently. To be safe, it then also leaves out what the same side said within two seconds of the passage.
 
 Besides Hex and backups, these can still contain it, and Meety does not change them on its own: the summary, its earlier versions, title and search keywords, your notes, and chat answers. "Clean up…" above the summary writes summary, title and keywords again and removes the earlier versions by the AI; versions with your own changes only if you tick them. Your notes, a title of your own and chats stay as they are.
 
@@ -370,6 +379,8 @@ Real meeting content does not belong in the repository, not even as a screenshot
 - `src/copy.rs`: copying summaries and answers without references
 - `src/connectors.rs`: other services for the chat and which of their tools may run
 - `src/jobs.rs`: writer and summarizing in the background
+- `src/language.rs`: which language a text is in, asked of macOS
+- `src/quality.rs`, `test/quality/`: measures the summaries of made-up meetings with the real AI, only on request
 - `src/ui.rs`: state, list, search, keys
 - `src/detail.rs`: page of a meeting
 - `src/manage.rs`: sidebar folders, pickers, menus and notices for filing
