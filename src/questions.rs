@@ -29,6 +29,11 @@ impl Question {
         if self.name.trim().is_empty() { &self.text } else { &self.name }
     }
 
+    /// The words without the name, if they begin with it.
+    pub fn more(&self) -> String {
+        self.text.strip_prefix(self.label()).unwrap_or(&self.text).trim().replace('\n', " ")
+    }
+
     pub fn fits(&self, scope: &Scope) -> bool {
         let scope = match scope {
             Scope::Meeting(_) => "meeting",
@@ -144,7 +149,7 @@ fn line(i: usize, q: &Question, editing: Option<&Editing>, k: &Kit) -> El {
         .grow(1.0)
         .min_w(0.0)
         .child(text(title.to_owned()).font(BODY).color(k.c.text_base).truncate())
-        .children(editing.is_none().then(|| text(q.text.clone()).font(k.ty.ui).color(k.c.text_muted).truncate()));
+        .children(editing.is_none().then(|| text(q.more()).font(k.ty.ui).color(k.c.text_muted).truncate()));
     let arrow = if editing.is_some() { &glyphs::CHEVRON_UP } else { &glyphs::CHEVRON_DOWN };
     let head = row()
         .key("head")
@@ -207,7 +212,8 @@ mod tests {
         assert!(saved(None).len() >= 3 && saved(None).iter().all(|q| !q.is_blank()));
         assert_eq!(saved(Some("{")), saved(None));
         assert_eq!(saved(Some("[]")), []);
-        assert_eq!(saved(Some(r#"[{"text":"What?"}]"#))[0].label(), "What?");
+        let named = &saved(Some(r#"[{"text":"What? All of it."},{"text":"What? All of it.","name":"What?"}]"#));
+        assert_eq!((named[0].label(), &*named[0].more(), &*named[1].more()), ("What? All of it.", "", "All of it."));
     }
 
     #[test]

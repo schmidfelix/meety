@@ -8,7 +8,7 @@ use rune_kit::{Button, ButtonVariant, ControlSize, Kit, glyphs};
 use crate::briefing::{Point, Upcoming};
 use crate::calendar::{self, Event};
 use crate::detail::NOTES;
-use crate::ui::{BODY, State, clock};
+use crate::ui::{BODY, State, TIME, clock};
 use crate::{call, manage, record, summary};
 
 /// A window this low has no room for lists above what matters.
@@ -136,7 +136,7 @@ fn event(s: &State, u: &Upcoming, open: bool, now: bool, width: f32, k: &Kit) ->
     let id = &u.event.id;
     let foldable = !points(u).is_empty();
     let hours = if u.running { format!("until {}", &u.when[u.when.len() - 5..]) } else { u.when.clone() };
-    let hours = text(hours).font(k.ty.ui).color(if u.running { k.c.text_accent } else { k.c.text_muted });
+    let hours = text(hours).font(TIME).color(if u.running { k.c.text_accent } else { k.c.text_muted });
     let title = text(u.event.title.clone()).font(TextStyle::new(14.0, 500.0).lh(20.0)).color(k.c.text_base).truncate();
     let noted = s.notes_for(&u.event).is_some();
     let noted = noted.then(|| icon(&NOTES, 13.0).color(k.c.icon_muted).ml(6.0).label("With your notes"));

@@ -702,7 +702,7 @@ impl State {
         }
         let batch = live::micros();
         let text = match (self.meeting(&ids[0]), ids.len()) {
-            (Some(m), 1) => format!("Deleted “{}”.", m.title),
+            (Some(m), 1) => format!("Deleted “{}”.", brief(&m.title)),
             (None, 1) => "Deleted the notes.".into(),
             (_, n) => format!("Deleted {n} meetings."),
         };
@@ -812,7 +812,7 @@ impl State {
         self.change(
             move |conn| filing::delete_folder(conn, id),
             move |s, undo, tx| {
-                let text = format!("Deleted the folder “{name}”. Its meetings are still there.");
+                let text = format!("Deleted the folder “{}”. Its meetings are still there.", brief(&name));
                 s.note(Note { text, undo: Some(Revert::Filing(undo)), instead: None, next: None, until: 0.0 }, tx);
             },
         );
@@ -1019,7 +1019,7 @@ impl State {
                         key: format!("pick-{i}"),
                         icon: &glyphs::SPARKLE,
                         label: q.label().to_owned(),
-                        detail: if q.name.is_empty() { String::new() } else { q.text.replace('\n', " ") },
+                        detail: q.more(),
                         checked: false,
                         act: Act::Ask(q.text.clone()),
                     });
@@ -1345,12 +1345,8 @@ pub fn home_head(s: &State, title: El, k: &Kit) -> El {
     };
     let more = folder.map(|id| {
         // Reachable without a mouse, unlike the context menu.
-        small(&MORE, "Edit folder", "folder-more", k).on_press(move |s: &mut State, tx: &mut Tx| {
-            let at = tx.press_point().map(|p| (p.window_x, p.window_y));
-            let (x, y) = at.unwrap_or((s.sidebar.width() + 40.0, 90.0));
-            tx.instant();
-            s.manage.menu = Some((MenuFor::Folder(id), x, y));
-        })
+        small(&MORE, "Edit folder", "folder-more", k)
+            .on_press(move |_: &mut State, tx: &mut Tx| open_below("folder-more", MenuFor::Folder(id), tx))
     });
     let about = folder.map(|id| folder::context_button(id, k));
     let sign = s.folder(folder).filter(|f| f.no_ai).map(|_| gate::sign(k));
@@ -1377,12 +1373,13 @@ pub fn home_head(s: &State, title: El, k: &Kit) -> El {
     });
     let here = s.meetings.iter().filter(|m| folder.is_none() || m.folder == folder);
     let mut all: Vec<String> = tags(here).into_iter().map(|(t, _)| t).take(10).collect();
+    // On one line, or the title would sink with every tag.
     if let Some(tag) = s.manage.tag.as_ref().filter(|t| !all.contains(t)) {
         all.push(tag.clone());
     }
     if !s.searching() && (!all.is_empty() || review.is_some()) {
         let mut line =
-            row().key("filters").grow(1.0).min_w(200.0).flex_wrap().justify_end().gap(2.0).mr(-8.0).children(review);
+            row().key("filters").min_w(0.0).shrink().gap(2.0).scroll_x().scroll_edge_fade(20.0).children(review);
         for tag in all {
             let on = s.manage.tag.as_ref() == Some(&tag);
             let color = if on { k.c.text_accent } else { k.c.text_muted };
@@ -1394,7 +1391,7 @@ pub fn home_head(s: &State, title: El, k: &Kit) -> El {
                 s.query_changed(tx);
             }));
         }
-        head = head.child(line);
+        head = head.child(row().grow(1.0).min_w(140.0).justify_end().mr(-8.0).child(line));
     }
     head
 }
@@ -1720,20 +1717,21 @@ pub fn row_actions(line: El, m: &Meeting) -> El {
         })
 }
 
+/// Below the button, also when it was pressed with the keyboard, and with the same right edge.
+fn open_below(key: &'static str, menu: MenuFor, tx: &mut Tx) {
+    tx.read_layout(key, move |s: &mut State, at, tx| {
+        let Some([x, y, w, h]) = at else { return };
+        tx.instant();
+        s.manage.menu = Some((menu, x + w - MENU, y + h + 4.0));
+    });
+}
+
 /// The menu of the open page.
 pub fn page_menu(id: &str, k: &Kit) -> El {
     const KEY: &str = "page-menu";
     let id = id.to_owned();
     let button = IconButton::new(&MORE).variant(IconButtonVariant::GhostMuted).control_size(ControlSize::Large);
-    let open = move |_: &mut State, tx: &mut Tx| {
-        let id = id.clone();
-        // Below the button, also when it was pressed with the keyboard.
-        tx.read_layout(KEY, move |s: &mut State, at, tx| {
-            let Some([x, y, w, h]) = at else { return };
-            tx.instant();
-            s.manage.menu = Some((MenuFor::Meetings(vec![id]), x + w - MENU, y + h + 4.0));
-        });
-    };
+    let open = move |_: &mut State, tx: &mut Tx| open_below(KEY, MenuFor::Meetings(vec![id.clone()]), tx);
     button.help("More").build(k).key(KEY).on_press(open)
 }
 
@@ -1790,6 +1788,14 @@ pub fn overlays(s: &State, k: &Rc<Kit>, (left, height): (f32, f32), glass: bool,
     }
     if m.connecting {
         connect_view(m.access == Some(Access::Denied), m.asking, k, glass, layer);
+    }
+}
+
+/// A title short enough for a notice of one or two lines.
+fn brief(title: &str) -> String {
+    match title.char_indices().nth(48) {
+        Some((at, _)) => format!("{}…", title[..at].trim_end()),
+        None => title.to_owned(),
     }
 }
 
@@ -2041,6 +2047,12 @@ fn picker_view(s: &State, p: &Picker, k: &Rc<Kit>, glass: bool, layer: &mut Vec<
         };
         list = list.child(text(hint).font(k.ty.ui).color(k.c.text_muted).wrap().px(10.0).py(8.0));
     }
+    // A word such as "Suggested" stays whole, only sentences give way.
+    let detail = |words: String| {
+        let whole = words.chars().count() <= 12;
+        let words = text(words).font(k.ty.ui).color(k.c.text_muted).grow(1.0);
+        if whole { words.nowrap() } else { words.truncate().min_w(0.0) }
+    };
     for (i, item) in items.into_iter().enumerate() {
         let act = item.act;
         let line = row()
@@ -2063,7 +2075,7 @@ fn picker_view(s: &State, p: &Picker, k: &Rc<Kit>, glass: bool, layer: &mut Vec<
                 _ => icon(item.icon, 14.0).color(k.c.icon_muted),
             })
             .child(text(item.label).font(k.ty.ui).color(k.c.text_base).truncate().shrink())
-            .child(text(item.detail).font(k.ty.ui).color(k.c.text_muted).truncate().grow(1.0).min_w(0.0))
+            .child(detail(item.detail))
             .children(item.checked.then(|| icon(&glyphs::CHECK, 14.0).color(k.c.text_accent)))
             .on_press(move |s: &mut State, tx: &mut Tx| s.act(act.clone(), tx));
         let line = k.interactive(line);
@@ -2097,10 +2109,9 @@ pub fn connect_text(denied: bool) -> &'static str {
         "Meety isn’t allowed to read your calendar. Turn it on in System Settings under Privacy & Security, Calendars: \
          Full Access."
     } else {
-        "With your calendar, meetings get the title, guests and series of their event, and Meety finds free \
-         time for what you want to do next. It only adds a block when you click to add one, and never changes your other \
-         events. macOS asks for permission once you click here. Event titles and guests help the AI summarize and \
-         suggest folders; they are sent to Anthropic along with the transcript."
+        "With your calendar, meetings get the title, guests and series of their event, and Meety finds free time for \
+         your next steps. It never changes your events and only adds a block when you click. Titles and guests are \
+         sent to Anthropic along with the transcript."
     }
 }
 

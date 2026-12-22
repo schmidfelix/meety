@@ -275,7 +275,6 @@ pub fn briefing(s: &State, open: &Open, width: f32, k: &Rc<Kit>) -> Option<El> {
         let day = text(manage::short_day(&m.day, false)).font(k.ty.ui).color(k.c.text_muted).nowrap();
         let title = text(m.title.clone()).font(k.ty.ui).color(k.c.text_base).truncate().shrink();
         manage::pressed_chip(row().child(title).child(day), false, k)
-            .max_w(240.0)
             .min_w(0.0)
             .shrink()
             .key(format!("earlier-{id}"))

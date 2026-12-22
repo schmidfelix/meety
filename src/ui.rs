@@ -966,11 +966,11 @@ fn home(s: &State, k: &Rc<Kit>, (width, height): (f32, f32), glass: bool) -> El 
         return col().w_full().h_full().child(list);
     }
     let hint = match s.manage.place {
-        Place::Folder(_) => format!("Ask about the meetings in “{title}”…"),
-        Place::All => "Ask about all your meetings…".into(),
+        Place::Folder(_) => "Ask about this folder…",
+        Place::All => "Ask about all your meetings…",
     };
     let panel = talk.map(|talk| chat::panel(s, talk, height, 40.0, glass, k));
-    let field = if s.is_silent() { gate::instead_of_chat(s, k) } else { chat::field(s, &hint, k) };
+    let field = if s.is_silent() { gate::instead_of_chat(s, k) } else { chat::field(s, hint, k) };
     col().w_full().h_full().child(list.children(panel)).child(chat::docked(field, 40.0))
 }
 
@@ -984,7 +984,7 @@ fn first_steps(s: &State, k: &Kit) -> El {
         let buttons = row().gap(8.0).pt(8.0).children(hex_buttons(k)).key("no-hex");
         message(k, "Meety needs Hex to record", body).child(buttons)
     } else {
-        message(k, "No meetings yet", "Record one with ⌘N. What you record in Hex shows up here on its own.")
+        message(k, "No meetings yet", "Record one with ⌘N. Meetings from Hex appear here too.")
     };
     page.children(manage::connect_offer(s, k))
 }
@@ -1021,7 +1021,7 @@ fn meeting_row(m: &Meeting, chosen: bool, folder: Option<El>, k: &Kit) -> El {
     // Only while it is fresh, or the list fills up with things to do.
     let fresh = m.has_fresh_steps();
     let steps = fresh.then(|| if m.steps == 1 { "1 next step".into() } else { format!("{} next steps", m.steps) });
-    let facts = [m.duration_ms.map(duration), m.app.clone(), m.from_notes.then(|| FROM_NOTES.into()), steps]
+    let facts = [m.duration_ms.map(duration), m.from_notes.then(|| FROM_NOTES.into()), steps, m.app.clone()]
         .into_iter()
         .flatten()
         .collect::<Vec<_>>()
@@ -1076,7 +1076,7 @@ pub fn list_row(
         .child(names)
         .children(folder)
         // Keyed, or it would be taken for the folder that is missing on the page of a folder.
-        .child(text(time.to_owned()).font(k.ty.ui).color(k.c.text_muted).key("time"))
+        .child(text(time.to_owned()).font(TIME).color(k.c.text_muted).nowrap().key("time"))
 }
 
 /// For the title search: case and umlauts do not matter.
