@@ -1697,6 +1697,27 @@ mod tests {
     }
 
     #[test]
+    fn fast_typing_loses_nothing_when_a_question_is_sent() {
+        let (mut rt, _dir, _say) = with_ai("chat-tempo");
+        let key = |rt: &mut Runtime<State>, key: Key| _ = rt.key(KeyEvent { key, mods: Mods::default() });
+        press(&mut rt, Key::Command('j'));
+        // All within one frame, also what is typed on while the chat opens.
+        for (question, next) in [("What is open?", "And "), ("then?", "more")] {
+            question.chars().for_each(|c| key(&mut rt, Key::Text(c.into())));
+            key(&mut rt, Key::Enter);
+            next.chars().for_each(|c| key(&mut rt, Key::Text(c.into())));
+            rt.frame(1.0 / 60.0);
+            assert_eq!(rt.state.chat.draft.text, next);
+            wait(&mut rt, |s| matches!(reply(s), Reply::Answer(_)));
+            assert_eq!(rt.state.chat.draft.text, next);
+        }
+        let asked: Vec<_> = rt.state.talk().unwrap().turns.iter().map(|t| t.question.as_str()).collect();
+        assert_eq!(asked, ["What is open?", "And then?"]);
+        press(&mut rt, Key::Enter);
+        assert_eq!(rt.state.chat.draft.text, "", "nothing stays behind");
+    }
+
+    #[test]
     fn a_floating_chat_leaves_the_page_usable() {
         let (mut rt, _dir, _say) = with_ai("chat-panel");
         type_question(&mut rt, "Please wait");
