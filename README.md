@@ -90,6 +90,7 @@ One minute before an event with guests or a link to a call, the capsule offers "
 - Nothing starts, stops or opens without a click. The reminder makes no sound, never takes the focus, comes once per event, also after a restart or if the event is in several calendars, and goes five minutes after the start.
 - **While something is being recorded**, it says "Next call" without the name, as your screen may be shared. "Join" leaves the recording alone; "Stop, then record the next" ends it, and the next one begins once Hex has transcribed the last.
 - **Not for** events that are canceled, declined, all day or without guests and link, nor for those of colleagues.
+- **If Hex isn't running** or its meetings are turned off, the reminder says so and offers "Open Hex". It then offers to record by itself.
 - **Links** only open if they lead to Google Meet, Zoom, Teams, Webex, Whereby or Jitsi with https. The address shows when the pointer rests on the button. Any other event has "Record" and "Open event".
 - **Instead of Hex's reminder.** There are never two: Meety turns off the one in Hex once it can remind you itself, which takes the calendar and the recording overlay, and puts it back when one of these is gone or you turn off its own. If Hex reminds you all the same, Meety stays quiet. While Meety is not running, nobody reminds you, so it can open at login.
 

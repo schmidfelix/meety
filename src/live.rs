@@ -36,6 +36,13 @@ const STOP_ANY: &str = "labs.stop_any_call_recording";
 const STOP_OWN: &str = "meetings.stop_when_call_ends";
 pub const REMINDER: &str = "meetings.calendar.remind";
 
+/// Why Hex could not record right now, only if it is beyond doubt.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Trouble {
+    NotRunning,
+    MeetingsOff,
+}
+
 /// Refused because a switch in Labs is off.
 pub const DISABLED: &str = "disabled";
 
@@ -228,6 +235,14 @@ impl Hex {
     pub fn setting(&self, key: &str) -> std::result::Result<bool, String> {
         let reply = self.call(&["settings", "get", key, "--json"]).map_err(|e| e.message)?;
         reply["settings"][0]["value"].as_bool().ok_or("Hex gave no clear answer. An update of Hex may help.".into())
+    }
+
+    pub fn trouble(&self) -> Option<Trouble> {
+        match self.call(&["status", "--json"]) {
+            Err(e) if e.message == NOT_RUNNING => Some(Trouble::NotRunning),
+            Ok(reply) if reply["features"]["meetings"] == false => Some(Trouble::MeetingsOff),
+            _ => None,
+        }
     }
 
     /// Whether Hex ends this recording by itself once the call is over. In doubt it does.
@@ -942,6 +957,22 @@ pub mod tests {
     }
 
     /// One pass; events as "id status" or "id from: texts".
+    #[test]
+    fn says_only_what_is_certain() {
+        let hex = fake("bereit");
+        let trouble = |code, reply: &str| {
+            answer(&hex, code, reply);
+            hex.trouble()
+        };
+        assert_eq!(trouble(0, r#"{"status":"status","features":{"meetings":true}}"#), None);
+        assert_eq!(trouble(0, r#"{"status":"status","features":{"meetings":false}}"#), Some(Trouble::MeetingsOff));
+        assert_eq!(trouble(3, ""), Some(Trouble::NotRunning));
+        for unclear in [(0, r#"{"status":"status"}"#), (0, "nonsense"), (1, r#"{"status":"error","code":"new"}"#)] {
+            assert_eq!(trouble(unclear.0, unclear.1), None);
+        }
+        assert_eq!(Hex { cli: Cli::Instead(None), ..hex.clone() }.trouble(), None);
+    }
+
     #[test]
     fn leaves_the_microphone_out_of_the_named_recording() {
         let hex = fake("mikrofon");

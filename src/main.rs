@@ -187,7 +187,9 @@ fn main() {
         std::thread::spawn(move || match db::open(&dir) {
             Ok(conn) => {
                 let synced = || app.update(|s: &mut ui::State, _| s.sync_hex());
-                call::watch(&conn, &hex, synced, |due| app.update(move |s: &mut ui::State, _| s.remind(due)))
+                call::watch(&conn, &hex, synced, |due, trouble| {
+                    app.update(move |s: &mut ui::State, _| s.remind(due, trouble));
+                })
             }
             Err(e) => eprintln!("Cannot remind of calls: {e}"),
         });

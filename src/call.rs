@@ -1,6 +1,7 @@
 //! Reminds of a call shortly before it begins, in the capsule of the recording overlay, and joins and records it on a
 //! click. Nothing here ever starts, stops or opens anything by itself.
 
+use std::path::Path;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -12,7 +13,7 @@ use crate::calendar::{self, Access, Event};
 use crate::db::{self, Result};
 use crate::detail::Open;
 use crate::hud::{self, Prompt};
-use crate::live::{self, Hex, Status};
+use crate::live::{self, Hex, Status, Trouble};
 use crate::manage;
 use crate::record::now;
 use crate::steps;
@@ -44,6 +45,8 @@ const PATIENCE: i64 = 10 * MINUTE;
 pub struct Calls {
     /// Events to be reminded of right now, from `watch`.
     due: Vec<Event>,
+    /// Hex could not record them.
+    trouble: Option<Trouble>,
     /// Those the user has answered, by identifier and start.
     answered: Vec<(String, i64)>,
     /// To be recorded as soon as Hex can. There is only ever one.
@@ -81,9 +84,9 @@ pub enum Who {
 }
 
 /// Runs as long as the app and says which events to remind of whenever that changes.
-pub fn watch(conn: &Connection, hex: &Hex, synced: impl Fn(), show: impl Fn(Vec<Event>)) {
+pub fn watch(conn: &Connection, hex: &Hex, synced: impl Fn(), show: impl Fn(Vec<Event>, Option<Trouble>)) {
     let (mut due, mut events, mut read) = (Vec::new(), Vec::new(), None::<Instant>);
-    let mut tried = None::<Instant>;
+    let (mut tried, mut trouble) = (None::<Instant>, None);
     loop {
         let before = due.clone();
         let mut round = || -> Result<()> {
@@ -127,8 +130,9 @@ pub fn watch(conn: &Connection, hex: &Hex, synced: impl Fn(), show: impl Fn(Vec<
         if let Err(e) = round() {
             eprintln!("Cannot remind of calls: {e}");
         }
-        if due != before {
-            show(due.clone());
+        let still = std::mem::replace(&mut trouble, if due.is_empty() { None } else { hex.trouble() });
+        if due != before || trouble != still {
+            show(due.clone(), trouble);
         }
         std::thread::sleep(POLL);
     }
@@ -245,7 +249,8 @@ pub fn join_button(s: &State, event: &Event, k: &Kit) -> Option<El> {
 }
 
 impl State {
-    pub fn remind(&mut self, due: Vec<Event>) {
+    pub fn remind(&mut self, due: Vec<Event>, trouble: Option<Trouble>) {
+        self.calls.trouble = trouble;
         self.calls.answered.retain(|(id, start)| due.iter().any(|e| e.is(id) && e.start_ms == *start));
         self.calls.due = due;
         self.refresh_hud();
@@ -337,6 +342,19 @@ impl State {
         })
     }
 
+    /// The capsule stays, and offers to record as soon as Hex can.
+    pub fn open_hex(&mut self, _: &Event, tx: &mut Tx) {
+        let cli = self.back.as_ref().and_then(|b| b.hex.cli()).and_then(|cli| cli.canonicalize().ok());
+        let app =
+            cli.and_then(|cli| cli.ancestors().find(|p| p.extension() == Some("app".as_ref())).map(Path::to_owned));
+        let app = app.unwrap_or_else(|| "/Applications/Hex.app".into());
+        if let Err(e) = steps::open_outside(&app.to_string_lossy()) {
+            let e = format!("Hex could not be opened: {e}");
+            self.record.hud.failed(&e);
+            self.failed(e, tx);
+        }
+    }
+
     pub fn dismiss_call(&mut self, event: &Event) {
         self.calls.answered.push((event.id.clone(), event.start_ms));
         self.refresh_hud();
@@ -396,7 +414,8 @@ impl State {
         }
         let open = |e: &&Event| !self.calls.answered.iter().any(|(id, start)| e.is(id) && *start == e.start_ms);
         let event = self.calls.due.iter().filter(open).find(|e| !self.records(e))?;
-        Some(Prompt::Call { event: event.clone(), recording: recording.is_some() })
+        let trouble = self.calls.trouble.filter(|_| recording.is_none());
+        Some(Prompt::Call { event: event.clone(), recording: recording.is_some(), trouble })
     }
 
     /// For its page, from the overlay.
@@ -688,7 +707,7 @@ mod tests {
         rt.state.back.as_mut().unwrap().hex = hex.clone();
         let next = event("a", 1);
         recorded(&mut rt, "7-1", "Etwas anderes", Status::Recording);
-        rt.update(|s, _| s.remind(vec![next.clone()]));
+        rt.update(|s, _| s.remind(vec![next.clone()], None));
         assert!(matches!(rt.state.call_prompt(), Some(Prompt::Call { recording: true, .. })));
         rt.update(|s, tx| s.join_and_record(&next, tx));
         assert_eq!((asked(&hex).as_str(), rt.state.call_prompt().is_none()), ("", true), "only joins");
@@ -764,13 +783,13 @@ mod tests {
         answer(&hex, 3, "");
         rt.state.back.as_mut().unwrap().hex = hex;
         let next = event("a", 1);
-        rt.update(|s, _| s.remind(vec![next.clone()]));
+        rt.update(|s, _| s.remind(vec![next.clone()], None));
         rt.update(|s, tx| s.join_and_record(&next, tx));
         assert!(matches!(rt.state.call_prompt(), Some(Prompt::Waiting { starting: true })));
         wait(&mut rt, |s| s.record.starting.is_none());
         assert!(matches!(rt.state.call_prompt(), Some(Prompt::Call { recording: false, .. })));
         rt.update(|s, _| s.dismiss_call(&next));
-        rt.update(|s, _| s.remind(vec![next.clone()]));
+        rt.update(|s, _| s.remind(vec![next.clone()], None));
         assert!(rt.state.call_prompt().is_none(), "answered");
     }
 
@@ -778,14 +797,14 @@ mod tests {
     fn a_recording_of_the_same_event_needs_no_reminder() {
         let (mut rt, _dir, _ai) = opened("anruf-schon", "Beet");
         recorded(&mut rt, "7-1", "Beet a planen", Status::Recording);
-        rt.update(|s, _| s.remind(vec![event("a", 1)]));
+        rt.update(|s, _| s.remind(vec![event("a", 1)], None));
         assert!(rt.state.call_prompt().is_none(), "Hex records it already");
     }
 
     #[test]
     fn the_reminder_becomes_the_recording_in_the_same_place() {
         let mut rt = hud();
-        let ask = Prompt::Call { event: event("a", 1), recording: true };
+        let ask = Prompt::Call { event: event("a", 1), recording: true, trouble: None };
         assert_eq!(ask.wording().0, "Next call in 1 min", "without the name, as the screen may be shared");
         let recording = rt.state.shown.clone();
         rt.update(|h, tx| h.show(recording.clone(), Some(ask), tx));
@@ -798,7 +817,7 @@ mod tests {
         assert!(!settled(&mut rt), "a click now was meant for what was there before");
         rt.frame(0.6);
         assert!(settled(&mut rt));
-        let ask = Prompt::Call { event: event("a", 1), recording: false };
+        let ask = Prompt::Call { event: event("a", 1), recording: false, trouble: None };
         assert_eq!(ask.wording(), ("Beet a planen".into(), "meet.google.com".into()));
         rt.update(|h, tx| h.show(None, Some(ask), tx));
         rt.frame(0.6);

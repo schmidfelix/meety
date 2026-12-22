@@ -22,7 +22,7 @@ use crate::call;
 use crate::db;
 use crate::detail::line_icon;
 use crate::ending::Ending;
-use crate::live::{self, Heard, Hex, Missing, Status};
+use crate::live::{self, Heard, Hex, Missing, Status, Trouble};
 use crate::moment;
 use crate::record::{RECORD, now};
 use crate::takeover::{self, INDICATOR, ONE_AT_A_TIME, take_over};
@@ -104,7 +104,7 @@ pub struct Shown {
 #[derive(Clone, PartialEq)]
 pub enum Prompt {
     /// An event is about to begin. While something else is recorded, its name stays out of sight.
-    Call { event: Event, recording: bool },
+    Call { event: Event, recording: bool, trouble: Option<Trouble> },
     /// The user wants an event recorded, and Hex has to finish something first or is `starting` it.
     Waiting { starting: bool },
     /// The call seems to be over, and the recording ends at this time.
@@ -120,15 +120,20 @@ impl Prompt {
                 ("Call seems over".into(), format!("Stopping in {seconds} s"))
             }
             Prompt::Waiting { .. } => ("Not recording yet".into(), "Starts when Hex is done with the last one".into()),
-            Prompt::Call { event, recording: true } => {
+            Prompt::Call { event, recording: true, .. } => {
                 let next = format!("Next call {}", call::when(event.start_ms, now()));
                 (next, "This recording goes on until you stop it".into())
             }
-            Prompt::Call { event, .. } => {
+            Prompt::Call { event, trouble, .. } => {
                 let title = if event.title.is_empty() { "Meeting".into() } else { event.title.clone() };
                 let link = calendar::join_link(event).and_then(|l| l.strip_prefix("https://"));
                 let host = link.and_then(|l| l.split(['/', '?', '#']).next());
-                (title, host.unwrap_or("The event has no link to a call").into())
+                let more = match trouble {
+                    Some(Trouble::NotRunning) => "Hex isn’t running",
+                    Some(Trouble::MeetingsOff) => "Meetings are turned off in Hex",
+                    None => host.unwrap_or("The event has no link to a call"),
+                };
+                (title, more.into())
             }
         }
     }
@@ -386,7 +391,7 @@ impl Hud {
         // Anything else must not cut a motion short: Hex tells the exact time of a start right after.
         if prompt != self.prompt {
             self.asked(tx);
-            if let Some(ask @ Prompt::Call { event, recording }) = &prompt {
+            if let Some(ask @ Prompt::Call { event, recording, .. }) = &prompt {
                 let when = if *recording { String::new() } else { format!(", {}", call::when(event.start_ms, now())) };
                 tx.announce(format!("{}{when}", ask.wording().0), LiveRegion::Polite);
             }
@@ -676,7 +681,7 @@ impl Hud {
         }
         if let Some(id) = self.shown.as_ref().map(|s| s.id.clone()) {
             self.app.update(move |s: &mut State, tx| s.show_recording(id, tx));
-        } else if let Some(Prompt::Call { event, recording: false }) = self.prompt.clone() {
+        } else if let Some(Prompt::Call { event, recording: false, .. }) = self.prompt.clone() {
             self.app.update(move |s: &mut State, tx| s.show_event(&event, tx));
         }
     }
@@ -776,7 +781,7 @@ fn view(h: &Hud, _: &mut Cx<Hud>) -> El {
     // row for that, and here is what a click on the time does.
     // Without a link there is a row for that.
     let leads = match &question {
-        Some(Prompt::Call { event, recording: false }) => calendar::join_link(event).is_some(),
+        Some(Prompt::Call { event, recording: false, .. }) => calendar::join_link(event).is_some(),
         Some(Prompt::Waiting { .. }) => false,
         _ => true,
     };
@@ -879,7 +884,7 @@ fn questions(h: &Hud, prompt: Option<&Prompt>) -> Option<(&'static str, Vec<El>)
                 .on_press(|h: &mut Hud, tx: &mut Tx| h.answer(tx, |s, _| s.drop_waiting()));
             Some(("waiting", vec![title, drop]))
         }
-        Prompt::Call { event, recording } => {
+        Prompt::Call { event, recording, trouble } => {
             let link = calendar::join_link(event);
             let act = |row: El, act: fn(&mut State, &Event, &mut Tx)| {
                 let event = event.clone();
@@ -892,6 +897,13 @@ fn questions(h: &Hud, prompt: Option<&Prompt>) -> Option<(&'static str, Vec<El>)
             let (join, open) = ("Join", &OUT);
             let mut rows = vec![title];
             match (recording, link.is_some()) {
+                // "Record" would only lead to an error now.
+                (false, joinable) if trouble.is_some() => {
+                    rows.push(act(row("hex", open, "Open Hex", true), State::open_hex));
+                    if joinable {
+                        rows.push(joins(act(row("join", open, join, false), State::join)));
+                    }
+                }
                 (false, true) => {
                     rows.push(joins(act(row("record", &RECORD, "Join & record", true), State::join_and_record)));
                     rows.push(joins(act(row("join", open, join, false), State::join)));
