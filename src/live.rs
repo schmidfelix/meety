@@ -1,7 +1,7 @@
 //! The live mode without its interface: follows the recording in Hex, starts and stops it through the `hex` CLI,
 //! reads the transcript while it grows and keeps the user's notes. Only reads the Hex folder, never writes to it.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::os::unix::fs::MetadataExt;
@@ -60,6 +60,62 @@ pub enum Event {
     Changed(Recording),
     /// `lines` replace everything from line `from` on.
     Lines { id: String, from: usize, lines: Vec<Segment> },
+    /// How far Hex has listened to the current recording, and to whom.
+    Heard { id: String, heard: Heard },
+}
+
+/// When each side was last heard, in milliseconds of the recording.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Heard {
+    /// Hex has worked through everything up to here. It may be behind, and then nobody was silent.
+    pub until: i64,
+    /// End of the last line of each side; 0 if there is none yet.
+    pub me: i64,
+    pub others: i64,
+    /// How often I have waited for an answer since the others were last heard.
+    pub waits: usize,
+    /// Hex got nothing but digital silence from the microphone at some point.
+    pub dead_mic: bool,
+}
+
+/// Who seems to be missing from the recording.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Missing {
+    Others,
+    Me,
+    Everyone,
+}
+
+// Someone who listens or talks for long is no fault. In the recordings these numbers come from, I spoke for up to
+// 268 seconds in one go and never paused for 8 seconds in it, but did so two to seven times in five minutes of
+// conversation. I listened for up to 734 seconds.
+const MINUTE: i64 = 60_000;
+const OTHERS_AFTER: i64 = 5 * MINUTE;
+/// A pause of mine this long is one for an answer.
+const WAIT: i64 = 8_000;
+const WAITS: usize = 3;
+const ME_AFTER: i64 = 15 * MINUTE;
+/// The same if I was never heard: everyone says hello.
+const ME_NEVER_AFTER: i64 = 10 * MINUTE;
+/// Waiting for the others to join, or a break.
+const EVERYONE_AFTER: i64 = 10 * MINUTE;
+
+impl Heard {
+    /// Who is missing, and for how long. `left_out`: until when the user had the microphone left out.
+    pub fn missing(&self, left_out: i64) -> Option<(Missing, i64)> {
+        let (me, others) = (self.until - self.me.max(left_out), self.until - self.others);
+        if self.dead_mic && self.me == 0 && left_out == 0 {
+            return Some((Missing::Me, me));
+        }
+        if me.min(others) >= EVERYONE_AFTER {
+            return Some((Missing::Everyone, me.min(others)));
+        }
+        if others >= OTHERS_AFTER && self.waits >= WAITS {
+            return Some((Missing::Others, others));
+        }
+        let long = if self.me.max(left_out) == 0 { ME_NEVER_AFTER } else { ME_AFTER };
+        (me >= long && others < me).then_some((Missing::Me, me))
+    }
 }
 
 // Controlling Hex
@@ -209,6 +265,12 @@ struct Manifest {
     created_at_ms: i64,
     error: Option<Value>,
     imported: Option<Value>,
+    microphone: Option<Track>,
+}
+
+#[derive(Deserialize)]
+struct Track {
+    warning: Option<String>,
 }
 
 /// Reports every recording, no matter who started it, and its transcript. Never returns.
@@ -228,6 +290,10 @@ struct Watcher {
     quiet: Duration,
     /// What the manifests said, with their modification time and size.
     known: HashMap<String, (Stamp, Recording)>,
+    /// Recordings whose microphone Hex warns about.
+    dead_mics: HashSet<String>,
+    /// What was last told about the current recording.
+    heard: Heard,
     /// When Hex was last asked about a quiet recording.
     asked: SystemTime,
     tail: Option<(String, Tail)>,
@@ -235,7 +301,15 @@ struct Watcher {
 
 impl Watcher {
     fn new(hex: Hex) -> Self {
-        Watcher { hex, quiet: QUIET, known: HashMap::new(), asked: UNIX_EPOCH, tail: None }
+        Watcher {
+            hex,
+            quiet: QUIET,
+            known: HashMap::new(),
+            dead_mics: HashSet::new(),
+            heard: Heard::default(),
+            asked: UNIX_EPOCH,
+            tail: None,
+        }
     }
 
     fn pass(&mut self, notify: &mut impl FnMut(Event)) {
@@ -254,7 +328,10 @@ impl Watcher {
                 continue;
             }
             // Half written: the next pass tries again.
-            if let Some(new) = fs::read(&path).ok().and_then(|bytes| recording(&id, &bytes)) {
+            if let Some((new, dead_mic)) = fs::read(&path).ok().and_then(|bytes| recording(&id, &bytes)) {
+                if dead_mic && new.status.active() {
+                    self.dead_mics.insert(id);
+                }
                 self.learn(stamp, new, notify);
             }
         }
@@ -272,11 +349,16 @@ impl Watcher {
         };
         if self.tail.as_ref().is_none_or(|(id, _)| *id != current.id) {
             self.tail = Some((current.id.clone(), Tail::new(&self.hex.dir, &current.id)));
+            self.heard = Heard::default();
         }
-        if let Some((id, tail)) = &mut self.tail
-            && let Some(from) = tail.poll()
-        {
-            notify(Event::Lines { id: id.clone(), from, lines: tail.lines[from..].to_vec() });
+        if let Some((id, tail)) = &mut self.tail {
+            if let Some(from) = tail.poll() {
+                notify(Event::Lines { id: id.clone(), from, lines: tail.lines[from..].to_vec() });
+            }
+            let heard = Heard { dead_mic: self.dead_mics.contains(id), ..tail.heard };
+            if std::mem::replace(&mut self.heard, heard) != heard {
+                notify(Event::Heard { id: id.clone(), heard });
+            }
         }
         // After a crash of Hex, the manifest claims to be recording until Hex starts again.
         if age(self.asked) >= self.quiet && age(last_write(&self.hex.dir.join(&current.id))) >= self.quiet {
@@ -310,8 +392,9 @@ fn last_write(dir: &Path) -> SystemTime {
     files.filter_map(|f| f.metadata().ok()?.modified().ok()).max().unwrap_or(UNIX_EPOCH)
 }
 
-/// `None` for anything that is not a recording, such as an imported audio file.
-fn recording(id: &str, manifest: &[u8]) -> Option<Recording> {
+/// The recording, and whether Hex warns about its microphone. `None` for anything that is not a recording, such as an
+/// imported audio file.
+fn recording(id: &str, manifest: &[u8]) -> Option<(Recording, bool)> {
     let m: Manifest = serde_json::from_slice(manifest).ok()?;
     if m.imported.is_some_and(|i| !i.is_null() && i != false) {
         return None;
@@ -329,7 +412,8 @@ fn recording(id: &str, manifest: &[u8]) -> Option<Recording> {
     };
     let title = m.title.filter(|_| m.title_source.as_deref() != Some("default"));
     let title = title.map(|t| clean(&t)).filter(|t| !t.is_empty());
-    Some(Recording { id: id.into(), title, started_at_ms: m.created_at_ms, status })
+    let dead_mic = m.microphone.and_then(|t| t.warning).as_deref() == Some("digital_silence");
+    Some((Recording { id: id.into(), title, started_at_ms: m.created_at_ms, status }, dead_mic))
 }
 
 // Live transcript
@@ -345,12 +429,23 @@ struct Tail {
     offset: u64,
     last: Vec<u8>,
     lines: Vec<Segment>,
+    /// Who spoke from when to when, in the order it was written.
+    spoken: Vec<(bool, i64, i64)>,
+    heard: Heard,
 }
 
 impl Tail {
     fn new(dir: &Path, id: &str) -> Self {
         let path = dir.join(id).join("transcript.rolling.ndjson");
-        Tail { path, seen: (0, None, 0), offset: 0, last: vec![], lines: vec![] }
+        Tail {
+            path,
+            seen: (0, None, 0),
+            offset: 0,
+            last: vec![],
+            lines: vec![],
+            spoken: vec![],
+            heard: Heard::default(),
+        }
     }
 
     /// The first line that is new or different, if there is one.
@@ -383,6 +478,10 @@ impl Tail {
         }
         let (start, skip, mut lines) =
             if appended { (known, self.last.len(), self.lines.clone()) } else { (0, 0, vec![]) };
+        if !appended {
+            self.spoken.clear();
+        }
+        self.listen(&bytes[skip..end]);
         for line in parse(&bytes[skip..end]) {
             // Microphone and system arrive separately, so a line can belong before the last one.
             let at = lines.partition_point(|l| l.start_ms <= line.start_ms);
@@ -397,6 +496,34 @@ impl Tail {
         let changed = from < self.lines.len().max(lines.len());
         self.lines = lines;
         changed.then_some(from)
+    }
+
+    /// Takes in new lines for `heard`, and how far Hex has got: it notes that for silence as well.
+    fn listen(&mut self, ndjson: &[u8]) {
+        #[derive(Deserialize)]
+        struct Covered {
+            covered_ms: Sides,
+        }
+        #[derive(Deserialize)]
+        struct Sides {
+            system: Option<i64>,
+            microphone: Option<i64>,
+        }
+        for line in ndjson.split(|b| *b == b'\n') {
+            if let Ok(line) = serde_json::from_slice::<hex::Line>(line) {
+                if !line.text.trim().is_empty() {
+                    let me = matches!(line.source, hex::Source::Microphone);
+                    self.spoken.push((me, line.start_ms, line.end_ms));
+                }
+            } else if let Ok(Covered { covered_ms: c }) = serde_json::from_slice(line) {
+                self.heard.until = self.heard.until.max(c.system.max(c.microphone).unwrap_or(0));
+            }
+        }
+        let last = |of: bool| self.spoken.iter().filter(|s| s.0 == of).map(|s| s.2).max().unwrap_or(0);
+        (self.heard.me, self.heard.others) = (last(true), last(false));
+        let mut since: Vec<_> = self.spoken.iter().filter(|s| s.0 && s.1 >= self.heard.others).collect();
+        since.sort_unstable_by_key(|s| s.1);
+        self.heard.waits = since.windows(2).filter(|w| w[1].1 - w[0].2 >= WAIT).count();
     }
 }
 
@@ -777,6 +904,7 @@ pub mod tests {
                     let texts: Vec<_> = lines.iter().map(|l| l.text.as_str()).collect();
                     format!("{id} {from}: {}", texts.join(","))
                 }
+                Event::Heard { .. } => return,
             })
         });
         out
@@ -848,6 +976,74 @@ pub mod tests {
         manifest(&hex, "a", "transcribing");
         answer(&hex, 0, r#"{"status":"status","meeting":{"state":"transcribing","id":null}}"#);
         assert_eq!(pass(&mut w), ["a Transcribing"], "Hex is back and finishes it");
+    }
+
+    #[test]
+    fn tells_who_is_missing_from_who_is_only_silent() {
+        const MIN: i64 = MINUTE;
+        let now = |until: i64, me: i64, others: i64, waits| Heard {
+            until: until * MIN,
+            me: me * MIN,
+            others: others * MIN,
+            waits,
+            dead_mic: false,
+        };
+        let missing = |h: Heard, left_out: i64| h.missing(left_out * MIN).map(|(who, ms)| (who, ms / MIN));
+        assert_eq!(missing(Heard::default(), 0), None);
+        assert_eq!(missing(now(4, 4, 0, 9), 0), None);
+        assert_eq!(missing(now(6, 6, 0, 2), 0), None, "I am giving a talk");
+        assert_eq!(missing(now(6, 6, 0, 3), 0), Some((Missing::Others, 6)));
+        assert_eq!(missing(now(30, 30, 24, 3), 0), Some((Missing::Others, 6)), "gone in the middle of it");
+        assert_eq!(missing(now(9, 0, 0, 0), 0), None, "waiting for the others to join");
+        assert_eq!(missing(now(10, 0, 0, 0), 0), Some((Missing::Everyone, 10)));
+        assert_eq!(missing(now(40, 30, 29, 0), 0), Some((Missing::Everyone, 10)));
+        assert_eq!(missing(now(10, 0, 10, 0), 0), Some((Missing::Me, 10)), "never said hello");
+        assert_eq!(missing(now(24, 10, 24, 0), 0), None, "I am listening");
+        assert_eq!(missing(now(25, 10, 25, 0), 0), Some((Missing::Me, 15)));
+        assert_eq!(missing(now(40, 10, 40, 0), 40), None, "left out on purpose");
+        assert_eq!(missing(now(54, 10, 54, 0), 40), None, "and only just back");
+        assert_eq!(missing(now(40, 10, 20, 0), 40), None, "a break");
+        let dead = |h| Heard { dead_mic: true, ..h };
+        assert_eq!(missing(dead(now(1, 0, 1, 0)), 0), Some((Missing::Me, 1)), "Hex knows it first");
+        assert_eq!(missing(dead(now(9, 8, 9, 0)), 0), None, "the warning stays in the manifest, the sound is back");
+    }
+
+    #[test]
+    fn hears_as_far_as_hex_has_got() {
+        let hex = fake("gehoert");
+        let dir = hex.dir.join("a");
+        let path = dir.join("transcript.rolling.ndjson");
+        let says = |source: &str, start: i64, end: i64| {
+            format!("{{\"source\":\"{source}\",\"start_ms\":{start},\"end_ms\":{end},\"text\":\"Beet\"}}\n")
+        };
+        let covered = |ms: &str| format!("{{\"covered_ms\":{{\"system\":{ms},\"microphone\":90000}}}}\n");
+        manifest(&hex, "a", "recording");
+        let mut w = Watcher::new(hex.clone());
+        pass(&mut w);
+        append(&path, &(covered("null") + &says("system", 0, 2000) + &says("microphone", 3000, 9000)));
+        pass(&mut w);
+        let heard = Heard { until: 90_000, me: 9000, others: 2000, waits: 0, dead_mic: false };
+        assert_eq!(w.heard, heard);
+        // 8 seconds after the end of the line before, then right away.
+        append(&path, &(says("microphone", 17_000, 20_000) + &says("microphone", 21_000, 30_000)));
+        pass(&mut w);
+        assert_eq!(w.heard, Heard { me: 30_000, waits: 1, ..heard });
+        append(&path, &covered("120000"));
+        pass(&mut w);
+        assert_eq!(w.heard.until, 120_000, "silence is news too, without any line");
+        append(&path, &says("system", 31_000, 32_000));
+        pass(&mut w);
+        assert_eq!((w.heard.others, w.heard.waits), (32_000, 0));
+
+        let json = r#"{"status":"recording","created_at_ms":5,"microphone":{"warning":"digital_silence"}}"#;
+        fs::write(dir.join("manifest.json"), json).unwrap();
+        pass(&mut w);
+        assert!(w.heard.dead_mic);
+        manifest(&hex, "b", "recording");
+        let json = r#"{"status":"recording","created_at_ms":6}"#;
+        fs::write(hex.dir.join("b/manifest.json"), json).unwrap();
+        pass(&mut w);
+        assert_eq!(w.heard, Heard::default(), "another recording");
     }
 
     #[test]

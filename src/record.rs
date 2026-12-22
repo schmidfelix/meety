@@ -263,6 +263,7 @@ impl State {
                     tx.animated();
                 }
             }
+            Event::Heard { id, heard } => return self.record.hud.heard(id, heard),
             Event::Changed(r) if r.status.active() => {
                 if self.record.current.as_ref().is_some_and(|c| c.id != r.id && c.started_at_ms > r.started_at_ms) {
                     return;

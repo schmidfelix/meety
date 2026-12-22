@@ -46,7 +46,7 @@ struct Notes {
 pub struct Line {
     pub source: Source,
     pub start_ms: i64,
-    end_ms: i64,
+    pub end_ms: i64,
     pub text: String,
     pub speaker: Option<String>,
 }

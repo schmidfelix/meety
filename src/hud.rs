@@ -16,7 +16,7 @@ use rune_kit::{Button, ButtonVariant, ControlSize, Kit, glyphs};
 
 use crate::db;
 use crate::detail::line_icon;
-use crate::live::{Hex, Status};
+use crate::live::{Heard, Hex, Missing, Status};
 use crate::record::now;
 use crate::ui::{self, BODY, Back, State, card, clock};
 use crate::unsaved::Place;
@@ -110,6 +110,12 @@ impl Overlay {
         let error = error.to_owned();
         if let Some(handle) = &self.handle {
             handle.update(move |h, tx| h.say(error, tx));
+        }
+    }
+
+    pub fn heard(&self, id: String, heard: Heard) {
+        if let Some(handle) = &self.handle {
+            handle.update(move |h, tx| h.listen(&id, heard, tx));
         }
     }
 }
@@ -240,6 +246,13 @@ struct Hud {
     /// Since when Stop asks to be clicked again.
     armed: Option<f64>,
     note: Option<(String, f64)>,
+    /// Who was heard when, as far as Hex has got.
+    heard: Heard,
+    /// Until when the user had the microphone left out, in milliseconds of the recording.
+    left_out: i64,
+    /// Says that someone seems to be missing, once per recording for each of them.
+    hint: Option<Missing>,
+    hinted: Vec<Missing>,
     /// Where the user wants the middle of the time, in points of the whole desktop.
     place: Option<[f32; 2]>,
     /// Where Meety put it, and where it was last seen.
@@ -283,6 +296,10 @@ impl Hud {
             mic: Mic::default(),
             armed: None,
             note: None,
+            heard: Heard::default(),
+            left_out: 0,
+            hint: None,
+            hinted: Vec::new(),
             place,
             put: None,
             seen: [0.0; 2],
@@ -300,6 +317,7 @@ impl Hud {
         if before.is_none() {
             self.mic = Mic { asked: self.mic.asked + 1, ..Mic::default() };
             (self.armed, self.note, self.hovered, self.touched) = (None, None, false, false);
+            (self.heard, self.left_out, self.hint, self.hinted) = (Heard::default(), 0, None, Vec::new());
             self.settle(&rune::displays());
         }
         if new.recording && before.is_none_or(|b| !b.recording) {
@@ -313,6 +331,9 @@ impl Hud {
         let Some(shown) = &self.shown else { return false };
         let ms = (now() - shown.started_at_ms).max(0);
         tx.wake_after_key(TICK, Duration::from_millis(1000 - (ms % 1000) as u64));
+        if self.mic.out == Some(true) {
+            self.left_out = ms;
+        }
         if std::mem::replace(&mut self.second, ms / 1000) == ms / 1000 {
             return false;
         }
@@ -393,6 +414,37 @@ impl Hud {
         tx.instant();
         tx.announce(text.clone(), LiveRegion::Polite);
         self.note = Some((text, tx.clock() + NOTE_SECONDS));
+    }
+
+    /// Speaks up once if someone seems to be missing, and takes it back as soon as they are heard.
+    fn listen(&mut self, id: &str, heard: Heard, tx: &mut Tx) {
+        if self.shown.as_ref().is_none_or(|s| s.id != id || s.stopping) {
+            return;
+        }
+        self.heard = heard;
+        let missing = heard.missing(self.left_out).map(|(who, _)| who);
+        self.hint.take_if(|who| Some(*who) != missing);
+        if let Some(who) = missing.filter(|who| !self.hinted.contains(who)) {
+            self.hinted.push(who);
+            self.hint = Some(who);
+            let (what, next) = self.missing(who);
+            tx.announce(format!("{what}. {next}"), LiveRegion::Polite);
+        }
+    }
+
+    /// What is wrong, and what helps.
+    fn missing(&self, who: Missing) -> (String, &'static str) {
+        let minutes = self.heard.missing(self.left_out).map_or(0, |(_, ms)| ms / 60_000);
+        match who {
+            Missing::Others => (format!("Others not heard for {minutes} min"), "Is the call playing on this Mac?"),
+            Missing::Me if self.heard.dead_mic => {
+                ("No sound from your microphone".into(), "Is the right one chosen in Hex?")
+            }
+            Missing::Me => {
+                (format!("Nothing heard from you for {minutes} min"), "Is the right microphone chosen in Hex?")
+            }
+            Missing::Everyone => (format!("Nothing heard for {minutes} min"), "If the call is over, you can stop."),
+        }
     }
 
     fn hover(&mut self, on: bool, tx: &mut Tx) {
@@ -526,11 +578,23 @@ fn view(h: &Hud, _: &mut Cx<Hud>) -> El {
         .window_drag_only()
         .on_hover_change(|h: &mut Hud, on, tx| h.hover(on, tx))
         .child(inside);
+    let bubble = |key: &'static str| surface(pin(row().key(key), REST.0, REST.1 + height + 8.0)).px(16.0).py(9.0);
     let note = h.note.as_ref().map(|(note, _)| {
         let line = text(note.clone()).font(k.ty.ui).color(k.c.danger.fg).wrap().max_lines(4).max_w(PANEL - 32.0);
-        surface(pin(row().key("note"), REST.0, REST.1 + height + 8.0)).px(16.0).py(9.0).child(line)
+        bubble("note").child(line)
     });
-    window.child(capsule).children(note)
+    // No fault for sure, so it is no red either, and an error goes first.
+    let hint = h.hint.filter(|_| note.is_none() && !shown.stopping).map(|who| {
+        let (what, next) = h.missing(who);
+        let line = |s: &str, font, ink| text(s.to_owned()).font(font).color(ink).wrap().a11y_hidden();
+        let words = col().gap(2.0).max_w(PANEL - 40.0);
+        let words = words.child(line(&what, k.ty.ui, k.c.text_base)).child(line(next, k.ty.small, k.c.text_muted));
+        let hint = bubble("hint").hit().role("button").label(format!("{what}. {next} Dismiss"));
+        let close = icon(&glyphs::CLOSE, 12.0).color(k.c.text_faint);
+        let hint = hint.pr(12.0).gap(10.0).hover(Color::srgb_u8(32, 32, 32)).child(words).child(close);
+        hint.on_press(|h: &mut Hud| h.hint = None)
+    });
+    window.child(capsule).children(note).children(hint)
 }
 
 fn entry(k: &Kit, glyph: &'static Icon, label: &str, ink: Color) -> El {
@@ -728,6 +792,32 @@ mod tests {
         assert!(frames(&mut rt) <= 8);
         rt.update(|h, _| h.shown = None);
         assert_eq!(frames(&mut rt), 0, "nothing is recorded");
+    }
+
+    #[test]
+    fn says_once_who_is_missing_and_takes_it_back() {
+        let mut rt = hud();
+        let deaf = Heard { until: 360_000, me: 350_000, others: 10_000, waits: 3, dead_mic: false };
+        let hear = |rt: &mut Runtime<Hud>, id: &str, heard| {
+            rt.update(|h, tx| h.listen(id, heard, tx));
+            rt.frame(0.1);
+            rt.state.hint
+        };
+        assert_eq!(hear(&mut rt, "8-1", deaf), None, "another recording");
+        assert_eq!(hear(&mut rt, "7-1", deaf), Some(Missing::Others));
+        assert!(rt.state.missing(Missing::Others).0.ends_with("for 5 min"));
+        assert_eq!(hear(&mut rt, "7-1", Heard { others: 360_000, ..deaf }), None);
+        assert_eq!(hear(&mut rt, "7-1", deaf), None, "once is enough");
+        let me = Heard { until: 1_000_000, others: 990_000, waits: 0, me: 0, dead_mic: false };
+        assert_eq!(hear(&mut rt, "7-1", me), Some(Missing::Me));
+        // Above the time, as far from it as the gap and half its height.
+        let (x, y) = (SIZE.0 / 2.0, (SIZE.1 - HEIGHT) / 2.0 - 30.0);
+        rt.pointer_move(x, y);
+        rt.frame(0.1);
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.1);
+        assert_eq!((rt.state.hint, rt.state.hovered), (None, false), "clicked away");
     }
 
     #[test]
