@@ -299,11 +299,12 @@ impl State {
         let Some((_, found)) = answer else { return false };
         tx.instant();
         self.inside.looking = false;
+        // The list still stands for the old results.
+        let chosen = self.chosen_id();
         match found {
             Ok(found) => self.inside.found = found,
             Err(e) => self.failed(format!("The search in your meetings didn’t work: {e}"), tx),
         }
-        let chosen = self.chosen_id();
         self.filter();
         let first = self.ids().next().map(|_| 0);
         self.cursor = chosen.and_then(|id| self.position(&id)).or(first);
@@ -533,6 +534,11 @@ mod tests {
         assert_eq!((list(&rt.state), rt.state.inside.looking), (vec!["m3".into()], false), "titles only");
         key(&mut rt, Key::Text("mpe".into()), false);
         assert_eq!((list(&rt.state), rt.state.inside.looking), (vec!["m3".into()], true), "titles do not wait");
+        // Too short again: nothing may be left of what was found.
+        wait(&mut rt, |s| !s.inside.looking);
+        (0..3).for_each(|_| key(&mut rt, Key::Backspace, false));
+        assert_eq!(list(&rt.state), ["m3"]);
+        key(&mut rt, Key::Text("mpe".into()), false);
         let title = rt.find("m3").unwrap();
         wait(&mut rt, |s| !s.inside.looking);
         assert_eq!(list(&rt.state), ["m3", "draft-9", "m1", "m2", "m4"]);
@@ -543,6 +549,14 @@ mod tests {
         key(&mut rt, Key::Backspace, false);
         key(&mut rt, Key::Backspace, false);
         wait(&mut rt, |s| list(s).len() == 5 && !s.inside.looking);
+        // Fewer results than the row chosen has a number.
+        (0..4).for_each(|_| key(&mut rt, Key::Down, false));
+        rt.update(|s, tx| s.delete(vec!["m2".into(), "m4".into()], tx));
+        rt.update(|s, _| s.look_inside());
+        wait(&mut rt, |s| list(s).len() == 3 && !s.inside.looking);
+        rt.update(|s, tx| s.undo(tx));
+        wait(&mut rt, |s| list(s).len() == 5 && !s.inside.looking);
+        rt.update(|s, _| s.cursor = Some(0));
 
         // The transcript with its search at the first hit.
         (0..4).for_each(|_| key(&mut rt, Key::Down, false));

@@ -428,8 +428,8 @@ impl State {
         self.chat.talk = None;
         self.manage.marked.clear();
         self.narrow();
-        self.filter();
         self.look_inside();
+        self.filter();
         // While searching, the first hit is chosen and Return opens it.
         self.cursor = self.searching().then_some(0);
         tx.scroll_to_y(LIST, 0.0);
