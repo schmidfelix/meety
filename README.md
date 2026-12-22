@@ -28,6 +28,7 @@ open -W --stdout /tmp/kalender.txt target/bundle/Meety.app --args kalender frage
 | `MEETY_DATA_DIR` | Ordner von `meety.db` | `~/Library/Application Support/Meety` |
 | `MEETY_HEX_DIR` | Meetings von Hex | `~/Library/Application Support/hex/meetings` |
 | `MEETY_APPEARANCE` | `hell` oder `dunkel` erzwingen | wie das System |
+| `MEETY_TEST_KALENDER` | nur Debug: `offen`, `verweigert` oder JSON-Datei mit erfundenen Terminen; der Dialog von macOS bleibt dann aus | echter Kalender |
 | `MEETY_TEST_ANTWORT` | nur Debug: Datei statt KI-Antwort; beginnt sie mit `FEHLER`, schlägt der Aufruf fehl | echte KI |
 
 ## Meetings in Claude Code (MCP)
@@ -40,8 +41,8 @@ claude mcp add --scope user meety -- /Users/schmid/Developer/private/meety/targe
 
 | Werkzeug | Parameter |
 | --- | --- |
-| `search_meetings` | `queries` (1 bis 30 Alternativen), `sort` (`relevance`, `newest`), `from`, `to`, `limit` (10, höchstens 50) |
-| `list_meetings` | `from`, `to`, `limit` (50, höchstens 100), `offset` |
+| `search_meetings` | `queries` (1 bis 30 Alternativen), `sort` (`relevance`, `newest`), `folder`, `from`, `to`, `limit` (10, höchstens 50) |
+| `list_meetings` | `folder`, `from`, `to`, `limit` (50, höchstens 100), `offset` |
 | `get_transcript` | `id`, `start`, `end`; ab etwa 40.000 Zeichen in Teilen mit `next_start` |
 | `get_summary` | `id` |
 
@@ -67,6 +68,7 @@ Echte Meeting-Inhalte gehören nicht ins Repo, auch nicht als Bildschirmfoto ode
 - `src/ai.rs`, `prompts/`: Aufruf der `claude`-CLI und Zerlegen ihrer Antwort
 - `src/summary.rs`: Zusammenfassung als Editortext, Belege und Kästchen
 - `src/mcp.rs`: MCP-Server `meety mcp`, Suche für die KI
+- `src/filing.rs`: Ordner, Tags, Zuordnung zu Terminen und Serien
 - `src/jobs.rs`: Schreiber und Zusammenfassen im Hintergrund
 - `src/ui.rs`: Zustand, Liste, Suche, Tasten
 - `src/detail.rs`: Seite eines Meetings

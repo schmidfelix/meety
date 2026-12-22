@@ -2,10 +2,10 @@
 
 #[allow(dead_code)] // Werkzeuge und Notizen folgen in Etappe 4 und 5.
 mod ai;
-#[allow(dead_code)] // Zuordnung und Feldzugriffe nutzt erst Etappe 3
 mod calendar;
 mod db;
 mod detail;
+mod filing;
 mod hex;
 mod jobs;
 mod mcp;

@@ -3,14 +3,18 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
+use std::sync::Mutex;
 use std::time::{Duration, UNIX_EPOCH};
 
 use rusqlite::Connection;
 use serde::Deserialize;
 
 use crate::db::{self, NewMeeting, NewSegment, Result};
+use crate::filing::Linker;
 
 const POLL: Duration = Duration::from_secs(3);
+/// Gehalten, solange eine Runde läuft.
+pub static IMPORTING: Mutex<()> = Mutex::new(());
 
 #[derive(Deserialize)]
 struct Manifest {
@@ -18,6 +22,7 @@ struct Manifest {
     title: Option<String>,
     title_source: Option<String>,
     app: Option<String>,
+    tags: Option<Vec<String>>,
     created_at_ms: i64,
     ended_at_ms: Option<i64>,
     duration_ms: Option<i64>,
@@ -65,8 +70,13 @@ pub struct Report {
 // ponytail: Polling, je Runde zwei stat-Aufrufe pro Meeting. FSEvents erst bei tausenden Meetings.
 pub fn watch(hex_dir: &Path, conn: &mut Connection, notify: impl Fn(&Connection, &Report)) {
     let mut last: Option<(Vec<String>, String)> = None;
+    let mut linker = Linker::new();
     loop {
-        let report = scan(hex_dir, conn);
+        // Erst mit Termin und Teilnehmern ist ein neues Meeting bereit für die KI.
+        let importing = IMPORTING.lock();
+        let mut report = scan(hex_dir, conn);
+        report.changed |= linker.run(conn, report.changed);
+        drop(importing);
         let today = conn.query_row("SELECT date('now', 'localtime')", [], |r| r.get(0)).unwrap_or_default();
         let seen = Some((report.problems.clone(), today));
         if report.changed || seen != last {
@@ -159,6 +169,7 @@ fn meeting(id: &str, source_stamp: String, m: Manifest, segments: Vec<NewSegment
         ended_at_ms: m.ended_at_ms,
         duration_ms: m.duration_ms,
         source_stamp,
+        tags: m.tags.unwrap_or_default().into_iter().filter_map(|t| filled(Some(t))).collect(),
         speakers: speakers.collect(),
         segments,
     }
@@ -204,6 +215,7 @@ fn stamp(dir: &Path) -> String {
 #[cfg(test)]
 pub mod tests {
     use super::*;
+    use crate::db::tests::hits;
     use std::path::PathBuf;
 
     pub fn temp_dir(name: &str) -> PathBuf {
@@ -254,8 +266,8 @@ pub mod tests {
         assert_eq!(db::transcript(&conn, "m1").unwrap().version, 2);
         assert_eq!(db::meetings(&conn).unwrap().len(), 1);
         assert_eq!(db::transcript(&conn, "m1").unwrap().lines.len(), 3);
-        assert!(db::search(&conn, "Möhren").unwrap().is_empty(), "alter Text ist nicht mehr auffindbar");
-        assert_eq!(db::search(&conn, "Radieschen").unwrap().len(), 1);
+        assert_eq!(hits(&conn, "Möhren"), 0, "alter Text ist nicht mehr auffindbar");
+        assert_eq!(hits(&conn, "Radieschen"), 1);
 
         fs::remove_dir_all(hex.join("m1")).unwrap();
         assert_eq!(scan(&hex, &mut conn), Report::default());
@@ -293,40 +305,6 @@ pub mod tests {
         write(&hex, "m1", manifest, "");
         assert!(scan(&hex, &mut conn).changed, "ein leeres Transkript ist beim ersten Import erlaubt");
         assert_eq!(db::meetings(&conn).unwrap()[0].title, "Saatgut bestellen");
-    }
-
-    #[test]
-    fn search_finds_umlauts_prefixes_and_titles() {
-        let (hex, mut conn) = setup("suche");
-        scan(&hex, &mut conn);
-        let hits = |q: &str| db::search(&conn, q).unwrap();
-        for q in [
-            "kürb",
-            "KÜRBISSE",
-            "kurbisse",
-            "u\u{308}bermorgen",
-            "müsegar",
-            "rbisse",
-            "über möh",
-            "möhren kürbisse",
-            "20 %",
-        ] {
-            assert_eq!(hits(q).len(), 1, "{q}");
-        }
-        for q in ["", " %\"*", "si", "möhren traktor", "NOT kürbisse"] {
-            assert!(hits(q).is_empty(), "{q}");
-        }
-        let both = &hits("möhren kürbisse 20")[0].snippets;
-        assert_eq!(
-            both.iter().map(|s| s.seq).collect::<Vec<_>>(),
-            [0, 1, 2],
-            "jedes Wort ist mit einer Zeile vertreten"
-        );
-        let hit = &hits("kürb")[0];
-        let s = &hit.snippets[0];
-        assert_eq!((hit.count, s.seq, s.start_ms), (1, 1, 4000));
-        assert_eq!(s.text, "Die Kürbisse brauchen mehr Platz.");
-        assert!(hits("Gemüsegarten")[0].snippets.is_empty(), "reiner Titeltreffer");
     }
 
     #[test]

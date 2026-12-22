@@ -1,7 +1,6 @@
 //! Datenschicht: SQLite-Datei mit Meetings, Transkriptzeilen und Volltextindex.
 //! Alle Funktionen blockieren und gehören deshalb nicht auf den UI-Thread.
 
-use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::os::unix::fs::DirBuilderExt;
 use std::path::Path;
@@ -87,7 +86,7 @@ const MIGRATIONS: &[&str] = &[
     );
 
     -- Trigramme finden Wortteile: „Nachlass“ auch in „Preisnachlass“.
-    -- kind: 'title', 'segment' (mit seq), 'summary' oder 'keywords'.
+    -- kind: 'title', 'segment' (mit seq), 'summary', 'keywords', 'folder', 'tags' oder 'participants'.
     CREATE VIRTUAL TABLE search_new USING fts5(
         text, meeting_id UNINDEXED, kind UNINDEXED, seq UNINDEXED,
         tokenize = 'trigram remove_diacritics 1'
@@ -98,6 +97,25 @@ const MIGRATIONS: &[&str] = &[
 ",
     "
     -- Einmal neu einlesen: Titel ohne App-Namen davor, Index mit KI- und Kalendertitel.
+    UPDATE meetings SET source_stamp = '';
+",
+    "
+    CREATE TABLE folders (id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE COLLATE NOCASE);
+    -- Ordner einer Terminserie. Ihre Meetings liegen dort, auch künftige, außer folder_by_user sagt es anders.
+    CREATE TABLE series (id TEXT PRIMARY KEY, folder_id INTEGER NOT NULL REFERENCES folders(id) ON DELETE CASCADE);
+    -- Gilt nur mit folder_by_user; dann heißt NULL ausdrücklich: in keinem Ordner.
+    ALTER TABLE meetings ADD COLUMN folder_id INTEGER REFERENCES folders(id) ON DELETE SET NULL;
+    ALTER TABLE meetings ADD COLUMN folder_by_user INTEGER NOT NULL DEFAULT 0;
+    -- Je Zeile ein Tag. NULL: Weder Hex noch der Nutzer hat je welche vergeben.
+    ALTER TABLE meetings ADD COLUMN tags TEXT;
+    -- Der zugeordnete Termin. Mit event_by_user gewählt oder (event_id NULL) ausdrücklich keiner.
+    ALTER TABLE meetings ADD COLUMN event_id TEXT;
+    ALTER TABLE meetings ADD COLUMN event_title TEXT;
+    ALTER TABLE meetings ADD COLUMN series TEXT;
+    -- Je Zeile ein Name, ohne mich und Absagen.
+    ALTER TABLE meetings ADD COLUMN attendees TEXT;
+    ALTER TABLE meetings ADD COLUMN event_by_user INTEGER NOT NULL DEFAULT 0;
+    -- Einmal neu einlesen, wegen der Tags.
     UPDATE meetings SET source_stamp = '';
 ",
 ];
@@ -113,6 +131,7 @@ pub struct NewMeeting {
     pub ended_at_ms: Option<i64>,
     pub duration_ms: Option<i64>,
     pub source_stamp: String,
+    pub tags: Vec<String>,
     pub speakers: Vec<(String, String)>,
     pub segments: Vec<NewSegment>,
 }
@@ -138,6 +157,14 @@ pub struct Meeting {
     /// Beginn in Ortszeit, `HH:MM`.
     pub time: String,
     pub duration_ms: Option<i64>,
+    pub folder: Option<i64>,
+    pub tags: Vec<String>,
+    /// Kennung des zugeordneten Termins.
+    pub event: Option<String>,
+    /// Kennung der Serie, zu der der Termin gehört.
+    pub series: Option<String>,
+    /// Eingeladene außer mir.
+    pub attendees: Vec<String>,
 }
 
 /// Sprecherkennung des eigenen Mikrofons.
@@ -158,23 +185,6 @@ pub struct Segment {
     /// Kennung aus Hex, `ME` oder `OTHERS`.
     pub key: String,
     pub speaker: String,
-    pub start_ms: i64,
-    pub text: String,
-}
-
-#[derive(Clone, Debug)]
-#[allow(dead_code)] // liest erst Etappe 4
-pub struct Hit {
-    pub meeting: Meeting,
-    /// Trefferzeilen im Transkript insgesamt; `snippets` zeigt davon die besten.
-    pub count: usize,
-    pub snippets: Vec<Snippet>,
-}
-
-#[derive(Clone, Debug)]
-#[allow(dead_code)] // liest erst Etappe 4
-pub struct Snippet {
-    pub seq: i64,
     pub start_ms: i64,
     pub text: String,
 }
@@ -225,6 +235,11 @@ pub fn open_read_only(data_dir: &Path) -> Result<Connection> {
 pub struct Brief {
     pub id: String,
     pub title: String,
+    pub planned: Option<String>,
+    pub folder: Option<String>,
+    pub tags: Vec<String>,
+    pub series: Option<String>,
+    pub attendees: Vec<String>,
     /// Beginn in Ortszeit, `JJJJ-MM-TT HH:MM`.
     pub date: String,
     /// Aktuelle Fassung der Zusammenfassung als HTML.
@@ -234,12 +249,24 @@ pub struct Brief {
 /// Meetings im Zeitraum (`JJJJ-MM-TT`, beide Tage eingeschlossen), neueste zuerst.
 pub fn briefs(conn: &Connection, from: &str, to: &str) -> Result<Vec<Brief>> {
     let mut q = conn.prepare(&format!(
-        "SELECT id, {TITLE}, strftime('%Y-%m-%d %H:%M', started_at_ms / 1000, 'unixepoch', 'localtime') AS date, html
+        "SELECT id, {TITLE}, strftime('%Y-%m-%d %H:%M', started_at_ms / 1000, 'unixepoch', 'localtime') AS date, html,
+             {PLANNED}, (SELECT name FROM folders WHERE id = {FOLDER}), tags, series, attendees
          FROM meetings LEFT JOIN summaries ON meeting_id = id
          WHERE substr(date, 1, 10) BETWEEN ?1 AND ?2 ORDER BY started_at_ms DESC, id"
     ))?;
-    let rows =
-        q.query_map([from, to], |r| Ok(Brief { id: r.get(0)?, title: r.get(1)?, date: r.get(2)?, html: r.get(3)? }))?;
+    let rows = q.query_map([from, to], |r| {
+        Ok(Brief {
+            id: r.get(0)?,
+            title: r.get(1)?,
+            date: r.get(2)?,
+            html: r.get(3)?,
+            planned: r.get(4)?,
+            folder: r.get(5)?,
+            tags: split_lines(r.get(6)?),
+            series: r.get(7)?,
+            attendees: split_lines(r.get(8)?),
+        })
+    })?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
@@ -266,6 +293,11 @@ pub fn save(conn: &mut Connection, m: &NewMeeting) -> Result<()> {
              duration_ms = excluded.duration_ms, source_stamp = excluded.source_stamp",
         params![m.id, m.title, m.default_title, m.app, m.started_at_ms, m.ended_at_ms, m.duration_ms, m.source_stamp],
     )?;
+    // Tags aus Hex gelten nur, solange Meety keine kennt; sonst kämen entfernte wieder.
+    let tags = m.tags.join("\n");
+    if tx.execute("UPDATE meetings SET tags = ?2 WHERE id = ?1 AND tags IS NULL AND ?2 <> ''", [&m.id, &tags])? > 0 {
+        index_filing(&tx)?;
+    }
     save_details(&tx, m)?;
     tx.commit()?;
     Ok(())
@@ -309,13 +341,35 @@ fn transcript_differs(tx: &Transaction, m: &NewMeeting) -> Result<bool> {
     Ok(!old.is_empty() && !new.eq(old))
 }
 
-/// Der angezeigte Titel: der eigene, sonst der von der KI, sonst der aus Hex.
-const TITLE: &str = "coalesce(user_title, ai_title, title)";
-/// Der Titel des Termins; Platzhalter aus App und Uhrzeit sind keiner.
-const PLANNED: &str = "CASE WHEN NOT default_title THEN title END";
+/// Der angezeigte Titel: der eigene, sonst der von der KI, sonst der des Termins, sonst der aus Hex.
+const TITLE: &str = "coalesce(user_title, ai_title, event_title, title)";
+/// Der Titel des Termins, aus dem Kalender oder von Hex; Platzhalter aus App und Uhrzeit sind keiner.
+const PLANNED: &str = "coalesce(event_title, CASE WHEN NOT default_title THEN title END)";
+const FOLDER: &str =
+    "CASE WHEN folder_by_user THEN folder_id ELSE (SELECT folder_id FROM series WHERE id = meetings.series) END";
+
+pub fn split_lines(s: Option<String>) -> Vec<String> {
+    s.iter().flat_map(|s| s.lines()).map(str::to_owned).collect()
+}
+
+/// Macht Ordner, Tags und Teilnehmer aller Meetings auffindbar.
+// ponytail: immer alle neu, denn ein Ordnername oder eine Serie betrifft viele Meetings auf einmal. Das kostet
+// einen Durchlauf des Index je Änderung; siehe `save_details` für die Grenze.
+pub fn index_filing(tx: &Transaction) -> Result<()> {
+    tx.execute_batch(&format!(
+        "DELETE FROM search WHERE kind IN ('folder', 'tags', 'participants');
+         INSERT INTO search (text, meeting_id, kind)
+             SELECT f.name, m.id, 'folder' FROM (SELECT id, {FOLDER} AS folder FROM meetings) m
+             JOIN folders f ON f.id = m.folder;
+         INSERT INTO search (text, meeting_id, kind) SELECT tags, id, 'tags' FROM meetings WHERE tags <> '';
+         INSERT INTO search (text, meeting_id, kind)
+             SELECT attendees, id, 'participants' FROM meetings WHERE attendees <> '';"
+    ))?;
+    Ok(())
+}
 
 /// Zu finden ist ein Meeting unter dem angezeigten Titel und dem des Termins.
-fn index_title(tx: &Transaction, id: &str) -> Result<()> {
+pub fn index_title(tx: &Transaction, id: &str) -> Result<()> {
     let sql = format!("SELECT {TITLE} || coalesce(char(10) || {PLANNED}, '') FROM meetings WHERE id = ?1");
     let title = tx.query_row(&sql, [id], |r| r.get(0))?;
     index_text(tx, id, "title", title)
@@ -345,6 +399,11 @@ fn meeting(r: &Row) -> rusqlite::Result<Meeting> {
         duration_ms: r.get(1)?,
         day: day_label(&day, weekday, &r.get::<_, String>(5)?, &r.get::<_, String>(6)?),
         time: r.get(3)?,
+        folder: r.get(10)?,
+        tags: split_lines(r.get(11)?),
+        event: r.get(12)?,
+        series: r.get(13)?,
+        attendees: split_lines(r.get(14)?),
     })
 }
 
@@ -380,7 +439,8 @@ fn day_label(day: &str, weekday: usize, today: &str, yesterday: &str) -> String 
 /// Alle Meetings, neueste zuerst.
 pub fn meetings(conn: &Connection) -> Result<Vec<Meeting>> {
     let mut q = conn.prepare(&format!(
-        "SELECT {MEETING_COLUMNS}, id, {TITLE}, {PLANNED} FROM meetings ORDER BY started_at_ms DESC, id"
+        "SELECT {MEETING_COLUMNS}, id, {TITLE}, {PLANNED}, {FOLDER}, tags, event_id, series, attendees
+         FROM meetings ORDER BY started_at_ms DESC, id"
     ))?;
     let rows = q.query_map([], meeting)?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -562,72 +622,6 @@ fn index_summary(tx: &Transaction, id: &str) -> Result<()> {
     index_text(tx, id, "summary", summary::plain(&html.unwrap_or_default()))
 }
 
-const SNIPPETS_PER_MEETING: usize = 3;
-
-/// Meetings, in denen jedes Suchwort (auch als Wortteil) in Titel, Zusammenfassung, Suchbegriffen oder
-/// Transkript vorkommt, neueste zuerst. Die Wörter dürfen in verschiedenen Zeilen stehen.
-/// Werkzeug für die KI-Fragen; die Oberfläche sucht nur in Titeln.
-#[cfg_attr(not(test), expect(dead_code, reason = "KI-Fragen, Etappe 4"))]
-pub fn search(conn: &Connection, input: &str) -> Result<Vec<Hit>> {
-    let terms: Vec<&str> =
-        input.split(|c: char| !c.is_alphanumeric() && !is_combining(c)).filter(|t| !t.is_empty()).collect();
-    if terms.is_empty() {
-        return Ok(Vec::new());
-    }
-
-    // Je Suchwort die Trefferzeilen aller Meetings, beste zuerst. Treffer außerhalb des Transkripts
-    // ergeben leere Listen.
-    let by_term = terms.iter().map(|t| find(conn, t)).collect::<Result<Vec<_>>>()?;
-    let mut segment = conn.prepare("SELECT start_ms, text FROM segments WHERE meeting_id = ?1 AND seq = ?2")?;
-    let mut hits = Vec::new();
-    for meeting in meetings(conn)?.into_iter().filter(|m| by_term.iter().all(|t| t.contains_key(&m.id))) {
-        // Zeilen mit den meisten Wörtern zuerst, dann nach dem besten Rang.
-        let mut found: HashMap<i64, (usize, usize)> = HashMap::new();
-        for rows in by_term.iter().map(|t| &t[&meeting.id]) {
-            for (rank, seq) in rows.iter().enumerate() {
-                let row = found.entry(*seq).or_insert((0, rank));
-                *row = (row.0 + 1, row.1.min(rank));
-            }
-        }
-        let count = found.len();
-        let mut best: Vec<_> = found.into_iter().map(|(seq, (words, rank))| (Reverse(words), rank, seq)).collect();
-        best.sort_unstable();
-        let mut snippets = Vec::new();
-        for (_, _, seq) in best.into_iter().take(SNIPPETS_PER_MEETING) {
-            let row = segment
-                .query_row(params![meeting.id, seq], |r| Ok(Snippet { seq, start_ms: r.get(0)?, text: r.get(1)? }))?;
-            snippets.push(row);
-        }
-        snippets.sort_by_key(|s| s.seq);
-        hits.push(Hit { meeting, count, snippets });
-    }
-    Ok(hits)
-}
-
-/// Fundstellen eines Worts je Meeting: Transkriptzeilen, beste zuerst.
-fn find(conn: &Connection, term: &str) -> Result<HashMap<String, Vec<i64>>> {
-    // Trigramme brauchen drei Zeichen. Kürzere („KI“, „20“) zählen nur als ganzes Wort, sonst träfe
-    // „KI“ jede Kiste.
-    // ponytail: dafür läuft der ganze Index durch; ab einigen hunderttausend Zeilen ein zweiter Wortindex.
-    let short = term.chars().filter(|c| !is_combining(*c)).count() < 3;
-    let (sql, arg) = if short {
-        ("SELECT meeting_id, seq, text FROM search WHERE text LIKE ?1 ORDER BY rowid", format!("%{term}%"))
-    } else {
-        // In Anführungszeichen ist jede Eingabe ein Literal, auch `AND`.
-        ("SELECT meeting_id, seq, '' FROM search WHERE search MATCH ?1 ORDER BY rank, rowid", format!("\"{term}\""))
-    };
-    let mut q = conn.prepare(sql)?;
-    let mut found: HashMap<String, Vec<i64>> = HashMap::new();
-    for row in q.query_map([arg], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))? {
-        let (id, seq, text): (String, Option<i64>, String) = row?;
-        let is_word = |w: &str| w.to_lowercase() == term.to_lowercase();
-        if !short || text.split(|c: char| !c.is_alphanumeric()).any(is_word) {
-            found.entry(id).or_default().extend(seq);
-        }
-    }
-    Ok(found)
-}
-
 /// Zerlegte Umlaute (`u` + U+0308) aus kopiertem Text sollen das Wort nicht trennen.
 pub fn is_combining(c: char) -> bool {
     ('\u{300}'..='\u{36f}').contains(&c)
@@ -636,6 +630,13 @@ pub fn is_combining(c: char) -> bool {
 #[cfg(test)]
 pub mod tests {
     use super::*;
+
+    /// Meetings, in deren Index die Wörter in einer Zeile stehen.
+    pub fn hits(conn: &Connection, text: &str) -> usize {
+        let sql = "SELECT count(DISTINCT meeting_id) FROM search WHERE search MATCH ?1";
+        let query: Vec<_> = text.split(' ').map(|w| format!("\"{w}\"")).collect();
+        conn.query_row(sql, [query.join(" ")], |r| r.get(0)).unwrap()
+    }
 
     #[test]
     fn day_labels() {
@@ -669,6 +670,7 @@ pub mod tests {
             ended_at_ms: None,
             duration_ms: None,
             source_stamp: String::new(),
+            tags: vec![],
             speakers: vec![],
             segments: vec![NewSegment {
                 source: "system",
@@ -695,8 +697,8 @@ pub mod tests {
         .unwrap();
         drop(old);
         let conn = open(&dir).unwrap();
-        assert_eq!(search(&conn, "tenrun").unwrap().len(), 1);
-        assert_eq!(search(&conn, "kurbis").unwrap()[0].snippets[0].start_ms, 5);
+        assert_eq!(hits(&conn, "tenrun"), 1);
+        assert_eq!(hits(&conn, "kurbis"), 1);
     }
 
     #[test]
@@ -709,7 +711,7 @@ pub mod tests {
         };
         finish(&mut conn, Some("Beratung"));
         assert_eq!(title(&conn), "Beratung", "ersetzt den Platzhalter");
-        assert_eq!(search(&conn, "Beratung").unwrap().len(), 1);
+        assert_eq!(hits(&conn, "Beratung"), 1);
         finish(&mut conn, None);
         assert_eq!(title(&conn), "Beratung", "ohne neuen Titel bleibt der alte");
         save(&mut conn, &meeting("m1", 1)).unwrap();
@@ -718,14 +720,14 @@ pub mod tests {
         finish(&mut conn, Some("Anders"));
         save(&mut conn, &meeting("m1", 1)).unwrap();
         assert_eq!(title(&conn), "Eigener Titel");
-        assert_eq!(search(&conn, "Eigener").unwrap().len(), 1);
+        assert_eq!(hits(&conn, "Eigener"), 1);
         rename_meeting(&mut conn, "m1", "").unwrap();
         assert_eq!(title(&conn), "Anders");
         // Der Titel des Termins steht dahinter zurück, bleibt aber sichtbar und auffindbar.
         save(&mut conn, &NewMeeting { title: "Jour fixe".into(), default_title: false, ..meeting("m1", 1) }).unwrap();
         assert_eq!(title(&conn), "Anders");
         assert_eq!(meetings(&conn).unwrap()[0].planned.as_deref(), Some("Jour fixe"));
-        assert_eq!(search(&conn, "Jour").unwrap().len(), 1);
+        assert_eq!(hits(&conn, "Jour"), 1);
     }
 
     #[test]
@@ -735,12 +737,12 @@ pub mod tests {
         begin_summary(&conn, "m1", 1).unwrap();
         finish_summary(&mut conn, "m1", "<p>KI eins</p>", None, "Rabatt", false).unwrap();
         assert!(!summary(&conn, "m1").unwrap().has_previous);
-        assert_eq!(search(&conn, "Rabatt").unwrap().len(), 1, "Suchbegriffe finden das Meeting");
+        assert_eq!(hits(&conn, "Rabatt"), 1, "Suchbegriffe finden das Meeting");
 
         save_summary(&mut conn, "m1", "<p>Meine Fassung</p>").unwrap();
         assert!(summary(&conn, "m1").unwrap().edited);
-        assert_eq!(search(&conn, "Meine Fassung").unwrap().len(), 1);
-        assert!(search(&conn, "eins").unwrap().is_empty(), "der alte Text ist aus dem Index");
+        assert_eq!(hits(&conn, "Meine Fassung"), 1);
+        assert_eq!(hits(&conn, "eins"), 0, "der alte Text ist aus dem Index");
 
         // Auf Wunsch neu erzeugt: die eigene Fassung wird die andere.
         finish_summary(&mut conn, "m1", "<p>KI zwei</p>", None, "", false).unwrap();

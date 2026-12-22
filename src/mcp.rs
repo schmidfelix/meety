@@ -10,7 +10,8 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::db::{self, Brief, Result};
-use crate::summary;
+use crate::ui::fold;
+use crate::{filing, summary};
 
 /// Seit dieser Fassung steht die Version in jeder Anfrage, `initialize` gibt es nicht mehr.
 const MODERN: &str = "2026-07-28";
@@ -142,6 +143,8 @@ fn respond(data_dir: &Path, method: &str, params: &Value) -> std::result::Result
 fn tools() -> Value {
     let from = json!({ "type": "string", "description": "Frühestes Datum, JJJJ-MM-TT" });
     let to = json!({ "type": "string", "description": "Spätestes Datum, JJJJ-MM-TT" });
+    let folder =
+        json!({ "type": "string", "description": "Nur Meetings in diesem Ordner, meist ein Kunde oder Projekt" });
     let id = json!({ "type": "string", "description": "Meeting-ID aus search_meetings oder list_meetings" });
     let limit =
         |max: usize, default: usize| json!({ "type": "integer", "minimum": 1, "maximum": max, "default": default });
@@ -157,7 +160,8 @@ fn tools() -> Value {
         tool(
             "search_meetings",
             "Meetings durchsuchen",
-            "Volltextsuche in Titeln, Zusammenfassungen, Stichworten und Transkripten. Findet Zeichenfolgen, keine \
+            "Volltextsuche in Titeln, Zusammenfassungen, Stichworten, Transkripten, Ordnern, Tags und Namen der \
+             Eingeladenen. Findet Zeichenfolgen, keine \
              Bedeutungen. queries sind Alternativen (ODER); die Wörter innerhalb eines Eintrags müssen gemeinsam in \
              einer Zeile stehen. Wörter ab drei Zeichen finden auch Wortteile („nachlass“ in „Preisnachlass“), \
              kürzere nur ganze Wörter. Liefert Meetings mit Kurzfassung, Fundstellen und Zeitstempeln, dazu total \
@@ -169,15 +173,17 @@ fn tools() -> Value {
                                              Umgangssprache, Wortstämme, Englisch, mögliche Hörfehler" },
                 "sort": { "type": "string", "enum": ["relevance", "newest"], "default": "relevance",
                           "description": "newest für Fragen nach dem letzten Meeting mit jemandem" },
-                "from": from, "to": to, "limit": limit(50, 10),
+                "folder": folder, "from": from, "to": to, "limit": limit(50, 10),
             }),
             &["queries"],
         ),
         tool(
             "list_meetings",
             "Meetings auflisten",
-            "Meetings mit Datum, Titel und Kurzfassung, neueste zuerst.",
-            json!({ "from": from, "to": to, "limit": limit(100, 50),
+            "Meetings mit Datum, Titel und Kurzfassung, neueste zuerst, dazu falls vorhanden Ordner, Tags, \
+             Eingeladene (nicht unbedingt anwesend) und Titel des Termins. Gleiche series heißt gleiche Terminserie. \
+             folders nennt alle Ordner.",
+            json!({ "folder": folder, "from": from, "to": to, "limit": limit(100, 50),
                     "offset": { "type": "integer", "minimum": 0, "default": 0 } }),
             &[],
         ),
@@ -201,9 +207,20 @@ fn tools() -> Value {
     ])
 }
 
-/// Was jedes Werkzeug über ein Meeting sagt. Ordner, Tags, Teilnehmer und Serie kommen hier dazu.
+/// Was jedes Werkzeug über ein Meeting sagt.
 fn brief(m: &Brief) -> Value {
     let mut v = json!({ "id": m.id, "title": m.title, "date": m.date });
+    let planned = m.planned.as_ref().filter(|p| **p != m.title);
+    for (key, value) in [("calendar_title", planned), ("folder", m.folder.as_ref()), ("series", m.series.as_ref())] {
+        if let Some(value) = value {
+            v[key] = value.as_str().into();
+        }
+    }
+    for (key, list) in [("tags", &m.tags), ("invited", &m.attendees)] {
+        if !list.is_empty() {
+            v[key] = json!(list);
+        }
+    }
     let text = summary::plain(m.html.as_deref().unwrap_or_default());
     let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
     if !text.is_empty() {
@@ -217,8 +234,8 @@ fn find(conn: &Connection, id: &str) -> Result<Brief> {
     Ok(found.ok_or("Unbekannte Meeting-ID. Gültige IDs liefern search_meetings und list_meetings.")?)
 }
 
-/// Meetings im Zeitraum; offene Enden sind erlaubt.
-fn period(conn: &Connection, from: Option<&str>, to: Option<&str>) -> Result<Vec<Brief>> {
+/// Meetings eines Ordners im Zeitraum; offene Enden sind erlaubt.
+fn period(conn: &Connection, folder: Option<&str>, from: Option<&str>, to: Option<&str>) -> Result<Vec<Brief>> {
     for day in [from, to].into_iter().flatten() {
         // SQLite rechnet unmögliche Tage wie den 30. Februar um, statt sie abzulehnen.
         let valid: Option<bool> = conn.query_row("SELECT date(?1) = ?1", [day], |r| r.get(0))?;
@@ -231,7 +248,20 @@ fn period(conn: &Connection, from: Option<&str>, to: Option<&str>) -> Result<Vec
     {
         return Err("from liegt nach to.".into());
     }
-    db::briefs(conn, from.unwrap_or(""), to.unwrap_or("~"))
+    let mut meetings = db::briefs(conn, from.unwrap_or(""), to.unwrap_or("~"))?;
+    if let Some(folder) = folder {
+        let names = folders(conn)?;
+        let wanted = fold(folder.trim());
+        if !names.iter().any(|n| fold(n) == wanted) {
+            return Err(format!("Den Ordner „{folder}“ gibt es nicht. Vorhanden: {}.", names.join(", ")).into());
+        }
+        meetings.retain(|m| m.folder.as_ref().is_some_and(|f| fold(f) == wanted));
+    }
+    Ok(meetings)
+}
+
+fn folders(conn: &Connection) -> Result<Vec<String>> {
+    Ok(filing::folders(conn)?.into_iter().map(|f| f.name).collect())
 }
 
 #[derive(Default, Deserialize, PartialEq)]
@@ -247,6 +277,7 @@ enum Sort {
 struct Search {
     queries: Vec<String>,
     sort: Option<Sort>,
+    folder: Option<String>,
     from: Option<String>,
     to: Option<String>,
     limit: Option<usize>,
@@ -272,7 +303,7 @@ fn search_meetings(data_dir: &Path, arguments: Value) -> Result<Value> {
     let conn = db::open_read_only(data_dir)?;
     // Alle Abfragen auf demselben Stand, auch wenn der Import dazwischenkommt.
     let conn = conn.unchecked_transaction()?;
-    let meetings = period(&conn, a.from.as_deref(), a.to.as_deref())?;
+    let meetings = period(&conn, a.folder.as_deref(), a.from.as_deref(), a.to.as_deref())?;
     let index: HashMap<&str, usize> = meetings.iter().enumerate().map(|(i, m)| (m.id.as_str(), i)).collect();
     // Je Meeting und Begriff die beste Zeile. bm25 ist negativ, kleiner ist besser.
     let mut hits: HashMap<usize, Vec<(f64, usize, i64)>> = HashMap::new();
@@ -404,6 +435,7 @@ fn excerpt(text: &str, from: usize, len: usize) -> String {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct List {
+    folder: Option<String>,
     from: Option<String>,
     to: Option<String>,
     limit: Option<usize>,
@@ -412,9 +444,11 @@ struct List {
 
 fn list_meetings(data_dir: &Path, arguments: Value) -> Result<Value> {
     let a: List = serde_json::from_value(arguments)?;
-    let meetings = period(&db::open_read_only(data_dir)?, a.from.as_deref(), a.to.as_deref())?;
+    let conn = db::open_read_only(data_dir)?;
+    let meetings = period(&conn, a.folder.as_deref(), a.from.as_deref(), a.to.as_deref())?;
     let page = meetings.iter().skip(a.offset.unwrap_or(0)).take(a.limit.unwrap_or(50).clamp(1, 100));
-    Ok(json!({ "total": meetings.len(), "meetings": page.map(brief).collect::<Vec<_>>() }))
+    Ok(json!({ "total": meetings.len(), "meetings": page.map(brief).collect::<Vec<_>>(),
+               "folders": folders(&conn)? }))
 }
 
 #[derive(Deserialize)]
@@ -598,6 +632,24 @@ mod tests {
         let found = search(json!(["schlussel"]));
         let text = found["meetings"][0]["snippets"][0]["text"].as_str().unwrap();
         assert!(text.contains("Zündschlüssel") && text.chars().count() == 242, "{text}");
+    }
+
+    #[test]
+    fn folders_tags_and_guests_are_found_and_shown() {
+        let (dir, mut conn) = setup("mcp-ablage");
+        let folder = filing::create_folder(&conn, "Müller GmbH").unwrap();
+        filing::place(&mut conn, &["m-rabatt".into()], Some(folder), filing::Scope::Auto).unwrap();
+        filing::tag(&mut conn, &["m-rabatt".into()], "vertrag", true).unwrap();
+        for query in ["müller", "vertrag"] {
+            let found = call(&dir, "search_meetings", json!({ "queries": [query], "folder": "müller gmbh" })).unwrap();
+            assert_eq!(ids(&found), ["m-rabatt"], "{query}");
+            let m = &found["meetings"][0];
+            assert_eq!((&m["folder"], &m["tags"]), (&json!("Müller GmbH"), &json!(["vertrag"])));
+        }
+        let list = call(&dir, "list_meetings", json!({ "folder": "Müller GmbH" })).unwrap();
+        assert_eq!((ids(&list), &list["folders"]), (vec!["m-rabatt"], &json!(["Müller GmbH"])));
+        let error = call(&dir, "list_meetings", json!({ "folder": "Meier" })).unwrap_err();
+        assert!(error.contains("Vorhanden: Müller GmbH"), "{error}");
     }
 
     #[test]

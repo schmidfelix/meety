@@ -76,7 +76,10 @@ pub fn summarize(
             Ok(id) => Some(id),
             Err(RecvTimeoutError::Disconnected) => return,
             Err(RecvTimeoutError::Timeout) if Instant::now() < rest_until => None,
-            Err(RecvTimeoutError::Timeout) => db::next_pending(conn).ok().flatten(),
+            Err(RecvTimeoutError::Timeout) => {
+                drop(crate::hex::IMPORTING.lock());
+                db::next_pending(conn).ok().flatten()
+            }
         };
         wait = if id.is_some() { Duration::ZERO } else { POLL };
         let Some(id) = id else { continue };
@@ -148,7 +151,10 @@ fn prompt(m: &db::Meeting, lines: &[db::Segment]) -> String {
         .collect();
     let transcript = ai::numbered_transcript(lines.iter().map(String::as_str));
     let planned = m.planned.as_ref().map_or(String::new(), |p| format!("Kalendertitel: {}\n", clean(p)));
-    format!("{planned}Datum: {}\n{}", clean(&m.day), ai::block("transkript", &transcript))
+    // Einladungen schreiben andere: nur Namen, nicht beliebig viele und lange.
+    let names: Vec<String> = m.attendees.iter().take(30).map(|n| clean(n).chars().take(60).collect()).collect();
+    let invited = if names.is_empty() { String::new() } else { format!("Eingeladen: {}\n", names.join(", ")) };
+    format!("{planned}{invited}Datum: {}\n{}", clean(&m.day), ai::block("transkript", &transcript))
 }
 
 /// Der echte Aufruf.

@@ -25,6 +25,7 @@ pub enum Access {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, PartialOrd)]
+#[cfg_attr(debug_assertions, derive(serde::Deserialize))]
 pub enum Reply {
     Declined,
     Pending,
@@ -33,6 +34,7 @@ pub enum Reply {
 }
 
 #[derive(Clone, Debug)]
+#[cfg_attr(debug_assertions, derive(serde::Deserialize))]
 pub struct Attendee {
     pub name: Option<String>,
     pub email: Option<String>,
@@ -41,6 +43,7 @@ pub struct Attendee {
 }
 
 #[derive(Clone, Debug)]
+#[cfg_attr(debug_assertions, derive(serde::Deserialize))]
 pub struct Event {
     /// Kennung dieses einen Vorkommens. Bleibt beim Verschieben gleich und ist in allen Kalendern dieselbe.
     pub id: String,
@@ -74,8 +77,22 @@ pub enum Assignment<'a> {
     Open(Vec<&'a Event>),
 }
 
+/// Für Bilder und Handversuche: `offen`, `verweigert` oder der Pfad einer JSON-Liste erfundener Termine.
+#[cfg(debug_assertions)]
+fn invented() -> Option<String> {
+    std::env::var("MEETY_TEST_KALENDER").ok()
+}
+
 /// Fragt nur den Stand ab und zeigt nie einen Dialog.
 pub fn access() -> Access {
+    #[cfg(debug_assertions)]
+    if let Some(calendar) = invented() {
+        return match calendar.as_str() {
+            "offen" => Access::NotAsked,
+            "verweigert" => Access::Denied,
+            _ => Access::Granted,
+        };
+    }
     match unsafe { EKEventStore::authorizationStatusForEntityType(EKEntityType::Event) } {
         EKAuthorizationStatus::NotDetermined => Access::NotAsked,
         EKAuthorizationStatus::FullAccess => Access::Granted,
@@ -86,6 +103,10 @@ pub fn access() -> Access {
 /// Bittet um Lesezugriff und kehrt sofort zurück. Beim ersten Mal zeigt macOS seinen Dialog, deshalb
 /// nur auf einen Klick hin aufrufen. `done` läuft auf einem fremden Thread.
 pub fn request_access(done: impl Fn(Access) + Send + 'static) {
+    #[cfg(debug_assertions)]
+    if invented().is_some() {
+        return done(Access::Denied);
+    }
     if access() != Access::NotAsked {
         return done(access());
     }
@@ -107,6 +128,12 @@ pub fn events(from_ms: i64, to_ms: i64) -> Result<Vec<Event>> {
     }
     if to_ms - from_ms > 4 * 365 * 24 * 60 * MINUTE {
         return Err("EventKit liefert höchstens vier Jahre auf einmal.".into());
+    }
+    #[cfg(debug_assertions)]
+    if let Some(path) = invented() {
+        let mut events: Vec<Event> = serde_json::from_slice(&std::fs::read(path)?)?;
+        events.retain(|e| e.end_ms > from_ms && e.start_ms < to_ms);
+        return Ok(events);
     }
     let date = |ms: i64| NSDate::dateWithTimeIntervalSince1970(ms as f64 / 1000.0);
     let mut events: Vec<Event> = autoreleasepool(|_| unsafe {

@@ -514,7 +514,7 @@ fn meeting_row(m: &Meeting, chosen: bool, k: &Kit) -> El {
 }
 
 /// Für die Titelsuche: Groß-/Kleinschreibung und Umlaute zählen nicht.
-fn fold(s: &str) -> String {
+pub fn fold(s: &str) -> String {
     s.to_lowercase().replace('ä', "a").replace('ö', "o").replace('ü', "u").replace('ß', "ss")
 }
 
@@ -707,6 +707,7 @@ mod tests {
             ended_at_ms: None,
             duration_ms: Some(900_000),
             source_stamp: String::new(),
+            tags: vec![],
             speakers: vec![],
             segments: segments.collect(),
         };
@@ -753,6 +754,7 @@ mod tests {
                 ended_at_ms: None,
                 duration_ms: None,
                 source_stamp: String::new(),
+                tags: vec![],
                 speakers: vec![],
                 segments: vec![],
             };
