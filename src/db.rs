@@ -279,6 +279,11 @@ const MIGRATIONS: &[&str] = &[
         PRIMARY KEY (meeting_id, source, start_ms, end_ms)
     ) WITHOUT ROWID;
 ",
+    "
+    -- 1: written before a passage was removed from the transcript, so it may still have it.
+    ALTER TABLE summaries ADD COLUMN stale INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE versions ADD COLUMN stale INTEGER NOT NULL DEFAULT 0;
+",
 ];
 
 /// A meeting as it comes from the source.
