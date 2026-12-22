@@ -32,6 +32,7 @@ use crate::manage::{self, Manage, Place};
 use crate::questions::{self, Question};
 use crate::record::{self, Recorder};
 use crate::settings::{self, Settings};
+use crate::todos::{self, Todos};
 use crate::unsaved::{self, Unsaved};
 
 /// Shared read connection; the import writes through its own.
@@ -42,7 +43,7 @@ const SEARCH_FIELD: &str = "search-field";
 pub const TITLE: TextStyle =
     TextStyle::new(22.0, 500.0).family(Family::Named("ui-serif, Charter")).lh(28.0).tracking(-0.2);
 /// Key of the meeting list on the home page.
-const LIST: &str = "home";
+pub const LIST: &str = "home";
 /// Points per arrow key press in the transcript.
 const LINE_STEP: f64 = 66.0;
 /// Duration of the motion with which a view appears after a click.
@@ -90,6 +91,7 @@ pub struct State {
     pub transcript_open: bool,
     /// Chosen meeting, by its position in the list.
     pub cursor: Option<usize>,
+    pub todos: Todos,
     pub manage: Manage,
     pub chat: chat::Chats,
     /// Covers everything else while open.
@@ -104,6 +106,8 @@ pub struct State {
     force_dark: Option<bool>,
     pub kits: [Rc<Kit>; 2],
 }
+
+pub const ASK_ALL: &str = "Ask about all your meetings…";
 
 enum HomeRow {
     Day(String),
@@ -140,6 +144,7 @@ impl State {
             asked: HashSet::new(),
             transcript_open: false,
             cursor: None,
+            todos: Todos::default(),
             manage: Manage::default(),
             chat: chat::Chats::default(),
             settings: None,
@@ -192,6 +197,7 @@ impl State {
         {
             self.manage.place = Place::All;
         }
+        self.arrange_todos();
         self.filter();
         self.cursor = chosen.and_then(|id| self.listed().position(|m| m.id == id));
         let listed: HashSet<String> = self.listed().map(|m| m.id.clone()).collect();
@@ -203,6 +209,7 @@ impl State {
         let cursor = self.cursor;
         self.meetings.retain(|m| !ids.contains(&m.id));
         self.record.loose.retain(|l| !ids.contains(&l.id));
+        self.arrange_todos();
         self.filter();
         self.cursor = cursor.and_then(|at| Some(at.min(self.listed().count().checked_sub(1)?)));
     }
@@ -232,6 +239,8 @@ impl State {
                 let folder = match self.manage.place {
                     Place::All => true,
                     Place::Folder(id) => m.folder == Some(id),
+                    // Its page has a list of its own.
+                    Place::Todos => false,
                 };
                 folder && self.manage.tag.as_ref().is_none_or(|t| m.tags.contains(t))
             } else {
@@ -375,6 +384,9 @@ impl State {
         } else if self.open.is_some() {
             self.close();
             self.restore(tx);
+            if self.at_todos() {
+                self.reload();
+            }
         }
     }
 
@@ -419,6 +431,7 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     }
     s.settings_tick(now);
     s.retry(now);
+    s.reveal_task(tx);
     s.tick(now) | s.copied_faded(now) | s.note_faded(now) | s.record_tick(tx) | changed
 }
 
@@ -461,7 +474,7 @@ fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
             _ => return false,
         }
     } else {
-        return list_key(s, ev, tx);
+        return todos::on_key(s, ev, tx) || list_key(s, ev, tx);
     }
     true
 }
@@ -505,6 +518,8 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         chat::moves_in(chat::page(s, talk, k))
     } else if let Some(open) = &s.open {
         detail::view(s, open, k, (cx.window_width() - sidebar_width, cx.window_height()), glass, &mut layer)
+    } else if s.manage.place == Place::Todos && !s.searching() {
+        todos::page(s, k, (cx.window_width() - sidebar_width, cx.window_height()), glass)
     } else {
         home(s, k, (cx.window_width() - sidebar_width, cx.window_height()), glass)
     };
@@ -608,6 +623,17 @@ fn sidebar(s: &State, k: &Rc<Kit>) -> El {
         .radius(16.0)
         .motion(QUICK)
         .key("all");
+    let todos = SidebarRow::new("To-dos")
+        .icon(&detail::BOX_DONE)
+        .selected(s.at_todos())
+        .height(32.0)
+        .on_select(|s: &mut State, tx: &mut Tx| s.go(Place::Todos, tx))
+        .build(k)
+        .radius(16.0)
+        .motion(QUICK)
+        .key("todos")
+        .help("To-dos from all meetings  ⇧⌘L");
+    let start = col().w_full().gap(2.0).child(start).child(todos);
     let bar = Sidebar::new().label("Navigation").header_gap(8.0).header(search).header(start);
     manage::sidebar(s, bar, k).build(k)
 }
@@ -706,7 +732,7 @@ fn home(s: &State, k: &Rc<Kit>, (width, height): (f32, f32), glass: bool) -> El 
     let title = match s.manage.place {
         _ if s.searching() => "Search".to_owned(),
         Place::Folder(id) => s.folder(Some(id)).map_or_else(String::new, |f| f.name.clone()),
-        Place::All => "Meetings".to_owned(),
+        Place::All | Place::Todos => "Meetings".to_owned(),
     };
     let content = col()
         .child(manage::home_head(s, text(title.clone()).font(TITLE).color(k.c.text_base).truncate().role("heading"), k))
@@ -719,6 +745,15 @@ fn home(s: &State, k: &Rc<Kit>, (width, height): (f32, f32), glass: bool) -> El 
                 .wrap()
                 .pt(20.0)
         }));
+    let hint = match s.manage.place {
+        Place::Folder(_) => format!("Ask about the meetings in “{title}”…"),
+        Place::All | Place::Todos => ASK_ALL.into(),
+    };
+    list_page(s, content, &hint, k, height, glass)
+}
+
+/// The page in the place of the list, with the question field below it.
+pub fn list_page(s: &State, content: El, hint: &str, k: &Rc<Kit>, height: f32, glass: bool) -> El {
     let talk = s.floating_talk();
     let content = content.pb(if talk.is_some() { 64.0 + chat::panel_height(height) } else { 64.0 });
     let offset = s.list_offset.clone();
@@ -727,12 +762,8 @@ fn home(s: &State, k: &Rc<Kit>, (width, height): (f32, f32), glass: bool) -> El 
     if s.searching() {
         return col().w_full().h_full().child(list);
     }
-    let hint = match s.manage.place {
-        Place::Folder(_) => format!("Ask about the meetings in “{title}”…"),
-        Place::All => "Ask about all your meetings…".into(),
-    };
     let panel = talk.map(|talk| chat::panel(s, talk, height, 40.0, glass, k));
-    col().w_full().h_full().child(list.children(panel)).child(chat::docked(chat::field(s, &hint, k), 40.0))
+    col().w_full().h_full().child(list.children(panel)).child(chat::docked(chat::field(s, hint, k), 40.0))
 }
 
 /// Clickable row. Its surface extends sideways beyond the reading column, its content aligns with it.

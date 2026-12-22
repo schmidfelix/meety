@@ -17,6 +17,7 @@ use crate::detail::{self, Open, Overlay, line_icon};
 use crate::filing::{self, Folder, Placed, Scope, Undo};
 use crate::folder;
 use crate::questions::{self, Question};
+use crate::summary::TaskKey;
 use crate::ui::{QUICK, State, duration, fold};
 use crate::{live, suggest, trash, unsaved};
 
@@ -51,6 +52,8 @@ pub enum Place {
     #[default]
     All,
     Folder(i64),
+    /// The tasks of all meetings.
+    Todos,
 }
 
 #[derive(Default)]
@@ -123,6 +126,8 @@ pub enum Anchor {
 pub enum MenuFor {
     Meetings(Vec<String>),
     Folder(i64),
+    /// Whose tasks to show.
+    Todos,
 }
 
 enum Revert {
@@ -135,6 +140,16 @@ enum Revert {
     Question(usize, Question),
     /// Brings deleted meetings and notes back. Which ones, all under the same number.
     Deleted(i64, Vec<String>),
+    /// Tasks ticked or unticked, one after the other. Taken back one by one.
+    Ticks(Vec<Tick>),
+}
+
+/// `task` of the meeting `id` was ticked, or its tick taken off.
+pub struct Tick {
+    pub id: String,
+    pub task: TaskKey,
+    pub done: bool,
+    pub text: String,
 }
 
 struct Note {
@@ -250,10 +265,11 @@ impl State {
         self.manage.place = place;
         self.manage.tag = None;
         self.go_home(tx);
+        self.enter_todos();
     }
 
     /// Runs a change on the writer; `then` runs afterwards on the UI thread.
-    fn change<T: Send + 'static>(
+    pub fn change<T: Send + 'static>(
         &mut self,
         work: impl FnOnce(&mut rusqlite::Connection) -> db::Result<T> + Send + 'static,
         then: impl FnOnce(&mut State, T, &mut Tx) + Send + 'static,
@@ -413,13 +429,21 @@ impl State {
         self.note(Note { text, undo: Some(Revert::Filing(undo)), instead, until: 0.0 }, tx);
     }
 
-    pub fn undo(&mut self) {
+    pub fn undo(&mut self, tx: &mut Tx) {
         match self.manage.note.take().and_then(|n| n.undo) {
             Some(Revert::Filing(undo)) => self.change(move |conn| filing::undo(conn, &undo), |_, (), _| {}),
             Some(Revert::Chat(id)) => self.delete_chat(id, false),
             Some(Revert::Declined(ids)) => self.decline(ids, false),
             Some(Revert::Question(i, question)) => self.restore_question(i, question),
             Some(Revert::Deleted(batch, _)) => self.undelete(batch),
+            Some(Revert::Ticks(mut ticks)) => {
+                if let Some(last) = ticks.pop() {
+                    self.tick_task(&last.id, last.task, !last.done, tx);
+                }
+                if !ticks.is_empty() {
+                    self.ticks_note(ticks, tx);
+                }
+            }
             None => {}
         }
     }
@@ -447,6 +471,24 @@ impl State {
             name => format!("Deleted “{name}”."),
         };
         self.note(Note { text, undo: Some(Revert::Question(i, question)), instead: None, until: 0.0 }, tx);
+    }
+
+    /// Every tick can be taken back as long as the notice about the last one is there.
+    pub fn ticked(&mut self, tick: Tick, tx: &mut Tx) {
+        let mut ticks = Vec::new();
+        if let Some(Note { undo: Some(Revert::Ticks(before)), .. }) = &mut self.manage.note {
+            ticks.append(before);
+        }
+        ticks.push(tick);
+        self.ticks_note(ticks, tx);
+    }
+
+    fn ticks_note(&mut self, ticks: Vec<Tick>, tx: &mut Tx) {
+        let Some(last) = ticks.last() else { return };
+        let short: String = last.text.chars().take(60).collect();
+        let more = if short.len() < last.text.len() { "…" } else { "" };
+        let text = format!("{} “{short}{more}”", if last.done { "Done:" } else { "Open again:" });
+        self.note(Note { text, undo: Some(Revert::Ticks(ticks)), instead: None, until: 0.0 }, tx);
     }
 
     /// What ⌘⌫ applies to: like `targets`, and notes without a meeting while they are open.
@@ -733,7 +775,7 @@ impl State {
             Pick::Chats => {
                 for c in self.chats().filter(|c| fits(&c.question)) {
                     let folder = match c.scope {
-                        chat::Scope::Folder(id) if self.manage.place == Place::All => {
+                        chat::Scope::Folder(id) if !matches!(self.manage.place, Place::Folder(_)) => {
                             Some(self.folder(id).map_or("Deleted folder", |f| &f.name))
                         }
                         _ => None,
@@ -881,6 +923,9 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         s.pick(Pick::Folder, s.targets(), None, tx);
     } else if ev.is_command('t') && ev.mods.shift {
         s.pick(Pick::Tags, s.targets(), None, tx);
+    } else if ev.is_command('l') && ev.mods.shift {
+        tx.instant();
+        s.go(Place::Todos, tx);
     } else if ev.is_command('n') && ev.mods.shift {
         s.start_rename(None, tx);
     } else if ev.mods.cmd && ev.mods.alt && ev.key == Key::Left && s.open.is_some() {
@@ -903,7 +948,7 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
 pub fn on_free_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if ev.is_command('z') && s.manage.note.as_ref().is_some_and(|n| n.undo.is_some()) {
         tx.instant();
-        s.undo();
+        s.undo(tx);
     } else if ev.key == Key::Backspace && ev.mods.cmd && !tx.key_repeat() && !tx.text_focused() && !s.floating() {
         s.delete(s.deletable(), tx);
     } else if ev.is_command('a') && s.open.is_none() {
@@ -952,7 +997,7 @@ pub fn sidebar(s: &State, mut bar: Sidebar, k: &Rc<Kit>) -> Sidebar {
         None if s.searching() => None,
         None => match m.place {
             Place::Folder(id) => Some(id),
-            Place::All => None,
+            Place::All | Place::Todos => None,
         },
     };
     let editing = |row: SidebarRow| {
@@ -1094,7 +1139,7 @@ pub fn home_head(s: &State, title: El, k: &Kit) -> El {
     head
 }
 
-fn pressed_chip(chip: El, on: bool, k: &Kit) -> El {
+pub fn pressed_chip(chip: El, on: bool, k: &Kit) -> El {
     let chip = chip.gap(6.0).px(8.0).py(3.0).radius(10.0).center_y().max_w(320.0).role("button").focusable(true);
     let chip = k.focus_ring(k.interactive(chip), 2.0, 0.0);
     if on { chip.fill(k.c.pressed) } else { chip }
@@ -1175,7 +1220,7 @@ pub fn meta(s: &State, m: &Meeting, open: &Open, width: f32, k: &Kit) -> El {
 }
 
 /// "Thursday, March 5" as "Thu, Mar 5" or, without the weekday, "Mar 5".
-fn short_day(day: &str, weekday: bool) -> String {
+pub fn short_day(day: &str, weekday: bool) -> String {
     let short = |s: &str| s.chars().take(3).collect::<String>();
     let Some((name, date)) = day.split_once(", ") else { return day.into() };
     let date = date.split_once(' ').map_or(date.to_owned(), |(month, rest)| format!("{} {rest}", short(month)));
@@ -1459,7 +1504,11 @@ fn note_bar(note: &Note, k: &Kit) -> El {
             tx.instant();
             let before = s.manage.note.take().and_then(|n| match n.undo? {
                 Revert::Filing(undo) => Some(undo),
-                Revert::Chat(_) | Revert::Declined(_) | Revert::Question(..) | Revert::Deleted(..) => None,
+                Revert::Chat(_)
+                | Revert::Declined(_)
+                | Revert::Question(..)
+                | Revert::Deleted(..)
+                | Revert::Ticks(_) => None,
             });
             s.place(ids.clone(), folder, scope, before);
         }));
@@ -1467,7 +1516,7 @@ fn note_bar(note: &Note, k: &Kit) -> El {
     if note.undo.is_some() {
         bar = bar.child(button("Undo", "undo").on_press(|s: &mut State, tx: &mut Tx| {
             tx.instant();
-            s.undo();
+            s.undo(tx);
         }));
     }
     bar.child(small(&glyphs::CLOSE, "Close", "notice-close", k).on_press(|s: &mut State, tx: &mut Tx| {
@@ -1520,6 +1569,14 @@ fn menu(s: &State, target: &MenuFor, x: f32, y: f32, k: &Kit, glass: bool, layer
         menu = menu.backdrop_blur(28.0).surface_fill(k.c.layer_01.alpha(if k.dark { 0.72 } else { 0.78 }));
     }
     match target {
+        MenuFor::Todos => {
+            for (id, label) in s.todo_folders() {
+                let on = s.todos.folder == id;
+                menu = menu.item(
+                    MenuItem::new(label).checked(on).on_select_tx(move |s: &mut State, tx: &mut Tx| s.todos_of(id, tx)),
+                );
+            }
+        }
         MenuFor::Folder(id) => {
             let id = *id;
             menu = menu

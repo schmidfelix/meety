@@ -234,7 +234,7 @@ mod tests {
         rt.update(|s, tx| s.open_settings(tx));
         rt.update(|s, tx| s.delete_question(count, tx));
         assert_eq!(stored(&rt).len(), count);
-        rt.update(|s, _| s.undo());
+        rt.update(|s, tx| s.undo(tx));
         assert_eq!(stored(&rt).last(), Some(&own));
     }
 }

@@ -19,6 +19,7 @@ mod record;
 mod settings;
 mod suggest;
 mod summary;
+mod todos;
 mod trash;
 mod ui;
 mod unsaved;

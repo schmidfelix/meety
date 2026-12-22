@@ -7,8 +7,8 @@ use std::rc::Rc;
 use std::sync::atomic::Ordering;
 
 use rune::{
-    Block, Color, El, Icon, InlineImage, KeyEvent, LineLayout, Mark, Pixels, RichStyle, Span, TextEdit, Tx, col, el,
-    row, text, text_input,
+    Block, Color, El, Icon, InlineImage, KeyEvent, LineLayout, Mark, Pixels, RichStyle, Span, TextEdit, TextHighlight,
+    Tx, col, el, row, text, text_input,
 };
 use rune_kit::{
     Button, ButtonVariant, Callout, ControlSize, IconButton, IconButtonVariant, Kit, Placement, Popover, Spinner,
@@ -22,10 +22,10 @@ use crate::db::{self, Meeting, Segment, Transcript};
 use crate::filing::{self, Choice};
 use crate::jobs::{Progress, Run};
 use crate::manage;
-use crate::summary::{self, Source};
+use crate::summary::{self, Source, TaskKey};
 use crate::ui::{Answer, BODY, QUICK, State, TIME, TITLE, clock, fold, pressable, rows, scroller};
 use crate::unsaved::{self, Place};
-use crate::{live, record};
+use crate::{live, record, todos};
 
 /// How long a transcript line stays highlighted after jumping to it.
 const MARK_SECONDS: f64 = 2.5;
@@ -44,9 +44,9 @@ static QUOTE: Icon = line_icon(
     "reference",
     r#"<path d="M3 4.5C3 3.67 3.67 3 4.5 3H11.5C12.33 3 13 3.67 13 4.5V9.5C13 10.33 12.33 11 11.5 11H7.5L4.75 13.25V11H4.5C3.67 11 3 10.33 3 9.5V4.5Z M5.75 6H10.25 M5.75 8.25H8.75" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/>"#,
 );
-static BOX: Icon =
+pub static BOX: Icon =
     line_icon("open", r#"<rect x="2.5" y="2.5" width="11" height="11" rx="3.25" stroke="currentColor"/>"#);
-static BOX_DONE: Icon = line_icon(
+pub static BOX_DONE: Icon = line_icon(
     "done",
     r#"<rect x="2.5" y="2.5" width="11" height="11" rx="3.25" stroke="currentColor"/><path d="M5.25 8.25L7.25 10.25L10.75 6" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/>"#,
 );
@@ -84,6 +84,8 @@ pub struct Open {
     pub slides: bool,
     /// Highlighted line and when its highlight fades again.
     pub marked: Option<(i64, f64)>,
+    /// Task to jump to, highlighted until this time. `true`: the jump is still to come.
+    task: Option<(TaskKey, f64, bool)>,
     /// The heading is scrolled out of view; the title then shows in the toolbar.
     title_hidden: bool,
     pub transcript: Option<Answer<Transcript>>,
@@ -163,6 +165,7 @@ impl Open {
             target,
             slides: false,
             marked: None,
+            task: None,
             title_hidden: false,
             transcript: None,
             people: Vec::new(),
@@ -266,6 +269,56 @@ impl State {
         }
     }
 
+    /// Opens a meeting right at one of its tasks.
+    pub fn open_task(&mut self, id: String, task: TaskKey, tx: &mut Tx) {
+        self.open(id, None, tx);
+        if let Some(open) = &mut self.open {
+            // Even if a recording has notes, too.
+            open.wanted = Some(false);
+            open.task = Some((task, tx.clock() + MARK_SECONDS, true));
+        }
+    }
+
+    /// Runs every frame until the text is laid out; only then it is known where the task is.
+    pub fn reveal_task(&mut self, tx: &mut Tx) {
+        let Some(open) = &self.open else { return };
+        let Some((key, ..)) = open.task.filter(|(.., pending)| *pending) else { return };
+        let Some(task) = summary::task(&open.doc, key).filter(|_| !open.notes) else { return };
+        tx.wake_at(tx.clock());
+        tx.text_line(DOC, task.range.start, move |s: &mut State, line, tx| {
+            let (Some(open), Some(line)) = (&mut s.open, line) else { return };
+            let until = tx.clock() + MARK_SECONDS;
+            open.task = Some((key, until, false));
+            tx.wake_at(until);
+            // Only if it is not in the upper half anyway.
+            let below = line.rect[1] - s.height.get() * 0.5;
+            if below > 0.0 {
+                tx.scroll_to_y(page_key(&open.page), below);
+            }
+        });
+    }
+
+    /// Ticks a task or takes the tick off, whether its meeting is open or not. That is no change to the text, so the
+    /// summary does not count as edited.
+    pub fn tick_task(&mut self, id: &str, key: TaskKey, done: bool, tx: &mut Tx) {
+        if let Some(open) = self.open.as_mut().filter(|o| o.id == id && !o.notes) {
+            summary::tick(&mut open.doc, key, done);
+            // Goes along with the text that is about to be saved.
+            if open.doc_changed {
+                return self.doc_edited(tx);
+            }
+            open.edits += 1;
+        }
+        let place = Place::Summary(id.to_owned());
+        let unsaved = self.unsaved.value(&place).cloned().flatten();
+        if let Some(html) = unsaved.and_then(|html| summary::tick_html(&html, key, done)) {
+            self.keep(place, Some(html));
+            return self.reload();
+        }
+        let id = id.to_owned();
+        self.change(move |conn| db::tick(conn, &id, key, done), |_, (), _| {});
+    }
+
     pub fn transcript_loaded(&mut self, id: &str, transcript: Answer<Transcript>, tx: &mut Tx) {
         let Some(open) = self.open.as_mut().filter(|o| o.id == id) else { return };
         open.people.clear();
@@ -283,8 +336,10 @@ impl State {
         let Some(back) = &self.back else { return };
         let open = self.open.as_ref().map(|o| (o.id.clone(), o.edits));
         let app = back.app.clone();
+        let tasks = self.manage.place == manage::Place::Todos;
         back.store.run(move |conn| {
             let library = filing::library(conn).ok();
+            let tasks = tasks.then(|| todos::read(conn));
             let loose = live::loose_notes(conn).ok();
             let loaded = open.map(|(id, edits)| {
                 // Without a meeting there is no summary to speak of.
@@ -297,6 +352,11 @@ impl State {
             app.update(move |s, tx| {
                 if let Some(loose) = loose {
                     s.set_loose(loose);
+                }
+                match tasks {
+                    Some(Ok(tasks)) => s.set_todos(tasks),
+                    Some(Err(e)) => s.failed(format!("Your to-dos can’t be loaded: {e}"), tx),
+                    None => {}
                 }
                 if let Some(library) = library {
                     s.set_library(library);
@@ -410,8 +470,8 @@ impl State {
             // Whether the summary knows them, and the list of notes without a meeting.
             self.reload();
         } else if html.is_some() {
-            if let Some(Ok(summary)) = &mut open.summary {
-                summary.edited = true;
+            if let (Some(Ok(summary)), Some(html)) = (&mut open.summary, &html) {
+                summary.edited |= !summary::only_ticks_differ(summary.html.as_deref().unwrap_or_default(), html);
             }
             self.keep(Place::Summary(id.clone()), html);
         }
@@ -428,6 +488,7 @@ impl State {
         if faded {
             open.marked = None;
         }
+        let faded = open.task.take_if(|(_, until, _)| now >= *until).is_some() || faded;
         if open.save_at.is_some_and(|at| now >= at) {
             self.save();
         }
@@ -976,9 +1037,12 @@ fn editor(open: &Open, width: f32, k: &Kit) -> El {
                 if !is_todo {
                     return s.show_sources(byte, [at.x - 8.0, at.y - 8.0, 16.0, 16.0], tx);
                 }
-                if let Some(open) = &mut s.open {
-                    summary::toggle_todo(&mut open.doc, byte);
+                let Some(open) = &mut s.open else { return };
+                if let Some(task) = summary::task_at(&open.doc, byte).filter(|_| !open.notes) {
+                    let id = open.id.clone();
+                    return s.tick_task(&id, task.key, !task.done, tx);
                 }
+                summary::toggle_todo(&mut open.doc, byte);
                 s.doc_edited(tx);
             });
             true
@@ -1092,6 +1156,9 @@ fn doc_input(doc: &TextEdit, open: &Open, read_only: bool, k: &Kit) -> El {
                 _ => String::new(),
             })
         });
+    if let Some(task) = open.task.and_then(|(key, ..)| summary::task(doc, key)) {
+        input = input.text_highlight(TextHighlight::new(task.range, k.c.bg_accent.alpha(0.2)));
+    }
     // Space above every heading.
     for p in paragraphs.iter().filter(|p| p.index > 0 && matches!(p.block, Block::Heading(_))) {
         input = input.line_widget(p.range.start - 1, 14.0, el());

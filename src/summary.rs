@@ -313,6 +313,11 @@ pub fn tick(edit: &mut TextEdit, key: TaskKey, done: bool) -> bool {
     true
 }
 
+/// The task whose line contains `byte`.
+pub fn task_at(edit: &TextEdit, byte: usize) -> Option<Task> {
+    tasks(edit, &HashSet::new()).into_iter().find(|t| t.range.start <= byte && byte <= t.range.end)
+}
+
 /// The same for stored HTML; nothing else in it changes.
 pub fn tick_html(html: &str, key: TaskKey, done: bool) -> Option<String> {
     let mut edit = load(html);
@@ -505,8 +510,9 @@ mod tests {
         assert_eq!(tick_html(&old, gone, true), None);
         assert!(!only_ticks_differ(&old, &html("- Beds ⟦1⟧\n- [ ] Ich: Saatgut ⟦2⟧")));
         // Lines the user writes, with a time that is not an owner.
-        let own = r#"<p><span data-pill="todo">⁠</span>Call at 10:30</p><p><span data-pill="todo">⁠</span>Ben: call</p>"#;
-        let mine: Vec<_> = tasks(&load(own), &HashSet::new()).iter().map(|t| t.mine).collect();
+        let line = |text| format!("<p>{SPAN}{TODO}\">{LABEL}</span>{text}</p>");
+        let own = line("Call at 10:30") + &line("Ben: call");
+        let mine: Vec<_> = tasks(&load(&own), &HashSet::new()).iter().map(|t| t.mine).collect();
         assert_eq!(mine, [true, false]);
     }
 

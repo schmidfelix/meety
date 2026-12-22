@@ -38,7 +38,7 @@ pub struct Recorder {
     shown: i64,
 }
 
-fn now() -> i64 {
+pub fn now() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64)
 }
 
@@ -82,7 +82,7 @@ impl State {
         }
         let folder = match self.manage.place {
             manage::Place::Folder(id) => Some(id),
-            manage::Place::All => None,
+            manage::Place::All | manage::Place::Todos => None,
         };
         let draft = live::draft_id();
         self.open_recording(draft.clone(), tx);
@@ -622,7 +622,7 @@ mod tests {
         wait(&mut rt, |s| page(s) == ("r1", "Wichtig", true));
         rt.update(|s, tx| s.discard_notes(tx));
         wait(&mut rt, |s| s.record.loose.is_empty());
-        rt.update(|s, _| s.undo());
+        rt.update(|s, tx| s.undo(tx));
         wait(&mut rt, |s| s.record.loose.len() == 1);
 
         // Too short for a summary: the notes are what there is.

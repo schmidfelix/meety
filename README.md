@@ -10,6 +10,8 @@ Meety summarizes every new meeting through the signed-in `claude` CLI, which sen
 
 Ask questions about one meeting, a folder or all meetings, for example "What is still open from the last call with Nordwind, and how high was the offer?". Answers name the meetings and times they rest on, and a click opens them there. The chat floats above the page; ⇧⌘J makes it large and small again, Esc hides it, ⌘J brings it back. "/" in the empty field offers saved questions such as "Follow-up email"; they are answered in the language of the meeting. For meetings without a folder, the AI suggests one; nothing moves until you accept.
 
+To-dos (⇧⌘L) collects the tasks from all summaries, your own first and the newest on top; those older than two weeks are folded in. A tick there is the tick in the summary, and it stays when the summary is written again.
+
 If you turn it on, the chat also looks things up in Missive, Gmail, Google Calendar, Google Drive, Notion and Asana, as far as they are connected to your Claude account: "What did the client write after the call?" It can only read there.
 
 ⌘, opens the settings: a few lines about you (name, role, company, spellings), prompt templates, saved questions, calendar, other services, the Claude account and the command that connects Claude Code. All of it is saved on this Mac.
@@ -26,7 +28,7 @@ If you turn it on, the chat also looks things up in Missive, Gmail, Google Calen
 
 Everything goes through the `claude` CLI and its account. Guests are sent by name, never with their email address; if the calendar only knows the address, a name guessed from it and its web domain go instead. What you wrote under "About you" goes along with every request. What you wrote about a folder goes along, with its name, for summaries of its meetings and for questions about the folder or one of its meetings; never for other meetings, questions about all meetings or folder suggestions.
 
-- **Summary**: transcript with speaker names, date, event title, people invited, your notes from the meeting, your template.
+- **Summary**: transcript with speaker names, date, event title, people invited, your notes from the meeting, your template, and the tasks you ticked off if there was a summary before.
 - **Question about one meeting**: its title, date, transcript and summary, the chat so far, your template. While it is being recorded: the transcript up to that moment and your notes.
 - **Question about a folder or all meetings**: the question, the chat so far, your template, and whatever Claude looks up for it: titles, dates, guests, folders, tags, summaries and transcripts.
 - **Other services**, off by default and only for questions: what Claude finds in the services you turned on. Its search terms go to the service.
@@ -150,6 +152,7 @@ Real meeting content does not belong in the repository, not even as a screenshot
 - `src/mcp.rs`: MCP server `meety mcp`, search for the AI
 - `src/filing.rs`: folders, tags, assignment to events and series
 - `src/folder.rs`: emoji and color of a folder, its context for the AI and its template
+- `src/todos.rs`: page with the tasks of all meetings
 - `src/suggest.rs`: folder suggestions by the AI. `live_suggestions` checks them with the real AI, only on request
 - `src/trash.rs`: deleting meetings, undo, and erasing them for good
 - `src/unsaved.rs`: what the user wrote and the database does not have yet; retries, and quitting waits for it

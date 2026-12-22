@@ -763,7 +763,7 @@ impl State {
         self.chat.last_id = id;
         if self.any_talk().is_none() {
             let place = match self.manage.place {
-                Place::All => Scope::All,
+                Place::All | Place::Todos => Scope::All,
                 Place::Folder(id) => Scope::Folder(Some(id)),
             };
             let scope = self.open.as_ref().map_or(place, |o| Scope::Meeting(o.id.clone()));
@@ -896,7 +896,7 @@ impl State {
             (Some(open), Scope::Meeting(id)) => open.id == *id,
             (Some(_), _) | (None, Scope::Meeting(_)) => false,
             (None, scope) => match self.manage.place {
-                Place::All => true,
+                Place::All | Place::Todos => true,
                 Place::Folder(id) => *scope == Scope::Folder(Some(id)),
             },
         })
