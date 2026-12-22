@@ -46,7 +46,7 @@ brew update && brew upgrade --cask meety              # update
 brew uninstall --cask meety                           # remove the app
 ```
 
-Before you remove the app, click "Put back" next to everything under "Changed in Hex" in its settings, or Hex keeps its own indicator and reminder turned off. Your meetings stay on the Mac, see [Backups and removing everything](#backups-and-removing-everything).
+Before you remove the app, click "Put back" next to everything under "Changed in Hex" in its settings, or Hex keeps its own indicator and reminder turned off. If you use names from Google Meet, turn that off too and remove the extension in the browser. Your meetings stay on the Mac, see [Backups and removing everything](#backups-and-removing-everything).
 
 With nix-darwin and `homebrew.onActivation.cleanup = "zap"`, declare the tap and the cask, or the next `darwin-rebuild` removes the app again.
 
@@ -85,6 +85,19 @@ While Hex records, a small capsule with the time stays above all windows, also w
 - **When the summary of a call is there**, the capsule says "Summary ready" for eight seconds, with the number of next steps if there are any. A click opens the meeting. It makes no sound, names nothing, and keeps quiet during a recording, within five minutes before an event, for older meetings and if you are looking at the summary already.
 - **Hex's own indicator** is replaced by the capsule: Meety turns it off once and puts it back when you turn off "Recording overlay" in the settings. If you change it in Hex yourself, Meety leaves it alone from then on. While Meety is not running, neither shows.
 - **Screen sharing**: the capsule asks macOS to stay out of it, which not every app respects, so it never shows a title.
+
+### Names from Google Meet
+
+Off by default. Hex can tell voices apart, but not who they are. An extension for Helium, Chrome and other browsers based on Chromium knows: it sees which voice is audible in a call in Google Meet, and whose tile lights up along with it. After the call, Meety [suggests the names](#searching-a-transcript-and-correcting-names).
+
+"Turn on" under "Names from Google Meet" in the settings puts the extension into `~/Library/Application Support/Meety/extension` and says how to load it, once per browser. Updates of Meety bring a new version along, which the browser uses after a restart. The settings show when the extension was last heard from and how many voices have no name yet. "Copy status" copies the same in numbers, without names, in case something does not work.
+
+- **What it passes on**: only while Hex records, the names in the call and when each voice was audible. No sound, no text, no picture, no address or title of the call. Without a recording, just a few numbers such as how many voices it could hear.
+- **Where to**: to Meety on this Mac, and nowhere else. The extension may talk to Meety and look at meet.google.com, nothing more. Once you accept the names, they are part of the transcript, and [Claude gets that](#what-is-sent-to-anthropic).
+- **What you see**: "Meety notes who speaks" in the upper left corner of the call while it does. A click hides that.
+- **What the others see**: nothing, unless you share that tab. Tell them that you record and note who said what, and ask whether that is all right.
+
+People choose their names in Meet themselves, so a name can be wrong. Several people at one microphone get one name. If Google changes how Meet works, names stay away; the recording never depends on it.
 
 ### Before a call
 
@@ -241,6 +254,7 @@ Claude Code sends whatever it reads through the [MCP server](#meetings-in-claude
 - **Calendar and Reminders**: only what you click to add, after you have seen all of it: a block of time in a calendar you choose, without guests, or a reminder. Undo removes it again unless it has been changed since. Other events and reminders are never changed. Connecting the calendar allows Meety to read all calendars in the Calendar app.
 - **Mail**: opens as a draft in your mail program. Meety never sends any.
 - **Hex**: Meety only reads the Hex folder and never writes to it. Everything else goes through the `hex` CLI: starting and stopping a recording and leaving out your microphone when you click it, stopping a recording [after its call](#recording-overlay) unless you object, adding a name to the vocabulary if "Teach Hex" is on, and changing three settings of Hex, each only once: its own recording indicator and [its reminder of calls](#before-a-call) go off, and "Leave me out" turns on the switch it needs. The settings of Meety list them under "Changed in Hex", with "Put back". The indicator, the reminder and that stop happen without a click.
+- **Browsers**: only if you turn on [names from Google Meet](#names-from-google-meet): a file `NativeMessagingHosts/de.felix_schmid.meety.json` in the folder of each Chromium browser on this Mac, by which the extension finds Meety. Turning it off removes the file. If there is one that is not from Meety, it stays and the switch stays off. Remove the extension itself in the browser.
 - **Other services** and **Claude Code**: nothing, both can only read.
 
 ### Deleting meetings
@@ -327,6 +341,7 @@ open -W --stdout /tmp/calendar.txt target/bundle/Meety.app --args calendar reque
 | `MEETY_DATA_DIR` | folder of `meety.db`; if only this is set, Meety leaves the indicator setting of Hex alone | `~/Library/Application Support/Meety` |
 | `MEETY_HEX_DIR` | meetings from Hex; if set, Meety never controls the real Hex | `~/Library/Application Support/hex/meetings` |
 | `MEETY_HEX_CLI` | debug only, together with `MEETY_HEX_DIR`: script that stands in for the `hex` CLI | none |
+| `MEETY_BROWSERS_DIR` | folder with the folders of the browsers, for names from Google Meet. Without it, debug builds and copies with `MEETY_DATA_DIR` leave browsers alone | `~/Library/Application Support` |
 | `MEETY_APPEARANCE` | force `light` or `dark` | same as the system |
 | `MEETY_TEST_CALENDAR` | debug only: `not-asked`, `denied` or a JSON file with made-up events; the macOS dialog then never appears | real calendar |
 | `MEETY_TEST_REMINDERS` | debug only, with `MEETY_TEST_CALENDAR`: `not-asked` or `denied` | allowed |
@@ -336,6 +351,16 @@ open -W --stdout /tmp/calendar.txt target/bundle/Meety.app --args calendar reque
 ### Tests with the real AI and services
 
 `nix develop -c cargo test -- --ignored --nocapture live_check` compares the list of allowed tools in `src/connectors.rs` with the real services (free, reads no content); `live_services_can_only_be_read` tries forbidden calls against a made-up service (one small call to the AI). Run both after CLI updates.
+
+### Names from Google Meet in a real browser
+
+`test/meet/` tries the extension and the receiver with a stand-in for Google Meet in Helium: no window, an empty profile, no internet, three minutes. It needs Node 24 or later; `BROWSER` names another browser.
+
+```sh
+nix develop -c cargo build && cd test/meet && npm ci --ignore-scripts && node run.mjs
+```
+
+It can't tell whether the real Meet still works the same way.
 
 ### Check in the background
 
@@ -369,6 +394,7 @@ Real meeting content does not belong in the repository, not even as a screenshot
 - `src/moment.rs`: moments marked during the recording, as lines in the notes. `live_marked` in `src/jobs.rs` checks them with the real AI, only on request
 - `src/spelling.rs`: teaches misheard names to Hex and corrects them in existing meetings; the database keeps what Hex wrote
 - `src/names.rs`: finds misheard names of guests and terms on this Mac, one suggestion per meeting, and the name for the only other voice
+- `extension/`, `src/meet.rs`: the browser extension for names from Google Meet, and the receiver the browser starts for it. Raise the version in its manifest with every change
 - `src/voices.rs`: works out who said which line, from what the browser heard in Google Meet and the voices of Hex
 - `src/gate.rs`: meetings and folders without AI, and the check every request to Claude passes. Whoever adds one adds it to the tests there
 - `src/ai.rs`, `prompts/`: calling the `claude` CLI and taking its answer apart. Each purpose has a template (`*.md`) the user can replace and fixed rules (`*.rules.md`) that are always added; `about.rules.md` says what may become of the lines about the user, `mail.rules.md` what may be in a text for others
