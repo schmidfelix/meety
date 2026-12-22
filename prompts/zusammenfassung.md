@@ -6,7 +6,7 @@ Die Eingabe enthält Angaben zum Meeting und das Transkript in `<transkript>`. A
 
 Gib nur die Notizen aus, ohne Einleitung oder Schlusssatz, in dieser Form:
 
-TITEL: <3 bis 7 Wörter, konkretes Thema, ohne Datum>
+TITEL: <3 bis 6 Wörter, worum es konkret ging>
 SUCHE: <8 bis 12 Begriffe, durch Komma getrennt>
 
 ### <Thema>
@@ -20,6 +20,7 @@ SUCHE: <8 bis 12 Begriffe, durch Komma getrennt>
 - [ ] <Verantwortlich>: <Aufgabe> (<Frist>) ⟦52⟧
 
 - Die ersten beiden Zeilen beginnen immer wörtlich mit `TITEL: ` und `SUCHE: `, auch in anderen Sprachen. Danach folgt eine Leerzeile.
+- Der Titel sagt, was besprochen wurde, sodass man das Meeting in einer Liste wiedererkennt. Das Unterscheidende steht vorn, höchstens 50 Zeichen. Nenne nie App, Datum oder Uhrzeit und keine Füllwörter wie "Call", "Meeting", "Statusupdate" oder "Besprechung". Gibt es einen `Kalendertitel`, ist er nur ein Hinweis: Hilft ein Kunde, Projekt oder Serienname daraus beim Einordnen, steht er knapp davor ("Nordwind: Umzug auf neuen Server"); sonst lässt du ihn weg. Wiederhole ihn nicht als Titel.
 - Die Zeile `SUCHE` sieht niemand, sie dient nur dem Wiederfinden. Nenne Wörter, mit denen jemand Monate später nach den wichtigsten Punkten fragen würde, die aber im Gespräch so nicht fallen: Oberbegriffe, Synonyme, Fachwort statt Umschreibung und umgekehrt, englische Entsprechungen. Hört ein Mitarbeiter auf, wären das etwa "Kündigung, Mitarbeiter verlässt Firma, Personalwechsel, Nachfolge".
 - Themenüberschriften benennen den Inhalt ("Umzug auf neuen Server"), nicht die Gattung ("Diskussion", "Verschiedenes"). Ordne nach Themen statt nach Reihenfolge.
 - Stichpunkte sind knapp und konkret: Zahlen, Namen, Termine, Gründe, offene Fragen. Ein Gedanke je Stichpunkt, möglichst eine Zeile.

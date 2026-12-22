@@ -146,7 +146,8 @@ fn prompt(m: &db::Meeting, lines: &[db::Segment]) -> String {
         })
         .collect();
     let transcript = ai::numbered_transcript(lines.iter().map(String::as_str));
-    format!("Titel: {}\nDatum: {}\n{}", clean(&m.title), clean(&m.day), ai::block("transkript", &transcript))
+    let planned = m.planned.as_ref().map_or(String::new(), |p| format!("Kalendertitel: {}\n", clean(p)));
+    format!("{planned}Datum: {}\n{}", clean(&m.day), ai::block("transkript", &transcript))
 }
 
 /// Der echte Aufruf.

@@ -137,7 +137,14 @@ fn meeting(id: &str, source_stamp: String, m: Manifest, segments: Vec<NewSegment
     // „default“ heißt: Hex kannte nur App und Uhrzeit. Dann sagt der Titel der Kurzfassung mehr.
     let default_title = m.title_source.as_deref() == Some("default");
     let (title, note_title) = (filled(m.title), filled(m.notes.and_then(|n| n.title)));
+    let app = filled(m.app);
     let title = if default_title { note_title.or(title) } else { title.or(note_title) };
+    // „Google Meet – Jour fixe“: Die App steht schon in `app`.
+    let title = title.map(|t| {
+        let rest =
+            app.as_ref().and_then(|a| t.strip_prefix(a.as_str())?.trim_start().strip_prefix(['–', '—', '-', '|', ':']));
+        rest.map(str::trim).filter(|r| !r.is_empty() && !default_title).unwrap_or(&t).to_owned()
+    });
     let speakers = m.speakers.unwrap_or_default().into_iter().map(|s| {
         let name = filled(s.name).unwrap_or_else(|| s.id.clone());
         let name = name.strip_prefix("Speaker ").map_or(name.clone(), |n| format!("Sprecher {n}"));
@@ -147,7 +154,7 @@ fn meeting(id: &str, source_stamp: String, m: Manifest, segments: Vec<NewSegment
         id: id.to_owned(),
         title: title.unwrap_or_default(),
         default_title,
-        app: filled(m.app),
+        app,
         started_at_ms: m.created_at_ms,
         ended_at_ms: m.ended_at_ms,
         duration_ms: m.duration_ms,

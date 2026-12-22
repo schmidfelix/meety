@@ -589,6 +589,7 @@ fn is_live(s: &State, open: &Open) -> bool {
 
 fn summary_page(s: &State, open: &Open, m: &Meeting, k: &Rc<Kit>) -> El {
     let facts = [Some(m.day.clone()), Some(format!("{} Uhr", m.time)), m.duration_ms.map(duration), m.app.clone()];
+    let planned = m.planned.clone().filter(|p| *p != open.title.text);
     let title = text_input(&open.title, TITLE)
         .key(TITLE_FIELD)
         .label("Titel")
@@ -630,7 +631,7 @@ fn summary_page(s: &State, open: &Open, m: &Meeting, k: &Rc<Kit>) -> El {
     let mut page = col()
         .child(title)
         .child(
-            text(facts.into_iter().flatten().collect::<Vec<_>>().join(" · "))
+            text(facts.into_iter().chain([planned]).flatten().collect::<Vec<_>>().join(" · "))
                 .font(k.ty.ui)
                 .color(k.c.text_muted)
                 .wrap()

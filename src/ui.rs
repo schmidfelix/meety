@@ -134,7 +134,7 @@ impl State {
         self.home.clear();
         let mut day = None;
         for (i, m) in self.meetings.iter().enumerate() {
-            let title = fold(&m.title);
+            let title = fold(&format!("{} {}", m.title, m.planned.as_deref().unwrap_or_default()));
             if !words.iter().all(|w| title.contains(w)) {
                 continue;
             }

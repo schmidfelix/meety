@@ -96,6 +96,10 @@ const MIGRATIONS: &[&str] = &[
     DROP TABLE search;
     ALTER TABLE search_new RENAME TO search;
 ",
+    "
+    -- Einmal neu einlesen: Titel ohne App-Namen davor, Index mit KI- und Kalendertitel.
+    UPDATE meetings SET source_stamp = '';
+",
 ];
 
 /// Ein Meeting, wie es aus der Quelle kommt.
@@ -126,6 +130,8 @@ pub struct NewSegment {
 pub struct Meeting {
     pub id: String,
     pub title: String,
+    /// Titel des Termins; kann `title` gleichen.
+    pub planned: Option<String>,
     pub app: Option<String>,
     /// „Heute“, „Gestern“ oder „Donnerstag, 17. Dezember“.
     pub day: String,
@@ -259,11 +265,15 @@ fn transcript_differs(tx: &Transaction, m: &NewMeeting) -> Result<bool> {
     Ok(!old.is_empty() && !new.eq(old))
 }
 
-/// Der angezeigte Titel: der eigene, sonst statt eines Platzhalters der von der KI, sonst der aus Hex.
-const TITLE: &str = "coalesce(user_title, CASE WHEN default_title THEN ai_title END, title)";
+/// Der angezeigte Titel: der eigene, sonst der von der KI, sonst der aus Hex.
+const TITLE: &str = "coalesce(user_title, ai_title, title)";
+/// Der Titel des Termins; Platzhalter aus App und Uhrzeit sind keiner.
+const PLANNED: &str = "CASE WHEN NOT default_title THEN title END";
 
+/// Zu finden ist ein Meeting unter dem angezeigten Titel und dem des Termins.
 fn index_title(tx: &Transaction, id: &str) -> Result<()> {
-    let title = tx.query_row(&format!("SELECT {TITLE} FROM meetings WHERE id = ?1"), [id], |r| r.get(0))?;
+    let sql = format!("SELECT {TITLE} || coalesce(char(10) || {PLANNED}, '') FROM meetings WHERE id = ?1");
+    let title = tx.query_row(&sql, [id], |r| r.get(0))?;
     index_text(tx, id, "title", title)
 }
 
@@ -285,6 +295,7 @@ fn meeting(r: &Row) -> rusqlite::Result<Meeting> {
     let (day, weekday): (String, usize) = (r.get(2)?, r.get(4)?);
     Ok(Meeting {
         id: r.get(7)?,
+        planned: r.get(9)?,
         title: if title.is_empty() { "Ohne Titel".into() } else { title },
         app: r.get(0)?,
         duration_ms: r.get(1)?,
@@ -324,8 +335,9 @@ fn day_label(day: &str, weekday: usize, today: &str, yesterday: &str) -> String 
 
 /// Alle Meetings, neueste zuerst.
 pub fn meetings(conn: &Connection) -> Result<Vec<Meeting>> {
-    let mut q =
-        conn.prepare(&format!("SELECT {MEETING_COLUMNS}, id, {TITLE} FROM meetings ORDER BY started_at_ms DESC, id"))?;
+    let mut q = conn.prepare(&format!(
+        "SELECT {MEETING_COLUMNS}, id, {TITLE}, {PLANNED} FROM meetings ORDER BY started_at_ms DESC, id"
+    ))?;
     let rows = q.query_map([], meeting)?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
@@ -644,7 +656,7 @@ pub mod tests {
     }
 
     #[test]
-    fn titles_from_the_user_beat_hex_and_hex_beats_the_ai() {
+    fn titles_from_the_user_beat_the_ai_and_the_ai_beats_hex() {
         let mut conn = setup("titel");
         let title = |c: &Connection| meetings(c).unwrap()[0].title.clone();
         let finish = |c: &mut Connection, title: Option<&str>| {
@@ -665,9 +677,11 @@ pub mod tests {
         assert_eq!(search(&conn, "Eigener").unwrap().len(), 1);
         rename_meeting(&mut conn, "m1", "").unwrap();
         assert_eq!(title(&conn), "Anders");
-        // Ein richtiger Titel, etwa aus dem Kalender, geht dem der KI vor.
+        // Der Titel des Termins steht dahinter zurück, bleibt aber sichtbar und auffindbar.
         save(&mut conn, &NewMeeting { title: "Jour fixe".into(), default_title: false, ..meeting("m1", 1) }).unwrap();
-        assert_eq!(title(&conn), "Jour fixe");
+        assert_eq!(title(&conn), "Anders");
+        assert_eq!(meetings(&conn).unwrap()[0].planned.as_deref(), Some("Jour fixe"));
+        assert_eq!(search(&conn, "Jour").unwrap().len(), 1);
     }
 
     #[test]
