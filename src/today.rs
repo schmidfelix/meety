@@ -77,9 +77,11 @@ pub fn block(s: &State, width: f32, height: f32, k: &Kit) -> Option<El> {
     let ahead_few = if unfolded { few.saturating_sub(now.len()).max(1) } else { 0 };
     let visible = now.iter().take(few).chain(ahead.iter().take(ahead_few));
     let first = visible.copied().find(|u| !points(u).is_empty()).filter(|_| height >= ROOMY);
+    let next_up = now.first().filter(|u| !u.running).map(|u| &u.event.id);
     let line = |u: &&Upcoming| {
         let open = today.unfolded.get(&u.event.id).copied().unwrap_or(first.is_some_and(|f| f.event.id == u.event.id));
-        event(s, u, open, width, k)
+        // One circle for the meeting to record now, the others show their own on demand.
+        event(s, u, open, u.running || next_up == Some(&u.event.id), width, k)
     };
     let shown = |few: usize| if today.all { usize::MAX } else { few };
     let events: Vec<El> = now.iter().take(shown(few)).map(line).collect();
@@ -93,7 +95,7 @@ pub fn block(s: &State, width: f32, height: f32, k: &Kit) -> Option<El> {
         })
     });
     let head = |label: &str| text(label.to_owned()).font(k.ty.ui_medium).color(k.c.text_muted).role("heading");
-    let today_head = (!now.is_empty()).then(|| head("Today").pb(4.0));
+    let today_head = (!now.is_empty()).then(|| head("Coming up").pb(4.0));
     let next = ahead.first().and_then(|u| u.day.as_ref()).map(|day| {
         let count = match ahead.len() {
             1 => "1 event".into(),
@@ -127,7 +129,7 @@ pub fn points(u: &Upcoming) -> &[Point] {
     if u.points.is_empty() { &u.todos } else { &u.points }
 }
 
-fn event(s: &State, u: &Upcoming, open: bool, width: f32, k: &Kit) -> El {
+fn event(s: &State, u: &Upcoming, open: bool, now: bool, width: f32, k: &Kit) -> El {
     let id = &u.event.id;
     let foldable = !points(u).is_empty();
     let hours = if u.running { format!("until {}", &u.when[u.when.len() - 5..]) } else { u.when.clone() };
@@ -135,7 +137,7 @@ fn event(s: &State, u: &Upcoming, open: bool, width: f32, k: &Kit) -> El {
     let title = text(u.event.title.clone()).font(TextStyle::new(14.0, 500.0).lh(20.0)).color(k.c.text_base).truncate();
     let noted = s.notes_for(&u.event).is_some();
     let noted = noted.then(|| icon(&NOTES, 13.0).color(k.c.icon_muted).ml(6.0).label("With your notes"));
-    let line = row().grow(1.0).min_w(0.0).min_h(30.0).center_y().radius(8.0);
+    let line = row().grow(1.0).min_w(0.0).min_h(30.0).center_y().radius(8.0).px(8.0).ml(-8.0);
     let line = line.child(row().w(HOURS).child(hours)).child(title.shrink()).children(noted);
     let of = u.event.clone();
     let line = k
@@ -158,7 +160,8 @@ fn event(s: &State, u: &Upcoming, open: bool, width: f32, k: &Kit) -> El {
         manage::small(&record::RECORD, "Record this meeting", &format!("record-{id}"), k)
             .on_press(move |s: &mut State, tx: &mut Tx| s.record_event(&of, tx))
     });
-    let line = row().w_full().gap(4.0).center_y().child(line).children(fold).children(record);
+    let record = record.map(|r| if now { r } else { r.group_opacity(0.0, 1.0) });
+    let line = row().hover_group().w_full().gap(4.0).center_y().child(line).children(fold).children(record);
     let points = points(u).iter().enumerate().filter(|_| open);
     let points = points.map(|(i, p)| point(s, u, i, p, width, k).pl(HOURS));
     col().w_full().child(line).children(points).key(format!("today-{id}"))
