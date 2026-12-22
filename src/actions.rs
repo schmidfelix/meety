@@ -80,6 +80,16 @@ impl WorkHours {
         Ok(())
     }
 
+    /// The day of this point in time is one of work.
+    pub fn includes_day(&self, conn: &Connection, ms: i64) -> Result<bool> {
+        Ok(self.works_on(plus(conn, &date(conn, ms)?, 0)?.1))
+    }
+
+    /// On a day of work, but work has ended.
+    pub fn is_over(&self, conn: &Connection, now: i64) -> Result<bool> {
+        Ok(self.includes_day(conn, now)? && now >= at(conn, &date(conn, now)?, self.end)?)
+    }
+
     /// `weekday` from Sunday, as SQLite counts.
     fn works_on(&self, weekday: usize) -> bool {
         self.days[(weekday + 6) % 7]
@@ -1291,6 +1301,9 @@ mod tests {
             assert!(WorkHours { days, start, end }.save(&s.conn).is_err());
         }
         assert_eq!(WorkHours::load(&s.conn).unwrap(), early, "unchanged");
+        let over = |day: &str, time: &str| early.is_over(&s.conn, s.at(day, time)).unwrap();
+        // A Wednesday is free here, so its evening is not the end of work.
+        assert!(!over("2026-05-07", "07:00") && over("2026-05-07", "23:30") && !over("2026-05-06", "23:30"));
         // Not on Wednesday, and the day begins at half past seven.
         s.run(&*answer(ANSWER));
         let start = |s: &Setup| match s.list().actions[0].draft {

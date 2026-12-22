@@ -156,8 +156,11 @@ fn main() {
             });
             let (app, dir) = (handle.clone(), data_dir.clone());
             std::thread::spawn(move || match db::open(&dir) {
-                Ok(mut conn) => briefing::watch(&mut conn, &jobs::ask_claude, &changed, |list| {
-                    app.update(move |s: &mut ui::State, _| s.set_today(list));
+                Ok(mut conn) => briefing::watch(&mut conn, &jobs::ask_claude, &changed, |list, over| {
+                    app.update(move |s: &mut ui::State, _| {
+                        s.today.over = over;
+                        s.set_today(list);
+                    });
                 }),
                 Err(e) => eprintln!("Cannot prepare for events: {e}"),
             });

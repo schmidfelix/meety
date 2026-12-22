@@ -1,5 +1,6 @@
-//! Briefings: what to know before an event today, from the earlier meetings that belong to it. Open to-dos are there
-//! at once; at most three points by the AI follow shortly before the event. Blocks, so not for the UI thread.
+//! Briefings: what to know before an event of today or the next day of work, from the earlier meetings that belong to
+//! it. Open to-dos are there at once; at most three points by the AI follow shortly before the event, or once the user
+//! opens its page on an earlier day. Blocks, so not for the UI thread.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::AtomicBool;
@@ -10,6 +11,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
+use crate::actions::{self, WorkHours};
 use crate::calendar::{self, Access, Event, Reply, words};
 use crate::chat::Ask;
 use crate::db::{self, Meeting, Result, split_lines};
@@ -22,6 +24,8 @@ const MAX_POINTS: usize = 3;
 const MEETINGS: usize = 3;
 /// The AI is asked this long before an event at the earliest, by then most things have settled.
 const AHEAD: i64 = 3 * 60 * 60 * 1000;
+/// The next day of work with events is looked for within this many days.
+const DAYS: i64 = 7;
 /// Per event, including failures and the calls after its meetings have changed.
 const MAX_CALLS: i64 = 3;
 const POLL: Duration = Duration::from_secs(60);
@@ -30,12 +34,14 @@ const REST: Duration = Duration::from_secs(15 * 60);
 /// Of a summary the user has written a lot into.
 const MAX_LINES: usize = 80;
 
-/// An event of today that is not over yet.
+/// An event of today that is not over yet, or one of the next day of work.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Upcoming {
     pub event: Event,
     /// "14:00–14:30", local time.
     pub when: String,
+    /// "Tomorrow, December 23" or "Monday, January 4". `None`: today. Only then a recording may join by itself.
+    pub day: Option<String>,
     /// It has begun.
     pub running: bool,
     /// Where its series is filed.
@@ -49,6 +55,13 @@ pub struct Upcoming {
     pub todos: Vec<Point>,
     /// The AI will still get to it.
     pub pending: bool,
+}
+
+impl Upcoming {
+    /// "Today, 14:00–14:30"
+    pub fn when_and_day(&self) -> String {
+        format!("{}, {}", self.day.as_deref().unwrap_or("Today"), self.when)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -84,6 +97,8 @@ struct History {
     state: String,
     /// A summary is still to come, better wait for it.
     waiting: bool,
+    /// There is something to ask the AI, and it may still be asked.
+    open: bool,
     todos: Vec<Point>,
     /// For the AI.
     text: String,
@@ -91,24 +106,29 @@ struct History {
     sources: Vec<Source>,
 }
 
-/// Runs as long as the app. `show` gets the list at the beginning and whenever it has changed, or may have (`changed`).
-pub fn watch(conn: &mut Connection, ask: &Ask, changed: &Receiver<()>, show: impl Fn(Vec<Upcoming>)) {
+/// Runs as long as the app. `show` gets the list at the beginning and whenever it has changed, or may have (`changed`),
+/// along with whether work is over for today. An id in `changed`: the user opened the page of this event.
+pub fn watch(conn: &mut Connection, ask: &Ask, changed: &Receiver<Option<String>>, show: impl Fn(Vec<Upcoming>, bool)) {
     let (mut writer, mut shown) = (Writer::new(), None);
     let mut next = Instant::now();
     loop {
         // While meetings change, the AI has to wait for its regular turn.
         let its_turn = Instant::now() >= next;
         let mut round = || {
-            let events = today(conn, now())?;
+            let mut events = coming(conn, now())?;
             // Moved or renamed in the calendar: the notes go along.
             for event in &events {
                 if let Some(notes) = live::waiting_for(conn, event)? {
                     live::plan(conn, &notes, event)?;
                 }
             }
+            let work = WorkHours::load(conn)?;
+            let tonight = midnight(conn, now())?;
+            events.retain(|e| e.start_ms < tonight || work.includes_day(conn, e.start_ms).unwrap_or(true));
             let list: Vec<_> = gather(conn, &events, now())?.into_iter().map(|(u, _)| u).collect();
+            let list = (list, work.is_over(conn, now())?);
             if shown.as_ref() != Some(&list) {
-                show(list.clone());
+                show(list.0.clone(), list.1);
                 shown = Some(list);
             }
             if its_turn { writer.round(conn, ask, &events, now()) } else { Ok(false) }
@@ -121,8 +141,13 @@ pub fn watch(conn: &mut Connection, ask: &Ask, changed: &Receiver<()>, show: imp
             next = Instant::now() + POLL;
         }
         match changed.recv_timeout(next.saturating_duration_since(Instant::now())) {
-            Ok(()) => {
-                while changed.try_recv().is_ok() {}
+            Ok(first) => {
+                let opened: Vec<String> = std::iter::once(first).chain(changed.try_iter()).flatten().collect();
+                if !opened.is_empty() {
+                    // Somebody is waiting for these.
+                    next = Instant::now();
+                    writer.wanted.extend(opened);
+                }
                 // The interface may have hidden what is still true.
                 shown = None;
             }
@@ -136,21 +161,25 @@ pub fn now() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64)
 }
 
-/// The rest of today, earliest first. Empty without access to the calendar.
-fn today(conn: &Connection, now: i64) -> Result<Vec<Event>> {
+/// When today ends.
+fn midnight(conn: &Connection, now: i64) -> Result<i64> {
+    actions::at(conn, &actions::date(conn, now)?, 24 * 60)
+}
+
+/// The rest of today and the days after it, earliest first. Empty without access to the calendar.
+fn coming(conn: &Connection, now: i64) -> Result<Vec<Event>> {
     if calendar::access() != Access::Granted {
         return Ok(Vec::new());
     }
-    let midnight = "SELECT unixepoch(?1 / 1000, 'unixepoch', 'localtime', 'start of day', '+1 day', 'utc') * 1000";
-    let midnight = conn.query_row(midnight, [now], |r| r.get(0))?;
-    let mut events = calendar::events(now, midnight)?;
+    let last = actions::at(conn, &actions::date(conn, now)?, (DAYS + 1) * 24 * 60)?;
+    let mut events = calendar::events(now, last)?;
     events.retain(counts);
     Ok(events)
 }
 
-/// An event of today by the identifier its notes were saved with. `None` once it is over or gone.
+/// A coming event by the identifier its notes were saved with. `None` once it is over or gone.
 pub fn of_event(conn: &Connection, id: &str) -> Result<Option<Upcoming>> {
-    let events = today(conn, now())?;
+    let events = coming(conn, now())?;
     let event = events.iter().find(|e| e.is(id)).map_or(&[][..], std::slice::from_ref);
     Ok(gather(conn, event, now())?.pop().map(|(u, _)| u))
 }
@@ -159,19 +188,27 @@ fn counts(e: &Event) -> bool {
     !e.all_day && !e.canceled && calendar::my_reply(e) != Some(Reply::Declined) && !calendar::is_placeholder(e)
 }
 
+/// Of the events after today, only those of the first day that has any.
 fn gather(conn: &Connection, events: &[Event], now: i64) -> Result<Vec<(Upcoming, History)>> {
     if events.is_empty() {
         return Ok(Vec::new());
     }
     let past = Past::load(conn)?;
+    let tonight = midnight(conn, now)?;
+    let mut next_day: Option<String> = None;
     let mut all = Vec::new();
     for event in events {
+        let day = (event.start_ms >= tonight).then(|| db::date_of(conn, event.start_ms)).transpose()?;
+        if day.is_some() && next_day.is_some() && day != next_day {
+            break;
+        }
         let found = past.of(conn, event)?;
         // Out of the calendar of somebody else, and nothing to do with any meeting.
         if calendar::my_reply(event).is_none() && found.is_empty() {
             continue;
         }
-        let history = history(conn, &found, event)?;
+        next_day.clone_from(&day);
+        let mut history = history(conn, &found, event)?;
         let stored: Option<(String, i64, Option<String>)> = conn
             .query_row("SELECT state, calls, points FROM briefings WHERE event_id = ?1", [&event.id], |r| {
                 Ok((r.get(0)?, r.get(1)?, r.get(2)?))
@@ -186,16 +223,24 @@ fn gather(conn: &Connection, events: &[Event], now: i64) -> Result<Vec<(Upcoming
                 point.text = spelling::corrected(&point.text, &spelling::corrections(conn, &source.meeting)?);
             }
         }
-        let soon = event.start_ms > now && event.start_ms - now <= AHEAD;
+        history.open = !history.meetings.is_empty() && points.is_none() && calls < MAX_CALLS;
+        // Never the evening before, unless the user asks for it.
+        let soon = day.is_none() && event.start_ms > now && event.start_ms - now <= AHEAD;
+        let tomorrow = event.start_ms < midnight(conn, tonight)?;
+        let day = day.map(|day| match day.split_once(", ") {
+            Some((_, date)) if tomorrow => format!("Tomorrow, {date}"),
+            _ => day,
+        });
         let when = "SELECT strftime('%H:%M', ?1 / 1000, 'unixepoch', 'localtime')
                     || '–' || strftime('%H:%M', ?2 / 1000, 'unixepoch', 'localtime')";
         let upcoming = Upcoming {
             event: event.clone(),
             when: conn.query_row(when, [event.start_ms, event.end_ms], |r| r.get(0))?,
+            day,
             running: event.start_ms <= now,
             folder: past.filed(conn, event)?,
             meetings: history.meetings.clone(),
-            pending: soon && !history.meetings.is_empty() && points.is_none() && calls < MAX_CALLS,
+            pending: soon && history.open,
             points: points.unwrap_or_default(),
             todos: history.todos.iter().take(MAX_POINTS).cloned().collect(),
         };
@@ -370,7 +415,8 @@ fn history(conn: &Connection, found: &[&Meeting], event: &Event) -> Result<Histo
             }
             notes.push('\n');
         }
-        h.text += &format!("Meeting \"{}\", {}\n\nNotes:\n{notes}", one_line(&m.title), m.day);
+        h.text +=
+            &format!("Meeting \"{}\", {}\n\nNotes:\n{notes}", one_line(&m.title), db::date_of(conn, m.started_at_ms)?);
         h.text += &if excerpts.is_empty() { "\n".into() } else { format!("\nExcerpts:\n{excerpts}\n") };
         h.meetings.push(m.id.clone());
         if h.meetings.len() == MEETINGS {
@@ -385,11 +431,13 @@ struct Writer {
     /// State per event in the last round. While somebody is editing a summary, it changes from round to round.
     before: HashMap<String, String>,
     resume: Instant,
+    /// Events whose page the user has opened: asked once, however far away they are.
+    wanted: HashSet<String>,
 }
 
 impl Writer {
     fn new() -> Self {
-        Writer { before: HashMap::new(), resume: Instant::now() }
+        Writer { before: HashMap::new(), resume: Instant::now(), wanted: HashSet::new() }
     }
 
     /// Writes the next briefing that is due, one call at most. `true`: there may be more to do.
@@ -398,14 +446,19 @@ impl Writer {
         let all = gather(conn, events, now)?;
         let states = all.iter().map(|(u, h)| (u.event.id.clone(), h.state.clone())).collect();
         let before = std::mem::replace(&mut self.before, states);
+        self.wanted.retain(|id| all.iter().any(|(u, h)| u.event.id == *id && h.open));
         let due = |(u, h): &&(Upcoming, History)| {
-            u.pending && !h.waiting && before.get(&u.event.id).is_some_and(|state| *state == h.state)
+            (u.pending || self.wanted.contains(&u.event.id))
+                && !h.waiting
+                && before.get(&u.event.id).is_some_and(|state| *state == h.state)
         };
         match all.iter().find(due) {
             Some((u, h)) if Instant::now() >= self.resume => {
                 let done = write(conn, ask, &u.event, h);
                 if done.is_err() {
                     self.resume = Instant::now() + REST;
+                } else {
+                    self.wanted.remove(&u.event.id);
                 }
                 done
             }
@@ -430,7 +483,8 @@ fn write(conn: &mut Connection, ask: &Ask, event: &Event, h: &History) -> Result
         return Ok(false);
     }
     let system = ai::about(db::setting(conn, ai::ABOUT)?.as_deref()) + include_str!("../prompts/briefing.md");
-    let input = ai::block("event", &about_event(event)) + &ai::block("meetings", h.text.trim_end());
+    let about = format!("{}\nDate: {}", about_event(event), db::date_of(conn, event.start_ms)?);
+    let input = ai::block("event", &about) + &ai::block("meetings", h.text.trim_end());
     let request = ai::Request { system: &system, input: &input, model: "sonnet", effort: "low", mcp: None };
     let points = match ask(&request, &AtomicBool::new(false), &mut |_| {}) {
         Ok(answer) => parse(&answer, &h.sources),
@@ -489,7 +543,6 @@ mod tests {
     use crate::{ai::Line, trash};
 
     const HOUR: i64 = 60 * 60 * 1000;
-    /// Noon.
     const NOW: i64 = 1_780_272_000_000 + 30 * 24 * HOUR;
 
     fn guest(name: &str, email: &str) -> Attendee {
@@ -726,6 +779,50 @@ mod tests {
         }
         writer.round(&mut conn, &never, &[], e.end_ms + 1).unwrap();
         assert_eq!(count(&conn), 0, "gone after the event");
+    }
+
+    #[test]
+    fn of_the_days_ahead_only_the_next_with_events_and_asked_only_on_request() {
+        let mut conn = setup("briefing-ahead");
+        let e = event("e", Some("s"), "Weekly", &[("anna@nordwind.example", "anna@nordwind.example")]);
+        simple(&mut conn, "m1", 7, Some(&e));
+        let day = 24 * HOUR;
+        let now = midnight(&conn, NOW).unwrap() - 12 * HOUR;
+        let at = |id: &str, from: i64| Event { id: id.into(), start_ms: from, end_ms: from + HOUR / 2, ..e.clone() };
+        let foreign = Event { series: None, title: "Lunch".into(), attendees: vec![], ..at("f", now + day) };
+        let list =
+            [at("a", now + HOUR), foreign, at("b", now + 2 * day), at("c", now + 2 * day), at("d", now + 3 * day)];
+        let days: Vec<_> =
+            gather(&conn, &list, now).unwrap().into_iter().map(|(u, _)| (u.event.id, u.day.is_some())).collect();
+        let is = |id: &str, ahead| (id.to_owned(), ahead);
+        assert_eq!(days[0], is("a", false));
+        // Belongs to somebody else's calendar and to no meeting, so its day does not count.
+        assert_eq!(days[1..], [is("b", true), is("c", true)]);
+        let label = |from| gather(&conn, &[at("x", from)], now).unwrap().remove(0).0.when_and_day();
+        assert!(label(now + HOUR).starts_with("Today, "));
+        assert!(label(now + day).starts_with("Tomorrow, "));
+        assert!(label(now + 2 * day).contains("day, ") && !label(now + 2 * day).starts_with("To"));
+
+        // Shortly before midnight, for right after it.
+        let late = now + 11 * HOUR;
+        let night = [at("n", late + 2 * HOUR)];
+        let mut writer = Writer::new();
+        let never = |_: &ai::Request, _: &AtomicBool, _: &mut dyn FnMut(ai::Event)| panic!("asked the evening before");
+        for _ in 0..3 {
+            assert!(!writer.round(&mut conn, &never, &night, late).unwrap());
+        }
+        writer.wanted.insert("n".into());
+        let ask = |r: &ai::Request, _: &AtomicBool, _: &mut dyn FnMut(ai::Event)| {
+            assert!(r.input.contains("\nDate: ") && !r.input.contains("Tomorrow"), "{}", r.input);
+            Ok(ANSWER.into())
+        };
+        assert!(writer.round(&mut conn, &ask, &night, late).unwrap());
+        assert_eq!(gather(&conn, &night, late).unwrap()[0].0.points.len(), 1);
+        // Something changes later that evening: nobody has opened the page again.
+        db::save_summary(&mut conn, "m1", "<p>Changed</p>").unwrap();
+        for _ in 0..3 {
+            assert!(!writer.round(&mut conn, &never, &night, late).unwrap());
+        }
     }
 
     #[test]

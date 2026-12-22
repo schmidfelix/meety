@@ -785,6 +785,14 @@ pub fn day_of(conn: &Connection, ms: i64) -> Result<String> {
     )?)
 }
 
+/// The same as a date that stays right, for texts that are read on another day.
+pub fn date_of(conn: &Connection, ms: i64) -> Result<String> {
+    let sql = "SELECT date(?1 / 1000, 'unixepoch', 'localtime'),
+         CAST(strftime('%w', ?1 / 1000, 'unixepoch', 'localtime') AS INTEGER), strftime('%Y', 'now', 'localtime')";
+    let label = |r: &rusqlite::Row| Ok(day_label(&r.get::<_, String>(0)?, r.get(1)?, &r.get::<_, String>(2)?, ""));
+    Ok(conn.query_row(sql, [ms], label)?)
+}
+
 /// The current transcript version of every meeting.
 pub fn transcript_versions(conn: &Connection) -> Result<HashMap<String, i64>> {
     let mut q = conn.prepare("SELECT id, transcript_version FROM meetings")?;

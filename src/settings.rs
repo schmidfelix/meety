@@ -266,7 +266,7 @@ impl State {
         let Ok(new) = typed_hours(saved, edits) else { return };
         if new != *saved {
             saved.clone_from(&new);
-            self.change(move |conn| new.save(conn), |_, (), _| {});
+            self.change(move |conn| new.save(conn), |s, (), _| s.refresh_today());
         }
     }
 

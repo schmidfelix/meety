@@ -269,6 +269,7 @@ impl State {
         open.slides = false;
         open.event = self.event_of(&open.id).cloned().map(Box::new);
         self.open = Some(open);
+        self.want_briefing();
         self.load_transcript(tx);
         self.reload();
         self.load_choices();
@@ -851,7 +852,11 @@ pub fn toolbar(s: &State, width: f32, k: &Kit) -> El {
             .child(k.interactive(format(&BOLD, "Bold", "format-bold", open.doc.has_mark(&Mark::Bold), |d| {
                 d.toggle_mark(Mark::Bold)
             })))
-            .child(el().size(1.0, 16.0).mx(6.0).fill(k.c.border_base));
+            // On the empty page of an event of another day, nothing follows.
+            .children(
+                (!open.is_blank() || open.event.as_ref().is_none_or(|u| u.day.is_none()))
+                    .then(|| el().size(1.0, 16.0).mx(6.0).fill(k.c.border_base)),
+            );
     }
     if !open.is_blank() {
         bar = bar.child(copy::button(s, copy::PAGE, None, k));

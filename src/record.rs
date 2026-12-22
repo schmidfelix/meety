@@ -394,7 +394,8 @@ pub fn toolbar(s: &State, k: &Kit) -> Option<El> {
         let home = s.open.is_none() && s.settings.is_none();
         let starting = s.record.starting.is_some();
         let event = s.open.as_ref().filter(|o| live::is_event(&o.id) && s.settings.is_none());
-        let event = event.and_then(|o| Some(o.event.as_ref()?.event.clone()));
+        // Whatever is said now is not the meeting of another day.
+        let event = event.and_then(|o| Some(o.event.as_ref().filter(|u| u.day.is_none())?.event.clone()));
         return ((home || event.is_some()) && s.back.is_some()).then(|| {
             let label = text(if starting { "Starting…" } else { "Record" }).font(k.ty.ui_medium).color(k.c.text_base);
             let chip = chip(k, vec![dot(k), label]).key("record");

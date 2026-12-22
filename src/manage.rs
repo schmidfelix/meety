@@ -1342,12 +1342,13 @@ pub fn meta(s: &State, m: &Meeting, open: &Open, width: f32, k: &Kit) -> El {
     line
 }
 
-/// "Thursday, March 5" as "Thu, Mar 5" or, without the weekday, "Mar 5".
+/// "Thursday, March 5" as "Thu, Mar 5" ("Tomorrow" stays) or, without the weekday, "Mar 5".
 pub fn short_day(day: &str, weekday: bool) -> String {
     let short = |s: &str| s.chars().take(3).collect::<String>();
     let Some((name, date)) = day.split_once(", ") else { return day.into() };
     let date = date.split_once(' ').map_or(date.to_owned(), |(month, rest)| format!("{} {rest}", short(month)));
-    if weekday { format!("{}, {date}", short(name)) } else { date }
+    let name = if name == "Tomorrow" { name.into() } else { short(name) };
+    if weekday { format!("{name}, {date}") } else { date }
 }
 
 fn hashed(tags: &[String]) -> String {

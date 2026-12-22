@@ -64,7 +64,7 @@ pub struct Back {
     /// Meetings the user wants summarized now.
     pub wanted: Sender<String>,
     /// Briefings are to be looked at again.
-    pub today: Sender<()>,
+    pub today: Sender<Option<String>>,
     /// Folder of the database; every chat opens a connection of its own.
     pub dir: PathBuf,
     pub hex: live::Hex,
@@ -243,7 +243,7 @@ impl State {
         let loose = self.record.loose.iter().enumerate().filter(|(_, l)| {
             let title = fold(&record::loose_title(l));
             let fits = if words.is_empty() { everywhere } else { words.iter().all(|w| title.contains(w)) };
-            // The current recording is in the toolbar, and notes for an event of today are with it.
+            // The current recording is in the toolbar, and notes for an event in the block above are with it.
             let in_today = words.is_empty()
                 && live::is_event(&l.id)
                 && l.event.as_ref().is_some_and(|e| self.today.list.iter().any(|u| u.event.is(&e.id)));

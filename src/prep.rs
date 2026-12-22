@@ -30,7 +30,7 @@ pub fn upcoming(conn: &Connection, notes: &str) -> Result<Option<Upcoming>> {
 }
 
 pub fn for_ai(event: Option<&Upcoming>, notes: Option<&live::Notes>) -> String {
-    let about = event.map(|u| format!("{}\nToday, {}", briefing::about_event(&u.event), u.when));
+    let about = event.map(|u| format!("{}\n{}", briefing::about_event(&u.event), u.when_and_day()));
     let mut input = "This chat helps to prepare one event.\n".to_owned();
     input += &ai::block("event", about.as_deref().unwrap_or("(over)"));
     if event.is_none_or(|u| u.meetings.is_empty()) {
@@ -65,7 +65,7 @@ impl State {
             .unwrap_or_else(|| live::event_notes(&event.id))
     }
 
-    /// The event of today this page is about.
+    /// The coming event this page is about.
     pub fn event_of(&self, page: &str) -> Option<&Upcoming> {
         let own = |u: &&Upcoming| live::event_of(page).is_some_and(|e| u.event.is(e));
         let mut list = self.today.list.iter();
@@ -126,11 +126,11 @@ impl State {
     }
 
     /// Hex began to record by itself. Only if the recording has the name of an event as well as its time, the notes
-    /// for it join without asking.
+    /// for it join without asking. Never those for another day.
     pub fn join_event(&mut self, tx: &mut Tx) {
         let Some(r) = self.record.current.as_ref().filter(|r| r.status == Status::Recording) else { return };
         let (Some(title), true) = (&r.title, self.record.starting.is_none()) else { return };
-        let events: Vec<Event> = self.today.list.iter().map(|u| u.event.clone()).collect();
+        let events: Vec<Event> = self.today.list.iter().filter(|u| u.day.is_none()).map(|u| u.event.clone()).collect();
         let recording = calendar::Recording { start_ms: r.started_at_ms, duration_ms: None, title, app: None };
         let Assignment::Sure(event) = calendar::assign(&recording, &events) else { return };
         if !calendar::names(title, &event.title) {
@@ -236,7 +236,9 @@ pub fn meta(s: &State, open: &Open, width: f32, k: &Kit) -> Option<El> {
         names += &format!(" +{more}");
     }
     let people = (!names.is_empty()).then(|| label(names).truncate().shrink().min_w(0.0));
-    let line = row().key("meta").w_full().gap(14.0).py(5.0).center_y().child(label(u.when.clone()).nowrap());
+    let day = u.day.as_ref().map(|day| manage::short_day(day, true) + ", ");
+    let when = day.unwrap_or_default() + &u.when;
+    let line = row().key("meta").w_full().gap(14.0).py(5.0).center_y().child(label(when).nowrap());
     Some(line.children(folder).children(people))
 }
 
@@ -414,6 +416,46 @@ mod tests {
         rt.frame(1.0 / 60.0);
         tap(&mut rt, "event-a");
         assert_eq!(page(&rt.state).0, "r1", "the event leads to its recording");
+    }
+
+    #[test]
+    fn notes_for_another_day_never_join_what_is_recorded_now() {
+        let (mut rt, dir) = start("prep-tomorrow");
+        prepared(&mut rt);
+        let other_day = |s: &mut State, day: Option<&str>| {
+            let mut list = events();
+            list[0].day = day.map(Into::into);
+            s.set_today(list);
+        };
+        rt.update(move |s, _| other_day(s, Some("Tomorrow, December 23")));
+        // Same title and, only here, the same time.
+        hex(&mut rt, "r1", Some("Nordwind weekly"), Status::Recording);
+        assert_eq!(rt.state.record.loose.iter().filter(|l| l.id == "event-a").count(), 1);
+        assert!(rows(&dir).iter().all(|(id, ..)| id != "r1"));
+        // On its page, a new recording is one of its own.
+        hex(&mut rt, "r1", Some("Nordwind weekly"), Status::Finished);
+        tap(&mut rt, "today-next");
+        tap(&mut rt, "event-a");
+        cli(&dir, r#"{"status":"done","changed":true,"id":"r2"}"#);
+        rt.update(|s, tx| s.record(tx));
+        assert!(live::is_draft(page(&rt.state).0));
+        hex(&mut rt, "r2", None, Status::Recording);
+        assert_eq!(page(&rt.state).0, "r2");
+        rt.state.back.as_ref().unwrap().store.flush();
+        let rows = rows(&dir);
+        assert!(rows.iter().any(|(id, html, _)| id == "event-a" && html.contains("price")), "{rows:?}");
+        assert!(rows.iter().all(|(id, html, prep)| id == "event-a" || !html.contains("price") && prep.is_none()));
+        let conn = db::open(&dir).unwrap();
+        let of: Option<String> =
+            conn.query_row("SELECT max(event_id) FROM notes WHERE id = 'r2'", [], |r| r.get(0)).unwrap();
+        assert_eq!(of, None);
+        // The very same on the day itself.
+        rt.update(move |s, _| {
+            s.record.current = None;
+            other_day(s, None);
+        });
+        hex(&mut rt, "r3", Some("Nordwind weekly"), Status::Recording);
+        assert!(rt.state.record.loose.iter().all(|l| l.id != "event-a"));
     }
 
     #[test]

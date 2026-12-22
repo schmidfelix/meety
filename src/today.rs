@@ -1,4 +1,4 @@
-//! The next events of today above the list of meetings, with what there is to know before them. See `briefing.rs`.
+//! The next events of today and the next day of work above the list of meetings, with what there is to know before them. See `briefing.rs`.
 
 use std::collections::HashMap;
 
@@ -20,6 +20,10 @@ const HOURS: f32 = 92.0;
 pub struct Today {
     pub list: Vec<Upcoming>,
     all: bool,
+    /// Work has ended for today.
+    pub over: bool,
+    /// The day the user folded (`false`) or unfolded, if it is not the one of today.
+    ahead: Option<(String, bool)>,
     /// Events the user folded (`false`) or unfolded.
     unfolded: HashMap<String, bool>,
     /// Recordings made for an event, by its identifier, until the import knows them.
@@ -44,12 +48,20 @@ impl State {
     /// Something changed that briefings may rest on.
     pub fn refresh_today(&self) {
         if let Some(back) = &self.back {
-            _ = back.today.send(());
+            _ = back.today.send(None);
+        }
+    }
+
+    /// The page of an event of another day is open: its briefing is due now, not only on the day.
+    pub fn want_briefing(&self) {
+        let event = self.open.as_ref().and_then(|o| o.event.as_ref()).filter(|u| u.day.is_some());
+        if let (Some(event), Some(back)) = (event, &self.back) {
+            _ = back.today.send(Some(event.event.id.clone()));
         }
     }
 }
 
-/// `None` where it does not belong, or if nothing is left for today.
+/// `None` where it does not belong, or if nothing is ahead.
 pub fn block(s: &State, width: f32, height: f32, k: &Kit) -> Option<El> {
     let today = &s.today;
     if today.list.is_empty() || !s.at_all() || s.manage.tag.is_some() {
@@ -58,13 +70,20 @@ pub fn block(s: &State, width: f32, height: f32, k: &Kit) -> Option<El> {
     // The list has to stay in view, also in the smallest window.
     let few = if height < 520.0 { 1 } else { SHOWN };
     // Only the next one that has something to say.
-    let first = today.list.iter().take(few).find(|u| !points(u).is_empty()).filter(|_| height >= ROOMY);
-    let shown = if today.all { today.list.len() } else { few };
-    let events = today.list.iter().take(shown).map(|u| {
+    let (now, ahead): (Vec<&Upcoming>, Vec<&Upcoming>) = today.list.iter().partition(|u| u.day.is_none());
+    // Today comes first. The next day only takes room once today has little left to say, or on request.
+    let unfolded = today.ahead.as_ref().filter(|(day, _)| ahead.first().is_some_and(|u| u.day.as_ref() == Some(day)));
+    let unfolded = unfolded.map_or(now.is_empty() || today.over, |(_, open)| *open);
+    let ahead_few = if unfolded { few.saturating_sub(now.len()).max(1) } else { 0 };
+    let visible = now.iter().take(few).chain(ahead.iter().take(ahead_few));
+    let first = visible.copied().find(|u| !points(u).is_empty()).filter(|_| height >= ROOMY);
+    let line = |u: &&Upcoming| {
         let open = today.unfolded.get(&u.event.id).copied().unwrap_or(first.is_some_and(|f| f.event.id == u.event.id));
         event(s, u, open, width, k)
-    });
-    let more = today.list.len().saturating_sub(few);
+    };
+    let shown = |few: usize| if today.all { usize::MAX } else { few };
+    let events: Vec<El> = now.iter().take(shown(few)).map(line).collect();
+    let more = now.len().saturating_sub(few) + if unfolded { ahead.len() - ahead_few.min(ahead.len()) } else { 0 };
     let more = (more > 0).then(|| {
         let label = if today.all { "Show less".into() } else { format!("{more} more") };
         let line = row().child(text(label).font(k.ty.ui).color(k.c.text_muted));
@@ -73,11 +92,35 @@ pub fn block(s: &State, width: f32, height: f32, k: &Kit) -> Option<El> {
             s.today.all = !s.today.all;
         })
     });
-    let head = text("Today").font(k.ty.ui_medium).color(k.c.text_muted).pb(4.0).role("heading");
+    let head = |label: &str| text(label.to_owned()).font(k.ty.ui_medium).color(k.c.text_muted).role("heading");
+    let today_head = (!now.is_empty()).then(|| head("Today").pb(4.0));
+    let next = ahead.first().and_then(|u| u.day.as_ref()).map(|day| {
+        let count = match ahead.len() {
+            1 => "1 event".into(),
+            n => format!("{n} events"),
+        };
+        let count = (!unfolded).then(|| text(count).font(k.ty.ui).color(k.c.text_muted));
+        let noted = !unfolded && ahead.iter().any(|u| s.notes_for(&u.event).is_some());
+        let noted = noted.then(|| icon(&NOTES, 13.0).color(k.c.icon_muted).label("With your notes"));
+        let arrow = if unfolded { &glyphs::CHEVRON_DOWN } else { &glyphs::CHEVRON_RIGHT };
+        let line =
+            row().child(head(day)).children(count).children(noted).child(icon(arrow, 12.0).color(k.c.icon_muted));
+        let day = day.clone();
+        let line = manage::pressed_chip(line, false, k).key("today-next").expanded(unfolded).on_press(
+            move |s: &mut State, tx: &mut Tx| {
+                tx.instant();
+                s.today.ahead = Some((day.clone(), !unfolded));
+            },
+        );
+        row().w_full().ml(-8.0).pt(if now.is_empty() { 0.0 } else { 4.0 }).child(line)
+    });
+    let later: Vec<El> = ahead.iter().take(if unfolded { shown(ahead_few) } else { 0 }).map(line).collect();
     let more = more.map(|m| row().w_full().pl(HOURS - 8.0).child(m));
     // Its text aligns with the rest of the column.
     let block = col().mt(14.0).px(14.0).py(10.0).mx(-14.0).radius(14.0).fill(k.c.layer_01);
-    Some(block.child(head).children(events).children(more).key("today"))
+    let (before, after) = if unfolded { (None, more) } else { (more, None) };
+    let block = block.children(today_head).children(events).children(before);
+    Some(block.children(next).children(later).children(after).key("today"))
 }
 
 pub fn points(u: &Upcoming) -> &[Point] {
@@ -111,7 +154,7 @@ fn event(s: &State, u: &Upcoming, open: bool, width: f32, k: &Kit) -> El {
         )
     });
     let of = u.event.clone();
-    let record = s.record.idle().then(|| {
+    let record = (s.record.idle() && u.day.is_none()).then(|| {
         manage::small(&record::RECORD, "Record this meeting", &format!("record-{id}"), k)
             .on_press(move |s: &mut State, tx: &mut Tx| s.record_event(&of, tx))
     });
@@ -195,6 +238,7 @@ pub mod tests {
         Upcoming {
             event,
             when: "14:00–14:30".into(),
+            day: None,
             running: false,
             folder: None,
             meetings: vec!["m1".into()],
@@ -202,6 +246,54 @@ pub mod tests {
             todos: vec![],
             pending: false,
         }
+    }
+
+    #[test]
+    fn the_next_day_takes_room_only_when_today_leaves_it() {
+        let (mut rt, _dir, _say) = opened("today-next", "Text");
+        let (asked, asks) = std::sync::mpsc::channel();
+        let list = |today: &[&str]| {
+            let mut list: Vec<_> = today.iter().map(|e| upcoming(e, "")).collect();
+            for id in ["x", "y", "z", "zz"] {
+                list.push(Upcoming { day: Some("Tomorrow, December 23".into()), ..upcoming(id, "Point") });
+            }
+            list
+        };
+        let show = |rt: &mut rune::Runtime<State>, today: &[&str], over: bool| {
+            let list = list(today);
+            rt.update(move |s, _| {
+                s.today.over = over;
+                s.set_today(list);
+            });
+            rt.frame(1.0 / 60.0);
+            let there = |e: &&str| rt.find(&format!("event-{e}")).is_some();
+            ["a", "b", "x", "y", "z", "zz"].into_iter().filter(there).collect::<Vec<_>>().join(" ")
+        };
+        rt.update(|s, tx| {
+            s.back.as_mut().unwrap().today = asked;
+            s.go(Place::All, tx);
+        });
+        assert_eq!(show(&mut rt, &["a", "b"], false), "a b", "only its line");
+        assert!(rt.find("point-x-0").is_none() && rt.find("today-more").is_none());
+        assert_eq!(show(&mut rt, &["a", "b"], true), "a b x", "work is over");
+        assert_eq!(show(&mut rt, &[], false), "x y z", "nothing left today");
+        assert!(rt.find("record-x").is_none() && rt.find("point-x-0").is_some());
+        rt.click("today-more");
+        assert_eq!(show(&mut rt, &[], false), "x y z zz");
+        rt.click("today-next");
+        assert_eq!(show(&mut rt, &[], false), "", "folded by hand");
+        rt.click("today-next");
+        assert_eq!(show(&mut rt, &["a"], false), "a x y z zz", "unfolded by hand");
+
+        // Only opening it asks for its briefing.
+        assert_eq!(asks.try_iter().flatten().count(), 0);
+        rt.click("event-a");
+        rt.update(|s, tx| s.back(tx));
+        rt.frame(1.0 / 60.0);
+        rt.click("event-x");
+        rt.frame(1.0 / 60.0);
+        assert_eq!(asks.try_iter().flatten().collect::<Vec<_>>(), ["x"]);
+        assert!(rt.find("record").is_none(), "what is said now is not the meeting of tomorrow");
     }
 
     #[test]
