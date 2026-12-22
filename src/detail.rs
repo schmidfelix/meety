@@ -410,19 +410,19 @@ impl State {
     /// Reloads the titles and, if one is open, the summary.
     pub fn reload(&self) {
         let Some(back) = &self.back else { return };
-        let open = self.open.as_ref().map(|o| (o.id.clone(), o.edits));
+        let open = self.open.as_ref().map(|o| (o.id.clone(), o.edits, o.event.as_ref().map(|u| u.event.clone())));
         let app = back.app.clone();
         back.store.run(move |conn| {
             let library = filing::library(conn).ok();
             let loose = live::loose_notes(conn).ok();
-            let loaded = open.map(|(id, edits)| {
+            let loaded = open.map(|(id, edits, event)| {
                 // Without a meeting there is no summary to speak of.
                 let summary = match db::title(conn, &id) {
                     Ok(None) => None,
                     _ => Some(db::summary(conn, &id).map_err(|e| e.to_string())),
                 };
                 let leftovers = trash::leftovers(conn, &id).ok().flatten();
-                let off = gate::is_off(conn, &id).unwrap_or(true);
+                let off = gate::is_page_off(conn, &id, event.as_ref()).unwrap_or(true);
                 (summary, live::notes(conn, &id).map_err(|e| e.to_string()), id, edits, leftovers, off)
             });
             app.update(move |s, tx| {

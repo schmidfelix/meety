@@ -536,6 +536,10 @@ pub fn answer(
         json!(read).to_string()
     });
     conn.execute("UPDATE turns SET read = ?2 WHERE id = ?1", params![turn, read])?;
+    // Turned off under the id of another copy of the event.
+    if let Some(marked) = event.as_ref().map_or(Ok(None), |e| gate::of_event(conn, &e.event))? {
+        meetings.insert(0, marked);
+    }
     let others = matches!(prompt, Prompt::AllMeetingsChat).then_some(&off);
     let about = About { meetings: &meetings, folder, others, confirmed: false };
     let result = gate::ask(ask, conn, &about, request, cancel, &mut |event| match event {

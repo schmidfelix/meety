@@ -784,7 +784,11 @@ pub fn plan(conn: &Connection, notes: &str, event: &calendar::Event) -> Result<(
     if changed > 0 {
         gate::follow(conn)?;
     }
-    Ok(())
+    // It may have been turned off under the id of another copy.
+    match gate::of_event(conn, event)? {
+        Some(marked) if marked != notes => gate::hand_over(conn, &marked, notes),
+        _ => Ok(()),
+    }
 }
 
 /// The notes waiting for an event, whichever of its copies they were written for.

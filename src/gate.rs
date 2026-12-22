@@ -20,7 +20,7 @@ use crate::detail::{self, line_icon};
 use crate::filing::Folder;
 use crate::manage::{Note, Place};
 use crate::ui::{BODY, State};
-use crate::{ai, calendar, filing};
+use crate::{ai, calendar, filing, live};
 
 pub const OFF: &str = "This meeting is not sent to Claude.";
 const EARLIER: &str = "An earlier meeting this is about is not sent to Claude.";
@@ -171,6 +171,12 @@ pub fn of_event(conn: &Connection, event: &calendar::Event) -> Result<Option<Str
     Ok(all.into_iter().find(|(_, of)| event.is(of)).map(|(id, _)| id))
 }
 
+/// The same for a page: before its recording, an event counts whichever of its copies it was turned off for.
+pub fn is_page_off(conn: &Connection, page: &str, event: Option<&calendar::Event>) -> Result<bool> {
+    let event = event.filter(|_| live::is_event(page) || live::is_draft(page));
+    Ok(is_off(conn, page)? || event.map_or(Ok(None), |e| of_event(conn, e))?.is_some())
+}
+
 fn begin(conn: &Connection) -> Result<Transaction<'_>> {
     Ok(Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?)
 }
@@ -220,7 +226,17 @@ impl State {
 
     /// For the switch of a meeting; on a page also during the recording and before it.
     pub fn set_no_ai(&mut self, id: String, off: bool) {
-        self.switch(move |conn| set_meeting(conn, &id, off));
+        let open = self.open.as_ref().filter(|o| o.id == id).and_then(|o| o.event.as_deref());
+        let event = open.or(self.event_of(&id)).map(|u| u.event.clone());
+        let event = event.filter(|_| !off && (live::is_event(&id) || live::is_draft(&id)));
+        self.switch(move |conn| {
+            set_meeting(conn, &id, off)?;
+            // On again for all copies, or the next one would turn it off.
+            while let Some(marked) = event.as_ref().map_or(Ok(None), |e| of_event(conn, e))? {
+                conn.execute("DELETE FROM no_ai WHERE id = ?1", [marked])?;
+            }
+            Ok(())
+        });
     }
 
     /// For the switch of a folder.
@@ -383,7 +399,7 @@ mod tests {
     use crate::jobs::{self, Wanted};
     use crate::steps::tests::click;
     use crate::ui::tests::{opened, wait};
-    use crate::{actions, briefing, live, suggest};
+    use crate::{actions, briefing, suggest};
     use std::path::Path;
     use std::sync::Mutex;
 
@@ -916,5 +932,35 @@ mod tests {
         // A question gets no answer.
         rt.update(|s, tx| _ = s.ask_for("What?".into(), tx));
         wait(&mut rt, |s| s.chats().count() == 1 && !s.talk().unwrap().answered());
+    }
+
+    /// The same event is in two calendars, and a reply decides which copy it goes by.
+    #[test]
+    fn an_event_stays_without_ai_whichever_copy_it_goes_by() {
+        let (mut rt, dir, _say) = opened("gate-copies", "Garden");
+        let conn = db::open(&dir).unwrap();
+        set_meeting(&conn, "event-b", true).unwrap();
+        let e = Event { copies: vec![("b".into(), None)], ..event("a", NOW) };
+
+        // On the page, with the chat before the recording.
+        let upcoming = crate::briefing::Upcoming { event: e.clone(), ..crate::today::tests::upcoming("a", "") };
+        rt.update(|s, tx| {
+            s.set_today(vec![upcoming]);
+            s.open_recording("event-a".into(), tx);
+            s.reload();
+        });
+        wait(&mut rt, |s| s.no_ai("event-a"));
+        rt.update(|s, _| s.set_no_ai("event-a".into(), false));
+        wait(&mut rt, |s| !s.no_ai("event-a"));
+        assert_eq!(of_event(&conn, &e).unwrap(), None, "on again for all copies");
+
+        // During the recording and after it.
+        set_meeting(&conn, "event-b", true).unwrap();
+        live::begin(&conn, "event-a", None, Some("a")).unwrap();
+        live::plan(&conn, "event-a", &e).unwrap();
+        live::adopt_draft(&conn, "event-a", "r1").unwrap();
+        let (sent, ask) = listener();
+        chat(&conn, &dir, "meeting", Some("r1"), None, &*ask);
+        assert_eq!(sent.lock().unwrap().len(), 0);
     }
 }
