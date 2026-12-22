@@ -100,7 +100,7 @@ pub fn summarize(
     notify: impl Fn(&str, Progress),
 ) {
     let (mut failures, mut rest_until, mut wait) = (0, Instant::now(), Duration::ZERO);
-    let mut requests = VecDeque::new();
+    let (mut requests, mut last) = (VecDeque::new(), None);
     loop {
         let next = requests.pop_front().map_or_else(|| wanted.recv_timeout(wait), Ok);
         let id = match next {
@@ -109,11 +109,13 @@ pub fn summarize(
             Err(RecvTimeoutError::Timeout) if Instant::now() < rest_until => None,
             Err(RecvTimeoutError::Timeout) => {
                 drop(crate::hex::IMPORTING.lock());
-                let next = db::next_pending(conn).ok().flatten();
+                // Whatever left it undone, for example a refusal: never the same one again without a pause.
+                let next = db::next_pending(conn).ok().flatten().filter(|id| last.as_ref() != Some(id));
                 next.map(|id| Wanted { id, confirmed: false })
             }
         };
         wait = if id.is_some() { Duration::ZERO } else { POLL };
+        last = id.as_ref().map(|w| w.id.clone());
         let Some(Wanted { id, confirmed }) = id else { continue };
         match generate(conn, &id, confirmed, &ask, &notify) {
             Ok(true) => failures = 0,
@@ -128,7 +130,8 @@ pub fn summarize(
         }
         // Asked for again before this run had begun: that is done now.
         requests.extend(wanted.try_iter());
-        requests.retain(|r| r.id != id);
+        // Unless only this one may be answered.
+        requests.retain(|r| r.id != id || r.confirmed && !confirmed);
         rest_until = Instant::now() + if failures >= FAILURES { REST } else { Duration::ZERO };
         notify(&id, Progress::Done);
     }
@@ -328,6 +331,31 @@ mod tests {
             assert_eq!((source.version, source.seqs), (1, vec![0]));
         }
         assert_eq!(db::next_pending(&conn).unwrap(), None);
+    }
+
+    /// Here a trigger brings it back every time.
+    #[test]
+    fn what_stays_undone_does_not_go_around_in_circles() {
+        let mut conn = db::open(&crate::hex::tests::temp_dir("circles")).unwrap();
+        db::save(&mut conn, &db::tests::meeting("m1", 1)).unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER again AFTER UPDATE OF html ON summaries WHEN new.html IS NOT NULL BEGIN
+                 UPDATE meetings SET transcript_version = transcript_version + 1; END",
+        )
+        .unwrap();
+        let (tx, wanted) = channel();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            drop(tx);
+        });
+        let rounds = std::cell::Cell::new(0);
+        let ask = |_: &Checked, _: &AtomicBool, _: &mut dyn FnMut(ai::Event)| {
+            rounds.set(rounds.get() + 1);
+            Ok("TITLE: A\n\n- B".into())
+        };
+        summarize(&mut conn, &wanted, ask, |_, _| {});
+        assert!(db::next_pending(&conn).unwrap().is_some());
+        assert_eq!(rounds.get(), 1);
     }
 
     /// The summary's lines, those in the user's own words with "* " in front.

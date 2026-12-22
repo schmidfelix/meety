@@ -689,6 +689,16 @@ mod tests {
     }
 
     #[test]
+    fn a_confirmed_summary_is_not_taken_for_the_refused_one() {
+        let mut conn = db::open(&temp_dir("gate-queue")).unwrap();
+        add(&mut conn, "m", 2, "Garden", false);
+        set_meeting(&conn, "m", true).unwrap();
+        let (sent, ask) = listener();
+        summarize(&mut conn, &[("m", false), ("m", true), ("m", true)], &*ask);
+        assert_eq!(sent.lock().unwrap().len(), 1);
+    }
+
+    #[test]
     fn a_click_on_summarize_asks_first() {
         let (mut rt, _dir, say) = opened("gate-ui", "Text");
         rt.update(|s, _| s.set_no_ai("m1".into(), true));
