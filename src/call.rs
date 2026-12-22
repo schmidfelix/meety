@@ -204,6 +204,11 @@ fn settle(conn: &Connection, hex: &Hex, granted: bool) -> Result<(i64, bool, Who
 }
 
 impl Calls {
+    /// Meety is the one to remind.
+    pub fn is_mine(&self) -> bool {
+        self.minutes != Some(0) && self.who == Some(Who::Meety)
+    }
+
     pub fn synced(&mut self, to: Result<(i64, bool, Who)>) {
         match to {
             Ok((minutes, replace, who)) => {

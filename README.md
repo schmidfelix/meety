@@ -65,7 +65,7 @@ Record (⌘N) starts a recording in Hex and opens a page for notes; from a folde
 
 Stop (⇧⌘S) ends the recording, and the summary builds on your notes: your lines stay word for word, the AI adds to them in gray. The notes themselves remain (⇧⌘M) and can be changed to summarize again. If nothing comes of a recording, its notes stay in the list.
 
-Closing the window leaves Meety running, so imports, summaries and answers go on. The Dock icon brings the window back, ⌘Q quits. "New Meeting", "Mark This Moment" and "Stop Recording" are also in the File menu, so they work without the window.
+Closing the window leaves Meety running, so imports, summaries and answers go on. With "Open at login" in the settings, macOS opens it after every login, without its window: only while Meety is running does it remind you of calls, show the overlay and stop a recording after its call. It stays on through updates; macOS lists it in System Settings under General, Login Items. The Dock icon brings the window back, ⌘Q quits. "New Meeting", "Mark This Moment" and "Stop Recording" are also in the File menu, so they work without the window.
 
 ### Recording overlay
 
@@ -91,7 +91,7 @@ One minute before an event with guests or a link to a call, the capsule offers "
 - **While something is being recorded**, it says "Next call" without the name, as your screen may be shared. "Join" leaves the recording alone; "Stop, then record the next" ends it, and the next one begins once Hex has transcribed the last.
 - **Not for** events that are canceled, declined, all day or without guests and link, nor for those of colleagues.
 - **Links** only open if they lead to Google Meet, Zoom, Teams, Webex, Whereby or Jitsi with https. The address shows when the pointer rests on the button. Any other event has "Record" and "Open event".
-- **Instead of Hex's reminder.** There are never two: Meety turns off the one in Hex once it can remind you itself, which takes the calendar and the recording overlay, and puts it back when one of these is gone or you turn off its own. If Hex reminds you all the same, Meety stays quiet. While Meety is not running, nobody reminds you.
+- **Instead of Hex's reminder.** There are never two: Meety turns off the one in Hex once it can remind you itself, which takes the calendar and the recording overlay, and puts it back when one of these is gone or you turn off its own. If Hex reminds you all the same, Meety stays quiet. While Meety is not running, nobody reminds you, so it can open at login.
 
 ### Summaries
 
@@ -356,6 +356,7 @@ Real meeting content does not belong in the repository, not even as a screenshot
 - `src/hud.rs`: the capsule above all windows during a recording and the microphone switch
 - `src/ending.rs`: when a call is over although it is still being recorded; `src/audio.rs` asks macOS which apps use the microphone. With `MEETY_TEST_AUDIO`, a debug build reads made-up ones from that file
 - `src/call.rs`: the reminder before a call, joining and recording it
+- `src/login.rs`: opening Meety at login, in the background. With `MEETY_TEST_LOGIN`, a debug build reads and writes "on", "off" or "denied" in that file; it never touches the real login items
 - `src/takeover.rs`: the settings of Hex that Meety changes, and putting them back
 - `src/moment.rs`: moments marked during the recording, as lines in the notes. `live_marked` in `src/jobs.rs` checks them with the real AI, only on request
 - `src/spelling.rs`: teaches misheard names to Hex and corrects them in existing meetings; the database keeps what Hex wrote

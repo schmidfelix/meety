@@ -17,6 +17,7 @@ use crate::connectors::{self, Chosen, SERVICES, Status};
 use crate::db;
 use crate::detail::{QUOTE, line_icon};
 use crate::hud;
+use crate::login;
 use crate::manage;
 use crate::questions::{self, Editing};
 use crate::steps;
@@ -162,6 +163,7 @@ impl State {
         self.check_services();
         self.load_places();
         self.sync_hex();
+        self.check_login();
         let Some(back) = &self.back else { return };
         let app = back.app.clone();
         back.store.run(move |conn| {
@@ -521,6 +523,11 @@ pub fn page(s: &State, settings: &Settings, sidebar: bool, k: &Rc<Kit>, layer: &
             call::setting(s, k),
         ]
         .into_iter()
+        .chain(login::setting(s, k).into_iter().flat_map(|(words, button)| {
+            let about = "In the background, without a window. Only while Meety is running does it remind you of calls, \
+                         show the capsule and stop a recording after its call.";
+            [heading("Open at login"), note(about), line(words, Some(button))]
+        }))
         .chain(takeover::setting(s, k).into_iter().flat_map(|changed| [heading("Changed in Hex"), changed]))
         .collect(),
         Area::Calendar => {

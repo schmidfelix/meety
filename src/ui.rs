@@ -34,6 +34,7 @@ use crate::gate;
 use crate::jobs::{Store, Wanted};
 use crate::listen::{self, Listening};
 use crate::live;
+use crate::login::{self, Login};
 use crate::manage::{self, Manage, Place};
 use crate::moment;
 use crate::passage;
@@ -119,6 +120,7 @@ pub struct State {
     pub today: Today,
     pub calls: Calls,
     pub changed: Changed,
+    pub login: Login,
     pub chat: chat::Chats,
     /// Covers everything else while open.
     pub settings: Option<Settings>,
@@ -202,6 +204,7 @@ impl State {
             today: Today::default(),
             calls: Calls::default(),
             changed: Changed::default(),
+            login: Login::default(),
             chat: chat::Chats::default(),
             settings: None,
             list_offset: Rc::default(),
@@ -939,6 +942,7 @@ fn home(s: &State, k: &Rc<Kit>, (width, height): (f32, f32), glass: bool) -> El 
             let line = text("Meety needs Hex to record").font(k.ty.ui).color(k.c.text_muted).grow(1.0);
             row().w_full().gap(8.0).pt(10.0).center_y().child(line).children(hex_buttons(k)).key("no-hex")
         }))
+        .children(login::offer(s, k).filter(|_| !empty && s.at_all()))
         .children(block)
         .children(nothing)
         .child(list)

@@ -24,6 +24,7 @@ mod jobs;
 mod language;
 mod listen;
 mod live;
+mod login;
 mod manage;
 mod mcp;
 mod moment;
@@ -141,6 +142,79 @@ fn main() {
         s.record.hud = overlay;
         s
     };
+    // Everything below runs whether there is a window or not. It would wait for the first one.
+    let mut start = move || {
+        if !can_import {
+            return;
+        }
+        let Some((requests, changed)) = channels.take() else { return };
+        handle.update(|s: &mut ui::State, _| {
+            s.sync_hex();
+            s.check_login();
+        });
+        let (app, dir) = (handle.clone(), data_dir.clone());
+        std::thread::spawn(move || match db::open(&dir) {
+            Ok(mut conn) => jobs::summarize(&mut conn, &requests, jobs::ask_claude, |id, progress| {
+                let id = id.to_owned();
+                app.update(move |s, _| s.progress(&id, progress));
+            }),
+            Err(e) => eprintln!("Cannot summarize: {e}"),
+        });
+        let (app, dir) = (handle.clone(), data_dir.clone());
+        std::thread::spawn(move || match db::open(&dir) {
+            Ok(mut conn) => suggest::watch(&mut conn, &jobs::ask_claude, || app.update(|s, _| s.reload())),
+            Err(e) => eprintln!("Cannot suggest folders: {e}"),
+        });
+        let (app, dir) = (handle.clone(), data_dir.clone());
+        std::thread::spawn(move || match db::open(&dir) {
+            Ok(mut conn) => briefing::watch(&mut conn, &jobs::ask_claude, &changed, |list, over| {
+                app.update(move |s: &mut ui::State, _| {
+                    s.today.over = over;
+                    s.set_today(list);
+                });
+            }),
+            Err(e) => eprintln!("Cannot prepare for events: {e}"),
+        });
+        let (app, dir) = (handle.clone(), data_dir.clone());
+        std::thread::spawn(move || match db::open(&dir) {
+            Ok(mut conn) => actions::watch(&mut conn, &jobs::ask_claude, |id| {
+                let id = id.to_owned();
+                app.update(move |s: &mut ui::State, _| s.steps_changed(&id));
+            }),
+            Err(e) => eprintln!("Cannot suggest actions: {e}"),
+        });
+        let (app, dir, hex) = (handle.clone(), data_dir.clone(), live::Hex::new(&hex_dir));
+        std::thread::spawn(move || match db::open(&dir) {
+            Ok(conn) => {
+                let synced = || app.update(|s: &mut ui::State, _| s.sync_hex());
+                call::watch(&conn, &hex, synced, |due| app.update(move |s: &mut ui::State, _| s.remind(due)))
+            }
+            Err(e) => eprintln!("Cannot remind of calls: {e}"),
+        });
+        let (app, recorder) = (handle.clone(), live::Hex::new(&hex_dir));
+        std::thread::spawn(move || {
+            live::watch(recorder, |event| app.update(move |s: &mut ui::State, tx| s.recorded(event, tx)))
+        });
+        let (handle, hex_dir, data_dir) = (handle.clone(), hex_dir.clone(), data_dir.clone());
+        std::thread::spawn(move || {
+            let mut conn = match db::open(&data_dir) {
+                Ok(conn) => conn,
+                Err(e) => return eprintln!("Cannot import: {e}"),
+            };
+            hex::watch(&hex_dir, &mut conn, |conn, report| {
+                let (changed, mut problems) = (report.changed, report.problems.clone());
+                let library = filing::library(conn).map_err(|e| problems.push(e.to_string())).ok();
+                let access = calendar::access();
+                handle.update(move |s, tx| s.imported(library, access, changed, problems, tx));
+            });
+        });
+    };
+    let app = if command.is_none() && login::is_opening() {
+        start();
+        app.windowless()
+    } else {
+        app
+    };
     app.init(init)
         .chrome(Chrome { full_size_content: true, traffic_lights: Some((18.0, 25.0)), drag_regions: true })
         .transparent(true)
@@ -152,6 +226,7 @@ fn main() {
         .on_visibility(|s, visible, tx| {
             if visible {
                 s.check_hex();
+                s.check_login();
                 s.record_tick(tx);
                 s.listen_tick(tx);
             }
@@ -160,71 +235,7 @@ fn main() {
             s.quit();
             ai::quit();
         })
-        .on_ready(move |_| {
-            if !can_import {
-                return;
-            }
-            let Some((requests, changed)) = channels.take() else { return };
-            handle.update(|s: &mut ui::State, _| {
-                s.sync_hex();
-            });
-            let (app, dir) = (handle.clone(), data_dir.clone());
-            std::thread::spawn(move || match db::open(&dir) {
-                Ok(mut conn) => jobs::summarize(&mut conn, &requests, jobs::ask_claude, |id, progress| {
-                    let id = id.to_owned();
-                    app.update(move |s, _| s.progress(&id, progress));
-                }),
-                Err(e) => eprintln!("Cannot summarize: {e}"),
-            });
-            let (app, dir) = (handle.clone(), data_dir.clone());
-            std::thread::spawn(move || match db::open(&dir) {
-                Ok(mut conn) => suggest::watch(&mut conn, &jobs::ask_claude, || app.update(|s, _| s.reload())),
-                Err(e) => eprintln!("Cannot suggest folders: {e}"),
-            });
-            let (app, dir) = (handle.clone(), data_dir.clone());
-            std::thread::spawn(move || match db::open(&dir) {
-                Ok(mut conn) => briefing::watch(&mut conn, &jobs::ask_claude, &changed, |list, over| {
-                    app.update(move |s: &mut ui::State, _| {
-                        s.today.over = over;
-                        s.set_today(list);
-                    });
-                }),
-                Err(e) => eprintln!("Cannot prepare for events: {e}"),
-            });
-            let (app, dir) = (handle.clone(), data_dir.clone());
-            std::thread::spawn(move || match db::open(&dir) {
-                Ok(mut conn) => actions::watch(&mut conn, &jobs::ask_claude, |id| {
-                    let id = id.to_owned();
-                    app.update(move |s: &mut ui::State, _| s.steps_changed(&id));
-                }),
-                Err(e) => eprintln!("Cannot suggest actions: {e}"),
-            });
-            let (app, dir, hex) = (handle.clone(), data_dir.clone(), live::Hex::new(&hex_dir));
-            std::thread::spawn(move || match db::open(&dir) {
-                Ok(conn) => {
-                    let synced = || app.update(|s: &mut ui::State, _| s.sync_hex());
-                    call::watch(&conn, &hex, synced, |due| app.update(move |s: &mut ui::State, _| s.remind(due)))
-                }
-                Err(e) => eprintln!("Cannot remind of calls: {e}"),
-            });
-            let (app, recorder) = (handle.clone(), live::Hex::new(&hex_dir));
-            std::thread::spawn(move || {
-                live::watch(recorder, |event| app.update(move |s: &mut ui::State, tx| s.recorded(event, tx)))
-            });
-            let (handle, hex_dir, data_dir) = (handle.clone(), hex_dir.clone(), data_dir.clone());
-            std::thread::spawn(move || {
-                let mut conn = match db::open(&data_dir) {
-                    Ok(conn) => conn,
-                    Err(e) => return eprintln!("Cannot import: {e}"),
-                };
-                hex::watch(&hex_dir, &mut conn, |conn, report| {
-                    let (changed, mut problems) = (report.changed, report.problems.clone());
-                    let library = filing::library(conn).map_err(|e| problems.push(e.to_string())).ok();
-                    let access = calendar::access();
-                    handle.update(move |s, tx| s.imported(library, access, changed, problems, tx));
-                });
-            });
-        })
+        .on_ready(move |_| start())
         .run();
 }
 
