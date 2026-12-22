@@ -7,8 +7,8 @@
 use std::fs::{self, File};
 use std::os::unix::fs::FileExt;
 use std::path::Path;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use rune::{AudioOutput, AudioOutputSpec, AudioOutputState, SampleFormat, Tx, WakeKey};
@@ -68,7 +68,6 @@ struct Track {
     /// Where the samples are in the file, and how many.
     at: u64,
     samples: i64,
-    rate: i64,
     /// Begins so much later than the transcript.
     offset_ms: i64,
 }
@@ -86,7 +85,7 @@ impl Track {
         };
         let number = |b: &[u8]| b.iter().rev().fold(0, |n, b| n << 8 | u64::from(*b));
         let riff = read(0)?;
-        let (mut at, mut rate) = ((&riff[..4], &riff[8..12]) == (b"RIFF", b"WAVE")).then_some((12, 0))?;
+        let (mut at, mut fits) = ((&riff[..4], &riff[8..12]) == (b"RIFF", b"WAVE")).then_some((12, false))?;
         loop {
             let chunk = read(at)?;
             let length = number(&chunk[4..8]);
@@ -95,14 +94,13 @@ impl Track {
                     // 3 is float, 0xfffe names it further back.
                     let float = [3, 0xfffe].contains(&number(&chunk[8..10]));
                     let mono = (number(&chunk[10..12]), number(&chunk[20..22]), number(&chunk[22..24])) == (1, 4, 32);
-                    rate = (float && mono).then_some(number(&chunk[12..16]) as i64)?;
+                    fits = float && mono && number(&chunk[12..16]) == PER_MS as u64 * 1000;
                 }
                 b"data" => {
                     // Hex fills in the length at the end; it is missing if that did not happen.
                     let there = size - at - 8;
                     let samples = (if length == 0 { there } else { length.min(there) } / 4) as i64;
-                    let known = samples > 0 && (8_000..=192_000).contains(&rate);
-                    return known.then_some(Track { at: at + 8, samples, rate, offset_ms: 0, file });
+                    return (fits && samples > 0).then_some(Track { at: at + 8, samples, offset_ms: 0, file });
                 }
                 _ => {}
             }
@@ -111,19 +109,20 @@ impl Track {
     }
 
     /// Adds what this track has from sample `first` of the transcript on.
-    // ponytail: takes the nearest sample if the rate is another one, which sounds rough. Hex always writes 16 kHz.
     fn add(&self, first: i64, out: &mut [f32]) {
-        let place = |i: usize| (first + i as i64 - self.offset_ms * PER_MS) * self.rate / (PER_MS * 1000);
-        let (from, to) = (place(0).clamp(0, self.samples), (place(out.len()) + 1).clamp(0, self.samples));
+        let start = first - self.offset_ms * PER_MS;
+        let (from, to) = (start.max(0), (start + out.len() as i64).min(self.samples));
+        if from >= to {
+            return;
+        }
         let mut bytes = vec![0; (to - from) as usize * 4];
         // Hex may be deleting it right now; then it is quiet.
         if self.file.read_exact_at(&mut bytes, self.at + from as u64 * 4).is_err() {
             return;
         }
         let (samples, _) = bytes.as_chunks::<4>();
-        for (i, out) in out.iter_mut().enumerate() {
-            let sample = usize::try_from(place(i) - from).ok().and_then(|i| samples.get(i));
-            *out += sample.map_or(0.0, |s| f32::from_le_bytes(*s));
+        for (out, sample) in out[(from - start) as usize..].iter_mut().zip(samples) {
+            *out += f32::from_le_bytes(*sample);
         }
     }
 }
@@ -146,7 +145,7 @@ impl Sound {
     }
 
     fn length_ms(&self) -> i64 {
-        self.0.iter().map(|t| t.offset_ms + t.samples * 1000 / t.rate).max().unwrap_or(0)
+        self.0.iter().map(|t| t.offset_ms + t.samples / PER_MS).max().unwrap_or(0)
     }
 
     /// Fills `out` from `at` on, both in samples, up to `end`. Returns how many there were.
@@ -208,17 +207,22 @@ impl Listening {
 /// Opens what belongs to a line. Reads files, so not for the UI thread. `ended` is called every time there is nothing
 /// more to play, with how long the device still has something.
 fn prepare(
-    conn: &Connection,
+    reader: &Mutex<Connection>,
     hex_dir: &Path,
     meeting: &str,
     seq: i64,
     ended: impl Fn(Duration) + Send + Sync + 'static,
 ) -> Result<Player> {
-    let sql = "SELECT start_ms, end_ms FROM segments WHERE meeting_id = ?1 AND seq = ?2";
-    let line = conn.query_row(sql, (meeting, seq), |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+    // Not for as long as it takes to open the device, which others would wait for.
+    let (line, removed) = {
+        let conn = reader.lock().unwrap();
+        let sql = "SELECT start_ms, end_ms FROM segments WHERE meeting_id = ?1 AND seq = ?2";
+        let line = conn.query_row(sql, (meeting, seq), |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+        (line, db::removed(&conn, meeting)?)
+    };
     let line = line.ok_or("This line is no longer in the transcript.")?;
     let sound = Sound::open(&hex_dir.join(meeting)).ok_or("Hex no longer has the sound of this meeting.")?;
-    let clip = clip(line, &db::removed(conn, meeting)?, sound.length_ms())
+    let clip = clip(line, &removed, sound.length_ms())
         .ok_or("There is nothing to hear here, or it belongs to a removed passage.")?;
     let (stop_ms, has_ended) = (Arc::new(AtomicI64::new(clip.to_ms)), Arc::new(AtomicBool::new(false)));
     let (stop, reached, from) = (stop_ms.clone(), has_ended.clone(), clip.from_ms * PER_MS);
@@ -273,7 +277,7 @@ impl State {
                     handle.update(move |s: &mut State, _| s.listened(number));
                 });
             };
-            let opened = prepare(&reader.lock().unwrap(), &hex_dir, &meeting, seq, ended);
+            let opened = prepare(&reader, &hex_dir, &meeting, seq, ended);
             app.update(move |s: &mut State, tx: &mut Tx| {
                 // Stopped meanwhile, for one of the reasons in `stop_listening`.
                 let Some(listening) = s.listening.as_mut().filter(|l| l.number == number) else { return };
@@ -402,10 +406,8 @@ pub mod tests {
         assert_eq!(play(&s, 2_000), 1_850.0 - 2_000.0);
         assert_eq!(play(&s, 100), -100.0, "the microphone has not begun");
         assert_eq!(play(&s, 5_100), 4_950.0, "the system is over");
-        // Another rate, and the header not finished.
-        wav(&dir.join("system.wav"), 5_000, 48_000, -1.0);
+        assert_eq!(play(&s, 9_000 - 1), 0.0, "both are");
         fs::remove_file(dir.join("microphone.wav")).unwrap();
-        assert_eq!(play(&Sound::open(&dir).unwrap(), 2_000), -2_000.0);
         // Ends to the sample and without a click.
         let mut out = [9.0; 400];
         out.fill(0.0);
@@ -424,6 +426,9 @@ pub mod tests {
         // As with a meeting on the phone: an empty track.
         wav(&dir.join("system.wav"), 0, 16_000, 1.0);
         assert!(available(&hex, "m"));
+        // Hex always writes 16 kHz.
+        wav(&dir.join("microphone.wav"), 100, 48_000, 1.0);
+        assert!(!available(&hex, "m"));
         for bytes in [&b""[..], b"RIFF", b"RIFF\0\0\0\0WAVEdata", b"something else that is no sound at all"] {
             fs::write(dir.join("microphone.wav"), bytes).unwrap();
             assert!(!available(&hex, "m"), "{bytes:?}");
