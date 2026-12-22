@@ -548,7 +548,8 @@ pub fn add_mail(conn: &Connection, meeting: &str, subject: &str, body: &str) -> 
     let content = serde_json::to_string(&Draft::Mail { to, subject, body })?;
     let state = db::TRANSCRIPT_STATE;
     let same = format!(
-        "SELECT id FROM actions WHERE meeting_id = ?1 AND content = ?2 AND status = 'open' AND state IS {state}"
+        "SELECT id FROM actions WHERE meeting_id = ?1 AND content = ?2 AND status = 'open' AND {}",
+        db::holds()
     );
     if let Some(id) = conn.query_row(&same, [meeting, &content], |r| r.get(0)).optional()? {
         return Ok(id);
@@ -906,11 +907,10 @@ pub fn list(conn: &Connection, planner: &Planner, meeting: &str, now: i64) -> Re
         Run { current: true, finished: true, .. } => State::Ready,
         _ => State::NotAsked,
     };
-    // What rests on another transcript may be about something the user removed.
     let mut q = conn.prepare(&format!(
         "SELECT id, content, sources, status = 'done' FROM actions
-         WHERE meeting_id = ?1 AND status <> 'dismissed' AND content IS NOT NULL AND state IS {} ORDER BY id",
-        db::TRANSCRIPT_STATE
+         WHERE meeting_id = ?1 AND status <> 'dismissed' AND content IS NOT NULL AND {} ORDER BY id",
+        db::holds()
     ))?;
     let rows = q.query_map([meeting], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
     let rows: Vec<(i64, String, String, bool)> = rows.collect::<rusqlite::Result<_>>()?;
@@ -1593,6 +1593,24 @@ mod tests {
             assert!(add_mail(&s.conn, "m", subject, body).is_err(), "{subject} {body}");
         }
         assert!(add_mail(&s.conn, "m", "A", &"x".repeat(MAX_BODY + 1)).is_err());
+    }
+
+    #[test]
+    fn a_mail_from_a_chat_outlives_a_new_transcript_but_no_removed_passage() {
+        let mut s = setup("actions-chat-again");
+        let id = add_mail(&s.conn, "m", "Offer", "Hi").unwrap();
+        let shown = |s: &mut Setup| {
+            trash::purge(&mut s.conn, None).unwrap();
+            let shown = s.list().actions.iter().any(|a| a.id == id);
+            assert_eq!(db::meetings(&s.conn).unwrap()[0].steps, usize::from(shown));
+            shown
+        };
+        s.conn.execute("UPDATE meetings SET transcript_version = transcript_version + 1 WHERE id = 'm'", []).unwrap();
+        assert!(shown(&mut s));
+        assert_eq!(add_mail(&s.conn, "m", "Offer", "Hi").unwrap(), id);
+        let version = db::transcript(&s.conn, "m").unwrap().version;
+        trash::remove_lines(&mut s.conn, "m", version, &[0], 1).unwrap();
+        assert!(!shown(&mut s), "it may have what was removed");
     }
 
     #[test]

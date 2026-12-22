@@ -301,8 +301,8 @@ pub fn purge(conn: &mut Connection, batch: Option<i64>) -> Result<()> {
     let gone = tx.execute("DELETE FROM trash WHERE batch = coalesce(?1, batch)", [batch])?;
     // Suggestions rest on the whole transcript, so they go with every part of it, unless another part may come back.
     let differs = format!(
-        "state IS NOT {} AND meeting_id NOT IN (SELECT json_extract(row, '$.id') FROM trash WHERE tbl = 'passage')",
-        db::TRANSCRIPT_STATE
+        "NOT {} AND meeting_id NOT IN (SELECT json_extract(row, '$.id') FROM trash WHERE tbl = 'passage')",
+        db::holds()
     );
     let stale = tx.execute(&format!("DELETE FROM actions WHERE status = 'open' AND {differs}"), [])?
         + tx.execute(&format!("UPDATE actions SET content = NULL WHERE content IS NOT NULL AND {differs}"), [])?;
@@ -368,7 +368,7 @@ mod tests {
             conn.execute("INSERT INTO action_runs (meeting_id, state) VALUES (?1, '1:1 system5000-6000')", [id])
                 .unwrap();
             let sql = "INSERT INTO actions (meeting_id, state, status, kind, content, sources)
-                       VALUES (?1, '1:1 system5000-6000', ?3, 'mail', ?2, '[]')";
+                       VALUES (?1, '1:1 system5000-6000', ?3, 'mail', ?2, '[[0, 0]]')";
             conn.execute(sql, [id, text, "open"]).unwrap();
             conn.execute(sql, [id, text, "done"]).unwrap();
         }

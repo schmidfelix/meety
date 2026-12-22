@@ -754,6 +754,17 @@ pub const TRANSCRIPT_STATE: &str = "(SELECT m.transcript_version || ':' ||
     coalesce((SELECT group_concat(' ' || source || start_ms || '-' || end_ms, '' ORDER BY source, start_ms, end_ms)
               FROM removed r WHERE r.meeting_id = m.id), '') FROM meetings m WHERE m.id = meeting_id)";
 
+/// The suggestions that still hold. What rests on another transcript may be about something the user removed. One without
+/// a source is from a chat and was asked for, so it only goes with a removed passage, which a state names after a space.
+pub fn holds() -> String {
+    let removed = |state: &str| format!("substr({state}, instr({state} || ' ', ' '))");
+    format!(
+        "(CASE WHEN sources = '[]' THEN {} IS {} ELSE state IS {TRANSCRIPT_STATE} END)",
+        removed("state"),
+        removed(TRANSCRIPT_STATE)
+    )
+}
+
 pub fn split_lines(s: Option<String>) -> Vec<String> {
     s.iter().flat_map(|s| s.lines()).map(str::to_owned).collect()
 }
@@ -904,9 +915,10 @@ pub fn meetings(conn: &Connection) -> Result<Vec<Meeting>> {
                  (SELECT coalesce(f.name, s.name) FROM suggestions s
                   LEFT JOIN folders f ON f.id = s.folder_id OR f.name = s.name
                   WHERE s.meeting_id = meetings.id AND NOT s.dismissed LIMIT 1) END, started_at_ms,
-             (SELECT count(*) FROM actions WHERE meeting_id = meetings.id AND status = 'open' AND state IS {TRANSCRIPT_STATE}),
+             (SELECT count(*) FROM actions WHERE meeting_id = meetings.id AND status = 'open' AND {}),
              id IN (SELECT id FROM no_ai)
-         FROM meetings ORDER BY started_at_ms DESC, id"
+         FROM meetings ORDER BY started_at_ms DESC, id",
+        holds()
     ))?;
     let rows = q.query_map([], meeting)?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
