@@ -11,7 +11,7 @@ use rune::TextEdit;
 use rusqlite::Connection;
 
 use crate::db::{self, Result};
-use crate::{ai, filing, summary};
+use crate::{ai, filing, live, summary};
 
 /// How long quitting waits for the writer: two attempts at a database that is locked for its full time limit.
 pub const PATIENCE: Duration = Duration::from_secs(12);
@@ -119,20 +119,25 @@ fn generate(
     notify(id, Progress::Started(run.clone()));
 
     let seqs: Vec<i64> = transcript.lines.iter().map(|l| l.seq).collect();
+    let written = live::notes(conn, id)?.map(|n| n.html).unwrap_or_default();
+    let notes = summary::markdown(&written);
     let document = |text: &str, done| {
-        let lines = ai::lines(ai::split_summary(text).markdown, "", seqs.len(), done);
+        let lines = ai::lines(ai::split_summary(text).markdown, &notes, seqs.len(), done);
         summary::document(&lines, transcript.version, &seqs)
     };
     let mut so_far = String::new();
     let mut shown = Instant::now();
     let own = db::setting(conn, ai::Prompt::Summary.key())?;
-    let request = ai::Request {
-        system: &ai::system(&[(ai::Prompt::Summary, own.as_deref())]),
-        input: &prompt(&meeting, &transcript.lines),
-        model: "sonnet",
-        effort: "low",
-        mcp: None,
-    };
+    let own_notes = db::setting(conn, ai::Prompt::Notes.key())?;
+    let mut system = vec![(ai::Prompt::Summary, own.as_deref())];
+    let mut input = prompt(&meeting, &transcript.lines);
+    let numbered = ai::numbered(&notes);
+    if !numbered.is_empty() {
+        system.push((ai::Prompt::Notes, own_notes.as_deref()));
+        input += &ai::block("notes", numbered.trim_end());
+    }
+    let request =
+        ai::Request { system: &ai::system(&system), input: &input, model: "sonnet", effort: "low", mcp: None };
     let answer = ask(&request, &run.cancel, &mut |event| {
         let ai::Event::Delta(delta) = event else { return };
         so_far += &delta;
@@ -150,6 +155,7 @@ fn generate(
             let behind = db::finish_summary(conn, id, &html, title, keywords, run.touched.load(Ordering::SeqCst))?;
             // The interface may not have noticed.
             run.touched.store(behind, Ordering::SeqCst);
+            live::notes_used(conn, id, &written)?;
             Ok(true)
         }
         Err(e) => {
@@ -251,6 +257,89 @@ mod tests {
             assert_eq!((source.version, source.seqs), (1, vec![0]));
         }
         assert_eq!(db::next_pending(&conn).unwrap(), None);
+    }
+
+    /// The summary's lines, those in the user's own words with "* " in front.
+    fn marked(conn: &Connection, id: &str) -> Vec<String> {
+        let html = db::summary(conn, id).unwrap().html.unwrap();
+        let (edit, ai) = (summary::load(&html), summary::ai_lines(&html));
+        let line = |p: rune::ParagraphInfo| {
+            let own = if summary::is_ai(&edit, p.range.start, &ai) { "" } else { "* " };
+            format!("{own}{}", edit.text[p.range].replace('\u{2060}', ""))
+        };
+        edit.paragraphs().into_iter().map(line).collect()
+    }
+
+    #[test]
+    fn notes_keep_their_wording_and_can_change_later() {
+        let mut conn = db::open(&crate::hex::tests::temp_dir("anreichern")).unwrap();
+        let notes = "<h3>Preis</h3><ul><li>#1: 2**3 k!!</li><li>-5 % ok?</li></ul><p>Anna fragen</p>";
+        live::save_notes(&conn, "m1", notes).unwrap();
+        db::save(&mut conn, &db::tests::meeting("m1", 1)).unwrap();
+        let answer = "TITLE: Rabatt\nSEARCH: x\n\n### {{N1}}\n- **{{N2}}**\n  - Nachlass steht ⟦1⟧\n- Anna fragen";
+        let asked = RefCell::new(String::new());
+        let ask = |request: &ai::Request, _: &AtomicBool, _: &mut dyn FnMut(ai::Event)| {
+            assert!(request.system.contains(ai::Prompt::Notes.template().trim()));
+            asked.replace(request.input.to_owned());
+            Ok(answer.to_owned())
+        };
+        assert!(generate(&mut conn, "m1", &ask, &|_, _| {}).unwrap());
+        let want =
+            "<notes>\n{{N1}} Heading: Preis\n{{N2}} #1: 2**3 k!!\n{{N3}} -5 % ok?\n{{N4}} Anna fragen\n</notes>\n";
+        assert!(asked.borrow().ends_with(want), "{}", asked.borrow());
+        // Forgotten notes follow at the end; repeated by the AI word for word, a note is still the user's.
+        let lines = ["* Preis", "* #1: 2**3 k!!", "Nachlass steht", "* Anna fragen", "* -5 % ok?", "* Anna fragen"];
+        assert_eq!(marked(&conn, "m1"), lines);
+        assert!(!db::summary(&conn, "m1").unwrap().edited);
+        assert!(!live::notes(&conn, "m1").unwrap().unwrap().changed);
+
+        live::save_notes(&conn, "m1", "<p>Neu</p>").unwrap();
+        assert!(live::notes(&conn, "m1").unwrap().unwrap().changed);
+        assert!(generate(&mut conn, "m1", &ask, &|_, _| {}).unwrap());
+        assert_eq!(marked(&conn, "m1")[0], "* Neu");
+        assert!(!marked(&conn, "m1").contains(&"* Preis".into()));
+        let after = live::notes(&conn, "m1").unwrap().unwrap();
+        assert_eq!((after.html.as_str(), after.original.as_deref()), ("<p>Neu</p>", Some(notes)));
+    }
+
+    /// Asks the real AI, so it costs one call: `cargo test -- --ignored --nocapture live_notes`
+    #[test]
+    #[ignore]
+    fn live_notes() {
+        let mut conn = db::open(&crate::hex::tests::temp_dir("live-notizen")).unwrap();
+        let talk = [
+            "system|Hallo, schön, dass es klappt. Heute geht es um den neuen Webshop der Gärtnerei.",
+            "microphone|Genau. Unser Angebot liegt bei 48.000 Euro, darin ist die Schulung enthalten.",
+            "system|Das ist mehr als gedacht. Unser Budget für dieses Jahr sind 42.000 Euro.",
+            "microphone|Wir könnten die Schulung ins nächste Jahr schieben, dann kommen wir auf 43.500 Euro.",
+            "system|Gut, so machen wir das. Schulung im Januar, der Rest noch dieses Jahr.",
+            "microphone|Dann schicke ich das geänderte Angebot bis Freitag.",
+            "system|Der Start soll am 15. März sein, nicht am 1. März, weil vorher noch die Inventur läuft.",
+            "microphone|Der 15. März passt. Wer liefert die Produktbilder?",
+            "system|Die Bilder macht Frau Winkler, sie braucht dafür noch unsere Vorgaben zur Größe.",
+            "microphone|Die Vorgaben bekommt sie morgen von mir.",
+            "system|Noch etwas: Unser alter Server fällt ständig aus. Können Sie den Shop auch betreiben?",
+            "microphone|Ja, das kostet 90 Euro im Monat. Ich nehme es als Option ins Angebot auf.",
+        ];
+        let segments = (0..).zip(talk).map(|(i, line)| {
+            let (source, text) = line.split_once('|').unwrap();
+            let source = if source == "system" { "system" } else { "microphone" };
+            db::NewSegment { source, speaker: None, start_ms: i * 9000, end_ms: i * 9000 + 8000, text: text.into() }
+        });
+        let meeting = db::NewMeeting { segments: segments.collect(), ..db::tests::meeting("m1", 1) };
+        let notes = "<h3>Geld</h3><ul><li>max 42k!!</li><li>schulung -&gt; später</li></ul>\
+                     <p>Start 1. März</p><p>winkler bilder</p><p>#1 Hund heißt Bruno</p>";
+        live::save_notes(&conn, "m1", notes).unwrap();
+        db::save(&mut conn, &meeting).unwrap();
+        assert!(generate(&mut conn, "m1", &ask_claude, &|_, _| {}).unwrap());
+        let lines = marked(&conn, "m1");
+        println!("{}\n{}", db::meetings(&conn).unwrap()[0].title, lines.join("\n"));
+        for note in
+            ["Geld", "max 42k!!", "schulung -> später", "Start 1. März", "winkler bilder", "#1 Hund heißt Bruno"]
+        {
+            assert_eq!(lines.iter().filter(|l| **l == format!("* {note}")).count(), 1, "{note}");
+        }
+        assert_eq!(lines.iter().filter(|l| l.starts_with("* ")).count(), 6, "nothing else counts as the user's");
     }
 
     /// Asks the real AI, so it costs one call. Summarizes the made-up meeting in `MEETY_LIVE_HEX`, a folder

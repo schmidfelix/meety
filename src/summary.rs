@@ -49,7 +49,7 @@ fn hash(s: &str) -> u32 {
 /// Builds editor text and origin from the lines of the AI. `seqs[i]` is the line number of the i-th
 /// transcript line passed in.
 pub fn document(lines: &[ai::Line], version: i64, seqs: &[i64]) -> (TextEdit, HashSet<u32>) {
-    let mut from_ai = HashSet::new();
+    let (mut from_ai, mut own) = (HashSet::new(), HashSet::new());
     let (mut text, mut marks, mut blocks) = (String::new(), Vec::new(), Vec::new());
     let mut people: Vec<String> = Vec::new();
     let pill = |text: &mut String, marks: &mut Vec<MarkRange>, id: String| {
@@ -89,7 +89,9 @@ pub fn document(lines: &[ai::Line], version: i64, seqs: &[i64]) -> (TextEdit, Ha
             pill(&mut text, &mut marks, id.into());
         }
         let start = text.len();
-        for (i, part) in body.split("**").enumerate() {
+        // The user's own words stay as they are, asterisks included.
+        let parts = if line.own { vec![body] } else { body.split("**").collect() };
+        for (i, part) in parts.into_iter().enumerate() {
             let start = text.len();
             text.push_str(part);
             if i % 2 == 1 && !part.is_empty() {
@@ -97,15 +99,15 @@ pub fn document(lines: &[ai::Line], version: i64, seqs: &[i64]) -> (TextEdit, Ha
             }
         }
         let hash = line_hash(&text[start..]);
-        if !line.own {
-            from_ai.insert(hash);
-        }
+        if line.own { &mut own } else { &mut from_ai }.insert(hash);
         if !line.sources.is_empty() {
             let seqs = line.sources.iter().map(|i| seqs[*i]).collect();
             let source = Source { version, hash, seqs };
             pill(&mut text, &mut marks, source.id());
         }
     }
+    // If the AI repeats a note word for word, it is still the user's.
+    from_ai.retain(|h| !own.contains(h));
     (TextEdit::from_parts(text, marks, blocks), from_ai)
 }
 

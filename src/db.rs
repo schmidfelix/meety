@@ -449,6 +449,13 @@ pub fn save(conn: &mut Connection, m: &NewMeeting) -> Result<()> {
              duration_ms = excluded.duration_ms, source_stamp = excluded.source_stamp",
         params![m.id, m.title, m.default_title, m.app, m.started_at_ms, m.ended_at_ms, m.duration_ms, m.source_stamp],
     )?;
+    // Handed over once, so that a title removed later does not come back.
+    tx.execute(
+        "UPDATE meetings SET user_title = n.title FROM notes n
+         WHERE meetings.id = ?1 AND n.id = ?1 AND n.title IS NOT NULL",
+        [&m.id],
+    )?;
+    tx.execute("UPDATE notes SET title = NULL WHERE id = ?1", [&m.id])?;
     // Tags from Hex only count while Meety knows none; otherwise removed ones would come back.
     let tags = m.tags.join("\n");
     if tx.execute("UPDATE meetings SET tags = ?2 WHERE id = ?1 AND tags IS NULL AND ?2 <> ''", [&m.id, &tags])? > 0 {
@@ -679,11 +686,18 @@ pub fn rename_speaker(conn: &Connection, id: &str, key: &str, name: &str) -> Res
     Ok(())
 }
 
-/// Sets the user's own title; empty restores the automatic one.
+/// Sets the user's own title; empty restores the automatic one. Also works while the meeting is still recorded.
 pub fn rename_meeting(conn: &mut Connection, id: &str, title: &str) -> Result<()> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    tx.execute("UPDATE meetings SET user_title = nullif(?2, '') WHERE id = ?1", [id, title.trim()])?;
-    index_title(&tx, id)?;
+    if tx.execute("UPDATE meetings SET user_title = nullif(?2, '') WHERE id = ?1", [id, title.trim()])? > 0 {
+        index_title(&tx, id)?;
+    } else {
+        tx.execute(
+            "INSERT INTO notes (id, title) VALUES (?1, nullif(?2, ''))
+             ON CONFLICT (id) DO UPDATE SET title = excluded.title",
+            [id, title.trim()],
+        )?;
+    }
     tx.commit()?;
     Ok(())
 }

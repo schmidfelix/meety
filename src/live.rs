@@ -1,0 +1,681 @@
+//! The live mode without its interface: follows the recording in Hex, starts and stops it through the `hex` CLI,
+//! reads the transcript while it grows and keeps the user's notes. Only reads the Hex folder, never writes to it.
+
+use std::collections::HashMap;
+use std::fs::{self, File};
+use std::io::{Read, Seek, SeekFrom};
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use rusqlite::{Connection, OptionalExtension};
+use serde::Deserialize;
+use serde_json::Value;
+
+use crate::db::{self, Result, Segment, Transcript};
+use crate::{ai, hex, summary};
+
+const POLL: Duration = Duration::from_secs(1);
+/// If a recording writes nothing for this long, ask Hex whether it still exists.
+const QUIET: Duration = Duration::from_secs(30);
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Status {
+    Starting,
+    Recording,
+    Transcribing,
+    /// The import picks it up within a few seconds, under the same id.
+    Finished,
+    /// With a readable reason. Hex can still finish some of them later.
+    Failed(String),
+}
+
+impl Status {
+    /// If this holds for no recording, Hex is idle.
+    pub fn active(&self) -> bool {
+        matches!(self, Status::Starting | Status::Recording | Status::Transcribing)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Recording {
+    /// Also the id of the later meeting and of its notes.
+    pub id: String,
+    /// `None` while Hex only has a placeholder.
+    pub title: Option<String>,
+    pub started_at_ms: i64,
+    pub status: Status,
+}
+
+#[derive(Clone, Debug)]
+pub enum Event {
+    /// Something about a recording that is active or was until now. No event at the start: Hex is idle.
+    Changed(Recording),
+    /// `lines` replace everything from line `from` on.
+    Lines { id: String, from: usize, lines: Vec<Segment> },
+}
+
+// Controlling Hex
+
+#[derive(Clone)]
+pub struct Hex {
+    /// The meetings folder.
+    pub dir: PathBuf,
+    pub cli: Option<PathBuf>,
+}
+
+impl Hex {
+    /// With a folder that is not Hex's own (`MEETY_HEX_DIR`), the real Hex is out of reach, so that trying things out
+    /// never records anything. `MEETY_HEX_CLI` then names a stand-in, only in debug builds.
+    pub fn new(dir: &Path) -> Self {
+        let set = |name| std::env::var_os(name).map(PathBuf::from);
+        let cli = if set("MEETY_HEX_DIR").is_some() {
+            set("MEETY_HEX_CLI").filter(|_| cfg!(debug_assertions))
+        } else {
+            let app = PathBuf::from("/Applications/Hex.app/Contents/MacOS/hex");
+            ai::find_cli("hex").or(Some(app).filter(|p| p.is_file()))
+        };
+        Hex { dir: dir.to_owned(), cli }
+    }
+
+    /// Starts a recording and returns its id. `None`: Hex is still at it, the id then comes from `watch`.
+    /// Blocks for up to 15 seconds.
+    pub fn start(&self, title: Option<&str>) -> std::result::Result<Option<String>, String> {
+        let title = title.map(clean).filter(|t| !t.is_empty()).map(|t| format!("--title={t}"));
+        let mut args = vec!["meetings", "record", "--json"];
+        args.extend(title.as_deref());
+        let reply = self.call(&args).map_err(|e| e.message)?;
+        if reply["changed"] == false {
+            return Err("Hex is already recording a meeting.".into());
+        }
+        Ok(reply["id"].as_str().map(str::to_owned))
+    }
+
+    /// Stops exactly this recording; Hex refuses if another one is running. Blocks for up to 15 seconds.
+    pub fn stop(&self, id: &str) -> std::result::Result<(), String> {
+        // Without an id, Hex would stop whatever is running.
+        if id.is_empty() {
+            return Err("This recording has not started yet.".into());
+        }
+        self.call(&["meetings", "stop", "--json", &format!("--id={id}")]).map(|_| ()).map_err(|e| e.message)
+    }
+
+    // ponytail: relies on the CLI giving up by itself after 15 seconds, as documented.
+    fn call(&self, args: &[&str]) -> std::result::Result<Value, Refusal> {
+        let refusal = |code: &str, message: String| Refusal { code: code.into(), message };
+        let Some(cli) = &self.cli else {
+            let hint = "Hex was not found. Install it (https://anoma.ly/hex) and open it once.";
+            return Err(refusal("missing", hint.into()));
+        };
+        let output = Command::new(cli).args(args).stdin(Stdio::null()).output();
+        let output = output.map_err(|e| refusal("missing", format!("Hex could not be reached: {e}")))?;
+        let reply: Value = serde_json::from_slice(&output.stdout).unwrap_or_default();
+        let detail = reply["message"].as_str().unwrap_or_default();
+        let code = match reply["code"].as_str() {
+            Some(code) => code,
+            None if output.status.success() && reply["status"].is_string() => return Ok(reply),
+            None if output.status.code() == Some(3) => "not-running",
+            None => "",
+        };
+        let message = match code {
+            "not-running" => "Hex is not running. Open Hex and try again.".into(),
+            "feature-off" => "Meetings are turned off in Hex. Turn them on there under Meetings.".into(),
+            "not-ready" => "Hex is not set up yet. Open Hex and finish the setup.".into(),
+            "busy" => format!("Hex is busy. Try again in a moment. ({detail})"),
+            "meeting-mismatch" => {
+                "This recording is not the one Hex is making right now, so nothing was stopped.".into()
+            }
+            _ if detail.is_empty() => "Hex gave no clear answer. An update of Hex may help.".into(),
+            _ => format!("Hex reported an error: {detail}"),
+        };
+        Err(refusal(code, message))
+    }
+
+    /// Whether Hex still works on this recording. In doubt, it does.
+    fn alive(&self, id: &str) -> bool {
+        match self.call(&["status", "--json"]) {
+            Ok(reply) => {
+                let meeting = &reply["meeting"];
+                meeting["state"] != "idle" && meeting["id"].as_str().is_none_or(|other| other == id)
+            }
+            Err(e) => e.code != "not-running",
+        }
+    }
+}
+
+struct Refusal {
+    code: String,
+    message: String,
+}
+
+fn clean(s: &str) -> String {
+    s.split(|c: char| c.is_whitespace() || c.is_control()).filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" ")
+}
+
+// Following the recording
+
+#[derive(Deserialize)]
+struct Manifest {
+    status: String,
+    title: Option<String>,
+    title_source: Option<String>,
+    created_at_ms: i64,
+    error: Option<Value>,
+    imported: Option<Value>,
+}
+
+/// Reports every recording, no matter who started it, and its transcript. Never returns.
+// ponytail: polling, one stat call per meeting and second, without a process. FSEvents only once there are thousands.
+pub fn watch(hex: Hex, mut notify: impl FnMut(Event)) {
+    let mut watcher = Watcher::new(hex);
+    loop {
+        watcher.pass(&mut notify);
+        std::thread::sleep(POLL);
+    }
+}
+
+type Stamp = (SystemTime, u64);
+
+struct Watcher {
+    hex: Hex,
+    quiet: Duration,
+    /// What the manifests said, with their modification time and size.
+    known: HashMap<String, (Stamp, Recording)>,
+    /// When Hex was last asked about a quiet recording.
+    asked: SystemTime,
+    tail: Option<(String, Tail)>,
+}
+
+impl Watcher {
+    fn new(hex: Hex) -> Self {
+        Watcher { hex, quiet: QUIET, known: HashMap::new(), asked: UNIX_EPOCH, tail: None }
+    }
+
+    fn pass(&mut self, notify: &mut impl FnMut(Event)) {
+        // Unreadable for a moment does not mean that all recordings are gone.
+        let Ok(entries) = fs::read_dir(&self.hex.dir).and_then(|e| e.collect::<std::io::Result<Vec<_>>>()) else {
+            return;
+        };
+        let mut present = Vec::new();
+        for entry in entries {
+            let Ok(id) = entry.file_name().into_string() else { continue };
+            present.push(id.clone());
+            let path = entry.path().join("manifest.json");
+            let Ok(meta) = fs::metadata(&path) else { continue };
+            let stamp = (meta.modified().unwrap_or(UNIX_EPOCH), meta.len());
+            if self.known.get(&id).is_some_and(|(s, _)| *s == stamp) {
+                continue;
+            }
+            // Half written: the next pass tries again.
+            if let Some(new) = fs::read(&path).ok().and_then(|bytes| recording(&id, &bytes)) {
+                self.learn(stamp, new, notify);
+            }
+        }
+        for id in self.known.keys().filter(|id| !present.contains(id)).cloned().collect::<Vec<_>>() {
+            if let Some((_, old)) = self.known.remove(&id).filter(|(_, r)| r.status.active()) {
+                let reason = "Hex discarded this recording, for example because nothing was said.";
+                notify(Event::Changed(Recording { status: Status::Failed(reason.into()), ..old }));
+            }
+        }
+
+        let newest = self.known.values().filter(|(_, r)| r.status.active()).max_by_key(|(_, r)| r.started_at_ms);
+        let Some((stamp, current)) = newest.cloned() else {
+            self.tail = None;
+            return;
+        };
+        if self.tail.as_ref().is_none_or(|(id, _)| *id != current.id) {
+            self.tail = Some((current.id.clone(), Tail::new(&self.hex.dir, &current.id)));
+        }
+        if let Some((id, tail)) = &mut self.tail
+            && let Some(from) = tail.poll()
+        {
+            notify(Event::Lines { id: id.clone(), from, lines: tail.lines[from..].to_vec() });
+        }
+        // After a crash of Hex, the manifest claims to be recording until Hex starts again.
+        if age(self.asked) >= self.quiet && age(last_write(&self.hex.dir.join(&current.id))) >= self.quiet {
+            self.asked = SystemTime::now();
+            if !self.hex.alive(&current.id) {
+                let reason = "Hex quit during this recording. It finishes the transcript the next time it is opened.";
+                self.learn(stamp, Recording { status: Status::Failed(reason.into()), ..current }, notify);
+            }
+        }
+    }
+
+    fn learn(&mut self, stamp: Stamp, new: Recording, notify: &mut impl FnMut(Event)) {
+        let old = self.known.insert(new.id.clone(), (stamp, new.clone())).map(|(_, old)| old);
+        // Old meetings are no news, not even if Hex renames them.
+        let news = match &old {
+            Some(old) => *old != new && (new.status.active() || old.status != new.status),
+            None => new.status.active(),
+        };
+        if news {
+            notify(Event::Changed(new));
+        }
+    }
+}
+
+fn age(time: SystemTime) -> Duration {
+    time.elapsed().unwrap_or_default()
+}
+
+fn last_write(dir: &Path) -> SystemTime {
+    let files = fs::read_dir(dir).into_iter().flatten().flatten();
+    files.filter_map(|f| f.metadata().ok()?.modified().ok()).max().unwrap_or(UNIX_EPOCH)
+}
+
+/// `None` for anything that is not a recording, such as an imported audio file.
+fn recording(id: &str, manifest: &[u8]) -> Option<Recording> {
+    let m: Manifest = serde_json::from_slice(manifest).ok()?;
+    if m.imported.is_some_and(|i| !i.is_null() && i != false) {
+        return None;
+    }
+    let status = match m.status.as_str() {
+        "starting" => Status::Starting,
+        "recording" => Status::Recording,
+        "transcribing" => Status::Transcribing,
+        "complete" => Status::Finished,
+        "interrupted" => Status::Failed("The recording was interrupted. Hex may still finish its transcript.".into()),
+        _ => Status::Failed(match m.error.as_ref().and_then(Value::as_str) {
+            Some(error) => format!("Hex could not finish this recording: {error}"),
+            None => "Hex could not finish this recording.".into(),
+        }),
+    };
+    let title = m.title.filter(|_| m.title_source.as_deref() != Some("default"));
+    let title = title.map(|t| clean(&t)).filter(|t| !t.is_empty());
+    Some(Recording { id: id.into(), title, started_at_ms: m.created_at_ms, status })
+}
+
+// Live transcript
+
+/// Reads the growing `transcript.rolling.ndjson`. Hex appends to it and now and then replaces it as a whole, for
+/// example once it can tell the speakers apart.
+struct Tail {
+    path: PathBuf,
+    /// Inode, modification time and size at the last look.
+    seen: (u64, Option<SystemTime>, u64),
+    /// Bytes read, always up to the end of a line, and the last few of them: if those are still there, nothing was
+    /// rewritten.
+    offset: u64,
+    last: Vec<u8>,
+    lines: Vec<Segment>,
+}
+
+impl Tail {
+    fn new(dir: &Path, id: &str) -> Self {
+        let path = dir.join(id).join("transcript.rolling.ndjson");
+        Tail { path, seen: (0, None, 0), offset: 0, last: vec![], lines: vec![] }
+    }
+
+    /// The first line that is new or different, if there is one.
+    fn poll(&mut self) -> Option<usize> {
+        let mut file = File::open(&self.path).ok()?;
+        let meta = file.metadata().ok()?;
+        let seen = (meta.ino(), meta.modified().ok(), meta.len());
+        if seen == self.seen {
+            return None;
+        }
+        let mut read = |from: u64| {
+            let mut bytes = Vec::new();
+            file.seek(SeekFrom::Start(from)).ok()?;
+            file.read_to_end(&mut bytes).ok()?;
+            Some(bytes)
+        };
+        let known = self.offset - self.last.len() as u64;
+        let mut bytes = if seen.0 == self.seen.0 && self.offset > 0 { read(known)? } else { vec![] };
+        let appended = !self.last.is_empty() && bytes.starts_with(&self.last);
+        if !appended {
+            bytes = read(0)?;
+        }
+        self.seen = seen;
+        // The last line may be half written.
+        let end = bytes.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
+        if end == 0 {
+            // Being rewritten right now: keep showing what was there, but read everything next time.
+            (self.offset, self.last) = (0, vec![]);
+            return None;
+        }
+        let (start, skip, mut lines) =
+            if appended { (known, self.last.len(), self.lines.clone()) } else { (0, 0, vec![]) };
+        for line in parse(&bytes[skip..end]) {
+            // Microphone and system arrive separately, so a line can belong before the last one.
+            let at = lines.partition_point(|l| l.start_ms <= line.start_ms);
+            lines.insert(at, line);
+        }
+        (0..).zip(&mut lines).for_each(|(seq, l)| l.seq = seq);
+        self.offset = start + end as u64;
+        self.last = bytes[end.saturating_sub(64)..end].to_vec();
+
+        let same = |a: &Segment, b: &Segment| (a.start_ms, &a.key, &a.text) == (b.start_ms, &b.key, &b.text);
+        let from = self.lines.iter().zip(&lines).take_while(|(a, b)| same(a, b)).count();
+        let changed = from < self.lines.len().max(lines.len());
+        self.lines = lines;
+        changed.then_some(from)
+    }
+}
+
+/// Skips whatever is no transcript line, such as Hex's notes on how far it got.
+fn parse(ndjson: &[u8]) -> Vec<Segment> {
+    let line = |bytes: &[u8]| {
+        let line: hex::Line = serde_json::from_slice(bytes).ok()?;
+        let (key, speaker) = match (line.source, line.speaker) {
+            (hex::Source::Microphone, _) => (db::ME.into(), "Me".into()),
+            (hex::Source::System, None) => (db::OTHERS.into(), "Others".into()),
+            // This is what Hex calls them in the end, too.
+            (hex::Source::System, Some(key)) => {
+                let name = key.strip_prefix('s').map_or(key.clone(), |n| format!("Speaker {n}"));
+                (key, name)
+            }
+        };
+        let text = line.text.trim().to_owned();
+        (!text.is_empty()).then_some(Segment { seq: 0, key, speaker, start_ms: line.start_ms, text })
+    };
+    ndjson.split(|b| *b == b'\n').filter_map(line).collect()
+}
+
+/// The transcript so far, in place of `db::transcript` for questions during the meeting. Version 0: its lines are
+/// provisional, so never store references to them.
+pub fn transcript(hex_dir: &Path, id: &str) -> Transcript {
+    let mut tail = Tail::new(hex_dir, id);
+    tail.poll();
+    Transcript { version: 0, lines: tail.lines }
+}
+
+// Notes
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Notes {
+    pub html: String,
+    /// As written during the meeting, if they were changed after the import.
+    pub original: Option<String>,
+    /// The summary does not know them in this form.
+    pub changed: bool,
+}
+
+/// Notes without a meeting, because the recording failed, was discarded, never started or is still running.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Loose {
+    pub id: String,
+    pub title: Option<String>,
+    pub day: String,
+    pub html: String,
+}
+
+/// A new id for notes that begin before Hex has given the recording one.
+pub fn draft_id() -> String {
+    format!("draft-{}", age(UNIX_EPOCH).as_micros())
+}
+
+pub fn notes(conn: &Connection, id: &str) -> Result<Option<Notes>> {
+    let sql = "SELECT html, original, html <> coalesce(used, '') FROM notes WHERE id = ?1";
+    let notes = |r: &rusqlite::Row| Ok(Notes { html: r.get(0)?, original: r.get(1)?, changed: r.get(2)? });
+    Ok(conn.query_row(sql, [id], notes).optional()?)
+}
+
+/// `id` is that of the recording, of the meeting or of a draft. On disk once this returns `Ok`; after an error, keep
+/// the text and try again.
+pub fn save_notes(conn: &Connection, id: &str, html: &str) -> Result<()> {
+    conn.execute(
+        "INSERT INTO notes (id, html) VALUES (?1, ?2)
+         ON CONFLICT (id) DO UPDATE SET html = excluded.html, original = coalesce(original,
+             CASE WHEN html <> '' AND EXISTS (SELECT 1 FROM meetings WHERE meetings.id = ?1) THEN html END)
+         WHERE html <> excluded.html",
+        [id, html],
+    )?;
+    Ok(())
+}
+
+/// Assigns a draft, along with its title, to the recording it was written for. `false`: there is no such draft, or
+/// the recording already has notes; the draft then stays among the loose ones.
+pub fn adopt_draft(conn: &Connection, draft: &str, id: &str) -> Result<bool> {
+    Ok(conn.execute("UPDATE OR IGNORE notes SET id = ?2 WHERE id = ?1", [draft, id])? > 0)
+}
+
+/// The current summary was made with these notes.
+pub fn notes_used(conn: &Connection, id: &str, html: &str) -> Result<()> {
+    conn.execute("UPDATE notes SET used = ?2 WHERE id = ?1", [id, html])?;
+    Ok(())
+}
+
+/// Newest first.
+pub fn loose_notes(conn: &Connection) -> Result<Vec<Loose>> {
+    let mut q = conn.prepare(
+        "SELECT id, title, created_at_ms, html FROM notes WHERE id NOT IN (SELECT id FROM meetings)
+         ORDER BY created_at_ms DESC, id DESC",
+    )?;
+    let mut rows = q.query([])?;
+    let mut loose = Vec::new();
+    while let Some(r) = rows.next()? {
+        let html: String = r.get(3)?;
+        if !summary::plain(&html).trim().is_empty() {
+            loose.push(Loose { id: r.get(0)?, title: r.get(1)?, day: db::day_of(conn, r.get(2)?)?, html });
+        }
+    }
+    Ok(loose)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hex::tests::temp_dir;
+    use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
+
+    /// A stand-in for the CLI: notes its arguments and answers with `reply`.
+    fn fake(name: &str) -> Hex {
+        let root = temp_dir(name);
+        let cli = root.join("hex");
+        let script = "#!/bin/sh\ncd \"$(dirname \"$0\")\"\nfor a; do printf '%s|' \"$a\"; done >> args\n\
+                      echo >> args\ncat reply\nexit $(cat code)\n";
+        fs::write(&cli, script).unwrap();
+        fs::set_permissions(&cli, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::create_dir(root.join("meetings")).unwrap();
+        Hex { dir: root.join("meetings"), cli: Some(cli) }
+    }
+
+    fn answer(hex: &Hex, code: i32, reply: &str) {
+        let root = hex.dir.parent().unwrap();
+        fs::write(root.join("reply"), reply).unwrap();
+        fs::write(root.join("code"), code.to_string()).unwrap();
+        fs::write(root.join("args"), "").unwrap();
+    }
+
+    fn asked(hex: &Hex) -> String {
+        fs::read_to_string(hex.dir.parent().unwrap().join("args")).unwrap()
+    }
+
+    fn manifest(hex: &Hex, id: &str, status: &str) {
+        fs::create_dir_all(hex.dir.join(id)).unwrap();
+        let json = format!(r#"{{"id":"{id}","status":"{status}","title":"Beet {status}","created_at_ms":5}}"#);
+        fs::write(hex.dir.join(id).join("manifest.json"), json).unwrap();
+    }
+
+    fn line(source: &str, start: i64, text: &str) -> String {
+        format!("{{\"source\":\"{source}\",\"start_ms\":{start},\"end_ms\":{start},\"text\":\"{text}\"}}\n")
+    }
+
+    fn append(path: &Path, text: &str) {
+        fs::OpenOptions::new().create(true).append(true).open(path).unwrap().write_all(text.as_bytes()).unwrap();
+    }
+
+    #[test]
+    fn starts_and_stops_only_the_named_recording() {
+        let hex = fake("steuern");
+        answer(&hex, 0, r#"{"version":6,"status":"done","changed":true,"id":"7-1","message":"x"}"#);
+        assert_eq!(hex.start(Some(" --Beet\n planen ")), Ok(Some("7-1".into())));
+        assert_eq!(asked(&hex), "meetings|record|--json|--title=--Beet planen|\n");
+        assert_eq!(hex.start(Some(" ")), Ok(Some("7-1".into())));
+        assert!(asked(&hex).ends_with("\nmeetings|record|--json|\n"));
+
+        answer(&hex, 0, r#"{"version":6,"status":"done","changed":true}"#);
+        assert_eq!(hex.start(None), Ok(None), "still starting");
+        assert_eq!(hex.stop("7-1"), Ok(()));
+        assert!(asked(&hex).ends_with("\nmeetings|stop|--json|--id=7-1|\n"));
+        answer(&hex, 0, "{}");
+        assert!(hex.stop("").is_err());
+        assert_eq!(asked(&hex), "", "without an id, Hex would stop any recording");
+
+        let refused = |code, reply: &str| {
+            answer(&hex, code, reply);
+            hex.start(None).unwrap_err()
+        };
+        assert!(refused(0, r#"{"status":"done","changed":false,"id":"8-1"}"#).contains("already recording"));
+        assert!(refused(3, "").contains("not running"));
+        assert!(refused(1, r#"{"status":"error","code":"not-running"}"#).contains("not running"));
+        assert!(refused(1, r#"{"status":"error","code":"feature-off","message":"x"}"#).contains("turned off"));
+        assert!(refused(1, r#"{"status":"error","code":"busy","message":"still going"}"#).contains("still going"));
+        assert!(refused(1, r#"{"status":"error","code":"new","message":"why"}"#).contains("why"));
+        assert!(refused(0, "nonsense").contains("no clear answer"));
+        let missing = Hex { cli: None, ..hex.clone() };
+        assert!(missing.start(None).unwrap_err().contains("not found"));
+    }
+
+    /// One pass; events as "id status" or "id from: texts".
+    fn pass(w: &mut Watcher) -> Vec<String> {
+        let mut out = Vec::new();
+        w.pass(&mut |event| {
+            out.push(match event {
+                Event::Changed(r) => match r.status {
+                    Status::Failed(why) => format!("{} Failed: {why}", r.id),
+                    status => format!("{} {status:?}", r.id),
+                },
+                Event::Lines { id, from, lines } => {
+                    let texts: Vec<_> = lines.iter().map(|l| l.text.as_str()).collect();
+                    format!("{id} {from}: {}", texts.join(","))
+                }
+            })
+        });
+        out
+    }
+
+    #[test]
+    fn follows_recordings_started_anywhere() {
+        let hex = fake("folgen");
+        answer(&hex, 3, "");
+        for (id, status) in [("old", "complete"), ("bad", "failed")] {
+            manifest(&hex, id, status);
+        }
+        let mut w = Watcher::new(hex.clone());
+        assert!(pass(&mut w).is_empty(), "idle");
+        manifest(&hex, "a", "starting");
+        assert_eq!(pass(&mut w), ["a Starting"]);
+        manifest(&hex, "a", "recording");
+        append(&hex.dir.join("a/transcript.rolling.ndjson"), &line("system", 1, "eins"));
+        assert_eq!(pass(&mut w), ["a Recording", "a 0: eins"]);
+        assert!(pass(&mut w).is_empty());
+        fs::write(hex.dir.join("a/manifest.json"), "{\"status\":").unwrap();
+        assert!(pass(&mut w).is_empty(), "half written");
+        manifest(&hex, "a", "transcribing");
+        assert_eq!(pass(&mut w), ["a Transcribing"]);
+        manifest(&hex, "a", "complete");
+        assert_eq!(pass(&mut w), ["a Finished"]);
+        fs::remove_dir_all(hex.dir.join("a")).unwrap();
+        assert!(pass(&mut w).is_empty(), "an old meeting was deleted");
+
+        manifest(&hex, "b", "recording");
+        pass(&mut w);
+        fs::remove_dir_all(hex.dir.join("b")).unwrap();
+        assert!(pass(&mut w)[0].starts_with("b Failed: Hex discarded"));
+        assert_eq!(asked(&hex), "", "all of this without starting a process");
+    }
+
+    #[test]
+    fn notices_that_hex_quit_during_a_recording() {
+        let hex = fake("absturz");
+        manifest(&hex, "a", "recording");
+        let mut w = Watcher::new(hex.clone());
+        w.quiet = Duration::ZERO;
+        for (code, reply) in [
+            (0, r#"{"status":"status","meeting":{"state":"recording","id":"a"}}"#),
+            (0, r#"{"status":"status","meeting":{"state":"transcribing","id":null}}"#),
+            (1, "no answer in time"),
+        ] {
+            answer(&hex, code, reply);
+            assert!(!pass(&mut w).iter().any(|e| e.contains("Failed")), "{reply}");
+            assert_eq!(asked(&hex), "status|--json|\n");
+        }
+        answer(&hex, 3, "");
+        assert!(pass(&mut w)[0].starts_with("a Failed: Hex quit"));
+        assert!(pass(&mut w).is_empty(), "said once");
+        manifest(&hex, "a", "transcribing");
+        answer(&hex, 0, r#"{"status":"status","meeting":{"state":"transcribing","id":null}}"#);
+        assert_eq!(pass(&mut w), ["a Transcribing"], "Hex is back and finishes it");
+    }
+
+    #[test]
+    fn reads_only_what_is_new_and_survives_rewriting() {
+        let dir = temp_dir("mitlesen");
+        fs::create_dir(dir.join("a")).unwrap();
+        let path = dir.join("a/transcript.rolling.ndjson");
+        let mut t = Tail::new(&dir, "a");
+        let texts = |t: &Tail| t.lines.iter().map(|l| l.text.as_str()).collect::<Vec<_>>().join(",");
+        assert_eq!(t.poll(), None, "no file yet");
+        let covered = "{\"covered_ms\":{\"system\":9,\"microphone\":9}}\n";
+        append(&path, &format!("{covered}{}{}", line("system", 10, "eins"), line("system", 30, "drei")));
+        assert_eq!(t.poll(), Some(0));
+        assert_eq!(t.poll(), None);
+
+        let (four, five) = (line("microphone", 40, "vier ä"), line("system", 20, "zwei"));
+        // Cut in the middle of a character.
+        let cut = four.find('ä').unwrap() + 1;
+        fs::OpenOptions::new().append(true).open(&path).unwrap().write_all(&four.as_bytes()[..cut]).unwrap();
+        assert_eq!(t.poll(), None, "half a line");
+        fs::OpenOptions::new().append(true).open(&path).unwrap().write_all(&four.as_bytes()[cut..]).unwrap();
+        assert_eq!(t.poll(), Some(2));
+        append(&path, &five);
+        assert_eq!(t.poll(), Some(1), "belongs further up");
+        assert_eq!(texts(&t), "eins,zwei,drei,vier ä");
+        assert_eq!(t.lines.iter().map(|l| l.seq).collect::<Vec<_>>(), [0, 1, 2, 3]);
+
+        // Replaced as a whole, with the speakers told apart and the same text otherwise.
+        let new = line("system", 10, "eins") + &line("system", 20, "zwei").replace('}', ",\"speaker\":\"s2\"}");
+        fs::write(dir.join("new"), &new).unwrap();
+        fs::rename(dir.join("new"), &path).unwrap();
+        assert_eq!(t.poll(), Some(1));
+        assert_eq!((texts(&t).as_str(), t.lines[1].speaker.as_str()), ("eins,zwei", "Speaker 2"));
+        // Rewritten in place: first empty, then longer than before.
+        fs::write(&path, "").unwrap();
+        assert_eq!(t.poll(), None);
+        assert_eq!(texts(&t), "eins,zwei", "nothing flickers");
+        fs::write(&path, line("microphone", 1, "ganz neu") + &new + &new).unwrap();
+        assert_eq!(t.poll(), Some(0));
+        assert_eq!(t.lines.len(), 5);
+        assert_eq!(transcript(&dir, "a").lines.len(), 5);
+        assert!(transcript(&dir, "none").lines.is_empty());
+    }
+
+    #[test]
+    fn notes_find_their_meeting_and_are_never_lost() {
+        let dir = temp_dir("notizen");
+        let mut conn = db::open(&dir).unwrap();
+        let draft = draft_id();
+        save_notes(&conn, &draft, "<p>eins</p>").unwrap();
+        db::rename_meeting(&mut conn, &draft, "Mein Titel").unwrap();
+        // The app crashes here.
+        conn = db::open(&dir).unwrap();
+        assert_eq!(loose_notes(&conn).unwrap()[0].title.as_deref(), Some("Mein Titel"));
+        assert!(adopt_draft(&conn, &draft, "m1").unwrap());
+        save_notes(&conn, "m1", "<p>eins zwei</p>").unwrap();
+        save_notes(&conn, "lost", "<p>verworfen</p>").unwrap();
+        save_notes(&conn, "blank", "<p></p>").unwrap();
+        save_notes(&conn, "other", "<p>anderer Entwurf</p>").unwrap();
+        assert!(!adopt_draft(&conn, "other", "m1").unwrap(), "never replaces notes");
+
+        db::save(&mut conn, &db::tests::meeting("m1", 1)).unwrap();
+        assert_eq!(db::meetings(&conn).unwrap()[0].title, "Mein Titel");
+        let get = |c: &Connection| notes(c, "m1").unwrap().unwrap();
+        assert_eq!(get(&conn), Notes { html: "<p>eins zwei</p>".into(), original: None, changed: true });
+        for html in ["<p>eins zwei</p>", "<p>später</p>", "<p>noch später</p>"] {
+            save_notes(&conn, "m1", html).unwrap();
+        }
+        let original = Some("<p>eins zwei</p>".to_owned());
+        assert_eq!(get(&conn), Notes { html: "<p>noch später</p>".into(), original, changed: true });
+        // A title removed later does not come back with the next import.
+        db::rename_meeting(&mut conn, "m1", "").unwrap();
+        db::save(&mut conn, &db::tests::meeting("m1", 1)).unwrap();
+        assert_ne!(db::meetings(&conn).unwrap()[0].title, "Mein Titel");
+        let mut loose: Vec<_> = loose_notes(&conn).unwrap().into_iter().map(|l| l.id).collect();
+        loose.sort();
+        assert_eq!(loose, ["lost", "other"]);
+    }
+}

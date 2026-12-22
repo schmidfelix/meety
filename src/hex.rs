@@ -42,17 +42,17 @@ struct Notes {
 }
 
 #[derive(Deserialize)]
-struct Line {
-    source: Source,
-    start_ms: i64,
+pub struct Line {
+    pub source: Source,
+    pub start_ms: i64,
     end_ms: i64,
-    text: String,
-    speaker: Option<String>,
+    pub text: String,
+    pub speaker: Option<String>,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "lowercase")]
-enum Source {
+pub enum Source {
     Microphone,
     System,
 }

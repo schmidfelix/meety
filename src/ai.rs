@@ -141,7 +141,7 @@ fn talk(
 /// The CLI without anything of its own: no settings, tools, hooks or files. Reaches the connectors of the Claude
 /// account unless `--strict-mcp-config` or `allowedMcpServers` is added.
 pub fn bare() -> Result<Command, String> {
-    let exe = find_cli().ok_or(
+    let exe = find_cli("claude").ok_or(
         "The program “claude” was not found. Install Claude Code (https://claude.com/claude-code) and sign in there once.",
     )?;
     // Empty working directory: no CLAUDE.md, no project files.
@@ -192,7 +192,7 @@ fn command(req: &Request) -> Result<Command, String> {
 }
 
 /// An app started from Finder only has a minimal PATH, hence the usual places first.
-fn find_cli() -> Option<PathBuf> {
+pub fn find_cli(name: &str) -> Option<PathBuf> {
     let home = PathBuf::from(env::var_os("HOME")?);
     let user = env::var("USER").unwrap_or_default();
     let mut dirs = vec![
@@ -205,7 +205,7 @@ fn find_cli() -> Option<PathBuf> {
         "/usr/local/bin".into(),
     ];
     dirs.extend(env::split_paths(&env::var_os("PATH").unwrap_or_default()));
-    dirs.into_iter().map(|d| d.join("claude")).find(|p| p.is_file())
+    dirs.into_iter().map(|d| d.join(name)).find(|p| p.is_file())
 }
 
 /// Whether questions can work at all.
@@ -219,7 +219,7 @@ pub enum Account {
 
 /// Asks the CLI who is signed in. Costs nothing, but takes a moment.
 pub fn account() -> Account {
-    let Some(exe) = find_cli() else { return Account::Missing };
+    let Some(exe) = find_cli("claude") else { return Account::Missing };
     // The same bare environment as for questions, otherwise this could be about another account.
     let output = Command::new(exe)
         .current_dir(env::temp_dir())
@@ -424,18 +424,29 @@ fn head_line<'a>(text: &'a str, label: &str) -> (Option<&'a str>, &'a str) {
 
 /// Non-empty note lines without Markdown prefix; note i is called `{{N(i+1)}}`.
 pub fn note_lines(notes: &str) -> Vec<&str> {
-    notes.lines().map(|l| l.trim().trim_start_matches(['-', '*', '#']).trim()).filter(|l| !l.is_empty()).collect()
+    notes.lines().map(|l| note_line(l).1).filter(|l| !l.is_empty()).collect()
+}
+
+/// Whether the line is a heading, and its text. Only real prefixes go: "#1" and "-5 %" stay as written.
+fn note_line(line: &str) -> (bool, &str) {
+    let line = line.trim();
+    match line.split_once(' ') {
+        Some((mark, text)) if mark.bytes().all(|b| b == b'#') => (true, text.trim()),
+        Some(("-" | "*", text)) => (false, text.trim()),
+        _ if ["-", "###"].contains(&line) => (false, ""),
+        _ => (false, line),
+    }
 }
 
 pub fn numbered(notes: &str) -> String {
     let mut n = 0;
     let line = |l: &str| {
-        if note_lines(l).is_empty() {
+        let (heading, text) = note_line(l);
+        if text.is_empty() {
             return String::new();
         }
         n += 1;
-        let prefix = if l.trim().starts_with('#') { "Heading: " } else { "" };
-        format!("{{{{N{n}}}}} {prefix}{}\n", note_lines(l)[0])
+        format!("{{{{N{n}}}}} {}{text}\n", if heading { "Heading: " } else { "" })
     };
     notes.lines().map(line).collect()
 }
@@ -474,7 +485,8 @@ pub fn lines(markdown: &str, notes: &str, transcript_len: usize, done: bool) -> 
         let hit = line.split_once("{{N").and_then(|(pre, r)| {
             let (n, post) = r.split_once("}}")?;
             let i = n.parse::<usize>().ok()?.checked_sub(1)?;
-            (i < notes.len()).then_some((pre, i, post.trim()))
+            // Emphasis around an identifier would end up in the user's words.
+            (i < notes.len()).then_some((pre.trim_end_matches('*'), i, post.trim_start_matches('*').trim()))
         });
         let Some((pre, i, post)) = hit else {
             push(false, line, sources);

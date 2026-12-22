@@ -1,6 +1,5 @@
 #![deny(unsafe_code)] // calendar.rs is the only exception
 
-#[allow(dead_code)] // Notes follow in stage 5.
 mod ai;
 mod calendar;
 mod chat;
@@ -10,6 +9,8 @@ mod detail;
 mod filing;
 mod hex;
 mod jobs;
+#[allow(dead_code)] // The interface follows.
+mod live;
 mod manage;
 mod mcp;
 mod settings;

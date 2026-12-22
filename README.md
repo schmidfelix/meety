@@ -80,7 +80,8 @@ open -W --stdout /tmp/calendar.txt target/bundle/Meety.app --args calendar reque
 | Variable | Meaning | Default |
 | --- | --- | --- |
 | `MEETY_DATA_DIR` | folder of `meety.db` | `~/Library/Application Support/Meety` |
-| `MEETY_HEX_DIR` | meetings from Hex | `~/Library/Application Support/hex/meetings` |
+| `MEETY_HEX_DIR` | meetings from Hex; if set, Meety never controls the real Hex | `~/Library/Application Support/hex/meetings` |
+| `MEETY_HEX_CLI` | debug only, together with `MEETY_HEX_DIR`: script that stands in for the `hex` CLI | none |
 | `MEETY_APPEARANCE` | force `light` or `dark` | same as the system |
 | `MEETY_TEST_CALENDAR` | debug only: `not-asked`, `denied` or a JSON file with made-up events; the macOS dialog then never appears | real calendar |
 | `MEETY_TEST_ANSWER` | debug only: file used instead of the AI's answer; if it starts with `ERROR`, the call fails | real AI |
@@ -130,6 +131,7 @@ Real meeting content does not belong in the repository, not even as a screenshot
 
 - `src/db.rs`: SQLite, migrations, full-text index
 - `src/hex.rs`: import from the Hex folder
+- `src/live.rs`: follows, starts and stops the recording in Hex, reads the transcript while it grows, keeps the user's notes. `live_notes` in `src/jobs.rs` checks a summary with notes with the real AI, only on request
 - `src/ai.rs`, `prompts/`: calling the `claude` CLI and taking its answer apart. Each purpose has a template (`*.md`) the user can replace and fixed rules (`*.rules.md`) that are always added
 - `src/summary.rs`: the summary as editor text, references and checkboxes
 - `src/mcp.rs`: MCP server `meety mcp`, search for the AI
