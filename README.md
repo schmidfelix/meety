@@ -157,7 +157,9 @@ A meeting is in one folder at most and can have several tags; the home page offe
 
 Guests of the event and speakers you gave a name count as well, together with other words or alone: "anna price" finds the meeting Anna was invited to in which the price came up, and the row says who matches. Names match from the start of a word.
 
-Months ("October", "Oktober 2025"), years, "yesterday" and "last week" limit the search to that time, in English and German; without a year it is the last such month. A year, and months that are often something else (April, August, June, March, May, "Mai"), only count on their own, after "in", "im" or "last", or month and year together: "Budget 2025" and "August Müller" are looked for as they are. The limit stands next to the field or the heading. Click it to look for the word itself; words in quotes are never a time, and if there is nothing from that time, Meety looks for the words by itself.
+Months ("October", "Oktober 2025"), years, "yesterday" and "last week" limit the search to that time, in English and German; without a year it is the last such month. The limit stands next to the field or the heading, and a click on it looks for the word itself.
+
+Some of these words often mean something else: a year, April, August, June, March, May, "Mai". On their own, after "in", "im" or "last", or month and year together they are a time first, otherwise a word first: "August Müller" is looked for as it is. If that finds nothing, Meety tries the other way. If it does, "Only August 2026" next to the heading offers the time. Words in quotes are never a time.
 
 ### Searching a transcript and correcting names
 

@@ -42,7 +42,7 @@ use crate::moment;
 use crate::passage;
 use crate::questions::{self, Question};
 use crate::record::{self, Recorder};
-use crate::search::{self, Inside};
+use crate::search::{self, Inside, Reading};
 use crate::settings::{self, Settings};
 use crate::steps;
 use crate::takeover::Changed;
@@ -308,18 +308,27 @@ impl State {
     /// Builds the home page: when searching, all meetings of that time whose title contains every search word, below
     /// them those with the words in them; otherwise those of the chosen folder and tag.
     pub fn filter(&mut self) {
-        let words: Vec<String> = self.inside.terms.iter().map(|t| fold(t)).collect();
-        let period = self.inside.period.as_ref().map(|p| p.range.clone());
-        let all = words.is_empty() && period.is_none();
-        let fits_words = |title: &str, at_ms: i64| {
-            words.iter().all(|w| title.contains(w)) && period.as_ref().is_none_or(|p| p.contains(&at_ms))
+        let inside = &self.inside;
+        let words = |r: &Reading| r.terms.iter().map(|t| fold(t)).collect::<Vec<_>>();
+        let readings: Vec<_> = inside.readings.iter().map(|r| (r, words(r))).collect();
+        let fits = |(reading, words): &(&Reading, Vec<String>), title: &str, at_ms: i64| {
+            reading.includes(at_ms) && words.iter().all(|w| title.contains(w))
+        };
+        let now = (&inside.now, words(&inside.now));
+        let shown: HashSet<String> = match inside.decided {
+            true => HashSet::new(),
+            false => self.home.iter().filter_map(HomeRow::titled).map(str::to_owned).collect(),
+        };
+        let all = inside.now.is_empty();
+        let fits_words = |id: &str, title: &str, at_ms: i64| {
+            fits(&now, title, at_ms) || shown.contains(id) && readings.iter().any(|r| fits(r, title, at_ms))
         };
         self.home.clear();
         let mut day = None;
         let everywhere = self.manage.place == Place::All && self.manage.tag.is_none();
         let loose = self.record.loose.iter().filter(|l| {
             let title = fold(&record::loose_title(l));
-            let fits = if all { everywhere } else { fits_words(&title, l.at_ms) };
+            let fits = if all { everywhere } else { fits_words(&l.id, &title, l.at_ms) };
             // The current recording is in the toolbar, and notes for an event in the block above are with it.
             let in_today = all
                 && live::is_event(&l.id)
@@ -336,7 +345,7 @@ impl State {
                 };
                 folder && self.manage.tag.as_ref().is_none_or(|t| m.tags.contains(t))
             } else {
-                fits_words(&title, m.started_at_ms)
+                fits_words(&m.id, &title, m.started_at_ms)
             };
             if !fits {
                 continue;
@@ -359,7 +368,7 @@ impl State {
             self.home.push(HomeRow::Loose(l.id.clone()));
         }
         let found: Vec<String> = self.results().map(|f| f.id.clone()).collect();
-        if !words.is_empty() && !found.is_empty() {
+        if !all && !found.is_empty() {
             let shown = if self.inside.all { found.len() } else { search::SHOWN };
             self.home.push(HomeRow::Inside);
             let count = found.len();
@@ -491,13 +500,21 @@ impl State {
         self.close();
         self.chat.talk = None;
         self.manage.marked.clear();
+        let chosen = self.chosen_id().filter(|_| !self.inside.now.is_empty());
         self.narrow();
         self.look_inside();
         self.filter();
-        // While searching, the first hit is chosen and Return opens it.
-        self.cursor = self.searching().then_some(0);
+        // While searching, a row is always chosen and Return opens it: the first one, or the one that was as long as it
+        // is there.
+        let at = chosen.and_then(|id| self.position(&id)).unwrap_or(0);
+        self.cursor = self.searching().then_some(at);
         self.today.chosen = None;
         tx.scroll_to_y(LIST, 0.0);
+        if at > 0
+            && let Some(id) = self.chosen_id()
+        {
+            tx.scroll_into_view_in(LIST, self.row_key(&id).into_owned());
+        }
     }
 
     /// The visible meetings, from top to bottom.
@@ -904,7 +921,7 @@ fn home(s: &State, k: &Rc<Kit>, (width, height): (f32, f32), glass: bool) -> El 
         nothing = Some(first.key("nothing"));
     }
     if s.home.is_empty() && s.searching() && !s.inside.looking {
-        let (terms, period) = (&s.inside.terms, &s.inside.period);
+        let Reading { terms, period } = &s.inside.now;
         let query = if period.is_some() { terms.join(" ") } else { s.query.text.trim().to_owned() };
         let from = period.as_ref().map_or(String::new(), |p| format!(" from {}", p.named()));
         let body = if query.is_empty() {
