@@ -966,7 +966,8 @@ impl State {
                 }
             }
             Pick::Chats => {
-                for c in self.chats().filter(|c| fits(&c.question)) {
+                // Every item is laid out, so not all of hundreds. Typing finds the others.
+                for c in self.chats().filter(|c| fits(&c.question)).take(100) {
                     let folder = match c.scope {
                         chat::Scope::Folder(id) if !matches!(self.manage.place, Place::Folder(_)) => {
                             Some(self.folder(id).map_or("Deleted folder", |f| &f.name))

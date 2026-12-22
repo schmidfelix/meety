@@ -1986,6 +1986,20 @@ mod tests {
         assert!(rt.state.full_talk().is_some_and(|t| t.turns.len() == 1));
     }
 
+    #[test]
+    fn of_many_earlier_chats_the_search_finds_those_not_shown() {
+        let (mut rt, _dir, _say) = with_ai("chat-many");
+        let chat = |id| Chat { id, scope: Scope::All, question: format!("Question no. {id}."), day: "Today".into() };
+        rt.update(|s, tx| {
+            s.chat.list = (1..=150).map(chat).collect();
+            s.pick(Pick::Chats, vec![String::new()], None, tx);
+        });
+        (0..3).for_each(|_| _ = rt.frame(1.0 / 60.0));
+        assert!(rt.find("pick-100").is_some() && rt.find("pick-101").is_none());
+        press(&mut rt, Key::Text("no. 150.".into()));
+        assert!(rt.find("pick-150").is_some() && rt.find("pick-100").is_none());
+    }
+
     /// Asked during the recording, read after it.
     #[test]
     fn answers_from_the_recording_are_checked_against_the_final_transcript() {
