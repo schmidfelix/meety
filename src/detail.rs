@@ -281,6 +281,7 @@ impl State {
 
     /// Leaves the open meeting; unsaved changes are sent off first.
     pub fn close(&mut self) {
+        self.stop_listening();
         self.save();
         self.dismiss();
         self.open = None;

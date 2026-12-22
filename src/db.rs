@@ -404,6 +404,9 @@ pub struct Transcript {
     pub lines: Vec<Segment>,
     /// By time.
     pub removed: Vec<Removed>,
+    /// Hex still has the recording, see `listen`. Only looked at for the open page.
+    #[cfg_attr(not(test), expect(dead_code, reason = "nothing in the interface calls `listen` yet"))]
+    pub has_sound: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -903,7 +906,7 @@ pub fn transcript_in(conn: &Transaction, id: &str) -> Result<Transcript> {
     if !corrections.is_empty() {
         lines.iter_mut().for_each(|l| l.text = spelling::corrected(&l.text, &corrections));
     }
-    Ok(Transcript { version, lines, removed: removed(conn, id)? })
+    Ok(Transcript { version, lines, removed: removed(conn, id)?, has_sound: false })
 }
 
 /// Sets the name of a speaker for this meeting; empty restores the one from Hex.

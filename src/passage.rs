@@ -206,6 +206,7 @@ impl State {
         let (id, version, batch) = (open.id.clone(), transcript.version, crate::live::micros());
         tx.instant();
         tx.clear_text_selection();
+        self.stop_listening();
         // Answers being written have read it.
         self.cancel_answers(std::slice::from_ref(&id));
         self.forget_points(std::slice::from_ref(&id));
@@ -220,6 +221,8 @@ impl State {
                 Ok((id, seqs.len(), from, to))
             },
             move |s, (id, count, from, to), tx| {
+                // Started since then, when the passage was still there.
+                s.stop_listening();
                 s.load_transcript(tx);
                 s.reload_talks();
                 s.load_steps();
@@ -533,6 +536,7 @@ mod tests {
             version: 1,
             lines: vec![line(10), line(50)],
             removed: vec![gone(0, 5), gone(20, 45), gone(30, 40), gone(60, 70)],
+            has_sound: false,
         };
         assert_eq!(rows(&t), [Row::Gap(0, 5), Row::Line(0), Row::Gap(20, 45), Row::Line(1), Row::Gap(60, 70)]);
     }

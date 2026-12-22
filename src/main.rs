@@ -17,6 +17,8 @@ mod gate;
 mod hex;
 mod hud;
 mod jobs;
+#[cfg_attr(not(test), expect(dead_code, reason = "nothing in the interface calls it yet"))]
+mod listen;
 mod live;
 mod manage;
 mod mcp;
@@ -131,6 +133,7 @@ fn main() {
         .on_visibility(|s, visible, tx| {
             if visible {
                 s.record_tick(tx);
+                s.listen_tick(tx);
             }
         })
         .on_quit(|s, _| {

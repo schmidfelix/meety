@@ -27,6 +27,7 @@ use crate::db::{self, Meeting, Transcript};
 use crate::detail::{self, Live, Open, page_key, transcript_key};
 use crate::filing::{self, Field, Library};
 use crate::jobs::{Store, Wanted};
+use crate::listen::{self, Listening};
 use crate::live;
 use crate::manage::{self, Manage, Place};
 use crate::passage;
@@ -75,7 +76,7 @@ pub struct Back {
 
 pub struct State {
     pub back: Option<Back>,
-    reader: Option<Reader>,
+    pub reader: Option<Reader>,
     /// The database could not be opened: nothing else can work.
     fatal: Option<String>,
     pub meetings: Vec<Meeting>,
@@ -92,6 +93,7 @@ pub struct State {
     pub open: Option<Open>,
     pub live: Option<Live>,
     pub record: Recorder,
+    pub listening: Option<Listening>,
     /// Meetings the user wants summarized again and the AI has not finished yet.
     pub asked: HashSet<String>,
     /// Among them those whose versions with a removed passage go once it has; `true`: also those with own text.
@@ -153,6 +155,7 @@ impl State {
             open: None,
             live: None,
             record: Recorder::default(),
+            listening: None,
             asked: HashSet::new(),
             cleaning: HashMap::new(),
             transcript_open: false,
@@ -321,10 +324,12 @@ impl State {
         }
         let (reader, hex_dir) = (reader.clone(), self.back.as_ref().map(|b| b.hex.dir.clone()));
         self.transcripts.request(id, move |id| {
-            let lines = match hex_dir.filter(|_| recorded) {
+            let lines = match hex_dir {
                 // What there is of a recording that never became a meeting.
-                Some(dir) => Ok(live::transcript(&dir, &id)),
-                None => db::transcript(&reader.lock().unwrap(), &id).map_err(|e| e.to_string()),
+                Some(dir) if recorded => Ok(live::transcript(&dir, &id)),
+                dir => db::transcript(&reader.lock().unwrap(), &id)
+                    .map_err(|e| e.to_string())
+                    .map(|t| Transcript { has_sound: dir.is_some_and(|dir| listen::available(&dir, &id)), ..t }),
             };
             (id, lines)
         });
@@ -348,6 +353,7 @@ impl State {
 
     /// The window is gone, the app goes on. What can’t be written now stays in `unsaved` and is tried again.
     pub fn window_closed(&mut self) {
+        self.stop_listening();
         self.save();
         self.save_template();
         self.dismiss();
@@ -449,7 +455,7 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     }
     s.settings_tick(now);
     s.retry(now);
-    s.tick(now) | s.copied_faded(now) | s.note_faded(now) | s.record_tick(tx) | changed
+    s.tick(now) | s.copied_faded(now) | s.note_faded(now) | s.record_tick(tx) | s.listen_tick(tx) | changed
 }
 
 fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {

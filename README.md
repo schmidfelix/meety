@@ -313,6 +313,7 @@ Real meeting content does not belong in the repository, not even as a screenshot
 - `src/hex.rs`: import from the Hex folder
 - `src/live.rs`: follows, starts and stops the recording in Hex, reads the transcript while it grows, keeps the user's notes. `live_notes` in `src/jobs.rs` checks a summary with notes with the real AI, only on request
 - `src/record.rs`: the recording in the interface: start, stop, notes without a meeting
+- `src/listen.rs`: plays a line of the transcript from the recording in the Hex folder, never into a removed passage or during a recording
 - `src/hud.rs`: the capsule above all windows during a recording, the microphone switch and Hex's own indicator
 - `src/spelling.rs`: teaches misheard names to Hex and corrects them in existing meetings; the database keeps what Hex wrote
 - `src/gate.rs`: meetings and folders without AI, and the check every request to Claude passes. Whoever adds one adds it to the tests there

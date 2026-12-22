@@ -133,6 +133,7 @@ impl State {
 
     /// The title on the page goes along to Hex.
     fn start(&mut self, draft: String, folder: Option<i64>, event: Option<String>) {
+        self.stop_listening();
         let title = self.open.as_ref().filter(|o| o.id == draft).map(Open::title);
         let Some(back) = &self.back else { return };
         let (hex, app) = (back.hex.clone(), back.app.clone());
@@ -306,6 +307,9 @@ impl State {
             }
         }
         let recording = self.record.current.as_ref().is_some_and(|r| r.status != Status::Transcribing);
+        if recording {
+            self.stop_listening();
+        }
         // Hex is certainly running now, whether the overlay is on or not.
         if recording && !self.record.in_menu && self.record.hud.problem.is_some() {
             self.sync_indicator();
