@@ -15,6 +15,7 @@ use crate::actions::{self, WorkHours};
 use crate::calendar::{self, Access, Event, Reply, words};
 use crate::chat::Ask;
 use crate::db::{self, Meeting, Result, split_lines};
+use crate::gate::{self, About};
 use crate::ui::fold;
 use crate::{ai, filing, jobs, live, spelling, suggest, summary};
 
@@ -91,10 +92,12 @@ impl Source {
 
 /// What the meetings of an event have to say.
 #[derive(Default)]
-struct History {
+pub struct History {
     meetings: Vec<String>,
     /// See the table.
     state: String,
+    /// Where the series of the event is filed.
+    folder: Option<i64>,
     /// A summary is still to come, better wait for it.
     waiting: bool,
     /// There is something to ask the AI, and it may still be asked.
@@ -189,13 +192,14 @@ fn counts(e: &Event) -> bool {
 }
 
 /// Of the events after today, only those of the first day that has any.
-fn gather(conn: &Connection, events: &[Event], now: i64) -> Result<Vec<(Upcoming, History)>> {
+pub fn gather(conn: &Connection, events: &[Event], now: i64) -> Result<Vec<(Upcoming, History)>> {
     if events.is_empty() {
         return Ok(Vec::new());
     }
     let past = Past::load(conn)?;
     let tonight = midnight(conn, now)?;
     let mut next_day: Option<String> = None;
+    let off = gate::marked(conn)?;
     let mut all = Vec::new();
     for event in events {
         let day = (event.start_ms >= tonight).then(|| db::date_of(conn, event.start_ms)).transpose()?;
@@ -209,6 +213,10 @@ fn gather(conn: &Connection, events: &[Event], now: i64) -> Result<Vec<(Upcoming
         }
         next_day.clone_from(&day);
         let mut history = history(conn, &found, event)?;
+        history.folder = past.filed(conn, event)?;
+        // Not even from the others: what is missing would look as if there were nothing.
+        let off = history.meetings.iter().any(|m| off.contains(m))
+            || history.folder.is_some_and(|f| past.closed.contains(&f));
         let stored: Option<(String, i64, Option<String>)> = conn
             .query_row("SELECT state, calls, points FROM briefings WHERE event_id = ?1", [&event.id], |r| {
                 Ok((r.get(0)?, r.get(1)?, r.get(2)?))
@@ -223,7 +231,7 @@ fn gather(conn: &Connection, events: &[Event], now: i64) -> Result<Vec<(Upcoming
                 point.text = spelling::corrected(&point.text, &spelling::corrections(conn, &source.meeting)?);
             }
         }
-        history.open = !history.meetings.is_empty() && points.is_none() && calls < MAX_CALLS;
+        history.open = !off && !history.meetings.is_empty() && points.is_none() && calls < MAX_CALLS;
         // Never the evening before, unless the user asks for it.
         let soon = day.is_none() && event.start_ms > now && event.start_ms - now <= AHEAD;
         let tomorrow = event.start_ms < midnight(conn, tonight)?;
@@ -238,7 +246,7 @@ fn gather(conn: &Connection, events: &[Event], now: i64) -> Result<Vec<(Upcoming
             when: conn.query_row(when, [event.start_ms, event.end_ms], |r| r.get(0))?,
             day,
             running: event.start_ms <= now,
-            folder: past.filed(conn, event)?,
+            folder: history.folder,
             meetings: history.meetings.clone(),
             pending: soon && history.open,
             points: points.unwrap_or_default(),
@@ -254,6 +262,8 @@ struct Past {
     meetings: Vec<Meeting>,
     companies: HashMap<String, Vec<String>>,
     folders: HashMap<i64, String>,
+    /// Folders without AI.
+    closed: HashSet<i64>,
     /// Web domains of the user's own company.
     own: Vec<String>,
 }
@@ -269,8 +279,10 @@ impl Past {
                 Ok((r.get(0)?, all))
             })?
             .collect::<rusqlite::Result<_>>()?;
-        let folders = filing::folders(conn)?.into_iter().map(|f| (f.id, f.name)).collect();
-        Ok(Past { meetings: db::meetings(conn)?, companies, folders, own })
+        let folders = filing::folders(conn)?;
+        let closed = folders.iter().filter(|f| f.no_ai).map(|f| f.id).collect();
+        let folders = folders.into_iter().map(|f| (f.id, f.name)).collect();
+        Ok(Past { meetings: db::meetings(conn)?, companies, folders, closed, own })
     }
 
     /// Earlier meetings that certainly belong to the event, newest first: its series, else the same guests from
@@ -468,7 +480,7 @@ impl Writer {
 }
 
 /// `false`: no usable answer. An error is one of the network or the account.
-fn write(conn: &mut Connection, ask: &Ask, event: &Event, h: &History) -> Result<bool> {
+pub fn write(conn: &mut Connection, ask: &Ask, event: &Event, h: &History) -> Result<bool> {
     let ids = json!(h.meetings).to_string();
     // Counted before, so that a crash costs a call as well. Only while all the meetings are still there: deleting one
     // takes this row along, and then there is none to put the answer in.
@@ -486,12 +498,13 @@ fn write(conn: &mut Connection, ask: &Ask, event: &Event, h: &History) -> Result
     let about = format!("{}\nDate: {}", about_event(event), db::date_of(conn, event.start_ms)?);
     let input = ai::block("event", &about) + &ai::block("meetings", h.text.trim_end());
     let request = ai::Request { system: &system, input: &input, model: "sonnet", effort: "low", mcp: None };
-    let points = match ask(&request, &AtomicBool::new(false), &mut |_| {}) {
+    let about = About { meetings: &h.meetings, folder: h.folder, others: false, confirmed: false };
+    let points = match gate::ask(ask, conn, &about, request, &AtomicBool::new(false), &mut |_| {}) {
         Ok(answer) => parse(&answer, &h.sources),
         Err(e) if ai::is_about_the_text(&e) => None,
         Err(e) => {
             conn.execute("UPDATE briefings SET calls = calls - 1 WHERE event_id = ?1", [&event.id])?;
-            return Err(e.into());
+            return if gate::is_refusal(&e) { Ok(true) } else { Err(e.into()) };
         }
     };
     let Some(points) = points else {
@@ -540,6 +553,7 @@ mod tests {
     use super::*;
     use crate::calendar::Attendee;
     use crate::filing::Scope;
+    use crate::gate::Checked;
     use crate::{ai::Line, trash};
 
     const HOUR: i64 = 60 * 60 * 1000;
@@ -715,7 +729,7 @@ mod tests {
         add(&mut conn, "m1", 7, Some(&e), &["I call Quarzig.", "I see the doctor."], &notes);
         let answer = r#"[{"text":"You promised to call Quarzig.","from":[1]},{"text":"Doctor","from":[2]}]"#;
         let h = gather(&conn, std::slice::from_ref(&e), NOW).unwrap().remove(0).1;
-        let ask = |_: &ai::Request, _: &AtomicBool, _: &mut dyn FnMut(ai::Event)| Ok(answer.into());
+        let ask = |_: &Checked, _: &AtomicBool, _: &mut dyn FnMut(ai::Event)| Ok(answer.into());
         assert!(write(&mut conn, &ask, &e, &h).unwrap());
         spelling::correct(&mut conn, "m1", "Quarzig", "Kwarcik").unwrap();
         let texts = |points: &[Point]| points.iter().map(|p| p.text.clone()).collect::<Vec<_>>();
@@ -741,7 +755,7 @@ mod tests {
         let count = |conn: &Connection| {
             conn.query_row("SELECT total(calls) FROM briefings", [], |r| r.get::<_, f64>(0)).unwrap() as i64
         };
-        let ask = |r: &ai::Request, _: &AtomicBool, _: &mut dyn FnMut(ai::Event)| {
+        let ask = |r: &Checked, _: &AtomicBool, _: &mut dyn FnMut(ai::Event)| {
             assert!(r.system.starts_with("<about>\nMia Berg") && r.system.ends_with("worth knowing.\n"));
             assert!(r.input.contains("- [ ] Me: Send the offer ⟦1⟧") && r.input.contains("1 [00:00] Me: I will send"));
             assert!(r.input.contains("Invited: Anna\n") && !r.input.contains('@'), "{}", r.input);
@@ -759,7 +773,7 @@ mod tests {
         let u = only(&conn, &e);
         assert_eq!((u.points.len(), u.points[0].text.as_str(), u.pending), (1, "You promised the offer.", false));
         assert_eq!(u.points[0].sources, u.todos[0].sources);
-        let never = |_: &ai::Request, _: &AtomicBool, _: &mut dyn FnMut(ai::Event)| panic!("asked again");
+        let never = |_: &Checked, _: &AtomicBool, _: &mut dyn FnMut(ai::Event)| panic!("asked again");
         for _ in 0..3 {
             assert!(!writer.round(&mut conn, &never, &events, NOW).unwrap());
         }
@@ -770,7 +784,7 @@ mod tests {
             db::save_summary(&mut conn, "m1", &format!("<p>Changed {i}</p>")).unwrap();
             let u = only(&conn, &e);
             assert_eq!((u.points.len(), u.pending), (0, i <= MAX_CALLS));
-            let ask = |_: &ai::Request, _: &AtomicBool, _: &mut dyn FnMut(ai::Event)| Ok("[]".into());
+            let ask = |_: &Checked, _: &AtomicBool, _: &mut dyn FnMut(ai::Event)| Ok("[]".into());
             for _ in 0..3 {
                 writer.round(&mut conn, &ask, &events, NOW).unwrap();
             }
@@ -807,12 +821,12 @@ mod tests {
         let late = now + 11 * HOUR;
         let night = [at("n", late + 2 * HOUR)];
         let mut writer = Writer::new();
-        let never = |_: &ai::Request, _: &AtomicBool, _: &mut dyn FnMut(ai::Event)| panic!("asked the evening before");
+        let never = |_: &Checked, _: &AtomicBool, _: &mut dyn FnMut(ai::Event)| panic!("asked the evening before");
         for _ in 0..3 {
             assert!(!writer.round(&mut conn, &never, &night, late).unwrap());
         }
         writer.wanted.insert("n".into());
-        let ask = |r: &ai::Request, _: &AtomicBool, _: &mut dyn FnMut(ai::Event)| {
+        let ask = |r: &Checked, _: &AtomicBool, _: &mut dyn FnMut(ai::Event)| {
             assert!(r.input.contains("\nDate: ") && !r.input.contains("Tomorrow"), "{}", r.input);
             Ok(ANSWER.into())
         };
@@ -831,14 +845,14 @@ mod tests {
         let e = event("e", Some("s"), "Weekly", &[]);
         simple(&mut conn, "m1", 7, Some(&e));
         let events = [e.clone()];
-        let offline = |_: &ai::Request, _: &AtomicBool, _: &mut dyn FnMut(ai::Event)| Err("No connection".into());
+        let offline = |_: &Checked, _: &AtomicBool, _: &mut dyn FnMut(ai::Event)| Err("No connection".into());
         let mut writer = Writer::new();
         writer.round(&mut conn, &offline, &events, NOW).unwrap();
         assert!(writer.round(&mut conn, &offline, &events, NOW).is_err());
         assert!(!writer.round(&mut conn, &offline, &events, NOW).unwrap(), "rests");
         assert!(only(&conn, &e).pending, "does not count");
         static CALLS: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
-        let broken = |_: &ai::Request, _: &AtomicBool, _: &mut dyn FnMut(ai::Event)| {
+        let broken = |_: &Checked, _: &AtomicBool, _: &mut dyn FnMut(ai::Event)| {
             CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             Ok(r#"[{"text":"Without a reference","from":[]}]"#.into())
         };
@@ -857,7 +871,7 @@ mod tests {
         let e = event("e", Some("s"), "Weekly", &[]);
         simple(&mut conn, "m1", 14, Some(&e));
         simple(&mut conn, "m2", 7, Some(&e));
-        let answer = |_: &ai::Request, _: &AtomicBool, _: &mut dyn FnMut(ai::Event)| Ok(ANSWER.into());
+        let answer = |_: &Checked, _: &AtomicBool, _: &mut dyn FnMut(ai::Event)| Ok(ANSWER.into());
         let history = |conn: &Connection| gather(conn, std::slice::from_ref(&e), NOW).unwrap().remove(0).1;
         let h = history(&conn);
         assert!(write(&mut conn, &answer, &e, &h).unwrap());
@@ -877,7 +891,7 @@ mod tests {
         let h = history(&conn);
         let during = {
             let dir = dir.clone();
-            move |_: &ai::Request, _: &AtomicBool, _: &mut dyn FnMut(ai::Event)| {
+            move |_: &Checked, _: &AtomicBool, _: &mut dyn FnMut(ai::Event)| {
                 trash::delete(&mut db::open(&dir).unwrap(), &["m1".into()], 2).unwrap();
                 Ok(ANSWER.into())
             }
@@ -886,7 +900,7 @@ mod tests {
         let rows = |conn: &Connection| conn.query_row("SELECT count(*) FROM briefings", [], |r| r.get::<_, i64>(0));
         assert_eq!(rows(&conn).unwrap(), 0);
         // Deleted right before: not even asked.
-        let never = |_: &ai::Request, _: &AtomicBool, _: &mut dyn FnMut(ai::Event)| panic!("asked");
+        let never = |_: &Checked, _: &AtomicBool, _: &mut dyn FnMut(ai::Event)| panic!("asked");
         assert!(!write(&mut conn, &never, &e, &h).unwrap());
         trash::purge(&mut conn, None).unwrap();
         assert_eq!(rows(&conn).unwrap(), 0);

@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, Transaction, TransactionBehavior, params};
 
-use crate::{spelling, summary, trash};
+use crate::{gate, spelling, summary, trash};
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
@@ -327,6 +327,12 @@ const MIGRATIONS: &[&str] = &[
     -- What was there before the recording: planned, not said.
     ALTER TABLE notes ADD COLUMN prep TEXT;
 ",
+    "
+    -- Without AI; see gate.rs. In meetings and notes 1: set there, 2: because of a folder they were in since.
+    ALTER TABLE folders ADD COLUMN no_ai INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE meetings ADD COLUMN no_ai INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE notes ADD COLUMN no_ai INTEGER NOT NULL DEFAULT 0;
+",
 ];
 
 /// A meeting as it comes from the source.
@@ -382,6 +388,8 @@ pub struct Meeting {
     pub suggested: Option<String>,
     /// Open suggestions for what to do next.
     pub steps: usize,
+    /// Nothing of it goes to Claude; see gate.rs.
+    pub no_ai: bool,
 }
 
 /// Speaker key of the user's own microphone.
@@ -527,13 +535,13 @@ pub struct Brief {
     pub html: Option<String>,
 }
 
-/// Meetings in the period (`YYYY-MM-DD`, both days included), newest first.
+/// Meetings in the period (`YYYY-MM-DD`, both days included), newest first, except for those without AI.
 pub fn briefs(conn: &Connection, from: &str, to: &str) -> Result<Vec<Brief>> {
     let mut q = conn.prepare(&format!(
         "SELECT id, {TITLE}, strftime('%Y-%m-%d %H:%M', started_at_ms / 1000, 'unixepoch', 'localtime') AS date, html,
              {PLANNED}, (SELECT name FROM folders WHERE id = {FOLDER}), tags, series, attendees
          FROM meetings LEFT JOIN summaries ON meeting_id = id
-         WHERE substr(date, 1, 10) BETWEEN ?1 AND ?2 ORDER BY started_at_ms DESC, id"
+         WHERE substr(date, 1, 10) BETWEEN ?1 AND ?2 AND NOT no_ai ORDER BY started_at_ms DESC, id"
     ))?;
     let rows = q.query_map([from, to], |r| {
         Ok(Brief {
@@ -583,12 +591,16 @@ pub fn save(conn: &mut Connection, m: &NewMeeting) -> Result<()> {
          WHERE meetings.id = ?1 AND n.id = ?1 AND n.title IS NOT NULL",
         [&m.id],
     )?;
+    tx.execute(
+        "UPDATE meetings SET no_ai = n.no_ai FROM notes n WHERE meetings.id = ?1 AND n.id = ?1 AND n.no_ai",
+        [&m.id],
+    )?;
     let filed = tx.execute(
         "UPDATE meetings SET folder_id = n.folder_id, folder_by_user = 1 FROM notes n
          WHERE meetings.id = ?1 AND n.id = ?1 AND n.folder_id IS NOT NULL",
         [&m.id],
     )?;
-    tx.execute("UPDATE notes SET title = NULL, folder_id = NULL WHERE id = ?1", [&m.id])?;
+    tx.execute("UPDATE notes SET title = NULL, folder_id = NULL, no_ai = 0 WHERE id = ?1", [&m.id])?;
     // Tags from Hex only count while Meety knows none; otherwise removed ones would come back.
     let tags = m.tags.join("\n");
     let tagged =
@@ -716,6 +728,7 @@ pub fn split_lines(s: Option<String>) -> Vec<String> {
 // ponytail: always rebuilds all, since one folder name or series affects many meetings at once. That costs
 // one pass over the index per change; see `save_details` for the limit.
 pub fn index_filing(tx: &Transaction) -> Result<()> {
+    gate::follow(tx)?;
     tx.execute_batch(&format!(
         "DELETE FROM search WHERE kind IN ('folder', 'tags', 'participants');
          INSERT INTO search (text, meeting_id, kind)
@@ -768,6 +781,7 @@ fn meeting(r: &Row) -> rusqlite::Result<Meeting> {
         suggested: r.get(16)?,
         started_at_ms: r.get(17)?,
         steps: r.get(18)?,
+        no_ai: r.get(19)?,
     })
 }
 
@@ -856,7 +870,7 @@ pub fn meetings(conn: &Connection) -> Result<Vec<Meeting>> {
                  (SELECT coalesce(f.name, s.name) FROM suggestions s
                   LEFT JOIN folders f ON f.id = s.folder_id OR f.name = s.name
                   WHERE s.meeting_id = meetings.id AND NOT s.dismissed LIMIT 1) END, started_at_ms,
-             (SELECT count(*) FROM actions WHERE meeting_id = meetings.id AND status = 'open' AND state IS {TRANSCRIPT_STATE})
+             (SELECT count(*) FROM actions WHERE meeting_id = meetings.id AND status = 'open' AND state IS {TRANSCRIPT_STATE}), no_ai
          FROM meetings ORDER BY started_at_ms DESC, id"
     ))?;
     let rows = q.query_map([], meeting)?;
@@ -945,7 +959,7 @@ fn worthwhile() -> String {
 /// One attempt per transcript version. After an error that is it until the user starts one.
 fn pending() -> String {
     format!(
-        "(coalesce(s.edited, 0) = 0 AND (s.tried_version IS NULL OR s.tried_version < m.transcript_version
+        "(NOT m.no_ai AND coalesce(s.edited, 0) = 0 AND (s.tried_version IS NULL OR s.tried_version < m.transcript_version
           OR (s.error IS NULL AND s.attempts > 0 AND s.attempts < {MAX_ATTEMPTS})) AND {})",
         worthwhile()
     )
@@ -988,6 +1002,16 @@ pub fn begin_summary(conn: &Connection, id: &str, version: i64) -> Result<()> {
          ON CONFLICT (meeting_id) DO UPDATE SET error = NULL, touched = 0, tried_version = ?2,
              attempts = CASE WHEN tried_version IS ?2 AND error IS NULL THEN attempts + 1 ELSE 1 END",
         params![id, version],
+    )?;
+    Ok(())
+}
+
+/// AI was turned off before there was an answer. Once it is on again, a meeting without a summary gets one.
+pub fn drop_summary(conn: &Connection, id: &str) -> Result<()> {
+    conn.execute(
+        "UPDATE summaries SET attempts = 0, error = NULL, tried_version = CASE WHEN html <> '' THEN tried_version END
+         WHERE meeting_id = ?1",
+        [id],
     )?;
     Ok(())
 }

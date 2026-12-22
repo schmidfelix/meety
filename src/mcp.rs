@@ -298,6 +298,7 @@ fn period(
 
 fn folders(conn: &Connection, only: Only) -> Result<Vec<String>> {
     let mut folders = filing::folders(conn)?;
+    folders.retain(|f| !f.no_ai);
     if let Only::Meetings(_) = only {
         folders.clear();
     }

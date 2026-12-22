@@ -21,6 +21,7 @@ use crate::chat;
 use crate::copy;
 use crate::db::{self, Meeting, Segment, Transcript};
 use crate::filing::{self, Choice};
+use crate::jobs::Wanted;
 use crate::jobs::{Progress, Run};
 use crate::manage::{self, Tick};
 use crate::summary::{self, Source, TaskKey};
@@ -113,7 +114,7 @@ pub struct Open {
     /// Notes were written after the recording had ended, so they stay until the user is done.
     pub wrote: bool,
     /// The notes as saved.
-    written: Option<live::Notes>,
+    pub written: Option<live::Notes>,
     /// Wording of the lines that come from the AI.
     ai: HashSet<u32>,
     pub summary: Option<Answer<db::Summary>>,
@@ -154,6 +155,8 @@ pub enum Overlay {
         name: TextEdit,
     },
     Regenerate,
+    /// AI is off, but one can still want this summary.
+    Anyway,
     Correct(passage::Correcting),
     /// What still has a removed passage. `own`: versions with text of the user go as well.
     /// `at`: where it was asked for, else at its button.
@@ -395,8 +398,9 @@ impl State {
         };
         if let Some(html) = unsaved(Place::Notes(id.to_owned())) {
             let old = notes.take();
-            let (original, title, prep) = old.map_or((None, None, None), |n| (n.original, n.title, n.prep));
-            notes = Some(live::Notes { html, original, title, prep, changed: true });
+            let (original, title, prep, no_ai) =
+                old.map_or((None, None, None, false), |n| (n.original, n.title, n.prep, n.no_ai));
+            notes = Some(live::Notes { html, original, title, prep, no_ai, changed: true });
         }
         // Until the first pass of the import, a meeting that just ended is not in the list.
         let title = title.or(notes.as_ref().and_then(|n| n.title.clone())).or_else(|| self.record.title(id));
@@ -569,13 +573,24 @@ impl State {
             return;
         }
         self.save();
-        let (Some(open), Some(back)) = (&mut self.open, &self.back) else { return };
+        let Some(open) = &mut self.open else { return };
         let edited = matches!(&open.summary, Some(Ok(s)) if s.edited);
         if edited && !open.unsummarized() && !confirmed {
             tx.instant();
             open.overlay = Some(Overlay::Regenerate);
             return;
         }
+        if self.meetings.iter().any(|m| m.id == open.id && m.no_ai) {
+            tx.instant();
+            open.overlay = Some(Overlay::Anyway);
+            return self.reload();
+        }
+        self.request_summary(false);
+    }
+
+    /// `confirmed`: although AI is off for the meeting. Holds for this one summary.
+    fn request_summary(&mut self, confirmed: bool) {
+        let (Some(open), Some(back)) = (&mut self.open, &self.back) else { return };
         open.overlay = None;
         if let Some(Ok(summary)) = &mut open.summary {
             (summary.pending, summary.error) = (true, None);
@@ -585,7 +600,7 @@ impl State {
         // Not before the user's text is written, or the new version would not know that it replaces it.
         let (id, wanted) = (open.id.clone(), back.wanted.clone());
         self.asked.insert(id.clone());
-        self.write_then(Place::Summary(id.clone()), move |_| Ok(wanted.send(id)?));
+        self.write_then(Place::Summary(id.clone()), move |_| Ok(wanted.send(Wanted { id, confirmed })?));
     }
 
     /// Brings the other version to the front.
@@ -1350,6 +1365,26 @@ fn overlay_view(s: &State, open: &Open, m: &Meeting, overlay: &Overlay, k: &Rc<K
             if let Some(left) = &open.leftovers {
                 passage::leftovers_view(open, left, (*own, *at), k, glass, layer);
             }
+        }
+        Overlay::Anyway => {
+            let go = Button::new("Send and summarize")
+                .variant(ButtonVariant::Contrast)
+                .on_press(|s: &mut State, tx: &mut Tx| {
+                    tx.instant();
+                    s.request_summary(true);
+                })
+                .build(k)
+                .key("confirm");
+            let no = Button::new("Cancel").variant(ButtonVariant::Ghost).on_press(close_overlay).build(k);
+            let what = "Claude gets the transcript, your notes, the title and the people invited, and what you wrote about \
+                        the folder, only for this summary. AI stays off for everything else.";
+            popover("confirm-anyway", "AI is off for this meeting")
+                .anchor_key(if open.unsummarized() { "start-summary" } else { AGAIN })
+                .placement(Placement::BottomEnd)
+                .width(320.0)
+                .child(note(what))
+                .child(row().w_full().gap(6.0).justify_end().pt(4.0).child(no).child(go))
+                .build_overlay(k, layer);
         }
         Overlay::Regenerate => {
             let go = Button::new("Summarize again")

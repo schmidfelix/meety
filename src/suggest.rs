@@ -9,6 +9,7 @@ use rusqlite::{Connection, params};
 use crate::chat::Ask;
 use crate::db::{self, Result, split_lines};
 use crate::filing::{self, Folder};
+use crate::gate::{self, About};
 use crate::ui::fold;
 use crate::{ai, summary};
 
@@ -51,7 +52,7 @@ pub fn watch(conn: &mut Connection, ask: &Ask, done: impl Fn()) {
 }
 
 /// Asks about one batch of meetings, each only once if the answer makes sense. `false`: nothing new.
-fn suggest(conn: &mut Connection, ask: &Ask) -> Result<bool> {
+pub fn suggest(conn: &mut Connection, ask: &Ask) -> Result<bool> {
     // One meeting speaks for its series, and what was once said about a series holds for later meetings.
     let inherited = conn.execute(
         "INSERT INTO suggestions (meeting_id, folder_id, name, dismissed)
@@ -83,9 +84,12 @@ fn suggest(conn: &mut Connection, ask: &Ask) -> Result<bool> {
         mcp: None,
     };
     // The network or the account say nothing about these meetings, so such an error does not count.
-    let names = match ask(&request, &AtomicBool::new(false), &mut |_| {}) {
+    let ids: Vec<String> = batch.iter().map(|d| d.id.clone()).collect();
+    let about = About { meetings: &ids, folder: None, others: true, confirmed: false };
+    let names = match gate::ask(ask, conn, &about, request, &AtomicBool::new(false), &mut |_| {}) {
         Ok(answer) => parse(&answer, batch.len()),
         Err(e) if ai::is_about_the_text(&e) => None,
+        Err(e) if gate::is_refusal(&e) => return Ok(inherited),
         Err(e) => return Err(e.into()),
     };
     let same = |d: &Due| {
@@ -132,7 +136,7 @@ fn due(conn: &Connection) -> Result<Vec<Due>> {
              (SELECT max(folder_attempts) FROM meetings o WHERE o.id = meetings.id OR o.series = meetings.series)
          FROM meetings JOIN summaries ON meeting_id = id
          WHERE html IS NOT NULL AND {} IS NULL AND NOT folder_by_user AND id NOT IN (SELECT meeting_id FROM suggestions)
-             AND folder_attempts < {MAX_ATTEMPTS}
+             AND NOT no_ai AND folder_attempts < {MAX_ATTEMPTS}
          ORDER BY started_at_ms DESC, id",
         db::TITLE,
         db::PLANNED,
@@ -162,7 +166,10 @@ fn due(conn: &Connection) -> Result<Vec<Due>> {
 
 /// Names of new folders that are still waiting for the user.
 fn suggested(conn: &Connection) -> Result<Vec<String>> {
-    let mut q = conn.prepare("SELECT DISTINCT name FROM suggestions WHERE name IS NOT NULL ORDER BY name")?;
+    let mut q = conn.prepare(
+        "SELECT DISTINCT name FROM suggestions JOIN meetings ON id = meeting_id
+         WHERE name IS NOT NULL AND NOT no_ai ORDER BY name",
+    )?;
     Ok(q.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?)
 }
 
@@ -170,11 +177,12 @@ fn input(conn: &Connection, folders: &[Folder], suggested: &[String], batch: &[&
     let meetings = db::meetings(conn)?;
     let line = |f: &Folder| {
         let titles: Vec<&str> =
-            meetings.iter().filter(|m| m.folder == Some(f.id)).map(|m| m.title.as_str()).take(5).collect();
+            meetings.iter().filter(|m| m.folder == Some(f.id) && !m.no_ai).map(|m| m.title.as_str()).take(5).collect();
         let titles = if titles.is_empty() { String::new() } else { format!(" (for example: {})", titles.join("; ")) };
         format!("- {}{titles}", f.name)
     };
-    let known = folders.iter().map(line).collect::<Vec<_>>().join("\n");
+    // The name can be that of a client nobody is to know about.
+    let known = folders.iter().filter(|f| !f.no_ai).map(line).collect::<Vec<_>>().join("\n");
     let batch: Vec<String> = batch.iter().enumerate().map(|(i, d)| format!("Meeting {}\n{}", i + 1, d.text)).collect();
     Ok([("folders", known), ("suggested", list_or_none(suggested)), ("meetings", batch.join("\n"))]
         .iter()
@@ -314,6 +322,7 @@ pub fn dismiss(conn: &Connection, ids: &[String], dismissed: bool) -> Result<()>
 mod tests {
     use super::*;
     use crate::filing::Scope;
+    use crate::gate::Checked;
 
     fn setup(name: &str, count: i64) -> Connection {
         let mut conn = db::open(&crate::hex::tests::temp_dir(name)).unwrap();
@@ -358,7 +367,7 @@ mod tests {
 
         db::set_setting(&conn, ai::ABOUT, Some("Mia Berg")).unwrap();
         // m7, m6 and one for the series.
-        let ask = |r: &ai::Request, _: &AtomicBool, _: &mut dyn FnMut(ai::Event)| {
+        let ask = |r: &Checked, _: &AtomicBool, _: &mut dyn FnMut(ai::Event)| {
             assert!(r.input.contains("- Garten GmbH (for example: Titel 3; Titel 1)"), "{}", r.input);
             assert!(r.system.starts_with("<about>\nMia Berg") && r.system.contains("You suggest folders"));
             assert!(r.input.contains("Meeting 3") && !r.input.contains("Meeting 4"), "{}", r.input);
@@ -366,7 +375,7 @@ mod tests {
         };
         assert!(suggest(&mut conn, &ask).unwrap());
         assert_eq!(open(&conn), pairs(&[("m4", "Nordwind"), ("m5", "Nordwind"), ("m7", "Garten GmbH")]));
-        let never = |_: &ai::Request, _: &AtomicBool, _: &mut dyn FnMut(ai::Event)| panic!("asked again");
+        let never = |_: &Checked, _: &AtomicBool, _: &mut dyn FnMut(ai::Event)| panic!("asked again");
         assert!(!suggest(&mut conn, &never).unwrap());
 
         // Dismissed for good, also for later meetings of the series.
@@ -439,7 +448,7 @@ mod tests {
     fn broken_answers_change_nothing() {
         let mut conn = setup("vorschlag-kaputt", 2);
         // No network: that is not the meetings' fault, and they are asked about again later.
-        let offline = |_: &ai::Request, _: &AtomicBool, _: &mut dyn FnMut(ai::Event)| Err("No connection".into());
+        let offline = |_: &Checked, _: &AtomicBool, _: &mut dyn FnMut(ai::Event)| Err("No connection".into());
         for _ in 0..5 {
             assert!(suggest(&mut conn, &offline).is_err());
         }
@@ -463,7 +472,7 @@ mod tests {
         let mut conn = setup("vorschlag-stoerer", 50);
         conn.execute("UPDATE meetings SET ai_title = 'BAD' WHERE id = 'm20'", []).unwrap();
         static CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-        let ask = |r: &ai::Request, _: &AtomicBool, _: &mut dyn FnMut(ai::Event)| {
+        let ask = |r: &Checked, _: &AtomicBool, _: &mut dyn FnMut(ai::Event)| {
             CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             if r.input.contains("BAD") {
                 return Err("Claude declined the request.".into());

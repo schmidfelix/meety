@@ -22,6 +22,7 @@ use crate::ai::{self, Prompt};
 use crate::briefing::Upcoming;
 use crate::db::{self, Result};
 use crate::detail::line_icon;
+use crate::gate::{self, About, Checked};
 use crate::jobs::spoken;
 use crate::manage::{Pick, Place, small};
 use crate::ui::{BODY, State, clock};
@@ -146,7 +147,7 @@ pub struct Chats {
 
 /// The call to the AI; tests put their own in place.
 pub type Ask =
-    dyn Fn(&ai::Request, &AtomicBool, &mut dyn FnMut(ai::Event)) -> std::result::Result<String, String> + Send + Sync;
+    dyn Fn(&Checked, &AtomicBool, &mut dyn FnMut(ai::Event)) -> std::result::Result<String, String> + Send + Sync;
 
 // Storage
 
@@ -467,7 +468,7 @@ fn short(title: &str) -> String {
 // The call
 
 /// Answers a saved question and saves the answer. `show` gets the text so far and what is going on.
-fn answer(
+pub fn answer(
     conn: &Connection,
     (dir, hex_dir): (&Path, &Path),
     (chat, turn): (i64, i64),
@@ -522,7 +523,15 @@ fn answer(
     let mut links = Links::new(conn, hex_dir, &scope);
     links.read = Some(versions.clone());
     let (mut so_far, mut shown, mut asked) = (String::new(), Instant::now(), Vec::new());
-    let result = ask(&request, cancel, &mut |event| match event {
+    let meetings: Vec<String> = if let Scope::Meeting(id) = &scope { vec![id.clone()] } else { Vec::new() };
+    let folder = match meetings.first().filter(|id| !known.contains_key(*id) && event.is_none()) {
+        // A recording of an event whose series is filed.
+        Some(id) => folder.or(prep::upcoming(conn, id)?.and_then(|e| e.folder)),
+        None => folder,
+    };
+    let others = matches!(prompt, Prompt::AllMeetingsChat);
+    let about = About { meetings: &meetings, folder, others, confirmed: false };
+    let result = gate::ask(ask, conn, &about, request, cancel, &mut |event| match event {
         ai::Event::Delta(text) => {
             so_far += &text;
             // Smooth enough to read along.
@@ -684,9 +693,15 @@ fn input(
          ORDER BY id DESC LIMIT ?3",
     )?;
     let mut links = Links::new(conn, hex_dir, scope);
+    let off = gate::marked(conn)?;
     let earlier = q.query_map([chat, turn, HISTORY_TURNS], |r| {
+        let answer: String = r.get(1)?;
+        // From before AI was turned off for a meeting it is about.
+        if off.iter().any(|id| answer.contains(id)) {
+            return Ok(String::new());
+        }
         links.read = read_versions(r.get(2)?);
-        let answer = links.without_outdated(&connectors::without_asked(&r.get::<_, String>(1)?));
+        let answer = links.without_outdated(&connectors::without_asked(&answer));
         Ok(format!("Question: {}\nAnswer: {answer}\n\n", r.get::<_, String>(0)?))
     })?;
     let (mut history, mut size) = (Vec::new(), 0);
@@ -698,7 +713,7 @@ fn input(
         }
         history.push(turn.chars().take(HISTORY_CHARS).collect::<String>());
     }
-    if !history.is_empty() {
+    if history.iter().any(|h| !h.is_empty()) {
         history.reverse();
         input += &ai::block("history", history.concat().trim_end());
     }
@@ -1449,7 +1464,7 @@ mod tests {
         let (dir, mut conn, folder) = setup("chat-services");
         let seen = Arc::new(Mutex::new((String::new(), None::<(Option<String>, String, Option<String>)>)));
         let requests = seen.clone();
-        let ask = move |r: &ai::Request, _: &AtomicBool, on: &mut dyn FnMut(ai::Event)| {
+        let ask = move |r: &Checked, _: &AtomicBool, on: &mut dyn FnMut(ai::Event)| {
             let mcp = r.mcp.as_ref().map(|m| (m.config.map(Into::into), m.tools.join(","), m.only.map(Into::into)));
             *requests.lock().unwrap() = (r.system.to_owned() + r.input, mcp);
             if r.system.contains("Missive") {
@@ -1561,7 +1576,7 @@ mod tests {
     #[test]
     fn references_to_deleted_meetings_lead_nowhere() {
         let (dir, mut conn, _) = setup("chat-geloescht");
-        let ask = |r: &ai::Request, _: &AtomicBool, _: &mut dyn FnMut(ai::Event)| {
+        let ask = |r: &Checked, _: &AtomicBool, _: &mut dyn FnMut(ai::Event)| {
             assert!(!r.input.contains("m1@"), "the AI does not see it again: {}", r.input);
             Ok("Yes [m1@00:00, m1@00:00] [m1@00:00]. No [m2@00:00].".into())
         };
@@ -1614,7 +1629,7 @@ mod tests {
                 turn += 1;
                 save_question(&mut conn, turn, &scope, &new_turn(turn, "What did they say?")).unwrap();
                 let path = dir.clone();
-                let ask = move |_: &ai::Request, _: &AtomicBool, _: &mut dyn FnMut(ai::Event)| {
+                let ask = move |_: &Checked, _: &AtomicBool, _: &mut dyn FnMut(ai::Event)| {
                     change(&mut db::open(&path).unwrap());
                     Ok("The secret.".into())
                 };
@@ -1647,7 +1662,7 @@ mod tests {
             Reply::Answer(a) => bare(a),
             r => format!("{r:?}"),
         };
-        let ask = |r: &ai::Request, _: &AtomicBool, _: &mut dyn FnMut(ai::Event)| {
+        let ask = |r: &Checked, _: &AtomicBool, _: &mut dyn FnMut(ai::Event)| {
             assert!(r.input.contains("Also this") || !r.input.contains("<history>") || r.input.contains("Is [00:05]."));
             Ok("Is [00:05].".into())
         };
@@ -1680,7 +1695,7 @@ mod tests {
 
         // Replaced while the AI is answering: what it read is no longer there.
         let replaced = std::sync::Mutex::new((db::open(&dir).unwrap(), meeting));
-        let ask = move |_: &ai::Request, _: &AtomicBool, _: &mut dyn FnMut(ai::Event)| {
+        let ask = move |_: &Checked, _: &AtomicBool, _: &mut dyn FnMut(ai::Event)| {
             let (conn, meeting) = &mut *replaced.lock().unwrap();
             meeting.segments.remove(0);
             db::save(conn, meeting).unwrap();
@@ -1697,7 +1712,7 @@ mod tests {
         db::set_setting(&conn, Prompt::AllMeetingsChat.key(), Some("Talk like a gardener.")).unwrap();
         filing::set_field(&conn, folder, filing::Field::Context, Some("Ms Mayr grows beans")).unwrap();
         let asked = Mutex::new(Vec::new());
-        let ask = move |r: &ai::Request, _: &AtomicBool, on: &mut dyn FnMut(ai::Event)| {
+        let ask = move |r: &Checked, _: &AtomicBool, on: &mut dyn FnMut(ai::Event)| {
             on(ai::Event::Delta("Let me look".into()));
             on(ai::Event::Tool("mcp__meety__get_summary".into()));
             asked.lock().unwrap().push((
@@ -1745,7 +1760,7 @@ mod tests {
         let garden = Scope::Folder(Some(folder));
         save_question(&mut conn, 1, &garden, &new_turn(1, "Beds?")).unwrap();
         let undo = filing::delete_folder(&mut conn, folder).unwrap();
-        let ask = |_: &ai::Request, _: &AtomicBool, _: &mut dyn FnMut(ai::Event)| panic!("must not ask");
+        let ask = |_: &Checked, _: &AtomicBool, _: &mut dyn FnMut(ai::Event)| panic!("must not ask");
         let run = |conn: &Connection| {
             answer(conn, (&dir, NOWHERE.as_ref()), (1, 1), &ask, &AtomicBool::new(false), |_, _| {})
         };
@@ -1920,7 +1935,7 @@ mod tests {
         let scope = Scope::Meeting("r1".into());
         let question = Turn { as_of: Some(12_000), ..new_turn(1, "Now?") };
         save_question(&mut conn, 1, &scope, &question).unwrap();
-        let ask = |r: &ai::Request, _: &AtomicBool, _: &mut dyn FnMut(ai::Event)| {
+        let ask = |r: &Checked, _: &AtomicBool, _: &mut dyn FnMut(ai::Event)| {
             assert!(r.input.contains("still going on, 0:12 so far") && r.input.contains("max 42k"), "{}", r.input);
             Ok("One [00:02], two [00:09], none [00:30].".into())
         };

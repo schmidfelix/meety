@@ -8,7 +8,7 @@ use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, 
 
 use crate::calendar::{self, Access, Assignment, Event, Recording, Reply};
 use crate::db::{self, Meeting, Result};
-use crate::suggest;
+use crate::{gate, live, suggest};
 
 const DAY: i64 = 24 * 60 * 60 * 1000;
 
@@ -23,6 +23,8 @@ pub struct Folder {
     pub context: Option<String>,
     /// Takes the place of the general template for summaries.
     pub template: Option<String>,
+    /// Nothing in it goes to Claude; see gate.rs.
+    pub no_ai: bool,
 }
 
 /// What one can choose for a folder besides its name.
@@ -66,6 +68,8 @@ pub struct Undo {
     /// As the table has them; `None`: there was none.
     suggestions: Vec<(String, Option<Suggestion>)>,
     folder: Option<Folder>,
+    /// Without AI since then, because of their new folder.
+    no_ai: Vec<String>,
     /// Folders that were created along the way.
     pub created: Vec<i64>,
 }
@@ -136,7 +140,7 @@ fn finish(tx: Transaction) -> Result<()> {
 }
 
 pub fn folders(conn: &Connection) -> Result<Vec<Folder>> {
-    let mut q = conn.prepare("SELECT id, name, emoji, color, context, template FROM folders")?;
+    let mut q = conn.prepare("SELECT id, name, emoji, color, context, template, no_ai FROM folders")?;
     let rows = q.query_map([], |r| {
         Ok(Folder {
             id: r.get(0)?,
@@ -145,6 +149,7 @@ pub fn folders(conn: &Connection) -> Result<Vec<Folder>> {
             color: r.get(3)?,
             context: r.get(4)?,
             template: r.get(5)?,
+            no_ai: r.get(6)?,
         })
     })?;
     let mut folders: Vec<Folder> = rows.collect::<rusqlite::Result<_>>()?;
@@ -218,7 +223,7 @@ pub fn delete_folder(conn: &mut Connection, id: i64) -> Result<Undo> {
         series: series.into_iter().map(|s| (s, Some(id))).collect(),
         suggestions,
         folder: Some(folder),
-        created: Vec::new(),
+        ..Undo::default()
     })
 }
 
@@ -287,6 +292,7 @@ pub fn place(conn: &mut Connection, ids: &[String], folder: Option<i64>, scope: 
         let out: BTreeSet<String> = ids.iter().map(whole).collect::<Result<Vec<_>>>()?.into_iter().flatten().collect();
         undo.suggestions = dismiss(&tx, out.into_iter().collect())?;
     }
+    undo.no_ai = gate::follow(&tx)?;
     finish(tx)?;
     Ok((undo, placed))
 }
@@ -303,8 +309,8 @@ pub fn undo(conn: &mut Connection, undo: &Undo) -> Result<()> {
     let tx = begin(conn)?;
     if let Some(folder) = &undo.folder {
         tx.execute(
-            "INSERT INTO folders (id, name, emoji, color, context, template) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![folder.id, folder.name, folder.emoji, folder.color, folder.context, folder.template],
+            "INSERT INTO folders (id, name, emoji, color, context, template, no_ai) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![folder.id, folder.name, folder.emoji, folder.color, folder.context, folder.template, folder.no_ai],
         )?;
     }
     // Backwards, in case a series occurs twice: the oldest state wins.
@@ -316,6 +322,9 @@ pub fn undo(conn: &mut Connection, undo: &Undo) -> Result<()> {
             "UPDATE meetings SET folder_id = ?2, folder_by_user = ?3 WHERE id = ?1",
             params![id, folder, by_user],
         )?;
+    }
+    for id in &undo.no_ai {
+        tx.execute("UPDATE meetings SET no_ai = 0 WHERE id = ?1 AND no_ai = 2", [id])?;
     }
     for (id, before) in &undo.suggestions {
         match before {
@@ -357,6 +366,7 @@ pub fn accept(conn: &mut Connection, list: &[(String, String)]) -> Result<(Undo,
         all.meetings.extend(undo.meetings);
         all.series.extend(undo.series);
         all.suggestions.extend(undo.suggestions);
+        all.no_ai.extend(undo.no_ai);
         last = (placed, folder);
     }
     Ok((all, last.0, last.1))
@@ -402,6 +412,12 @@ pub fn link(conn: &mut Connection, id: &str, event: Option<&Event>, by_user: boo
     )?;
     if let Some(own) = event.and_then(|e| e.attendees.iter().find(|a| a.is_me)?.email.as_deref()) {
         suggest::company(own).map_or(Ok(()), |own| suggest::remember_own_domain(&tx, &own))?;
+    }
+    // What the user said about the event before there was a meeting.
+    if let Some(notes) = event.map(|e| live::waiting_for(&tx, e)).transpose()?.flatten() {
+        let sql =
+            "UPDATE meetings SET no_ai = 1 WHERE id = ?1 AND EXISTS (SELECT 1 FROM notes WHERE id = ?2 AND no_ai)";
+        tx.execute(sql, [id, &notes])?;
     }
     db::index_title(&tx, id)?;
     finish(tx)

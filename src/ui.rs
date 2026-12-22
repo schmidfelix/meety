@@ -26,7 +26,7 @@ use crate::copy;
 use crate::db::{self, Meeting, Transcript};
 use crate::detail::{self, Live, Open, page_key, transcript_key};
 use crate::filing::{self, Field, Library};
-use crate::jobs::Store;
+use crate::jobs::{Store, Wanted};
 use crate::live;
 use crate::manage::{self, Manage, Place};
 use crate::passage;
@@ -62,7 +62,7 @@ pub struct Back {
     pub app: AppHandle<State>,
     pub store: Store,
     /// Meetings the user wants summarized now.
-    pub wanted: Sender<String>,
+    pub wanted: Sender<Wanted>,
     /// Briefings are to be looked at again.
     pub today: Sender<Option<String>>,
     /// Folder of the database; every chat opens a connection of its own.
@@ -882,6 +882,7 @@ pub mod tests {
     use super::*;
     use crate::ai;
     use crate::detail::line_key;
+    use crate::gate::Checked;
     use rune::{App, Env, Runtime};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::mpsc::channel;
@@ -923,7 +924,7 @@ pub mod tests {
         let (say, answers) = channel::<&str>();
         let (mut ai, updates) = (db::open(&dir).unwrap(), handle.clone());
         std::thread::spawn(move || {
-            let ask = |_: &ai::Request, _: &_, on_event: &mut dyn FnMut(ai::Event)| {
+            let ask = |_: &Checked, _: &_, on_event: &mut dyn FnMut(ai::Event)| {
                 std::thread::sleep(Duration::from_millis(70));
                 on_event(ai::Event::Delta("TITLE: X\n\n- Entwurf".into()));
                 answers.recv().map(str::to_owned).map_err(|_| "Ende".into())
@@ -934,7 +935,7 @@ pub mod tests {
             })
         });
         // Quotes the first meeting; a question with "wait" only ends when it is stopped.
-        let ask = |r: &ai::Request, cancel: &AtomicBool, _: &mut dyn FnMut(ai::Event)| {
+        let ask = |r: &Checked, cancel: &AtomicBool, _: &mut dyn FnMut(ai::Event)| {
             while r.input.contains("wait") && !cancel.load(Ordering::Relaxed) {
                 std::thread::sleep(Duration::from_millis(2));
             }

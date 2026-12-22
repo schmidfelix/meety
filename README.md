@@ -315,6 +315,7 @@ Real meeting content does not belong in the repository, not even as a screenshot
 - `src/record.rs`: the recording in the interface: start, stop, notes without a meeting
 - `src/hud.rs`: the capsule above all windows during a recording, the microphone switch and Hex's own indicator
 - `src/spelling.rs`: teaches misheard names to Hex and corrects them in existing meetings; the database keeps what Hex wrote
+- `src/gate.rs`: meetings and folders without AI, and the check every request to Claude passes. Whoever adds one adds it to the tests there
 - `src/ai.rs`, `prompts/`: calling the `claude` CLI and taking its answer apart. Each purpose has a template (`*.md`) the user can replace and fixed rules (`*.rules.md`) that are always added; `about.rules.md` says what may become of the lines about the user
 - `src/summary.rs`: the summary as editor text, references and checkboxes
 - `src/mcp.rs`: MCP server `meety mcp`, search for the AI

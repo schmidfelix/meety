@@ -648,7 +648,9 @@ pub mod tests {
         assert_eq!(page(&rt.state), ("r1", "Preis 42!!!!!?", true), "until there is a summary");
         // A list read right before the import may still be on its way.
         wait(&mut rt, |s| s.meetings[0].folder == Some(folder));
-        rt.update(|s, _| s.back.as_ref().unwrap().wanted.send("r1".into()).unwrap());
+        rt.update(|s, _| {
+            s.back.as_ref().unwrap().wanted.send(crate::jobs::Wanted { id: "r1".into(), confirmed: false }).unwrap()
+        });
         say.send("TITLE: Angebot\n\n- {{N1}}\n  - Von der KI ⟦1⟧").unwrap();
         wait(&mut rt, |s| page(s).1.contains("Von der KI"));
         let (_, text, notes) = page(&rt.state);

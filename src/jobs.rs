@@ -11,6 +11,7 @@ use rune::TextEdit;
 use rusqlite::Connection;
 
 use crate::db::{self, Result};
+use crate::gate::{self, About, Checked};
 use crate::{ai, filing, folder, live, summary, trash};
 
 /// How long quitting waits for the writer: two attempts at a database that is locked for its full time limit.
@@ -69,6 +70,13 @@ pub struct Run {
     pub touched: Arc<AtomicBool>,
 }
 
+/// A summary the user asks for.
+pub struct Wanted {
+    pub id: String,
+    /// Although AI is off for the meeting; the user was asked.
+    pub confirmed: bool,
+}
+
 #[allow(clippy::large_enum_variant)] // Sent one at a time, never collected.
 pub enum Progress {
     Started(Run),
@@ -87,8 +95,8 @@ const POLL: Duration = Duration::from_secs(3);
 /// can send requests anymore.
 pub fn summarize(
     conn: &mut Connection,
-    wanted: &Receiver<String>,
-    ask: impl Fn(&ai::Request, &AtomicBool, &mut dyn FnMut(ai::Event)) -> std::result::Result<String, String>,
+    wanted: &Receiver<Wanted>,
+    ask: impl Fn(&Checked, &AtomicBool, &mut dyn FnMut(ai::Event)) -> std::result::Result<String, String>,
     notify: impl Fn(&str, Progress),
 ) {
     let (mut failures, mut rest_until, mut wait) = (0, Instant::now(), Duration::ZERO);
@@ -96,17 +104,18 @@ pub fn summarize(
     loop {
         let next = requests.pop_front().map_or_else(|| wanted.recv_timeout(wait), Ok);
         let id = match next {
-            Ok(id) => Some(id),
+            Ok(wanted) => Some(wanted),
             Err(RecvTimeoutError::Disconnected) => return,
             Err(RecvTimeoutError::Timeout) if Instant::now() < rest_until => None,
             Err(RecvTimeoutError::Timeout) => {
                 drop(crate::hex::IMPORTING.lock());
-                db::next_pending(conn).ok().flatten()
+                let next = db::next_pending(conn).ok().flatten();
+                next.map(|id| Wanted { id, confirmed: false })
             }
         };
         wait = if id.is_some() { Duration::ZERO } else { POLL };
-        let Some(id) = id else { continue };
-        match generate(conn, &id, &ask, &notify) {
+        let Some(Wanted { id, confirmed }) = id else { continue };
+        match generate(conn, &id, confirmed, &ask, &notify) {
             Ok(true) => failures = 0,
             // Deleted in the meantime: nobody needs the result anymore, and nothing is wrong.
             _ if db::title(conn, &id).is_ok_and(|t| t.is_none()) => {}
@@ -119,7 +128,7 @@ pub fn summarize(
         }
         // Asked for again before this run had begun: that is done now.
         requests.extend(wanted.try_iter());
-        requests.retain(|r| *r != id);
+        requests.retain(|r| r.id != id);
         rest_until = Instant::now() + if failures >= FAILURES { REST } else { Duration::ZERO };
         notify(&id, Progress::Done);
     }
@@ -129,7 +138,8 @@ pub fn summarize(
 fn generate(
     conn: &mut Connection,
     id: &str,
-    ask: &impl Fn(&ai::Request, &AtomicBool, &mut dyn FnMut(ai::Event)) -> std::result::Result<String, String>,
+    confirmed: bool,
+    ask: &impl Fn(&Checked, &AtomicBool, &mut dyn FnMut(ai::Event)) -> std::result::Result<String, String>,
     notify: &impl Fn(&str, Progress),
 ) -> Result<bool> {
     // Before the transcript, so that no passage removed from here on is missed.
@@ -172,7 +182,8 @@ fn generate(
         input += &ai::block("done", &done.join("\n"));
     }
     let request = ai::Request { system: &system, input: &input, model: "sonnet", effort: "low", mcp: None };
-    let answer = ask(&request, &run.cancel, &mut |event| {
+    let about = About { meetings: &[id.to_owned()], folder: meeting.folder, others: false, confirmed };
+    let answer = gate::ask(ask, conn, &about, request, &run.cancel, &mut |event| {
         let ai::Event::Delta(delta) = event else { return };
         so_far += &delta;
         // Smooth enough to read along without laying out the text again for every fragment.
@@ -185,7 +196,7 @@ fn generate(
         // The AI has read passages that were removed meanwhile, so its text must not be kept.
         Ok(_) if db::removed(conn, id)?.iter().any(|r| !removed.contains(r)) => {
             if db::summary(conn, id)?.worthwhile {
-                generate(conn, id, ask, notify)
+                generate(conn, id, confirmed, ask, notify)
             } else {
                 Ok(true)
             }
@@ -198,6 +209,10 @@ fn generate(
             // The interface may not have noticed.
             run.touched.store(behind, Ordering::SeqCst);
             live::notes_used(conn, id, &written)?;
+            Ok(true)
+        }
+        Err(e) if gate::is_refusal(&e) => {
+            db::drop_summary(conn, id)?;
             Ok(true)
         }
         Err(e) => {
@@ -230,7 +245,7 @@ fn prompt(m: &db::Meeting, lines: &[db::Segment]) -> String {
 
 /// The real call.
 pub fn ask_claude(
-    request: &ai::Request,
+    request: &Checked,
     cancel: &AtomicBool,
     on_event: &mut dyn FnMut(ai::Event),
 ) -> std::result::Result<String, String> {
@@ -275,7 +290,7 @@ mod tests {
             drop(tx);
         });
         let asked = RefCell::new(Vec::new());
-        let ask = |request: &ai::Request, _: &AtomicBool, on_event: &mut dyn FnMut(ai::Event)| {
+        let ask = |request: &Checked, _: &AtomicBool, on_event: &mut dyn FnMut(ai::Event)| {
             asked.borrow_mut().push(request.input.to_owned());
             on_event(ai::Event::Delta("TITLE: Bera".into()));
             answer.clone()
@@ -320,12 +335,12 @@ mod tests {
         db::save(&mut conn, &db::tests::meeting("m1", 1)).unwrap();
         let answer = "TITLE: Rabatt\nSEARCH: x\n\n### {{N1}}\n- **{{N2}}**\n  - Nachlass steht ⟦1⟧\n- Anna fragen";
         let asked = RefCell::new(String::new());
-        let ask = |request: &ai::Request, _: &AtomicBool, _: &mut dyn FnMut(ai::Event)| {
+        let ask = |request: &Checked, _: &AtomicBool, _: &mut dyn FnMut(ai::Event)| {
             assert!(request.system.contains(ai::Prompt::Notes.template().trim()));
             asked.replace(request.input.to_owned());
             Ok(answer.to_owned())
         };
-        assert!(generate(&mut conn, "m1", &ask, &|_, _| {}).unwrap());
+        assert!(generate(&mut conn, "m1", false, &ask, &|_, _| {}).unwrap());
         let want =
             "<notes>\n{{N1}} Heading: Preis\n{{N2}} #1: 2**3 k!!\n{{N3}} -5 % ok?\n{{N4}} Anna fragen\n</notes>\n";
         assert!(asked.borrow().ends_with(want), "{}", asked.borrow());
@@ -337,7 +352,7 @@ mod tests {
 
         live::save_notes(&conn, "m1", "<p>Neu</p>").unwrap();
         assert!(live::notes(&conn, "m1").unwrap().unwrap().changed);
-        assert!(generate(&mut conn, "m1", &ask, &|_, _| {}).unwrap());
+        assert!(generate(&mut conn, "m1", false, &ask, &|_, _| {}).unwrap());
         assert_eq!(marked(&conn, "m1")[0], "* Neu");
         assert!(!marked(&conn, "m1").contains(&"* Preis".into()));
         let after = live::notes(&conn, "m1").unwrap().unwrap();
@@ -351,7 +366,7 @@ mod tests {
         let answer = RefCell::new("- [ ] Me: send the offer by Friday ⟦1⟧\n- [ ] Anna: pictures ⟦1⟧".to_owned());
         let asked = RefCell::new((String::new(), String::new()));
         let during = RefCell::new(None::<Box<dyn FnOnce()>>);
-        let ask = |r: &ai::Request, _: &AtomicBool, _: &mut dyn FnMut(ai::Event)| {
+        let ask = |r: &Checked, _: &AtomicBool, _: &mut dyn FnMut(ai::Event)| {
             asked.replace((r.system.to_owned(), r.input.to_owned()));
             if let Some(f) = during.take() {
                 f();
@@ -363,7 +378,7 @@ mod tests {
             summary::tasks(&summary::load(&html))
         };
         let done = |conn: &Connection| list(conn).into_iter().map(|t| t.done).collect::<Vec<_>>();
-        generate(&mut conn, "m1", &ask, &|_, _| {}).unwrap();
+        generate(&mut conn, "m1", false, &ask, &|_, _| {}).unwrap();
         assert!(!asked.borrow().0.contains("already done") && !asked.borrow().1.contains("<done>"));
         let (offer, pictures) = (list(&conn)[0].key, list(&conn)[1].key);
         db::tick(&mut conn, "m1", offer, true).unwrap();
@@ -376,7 +391,7 @@ mod tests {
             let mut other = db::open(std::path::Path::new(&path).parent().unwrap()).unwrap();
             db::tick(&mut other, "m1", pictures, true).unwrap();
         })));
-        generate(&mut conn, "m1", &ask, &|_, _| {}).unwrap();
+        generate(&mut conn, "m1", false, &ask, &|_, _| {}).unwrap();
         assert!(asked.borrow().0.contains("already done"));
         assert!(asked.borrow().1.ends_with("<done>\nMe: send the offer by Friday\n</done>\n"), "{}", asked.borrow().1);
         assert_eq!(done(&conn), [true, true, false]);
@@ -407,12 +422,12 @@ mod tests {
             if own {
                 filing::place(&mut conn, std::slice::from_ref(&meeting), Some(id), filing::Scope::Single).unwrap();
             }
-            let ask = |r: &ai::Request, _: &AtomicBool, _: &mut dyn FnMut(ai::Event)| {
+            let ask = |r: &Checked, _: &AtomicBool, _: &mut dyn FnMut(ai::Event)| {
                 assert_eq!(r.system.contains("It is spelled Kiesel") && r.system.contains("Only decisions"), own);
                 assert_eq!(r.system.contains("My general one"), !own);
                 Ok("- x".to_owned())
             };
-            generate(&mut conn, &meeting, &ask, &|_, _| {}).unwrap();
+            generate(&mut conn, &meeting, false, &ask, &|_, _| {}).unwrap();
         }
     }
 
@@ -450,7 +465,7 @@ mod tests {
         live::save_notes(&conn, "m1", notes).unwrap();
         live::adopt_draft(&conn, "event-e1", "m1").unwrap();
         db::save(&mut conn, &meeting).unwrap();
-        assert!(generate(&mut conn, "m1", &ask_claude, &|_, _| {}).unwrap());
+        assert!(generate(&mut conn, "m1", false, &ask_claude, &|_, _| {}).unwrap());
         let lines = marked(&conn, "m1");
         println!("{}\n{}", db::meetings(&conn).unwrap()[0].title, lines.join("\n"));
         let own = ["Geld", "max 42k!!", "schulung -> später", "Start 1. März", "winkler bilder", "#1 Hund heißt Bruno"];
@@ -478,11 +493,11 @@ mod tests {
         let guests = std::env::var("MEETY_LIVE_GUESTS").unwrap_or_default().replace(", ", "\n");
         conn.execute("UPDATE meetings SET attendees = nullif(?1, '')", [guests]).unwrap();
         db::set_setting(&conn, ai::ABOUT, std::env::var("MEETY_LIVE_ABOUT").ok().as_deref()).unwrap();
-        let ask = |request: &ai::Request, cancel: &AtomicBool, on_event: &mut dyn FnMut(ai::Event)| {
+        let ask = |request: &Checked, cancel: &AtomicBool, on_event: &mut dyn FnMut(ai::Event)| {
             println!("{}\n", request.input.lines().take(5).collect::<Vec<_>>().join("\n"));
             ask_claude(request, cancel, on_event)
         };
-        let done = generate(&mut conn, &id, &ask, &|_, _| {}).unwrap();
+        let done = generate(&mut conn, &id, false, &ask, &|_, _| {}).unwrap();
         let summary = db::summary(&conn, &id).unwrap();
         println!("{}\n{}", db::meetings(&conn).unwrap()[0].title, summary::markdown(&summary.html.unwrap_or_default()));
         assert!(done, "{:?}", summary.error);
@@ -506,7 +521,7 @@ mod tests {
                 late_end.lock().unwrap().take();
             });
             let asked = RefCell::new(0);
-            let ask = |_: &ai::Request, _: &AtomicBool, _: &mut dyn FnMut(ai::Event)| {
+            let ask = |_: &Checked, _: &AtomicBool, _: &mut dyn FnMut(ai::Event)| {
                 *asked.borrow_mut() += 1;
                 let mut other = db::open(&dir).unwrap();
                 let id = db::meetings(&other).unwrap()[0].id.clone();
@@ -553,7 +568,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(200));
             drop(tx);
         });
-        let ask = |_: &ai::Request, _: &AtomicBool, _: &mut dyn FnMut(ai::Event)| Ok("TITLE: X\n\n- Newer".into());
+        let ask = |_: &Checked, _: &AtomicBool, _: &mut dyn FnMut(ai::Event)| Ok("TITLE: X\n\n- Newer".into());
         summarize(&mut conn, &wanted, ask, |_, _| {});
         assert!(html(&conn).contains("Newer"));
         db::swap_summary(&mut conn, "m1").unwrap();
@@ -570,14 +585,14 @@ mod tests {
             db::NewSegment { start_ms: 9000, end_ms: 9900, text: "Geheim".into(), ..meeting.segments[0].clone() };
         meeting.segments.push(secret);
         db::save(&mut conn, &meeting).unwrap();
-        let ask = |request: &ai::Request, _: &AtomicBool, _: &mut dyn FnMut(ai::Event)| {
+        let ask = |request: &Checked, _: &AtomicBool, _: &mut dyn FnMut(ai::Event)| {
             if !request.input.contains("Geheim") {
                 return Ok("TITLE: X\n\n- Ohne ⟦1⟧".into());
             }
             crate::trash::remove_lines(&mut db::open(&dir).unwrap(), "m1", 1, &[1], 1).unwrap();
             Ok("TITLE: Geheim\n\n- Geheim ⟦2⟧".into())
         };
-        assert!(generate(&mut conn, "m1", &ask, &|_, _| {}).unwrap());
+        assert!(generate(&mut conn, "m1", false, &ask, &|_, _| {}).unwrap());
         assert!(html(&conn).contains("Ohne") && !html(&conn).contains("Geheim"));
         assert_eq!(db::meetings(&conn).unwrap()[0].title, "X");
     }
@@ -588,7 +603,7 @@ mod tests {
         let dir = crate::hex::tests::temp_dir("during");
         let mut conn = db::open(&dir).unwrap();
         db::save(&mut conn, &db::tests::meeting("m1", 1)).unwrap();
-        let ask = |_: &ai::Request, _: &AtomicBool, _: &mut dyn FnMut(ai::Event)| {
+        let ask = |_: &Checked, _: &AtomicBool, _: &mut dyn FnMut(ai::Event)| {
             db::save_summary(&mut db::open(&dir).unwrap(), "m1", "<p>MINE</p>").unwrap();
             Ok("TITLE: X\n\n- AI".into())
         };
@@ -598,7 +613,7 @@ mod tests {
                 *told.borrow_mut() = Some(run);
             }
         };
-        assert!(generate(&mut conn, "m1", &ask, &notify).unwrap());
+        assert!(generate(&mut conn, "m1", false, &ask, &notify).unwrap());
         assert!(html(&conn).contains("MINE"));
         assert!(told.take().unwrap().touched.load(Ordering::SeqCst), "and the interface learns of it");
     }

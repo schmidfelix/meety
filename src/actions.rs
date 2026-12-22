@@ -12,6 +12,7 @@ use serde_json::Value;
 use crate::calendar::{Created, Event, New, Planner, Removal, Target};
 use crate::chat::Ask;
 use crate::db::{self, Meeting, Result};
+use crate::gate::{self, About};
 use crate::ui::fold;
 use crate::{ai, filing, folder, jobs, suggest, summary, trash};
 
@@ -232,6 +233,9 @@ fn now_ms() -> i64 {
 
 /// The user wants suggestions for this meeting, also for an old one or once more. Handled ones stay handled.
 pub fn request(conn: &Connection, meeting: &str) -> Result<()> {
+    if gate::is_off(conn, meeting)? {
+        return Err(gate::OFF.into());
+    }
     if db::summary(conn, meeting)?.html.is_none() {
         return Err("Suggestions need a summary first.".into());
     }
@@ -272,12 +276,12 @@ impl Run {
 }
 
 /// The meeting to ask about next, requests first. `auto`: also those nobody asked for.
-fn next(conn: &Connection, now: i64, auto: bool) -> Result<Option<String>> {
+pub fn next(conn: &Connection, now: i64, auto: bool) -> Result<Option<String>> {
     let mut q = conn.prepare(
         "SELECT id, started_at_ms > ?1 FROM meetings LEFT JOIN action_runs ON meeting_id = id
-         WHERE wanted OR started_at_ms > ?1 AND ?2
+         WHERE NOT no_ai AND (wanted OR started_at_ms > ?1 AND ?2
              -- Part of a transcript was just removed, or a meeting: wait until that can’t be undone anymore.
-             AND NOT EXISTS (SELECT 1 FROM trash)
+             AND NOT EXISTS (SELECT 1 FROM trash))
          ORDER BY coalesce(wanted, 0) DESC, started_at_ms DESC",
     )?;
     let candidates = q.query_map(params![now - FRESH, auto], |r| Ok((r.get(0)?, r.get(1)?)))?;
@@ -292,7 +296,7 @@ fn next(conn: &Connection, now: i64, auto: bool) -> Result<Option<String>> {
 }
 
 /// Asks about one meeting. An error is one of the network or the account.
-fn suggest(conn: &mut Connection, ask: &Ask, id: &str, now: i64) -> Result<()> {
+pub fn suggest(conn: &mut Connection, ask: &Ask, id: &str, now: i64) -> Result<()> {
     let Some(meeting) = db::meetings(conn)?.into_iter().find(|m| m.id == id) else { return Ok(()) };
     let state: String =
         conn.query_row(&format!("SELECT {} FROM (SELECT ?1 AS meeting_id)", db::TRANSCRIPT_STATE), [id], |r| r.get(0))?;
@@ -317,12 +321,13 @@ fn suggest(conn: &mut Connection, ask: &Ask, id: &str, now: i64) -> Result<()> {
             params![id, uncounted, error],
         )
     };
-    let answer = match ask(&request, &AtomicBool::new(false), &mut |_| {}) {
+    let about = About { meetings: &[id.to_owned()], folder: meeting.folder, others: false, confirmed: false };
+    let answer = match gate::ask(ask, conn, &about, request, &AtomicBool::new(false), &mut |_| {}) {
         Ok(answer) => parse(conn, &answer, &meeting, &transcript.lines, now)?,
         Err(e) if ai::is_about_the_text(&e) => None,
         Err(e) => {
             fail(conn, 1, &e)?;
-            return Err(e.into());
+            return if gate::is_refusal(&e) { Ok(()) } else { Err(e.into()) };
         }
     };
     let Some(mut found) = answer else {
@@ -1105,6 +1110,7 @@ fn encoded(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::gate::Checked;
     use crate::trash;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicI64, Ordering};
@@ -1206,7 +1212,7 @@ mod tests {
         let mut s = setup("actions-list");
         assert_eq!(s.list(), List { state: State::Waiting, actions: vec![] });
         db::set_setting(&s.conn, ai::ABOUT, Some("Mia Berg")).unwrap();
-        s.run(&|r: &ai::Request, _: &AtomicBool, _: &mut dyn FnMut(ai::Event)| {
+        s.run(&|r: &Checked, _: &AtomicBool, _: &mut dyn FnMut(ai::Event)| {
             assert!(r.system.starts_with("<about>\nMia Berg") && r.system.contains("You look at the notes"));
             assert!(r.input.contains("Today is 2026-05-06, the meeting was on 2026-05-05."), "{}", r.input);
             assert!(r.input.contains("2026-05-08 Friday\n") && r.input.contains("1 Anna Hoffmann\n2 Ben"));
@@ -1605,7 +1611,7 @@ mod tests {
         dismiss(&s.conn, first[1].id, true).unwrap();
         assert_eq!(s.list().actions.len(), 2);
         request(&s.conn, "m").unwrap();
-        s.run(&|r: &ai::Request, _: &AtomicBool, _: &mut dyn FnMut(ai::Event)| {
+        s.run(&|r: &Checked, _: &AtomicBool, _: &mut dyn FnMut(ai::Event)| {
             assert!(r.input.contains("<handled>\n- block: Write offer\n- mail: Slides\n</handled>"), "{}", r.input);
             // In other words, but from the same line.
             Ok(ANSWER.replace("Write offer", "Prepare the proposal"))
@@ -1621,11 +1627,11 @@ mod tests {
     #[test]
     fn failures_are_limited_and_only_shown_if_asked_for() {
         let mut s = setup("actions-failures");
-        let offline = |_: &ai::Request, _: &AtomicBool, _: &mut dyn FnMut(ai::Event)| Err("No connection".into());
+        let offline = |_: &Checked, _: &AtomicBool, _: &mut dyn FnMut(ai::Event)| Err("No connection".into());
         assert!(suggest(&mut s.conn, &offline, "m", s.now).is_err());
         assert_eq!(s.list().state, State::Waiting);
         static CALLS: AtomicI64 = AtomicI64::new(0);
-        let broken = |_: &ai::Request, _: &AtomicBool, _: &mut dyn FnMut(ai::Event)| {
+        let broken = |_: &Checked, _: &AtomicBool, _: &mut dyn FnMut(ai::Event)| {
             CALLS.fetch_add(1, Ordering::Relaxed);
             Ok("Hm.".into())
         };
@@ -1655,7 +1661,7 @@ mod tests {
         assert_eq!(s.list(), before, "undone");
         request(&s.conn, "m").unwrap();
         let path: String = s.conn.query_row("SELECT file FROM pragma_database_list", [], |r| r.get(0)).unwrap();
-        let during = move |_: &ai::Request, _: &AtomicBool, _: &mut dyn FnMut(ai::Event)| {
+        let during = move |_: &Checked, _: &AtomicBool, _: &mut dyn FnMut(ai::Event)| {
             Connection::open(&path).unwrap().execute(&format!("DELETE FROM segments WHERE {line}"), []).unwrap();
             Ok(ANSWER.into())
         };

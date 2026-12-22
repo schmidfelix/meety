@@ -12,6 +12,8 @@ mod detail;
 mod filing;
 mod find;
 mod folder;
+#[cfg_attr(not(test), expect(dead_code, reason = "the interface has no switch yet"))]
+mod gate;
 mod hex;
 mod hud;
 mod jobs;
