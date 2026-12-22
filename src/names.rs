@@ -81,7 +81,7 @@ fn speaker(conn: &Connection, id: &str, guests: &[String], lines: &[Segment]) ->
     let ([guest], [key]) = (guests, &others.into_iter().collect::<Vec<_>>()[..]) else { return Ok(None) };
     let Some(name) = person(guest) else { return Ok(None) };
     let settled = "SELECT EXISTS (SELECT 1 FROM speaker_names WHERE meeting_id = ?1 AND key = ?2)
-                       OR EXISTS (SELECT 1 FROM name_offers WHERE meeting_id = ?1 AND kind = 'speaker')";
+                       OR EXISTS (SELECT 1 FROM name_offers WHERE meeting_id = ?1 AND kind = 'speaker' AND heard = ?2)";
     if conn.query_row(settled, [id, key], |r| r.get(0))? {
         return Ok(None);
     }
@@ -781,6 +781,9 @@ mod tests {
         db::rename_speaker(&conn, "m1", db::OTHERS, "").unwrap();
         answer(&conn, "m1", Kind::Speaker, db::OTHERS, "Anna Hoffmann", false).unwrap();
         assert_eq!(voice(&conn, "m1"), None, "declined");
+        // That says nothing about another voice.
+        conn.execute("UPDATE segments SET speaker = 's1' WHERE meeting_id = 'm1'", []).unwrap();
+        assert_eq!(voice(&conn, "m1").map(|s| s.key).as_deref(), Some("s1"));
     }
 
     #[test]

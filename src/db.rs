@@ -392,6 +392,22 @@ const MIGRATIONS: &[&str] = &[
         PRIMARY KEY (recording_id, voice)
     ) WITHOUT ROWID;
 ",
+    "
+    -- One word per meeting as before, but a name for each voice.
+    ALTER TABLE name_offers RENAME TO old_offers;
+    CREATE TABLE name_offers (
+        meeting_id TEXT NOT NULL REFERENCES meetings(id) ON DELETE CASCADE,
+        kind       TEXT NOT NULL CHECK (kind IN ('word', 'speaker')),
+        -- The word in the transcript or the key of the voice.
+        heard      TEXT NOT NULL,
+        correct    TEXT NOT NULL,
+        state      TEXT NOT NULL CHECK (state IN ('open', 'taken', 'dismissed')),
+        PRIMARY KEY (meeting_id, kind, heard)
+    );
+    CREATE UNIQUE INDEX one_word ON name_offers (meeting_id) WHERE kind = 'word';
+    INSERT INTO name_offers SELECT * FROM old_offers;
+    DROP TABLE old_offers;
+",
 ];
 
 /// A meeting as it comes from the source.
@@ -1565,6 +1581,26 @@ pub mod tests {
         assert_eq!(crate::live::notes(&conn, "event-e").unwrap().unwrap().html, "<p>P</p>");
         crate::gate::set_folder(&conn, 1, false).unwrap();
         assert!(!crate::gate::is_off(&conn, "m1").unwrap());
+    }
+
+    #[test]
+    fn there_is_room_for_a_name_per_voice() {
+        let before = MIGRATIONS.iter().position(|m| m.contains("one_word")).unwrap();
+        let dir = at_version(
+            "offers-per-voice",
+            before,
+            "INSERT INTO meetings (id, title, started_at_ms, source_stamp) VALUES ('m1', 'x', 1, 'x');
+             INSERT INTO name_offers VALUES ('m1', 'word', 'Maier', 'Mayr', 'dismissed'), ('m1', 'speaker', 's1', 'Anna', 'taken');",
+        );
+        let conn = open(&dir).unwrap();
+        conn.execute_batch(
+            "INSERT OR REPLACE INTO name_offers VALUES ('m1', 'word', 'Klara', 'Clara', 'open');
+             INSERT OR REPLACE INTO name_offers VALUES ('m1', 'speaker', 's2', 'Ben', 'taken');",
+        )
+        .unwrap();
+        let sql = "SELECT group_concat(heard || ' ' || state, ', ' ORDER BY kind, heard) FROM name_offers";
+        let all: String = conn.query_row(sql, [], |r| r.get(0)).unwrap();
+        assert_eq!(all, "s1 taken, s2 taken, Klara open", "one word, but each voice");
     }
 
     #[test]
