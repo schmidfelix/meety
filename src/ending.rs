@@ -18,6 +18,9 @@ const SILENT: i64 = MINUTE;
 /// Without a call app, around one table: as long nobody has said anything, and the event is over by this much.
 const SILENT_ROOM: i64 = 10 * MINUTE;
 const OVERTIME: i64 = 5 * MINUTE;
+/// A page of a call that was left, or one to join, can keep the microphone for as long as it is open. In real calls
+/// nobody spoke for 102 seconds at most.
+const STUCK: i64 = 15 * MINUTE;
 /// Hex writes what it has heard about every 14 seconds. If it is further behind, silence proves nothing.
 const BEHIND: i64 = 40 * SECOND;
 /// Between two looks. After a longer pause the Mac was asleep, and everything is to be seen anew.
@@ -53,6 +56,10 @@ pub struct Ending {
     gone: Option<i64>,
     /// Somebody else uses the microphone.
     busy: bool,
+    /// These are browsers only.
+    browser: bool,
+    /// Since when no browser plays anything.
+    quiet: Option<i64>,
     /// The user wants this recording to go on.
     kept: bool,
     pub stops_at: Option<i64>,
@@ -64,15 +71,21 @@ impl Ending {
         let since = self.looked.map_or(0, |at| now - at);
         self.looked = Some(now);
         let Some(mut processes) = processes else {
-            (self.looked, self.gone) = (None, None);
+            (self.looked, self.gone, self.quiet) = (None, None, None);
             return;
         };
         processes.retain(|p| !is_other(&p.app));
         if !(0..=PAUSE).contains(&since) {
-            self.gone = None;
+            (self.gone, self.quiet) = (None, None);
         }
         let since = since.clamp(0, PAUSE);
         self.busy = processes.iter().any(|p| p.input);
+        self.browser = self.busy && processes.iter().all(|p| !p.input || is_browser(&p.app));
+        if processes.iter().any(|p| p.output && is_browser(&p.app)) {
+            self.quiet = None;
+        } else {
+            self.quiet.get_or_insert(now);
+        }
         for app in processes.iter().filter(|p| p.input).map(|p| &p.app) {
             if !self.held.contains_key(app) && self.seen_start && elapsed > START {
                 self.late.push(app.clone());
@@ -108,10 +121,13 @@ impl Ending {
         }
         // Whoever left the microphone out may be talking all the time.
         let silent = silent.min(heard.until - left_out);
-        self.calls().next().is_none()
-            && !self.busy
-            && silent >= SILENT_ROOM
-            && event_end.is_some_and(|end| now >= end + OVERTIME)
+        let overtime = event_end.is_some_and(|end| now >= end + OVERTIME);
+        if self.browser {
+            // Before anybody else has spoken, this may be the wait to be let in.
+            let left = heard.others > 0 && self.quiet.is_some_and(|since| now - since >= STUCK);
+            return self.calls().next().is_some() && silent >= STUCK && (overtime || left);
+        }
+        self.calls().next().is_none() && !self.busy && silent >= SILENT_ROOM && overtime
     }
 
     /// Announces the end or takes that back. `true`: it is time to stop, which happens only once.
@@ -237,8 +253,6 @@ mod tests {
         assert!(!call.go(3000, Some(uses(HELIUM, false, true)), false), "muted in an app that lets go of it");
         assert!(!call.go(3000, Some(uses(ZOOM, true, false)), false), "the next call");
         assert!(!call.go(3000, None, false), "nobody knows");
-        call.event_end = Some(0);
-        assert!(!call.go(3000, Some(uses(HELIUM, true, true)), false), "overtime");
         let mut call = Call::new(Hex::Never);
         assert!(!call.go(3000, Some(uses("", false, false)), false), "around a table, and no event");
         let mut call = Call::new(Hex::Never);
@@ -256,6 +270,35 @@ mod tests {
         let mut call = Call::new(Hex::Native);
         (call.event_end, call.left_out) = (Some(0), 30 * MINUTE);
         assert!(!call.go(39 * 60, Some(uses("", false, false)), false), "I was left out until then");
+    }
+
+    #[test]
+    fn a_page_that_keeps_the_microphone_does_not_record_for_hours() {
+        let minutes = |call: &mut Call, minutes: i64, app: &str, output, talking| {
+            call.go(minutes * 60, Some(uses(app, true, output)), talking)
+        };
+        let mut call = after_a_call(Hex::Native, HELIUM);
+        assert!(!minutes(&mut call, 15, HELIUM, false, false), "a long break");
+        assert!(minutes(&mut call, 2, HELIUM, false, false) && call.stopped);
+
+        let mut call = after_a_call(Hex::Native, HELIUM);
+        assert!(!minutes(&mut call, 60, HELIUM, true, false), "the call still plays sound");
+        assert!(!minutes(&mut call, 14, HELIUM, false, false));
+        assert!(!minutes(&mut call, 60, HELIUM, false, true), "they talk");
+        call.event_end = Some(call.now);
+        assert!(!minutes(&mut call, 14, HELIUM, true, false));
+        assert!(call.go(90, Some(uses(HELIUM, true, true)), false), "its sound stays open too, but the event is over");
+        minutes(&mut call, 1, HELIUM, true, true);
+        assert!(call.ending.stops_at.is_none() && !call.stopped, "somebody speaks again");
+
+        let mut call = after_a_call(Hex::Never, ZOOM);
+        call.event_end = Some(0);
+        assert!(!minutes(&mut call, 60, ZOOM, false, false), "an app of its own lets go of it");
+        let mut call = Call::new(Hex::Never);
+        assert!(!minutes(&mut call, 60, HELIUM, false, false), "waiting to be let in");
+        let mut call = after_a_call(Hex::Never, HELIUM);
+        call.left_out = 60 * MINUTE;
+        assert!(!minutes(&mut call, 45, HELIUM, false, false), "I was left out until then");
     }
 
     #[test]
