@@ -163,7 +163,10 @@ fn state(conn: &Connection, id: &str) -> Result<Option<String>> {
                    (SELECT group_concat(key || name) FROM speaker_names WHERE meeting_id = m.id),
                    (SELECT group_concat(heard || correct) FROM corrections WHERE meeting_id = m.id),
                    (SELECT count(*) FROM turns WHERE chat_id IN (SELECT id FROM chats WHERE meeting_id = m.id)),
-                   (SELECT group_concat(id || status) FROM actions WHERE meeting_id = m.id AND status <> 'open'))
+                   (SELECT group_concat(id || status) FROM actions WHERE meeting_id = m.id AND status <> 'open'),
+                   (SELECT group_concat(source || start_ms || '-' || end_ms) FROM removed WHERE meeting_id = m.id),
+                   (SELECT group_concat(voice || name) FROM meet_lines WHERE meeting_id = m.id AND taken),
+                   EXISTS (SELECT 1 FROM no_ai WHERE id = m.id))
                FROM meetings m WHERE id = ?1";
     Ok(conn.query_row(sql, [id], |r| r.get(0)).optional()?)
 }
@@ -939,6 +942,35 @@ mod tests {
             let filed: Option<i64> =
                 conn.query_row("SELECT folder_id FROM notes WHERE id = ?1", [&draft], |r| r.get(0)).unwrap();
             assert_eq!(filed, folder);
+        }
+    }
+
+    #[test]
+    fn undo_of_joining_takes_back_nothing_else() {
+        type Change = fn(&mut Connection);
+        let changes: [(&str, Change); 3] = [
+            ("passage", |c| {
+                let version = db::transcript(c, "7-1").unwrap().version;
+                trash::remove_lines(c, "7-1", version, &[0], 2).unwrap();
+            }),
+            ("lock", |c| gate::set_meeting(c, "7-1", true).unwrap()),
+            ("folder", |c| {
+                let folder = filing::folders(c).unwrap().into_iter().find(|f| f.name == "Shut").unwrap();
+                gate::set_folder(c, folder.id, true).unwrap();
+            }),
+        ];
+        for (name, change) in changes {
+            let mut conn = noted(&format!("made-undo-{name}"), true);
+            db::save(&mut conn, &meeting("7-1", START)).unwrap();
+            filing::link(&mut conn, "7-1", Some(&event("e")), false).unwrap();
+            let folder = filing::create_folder(&conn, "Shut").unwrap();
+            filing::place(&mut conn, &["7-1".into()], Some(folder), filing::Scope::Single).unwrap();
+            let joined = join(&mut conn, "notes-1", "7-1", 1).unwrap();
+            change(&mut conn);
+            let lines = db::transcript(&conn, "7-1").unwrap().lines.len();
+            assert!(separate(&mut conn, &joined).is_err(), "{name}");
+            assert_eq!(db::transcript(&conn, "7-1").unwrap().lines.len(), lines);
+            assert_eq!(gate::is_off(&conn, "7-1").unwrap(), name != "passage");
         }
     }
 }
