@@ -189,22 +189,24 @@ pub fn is_blank(edit: &TextEdit) -> bool {
     edit.text.trim().is_empty()
 }
 
+/// The line containing `byte`. Positions from the pointer arrive late, so the text may have changed since.
 fn paragraph(edit: &TextEdit, byte: usize) -> Range<usize> {
     let text = &edit.text;
+    let byte = text.floor_char_boundary(byte);
     let start = text[..byte].rfind('\n').map_or(0, |i| i + 1);
     start..text[byte..].find('\n').map_or(text.len(), |i| byte + i)
 }
 
 /// References of the line containing `byte`, with their position in the text.
 pub fn sources_at(edit: &TextEdit, byte: usize) -> Vec<(Range<usize>, String)> {
-    let line = paragraph(edit, byte.min(edit.text.len()));
+    let line = paragraph(edit, byte);
     let inside = |r: &Range<usize>| line.start <= r.start && r.end <= line.end;
     edit.pills().filter(|(r, id)| inside(r) && id.starts_with('q')).map(|(r, id)| (r, id.to_owned())).collect()
 }
 
 /// Ticks or unticks the task whose checkbox is at `byte`.
 pub fn toggle_todo(edit: &mut TextEdit, byte: usize) {
-    let line = paragraph(edit, byte.min(edit.text.len()));
+    let line = paragraph(edit, byte);
     let found = edit.pills().find(|(r, id)| line.contains(&r.start) && [TODO, DONE].contains(id));
     if let Some((range, done)) = found.map(|(r, id)| (r, id == DONE)) {
         let caret = edit.range();
@@ -307,6 +309,9 @@ mod tests {
             markdown(&done.to_html()),
             "### Beete\n- Möhren säen\n  - bis März\n- Wichtig: gießen\n### To-dos\n- [x] Ich: Saatgut"
         );
+        // The pointer can still be at a place of the old text.
+        let umlauts = TextEdit::new("üü");
+        assert!((0..9).all(|byte| !is_ai(&umlauts, byte, &HashSet::new()) && sources_at(&umlauts, byte).is_empty()));
         for bad in ["", "q", "q1", "q1:zz:1", "q1:ff:", "q1:ff:1,x", "todo"] {
             assert_eq!(Source::parse(bad), None, "{bad}");
         }

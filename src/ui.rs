@@ -766,6 +766,41 @@ pub mod tests {
         assert!(html.contains("Mein "), "and that is in the database, too: {html}");
     }
 
+    /// The first meeting with this summary, opened.
+    pub fn opened(name: &str, text: &str) -> (Runtime<State>, std::path::PathBuf, Sender<&'static str>) {
+        let (mut rt, dir, say) = with_ai(name);
+        let mut conn = db::open(&dir).unwrap();
+        for id in ["m1", "m2"] {
+            db::begin_summary(&conn, id, 1).unwrap();
+            db::finish_summary(&mut conn, id, &format!("<p>{text}</p>"), None, "", false).unwrap();
+        }
+        rt.update(|s, tx| s.open("m1".into(), None, tx));
+        wait(&mut rt, |s| !doc(s).is_empty() && s.open.as_ref().unwrap().transcript.is_some());
+        (rt, dir, say)
+    }
+
+    pub fn write(rt: &mut Runtime<State>, text: &str) {
+        rt.update(|_, tx| tx.focus("summary", false));
+        rt.frame(1.0 / 60.0);
+        rt.key(KeyEvent { key: Key::Text(text.into()), mods: Default::default() });
+        rt.frame(1.0 / 60.0);
+    }
+
+    #[test]
+    fn typing_works_while_the_pointer_rests_on_the_text() {
+        let (mut rt, _dir, _say) = opened("hover", &"ü".repeat(60));
+        (0..20).for_each(|_| _ = rt.frame(1.0 / 60.0));
+        let (x, y) = rt.find("summary").unwrap();
+        for x in [x - 200.0, x - 180.0] {
+            rt.pointer_move(x, y);
+            (0..3).for_each(|_| _ = rt.frame(1.0 / 60.0));
+        }
+        rt.update(|s, _| s.open.as_mut().unwrap().doc.set_caret(0));
+        write(&mut rt, "a");
+        (0..3).for_each(|_| _ = rt.frame(1.0 / 60.0));
+        assert!(doc(&rt.state).starts_with("aü"));
+    }
+
     #[test]
     fn the_format_bar_leaves_focus_and_selection_alone() {
         let (mut rt, _, say) = with_ai("format");

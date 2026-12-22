@@ -272,7 +272,7 @@ impl State {
             // Leave unchanged text alone: otherwise cursor and undo history would be gone.
             if summary::text_of(html) != open.doc.to_html() {
                 (open.doc, open.ai) = (summary::load(html), summary::ai_lines(html));
-                open.overlay = None;
+                (open.overlay, open.hover) = (None, None);
             }
         }
         open.summary = Some(summary);
@@ -281,7 +281,7 @@ impl State {
     fn doc_edited(&mut self, tx: &mut Tx) {
         let Some(open) = &mut self.open else { return };
         open.doc_changed = true;
-        open.overlay = None;
+        (open.overlay, open.hover) = (None, None);
         if let Some(live) = self.live.as_ref().filter(|l| l.id == open.id) {
             live.run.touched.store(true, Ordering::SeqCst);
         }
