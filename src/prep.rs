@@ -727,6 +727,28 @@ pub mod tests {
         }
     }
 
+    /// The page of a meeting shows its summary first, and nothing in memory says that it has notes.
+    #[test]
+    fn notes_join_those_of_a_meeting_before_its_page_is_loaded() {
+        let (mut rt, dir) = start("prep-meeting");
+        prepared(&mut rt);
+        live::save_notes(&db::open(&dir).unwrap(), "m1", "<p>Own</p>").unwrap();
+        tap(&mut rt, "event-a");
+        wait(&mut rt, |s| page(s).1 == "Ask for the price");
+        let (go, held) = std::sync::mpsc::channel::<()>();
+        rt.state.back.as_ref().unwrap().store.run(move |_| _ = held.recv());
+        write(&mut rt, "First. ");
+        rt.update(|s, tx| {
+            s.open("m1".into(), None, tx);
+            s.use_notes("event-a", "m1".into(), tx);
+        });
+        go.send(()).unwrap();
+        wait(&mut rt, |s| page(s).1.contains("First. "));
+        rt.update(|s, _| assert!(s.settle()));
+        let rows = rows(&dir);
+        assert!(rows.len() == 1 && rows[0].1.contains("First. ") && rows[0].1.contains("Own"), "{rows:?}");
+    }
+
     #[test]
     fn notes_that_cannot_be_written_stay_apart_from_the_recording() {
         let (mut rt, dir) = start("prep-full");
