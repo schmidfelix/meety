@@ -5,10 +5,13 @@
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 
-use rune::Tx;
+use rune::{El, Tx, col, row, text};
+use rune_kit::{Button, ButtonVariant, ControlSize, Kit, glyphs};
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::db::{self, Result, Segment};
+use crate::detail::Open;
+use crate::manage::small;
 use crate::ui::State;
 use crate::{ai, filing, folder, spelling};
 
@@ -450,9 +453,9 @@ impl State {
         });
     }
 
-    /// Corrects the word everywhere in this meeting, with the notice and undo of every correction. `teach`: Hex learns
-    /// it too, which only the user can ask for.
-    pub fn take_word(&mut self, teach: bool, tx: &mut Tx) {
+    /// Corrects the word everywhere in this meeting, with the notice and undo of every correction. Hex learns nothing;
+    /// for that, the user goes through the window of a correction, which also warns.
+    pub fn take_word(&mut self, tx: &mut Tx) {
         let Some((id, Word { heard, correct, .. })) =
             self.open.as_mut().and_then(|o| Some((o.id.clone(), o.offers.word.take()?)))
         else {
@@ -461,7 +464,7 @@ impl State {
         tx.instant();
         let both = (heard.clone(), correct.clone());
         self.change(move |conn| answer(conn, &id, Kind::Word, &both.0, &both.1, true), |_, (), _| {});
-        self.replace_name(heard, correct, Some(teach));
+        self.replace_name(heard, correct, Some(false));
     }
 
     /// Gives the other voice the name of the guest.
@@ -495,10 +498,67 @@ impl State {
     }
 }
 
+// Views
+
+/// The one suggestion above the transcript.
+pub fn offer(open: &Open, k: &Kit) -> Option<El> {
+    let Some(Word { heard, correct, places }) = &open.offers.word else { return speaker_offer(open, k) };
+    let places = if *places == 1 { "1 place".into() } else { format!("{places} places") };
+    let both = (heard.clone(), correct.clone());
+    let teach = Button::new("Teach Hex…")
+        .variant(ButtonVariant::Ghost)
+        .control_size(ControlSize::Small)
+        .on_press(move |s: &mut State, tx: &mut Tx| s.correct_to(both.0.clone(), both.1.clone(), None, tx))
+        .build(k)
+        .help("Correct it here and in future recordings and dictation")
+        .key("offer-teach");
+    let take = ("Correct", format!("Correct “{heard}” to “{correct}” in this transcript"));
+    let line = format!("{heard} → {correct}, {places}");
+    Some(quiet(line, take, State::take_word, Some(teach), Kind::Word, k))
+}
+
+/// Above the transcript or at the people.
+pub fn speaker_offer(open: &Open, k: &Kit) -> Option<El> {
+    let Speaker { now, name, .. } = open.offers.speaker.as_ref()?;
+    let line = format!("Is “{now}” {name}?");
+    let take = ("Yes", format!("Call “{now}” {name} in this meeting"));
+    Some(quiet(line, take, State::take_speaker, None, Kind::Speaker, k))
+}
+
+fn quiet(
+    line: String,
+    (take, what): (&str, String),
+    act: fn(&mut State, &mut Tx),
+    more: Option<El>,
+    kind: Kind,
+    k: &Kit,
+) -> El {
+    let take = Button::new(take)
+        .variant(ButtonVariant::Neutral)
+        .control_size(ControlSize::Small)
+        .on_press(act)
+        .build(k)
+        .label(what)
+        .key("offer-take");
+    let no = small(&glyphs::CLOSE, "Dismiss", "offer-dismiss", k)
+        .on_press(move |s: &mut State, tx: &mut Tx| s.dismiss_offer(kind, tx));
+    let line = text(line).font(k.ty.ui).color(k.c.text_muted).wrap().grow(1.0).min_w(0.0);
+    let line = row().w_full().gap(8.0).center_y().child(line);
+    // Two buttons do not fit next to the names.
+    match more {
+        Some(more) => {
+            let buttons = row().gap(4.0).child(take).child(more);
+            col().w_full().gap(4.0).child(line.child(no)).child(buttons)
+        }
+        None => line.child(take).child(no).w_full(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::db::NewSegment;
+    use crate::steps::tests::click;
     use crate::ui::tests::{opened, wait};
     use rune::Runtime;
 
@@ -736,10 +796,23 @@ mod tests {
         wait(&mut rt, |s| open(s).word.is_some() && open(s).speaker.is_some() && first(s).text.contains("Maier"));
         assert_eq!(first(&rt.state).speaker, "Others", "nothing by itself");
 
-        rt.update(|s, tx| s.take_word(false, tx));
+        // One at a time. Hex is not told, unless one goes through the window that asks, which has the right name already.
+        rt.update(|s, _| s.transcript_open = true);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("offer-take").is_some());
+        click(&mut rt, "offer-teach");
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("correct-save").is_some() && first(&rt.state).text.contains("Maier"));
+        rt.update(crate::detail::close_overlay);
+        rt.frame(1.0 / 60.0);
+        click(&mut rt, "offer-take");
         wait(&mut rt, |s| first(s).text == "Hier ist Herr Mayr.");
         wait(&mut rt, |s| s.manage.note.as_ref().is_some_and(|n| n.undo.is_some() && !n.text.contains("Hex")));
-        rt.update(|s, tx| s.take_speaker(tx));
+        // The other one follows.
+        wait(&mut rt, |s| open(s).speaker.is_some() && open(s).word.is_none());
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("offer-teach").is_none());
+        click(&mut rt, "offer-take");
         wait(&mut rt, |s| first(s).speaker == "Stefan Mayr");
         reload(&mut rt);
         rt.state.back.as_ref().unwrap().store.flush();

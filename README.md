@@ -140,6 +140,8 @@ A meeting is in one folder at most and can have several tags. The first time you
 
 ⌘F searches the transcript of the open meeting, also while it is recorded. Case and accents do not matter. The pencil next to the number of hits (⌥Return) corrects the spelling of the word everywhere in the meeting. You can also select a misheard name in the transcript and choose "Correct spelling…".
 
+Meety also notices by itself when a word sounds like a guest, or like a name in "About you" or the folder, but is spelled in another way. Above the transcript it then says "Maier → Mayr, 4 places": "Correct" does it for this meeting, "Teach Hex…" asks before Hex learns it as well, and the cross settles it. The same place asks whether the only other voice is the only guest. This works on your Mac without AI, one suggestion at a time, and changes nothing by itself.
+
 That corrects the transcript of this meeting, also after a new import, and leaves the summary to "Summarize again". With "Teach Hex", the name also goes into the vocabulary of Hex, for all future recordings and dictation. That is off at first for ordinary words and for those that occur often, because Hex replaces them every time. Hex has to be running for it; the correction in Meety works without. Undo takes back both.
 
 ## Keyboard shortcuts
@@ -340,7 +342,7 @@ Real meeting content does not belong in the repository, not even as a screenshot
 - `src/call.rs`: the reminder before a call, joining and recording it, and Hex's own reminder
 - `src/moment.rs`: moments marked during the recording, as lines in the notes. `live_marked` in `src/jobs.rs` checks them with the real AI, only on request
 - `src/spelling.rs`: teaches misheard names to Hex and corrects them in existing meetings; the database keeps what Hex wrote
-- `src/names.rs`: finds misheard names of guests and terms on this Mac, one suggestion per meeting, and the name for the only other voice; not in the interface yet
+- `src/names.rs`: finds misheard names of guests and terms on this Mac, one suggestion per meeting, and the name for the only other voice
 - `src/gate.rs`: meetings and folders without AI, and the check every request to Claude passes. Whoever adds one adds it to the tests there
 - `src/ai.rs`, `prompts/`: calling the `claude` CLI and taking its answer apart. Each purpose has a template (`*.md`) the user can replace and fixed rules (`*.rules.md`) that are always added; `about.rules.md` says what may become of the lines about the user
 - `src/summary.rs`: the summary as editor text, references and checkboxes

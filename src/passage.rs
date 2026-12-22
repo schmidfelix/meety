@@ -40,6 +40,8 @@ pub struct Correcting {
     count: usize,
     heard: String,
     field: TextEdit,
+    /// Suggested by Meety, see `names.rs`.
+    offered: bool,
     /// `None`: not touched; then Hex learns it unless there is a warning.
     teach: Option<bool>,
     warning: Option<String>,
@@ -106,6 +108,11 @@ impl State {
     }
 
     pub fn correct(&mut self, heard: String, rect: Option<[f32; 4]>, tx: &mut Tx) {
+        self.correct_to(heard.clone(), heard, rect, tx);
+    }
+
+    /// The same with a suggestion for the right spelling.
+    pub fn correct_to(&mut self, heard: String, correct: String, rect: Option<[f32; 4]>, tx: &mut Tx) {
         let (Some(open), Some(back)) = (&self.open, &self.back) else { return };
         let count = open.lines().iter().map(|l| spelling::count(&l.text, &heard)).sum();
         let (app, about) = (back.app.clone(), heard.clone());
@@ -120,11 +127,20 @@ impl State {
                 }
             });
         });
-        let mut field = TextEdit::new(&heard);
+        let mut field = TextEdit::new(&correct);
         field.set_selection(0, field.text.len());
         tx.focus_when_shown(FIELD, false);
         self.show(
-            Overlay::Correct(Correcting { rect, count, heard, field, teach: None, warning: None, error: None }),
+            Overlay::Correct(Correcting {
+                rect,
+                count,
+                offered: heard != correct,
+                heard,
+                field,
+                teach: None,
+                warning: None,
+                error: None,
+            }),
             tx,
         );
     }
@@ -369,7 +385,7 @@ pub fn correct_view(c: &Correcting, k: &Kit, glass: bool, layer: &mut Vec<El>) {
     let places = if c.count == 1 { "1 place".into() } else { format!("{} places", c.count) };
     match c.rect {
         Some(rect) => view.anchor_rect(rect),
-        None => view.anchor_key("find-correct"),
+        None => view.anchor_key(if c.offered { "offer-teach" } else { "find-correct" }),
     }
     .placement(Placement::BottomStart)
     .width(340.0)

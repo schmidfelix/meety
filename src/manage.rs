@@ -20,7 +20,7 @@ use crate::questions::Question;
 use crate::settings::Area;
 use crate::summary::TaskKey;
 use crate::ui::{BODY, QUICK, State, duration, fold, pressable};
-use crate::{live, search, spelling, steps, suggest, trash, unsaved};
+use crate::{live, names, search, spelling, steps, suggest, trash, unsaved};
 
 const FOLDER_FIELD: &str = "folder-name";
 const PICKER_FIELD: &str = "picker-field";
@@ -1502,6 +1502,7 @@ pub fn people(m: &Meeting, open: &Open, k: &Kit) -> El {
     if !open.people.is_empty() {
         list = list.child(heading("Speakers"));
     }
+    list = list.children(names::speaker_offer(open, k).map(|o| o.key("offer").pl(10.0).pr(4.0).pb(6.0)));
     for (i, (key, name)) in open.people.iter().enumerate() {
         let line = row()
             .key(format!("person-{key}"))

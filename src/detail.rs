@@ -150,7 +150,6 @@ pub struct Open {
     /// Question being written.
     pub draft: TextEdit,
     /// Names the transcript may have got wrong.
-    #[cfg_attr(not(test), expect(dead_code, reason = "nothing in the interface shows them yet"))]
     pub offers: names::Offers,
 }
 
@@ -402,6 +401,7 @@ impl State {
         }
         open.rows = transcript.as_ref().map(passage::rows).unwrap_or_default();
         open.transcript = Some(transcript);
+        self.load_offers();
         self.find_again();
         self.arrive(false, tx);
         self.reveal(tx);
@@ -925,8 +925,15 @@ pub fn view(s: &State, open: &Open, k: &Rc<Kit>, (width, height): (f32, f32), gl
         let list =
             scroller(transcript_key(&open.page), transcript(s, open, k).pb(if split.is_none() { below } else { 64.0 }));
         let list = k.scroll_bar(list.scroll(rune::ScrollSpec { stick_bottom: follow }));
-        let column =
-            col().key("transcript").h_full().child(head).child(col().w_full().grow(1.0).min_h(0.0).child(list));
+        // The people show the one about a voice themselves.
+        let offer = if matches!(open.overlay, Some(Overlay::People)) { None } else { names::offer(open, k) };
+        let offer = offer.map(|o| o.key("offer").pl(40.0).pr(34.0).pb(8.0));
+        let column = col()
+            .key("transcript")
+            .h_full()
+            .child(head)
+            .children(offer)
+            .child(col().key("lines").w_full().grow(1.0).min_h(0.0).child(list));
         match width {
             Some(w) => row()
                 .w(w)
