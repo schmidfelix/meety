@@ -520,6 +520,32 @@ mod tests {
         offers(conn, id).unwrap().word.map(|w| format!("{} > {}, {}", w.heard, w.correct, w.places))
     }
 
+    #[test]
+    fn a_removed_name_is_gone_for_good() {
+        let dir = crate::hex::tests::temp_dir("names-removed");
+        let mut conn = db::open(&dir).unwrap();
+        for (id, other) in [("m", "Ja."), ("n", "Kwarzik kommt.")] {
+            meeting(&mut conn, id, &["Katharina Quarzig"], &["Und Frau Kwarzik hat gefragt.", other]);
+            assert!(found(&conn, id).is_some());
+        }
+        let left = |conn: &Connection| -> String {
+            let sql = "SELECT group_concat(meeting_id, '' ORDER BY meeting_id) FROM name_offers";
+            conn.query_row(sql, [], |r| r.get(0)).unwrap()
+        };
+        crate::trash::remove_lines(&mut conn, "m", 1, &[0], 1).unwrap();
+        crate::trash::remove_lines(&mut conn, "n", 1, &[0], 2).unwrap();
+        crate::trash::purge(&mut conn, Some(2)).unwrap();
+        assert_eq!(left(&conn), "mn", "one can be undone, and one is still said elsewhere");
+        crate::trash::purge(&mut conn, None).unwrap();
+        assert_eq!(left(&conn), "n");
+        crate::trash::remove_lines(&mut conn, "n", 1, &[1], 3).unwrap();
+        crate::trash::purge(&mut conn, None).unwrap();
+        for file in ["meety.db", "meety.db-wal"] {
+            let file = std::fs::read(dir.join(file)).unwrap_or_default();
+            assert!(!file.windows(7).any(|w| w == b"Kwarzik"));
+        }
+    }
+
     const ABOUT: &str = "Mia Berg, managing director of the web agency Hellblau. Wir bauen Webseiten für Kunden wie \
                          Brennwerk und nutzen Kirby und Statamic. Meine Kollegen sind Jonas und Ayşe.";
 

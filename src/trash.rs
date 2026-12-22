@@ -304,8 +304,12 @@ pub fn purge(conn: &mut Connection, batch: Option<i64>) -> Result<()> {
         "NOT {} AND meeting_id NOT IN (SELECT json_extract(row, '$.id') FROM trash WHERE tbl = 'passage')",
         db::holds()
     );
+    let unsaid = "DELETE FROM name_offers WHERE kind = 'word' AND meeting_id IN (SELECT meeting_id FROM removed)
+         AND meeting_id NOT IN (SELECT json_extract(row, '$.id') FROM trash WHERE tbl = 'passage')
+         AND NOT EXISTS (SELECT 1 FROM segments s WHERE s.meeting_id = name_offers.meeting_id AND instr(s.text, heard))";
     let stale = tx.execute(&format!("DELETE FROM actions WHERE status = 'open' AND {differs}"), [])?
-        + tx.execute(&format!("UPDATE actions SET content = NULL WHERE content IS NOT NULL AND {differs}"), [])?;
+        + tx.execute(&format!("UPDATE actions SET content = NULL WHERE content IS NOT NULL AND {differs}"), [])?
+        + tx.execute(unsaid, [])?;
     if gone + stale > 0 {
         untidy(&tx)?;
     }
