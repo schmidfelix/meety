@@ -15,10 +15,13 @@ use rune::{
 use rune_kit::{Button, ButtonVariant, ControlSize, Kit, glyphs};
 use rusqlite::Connection;
 
+use crate::audio;
+use crate::briefing::Upcoming;
 use crate::calendar::{self, Event};
 use crate::call;
 use crate::db;
 use crate::detail::line_icon;
+use crate::ending::Ending;
 use crate::live::{self, Heard, Hex, Missing, Status};
 use crate::moment;
 use crate::record::{RECORD, now};
@@ -27,6 +30,8 @@ use crate::unsaved::Place;
 
 /// Setting: "off" if the user does not want the overlay.
 const KEY: &str = "recording_overlay";
+/// Setting: "off" if a recording must not end by itself.
+const AUTO_STOP: &str = "stop_after_call";
 /// Setting: where the user dragged it, as "x,y".
 const PLACE: &str = "recording_overlay_place";
 /// Setting: whether Hex showed its own indicator before Meety turned it off. Without it, Meety has not touched it.
@@ -78,6 +83,8 @@ const MARKED_SECONDS: f64 = 2.5;
 pub struct Overlay {
     handle: Option<OverlayHandle<Hud>>,
     off: bool,
+    /// A recording only ends by hand.
+    by_hand: bool,
     /// What it was last told.
     told: (Option<Shown>, Option<Prompt>),
     /// Why Hex's own indicator is not as it should be yet.
@@ -90,6 +97,9 @@ pub struct Shown {
     started_at_ms: i64,
     /// Hex has really started.
     recording: bool,
+    /// It may end by itself once the call is over, and when its event was planned to.
+    may_end: bool,
+    event_end: Option<i64>,
     stopping: bool,
 }
 
@@ -100,12 +110,18 @@ pub enum Prompt {
     Call { event: Event, recording: bool },
     /// The user wants an event recorded, and Hex has to finish something first or is `starting` it.
     Waiting { starting: bool },
+    /// The call seems to be over, and the recording ends at this time.
+    Ending { at: i64 },
 }
 
 impl Prompt {
     /// What it is about, in two lines.
     pub fn wording(&self) -> (String, String) {
         match self {
+            Prompt::Ending { at } => {
+                let seconds = ((at - now()).max(0) + 999) / 1000;
+                ("Call seems over".into(), format!("Stopping in {seconds} s"))
+            }
             Prompt::Waiting { .. } => {
                 ("Your next recording is waiting".into(), "Hex is still finishing the last one".into())
             }
@@ -125,8 +141,9 @@ impl Prompt {
 
 impl Overlay {
     pub fn new(app: &mut App<State>, back: &Back) -> Self {
-        let read = db::open(&back.dir).and_then(|conn| Ok((db::setting(&conn, KEY)?, db::setting(&conn, PLACE)?)));
-        let (on, place) = read.unwrap_or_default();
+        let read =
+            db::open(&back.dir).map(|conn| [KEY, PLACE, AUTO_STOP].map(|key| db::setting(&conn, key).ok().flatten()));
+        let [on, place, auto_stop] = read.unwrap_or_default();
         let place = place.and_then(|p| p.split_once(',').and_then(|(x, y)| Some([x.parse().ok()?, y.parse().ok()?])));
         let hud = Hud::new(back.app.clone(), back.hex.clone(), place);
         let options = OverlayOptions {
@@ -144,7 +161,12 @@ impl Overlay {
         let handle = app.overlay(spec, hud);
         let me = handle.clone();
         handle.update(move |h, _| h.me = Some(me));
-        Overlay { handle: Some(handle), off: on.as_deref() == Some("off"), ..Default::default() }
+        Overlay {
+            handle: Some(handle),
+            off: on.as_deref() == Some("off"),
+            by_hand: auto_stop.as_deref() == Some("off"),
+            ..Default::default()
+        }
     }
 
     pub fn failed(&self, error: &str) {
@@ -180,6 +202,8 @@ impl State {
             id: r.id.clone(),
             started_at_ms: r.started_at_ms,
             recording: r.status == Status::Recording,
+            may_end: !self.record.hud.by_hand,
+            event_end: self.event_end(r),
             stopping: self.record.stopping,
         });
         let new = (shown, self.call_prompt());
@@ -202,6 +226,17 @@ impl State {
         }
     }
 
+    /// When the event of this recording is planned to end. It leaves the list right then, so what was known counts.
+    fn event_end(&self, r: &live::Recording) -> Option<i64> {
+        let is_it = |u: &&Upcoming| {
+            let recorded = self.today.recorded.iter().any(|(event, id)| *id == r.id && u.event.is(event));
+            recorded || r.title.as_ref().is_some_and(|t| calendar::names(t, &u.event.title))
+        };
+        let mut today = self.today.list.iter().filter(|u| u.day.is_none());
+        let told = self.record.hud.told.0.as_ref().filter(|told| told.id == r.id);
+        today.find(is_it).map(|u| u.event.end_ms).or(told?.event_end)
+    }
+
     /// Stops this recording and no other.
     fn stop_shown(&mut self, id: &str, tx: &mut Tx) {
         if self.record.is_current(id) {
@@ -219,6 +254,12 @@ impl State {
         if self.record.is_current(&id) {
             self.open_recording(id, tx);
         }
+    }
+
+    fn set_auto_stop(&mut self, on: bool) {
+        self.record.hud.by_hand = !on;
+        self.keep(Place::Setting(AUTO_STOP), (!on).then(|| "off".into()));
+        self.refresh_hud();
     }
 
     fn set_overlay(&mut self, on: bool) {
@@ -306,6 +347,8 @@ pub struct Hud {
     heard: Heard,
     /// Until when the user had the microphone left out, in milliseconds of the recording.
     left_out: i64,
+    ending: Ending,
+    looking: bool,
     /// Says that someone seems to be missing, once per recording for each of them.
     hint: Option<Missing>,
     hinted: Vec<Missing>,
@@ -358,6 +401,8 @@ impl Hud {
             note: None,
             heard: Heard::default(),
             left_out: 0,
+            ending: Ending::default(),
+            looking: false,
             hint: None,
             hinted: Vec::new(),
             marked: None,
@@ -379,21 +424,19 @@ impl Hud {
             tx.instant();
             (self.hovered, self.touched, self.note) = (false, false, None);
             self.settle(&rune::displays());
-        } else if prompt != self.prompt {
-            // A reminder becomes the recording in the same place.
-            tx.animated();
-            tx.motion(if prompt.is_some() { OPEN } else { CLOSE });
         }
         // Anything else must not cut a motion short: Hex tells the exact time of a start right after.
         if prompt != self.prompt {
-            self.asks = tx.clock();
-            // The pointer is still where the answer was; the other rows wait until it comes back.
-            self.hovered = false;
+            self.asked(tx);
             if let Some(ask @ Prompt::Call { event, recording }) = &prompt {
                 let when = if *recording { String::new() } else { format!(", {}", call::when(event.start_ms, now())) };
                 tx.announce(format!("{}{when}", ask.wording().0), LiveRegion::Polite);
             }
             self.prompt = prompt;
+            // A reminder becomes the recording in the same place.
+            if visible {
+                self.turn(tx);
+            }
         }
         let before = std::mem::replace(&mut self.shown, new);
         let Some(new) = &self.shown else {
@@ -406,6 +449,8 @@ impl Hud {
             self.mic = Mic { asked: self.mic.asked + 1, ..Mic::default() };
             (self.armed, self.note, self.marked) = (None, None, None);
             (self.heard, self.left_out, self.hint, self.hinted) = (Heard::default(), 0, None, Vec::new());
+            self.ending = Ending::default();
+            self.find_out(new.id.clone());
         }
         if starts {
             self.ask(None);
@@ -433,6 +478,7 @@ impl Hud {
         if self.mic.follow && self.second % LOOK == 0 {
             self.ask(None);
         }
+        self.look_for_end(ms, tx);
         let moved = self.put.is_some_and(|p| (p[0] - self.seen[0]).abs() + (p[1] - self.seen[1]).abs() > 1.0);
         if self.touched && moved {
             self.place = Some(self.seen);
@@ -442,6 +488,92 @@ impl Hud {
         }
         self.touched = self.hovered;
         true
+    }
+
+    /// What there is to decide right now. The end of this recording goes before the next call.
+    fn question(&self) -> Option<Prompt> {
+        self.ending.stops_at.map(|at| Prompt::Ending { at }).or(self.prompt.clone())
+    }
+
+    /// Something else is to be decided, or nothing anymore.
+    fn turn(&mut self, tx: &mut Tx) {
+        // Nobody in this window caused it, so Rune would not show the motion otherwise.
+        tx.animated();
+        tx.motion(if self.question().is_some() { OPEN } else { CLOSE });
+        self.asked(tx);
+    }
+
+    fn asked(&mut self, tx: &Tx) {
+        self.asks = tx.clock();
+        // The pointer is still where the answer was; the other rows wait until it comes back.
+        (self.hovered, self.armed) = (false, None);
+    }
+
+    /// Whether Hex ends this recording by itself.
+    fn find_out(&self, id: String) {
+        let Some(me) = self.me.clone() else { return };
+        let hex = self.hex.clone();
+        std::thread::spawn(move || {
+            let ends = hex.ends(&id);
+            me.update(move |h, _| {
+                if h.shown.as_ref().is_some_and(|s| s.id == id) {
+                    h.ending.hex = ends;
+                }
+            });
+        });
+    }
+
+    /// Asks before it stops a recording whose call is over, `ms` into it.
+    fn look_for_end(&mut self, ms: i64, tx: &mut Tx) {
+        let Some(shown) = self.shown.clone().filter(|s| s.recording && !s.stopping && s.may_end) else {
+            if self.ending.stops_at.take().is_some() {
+                self.turn(tx);
+            }
+            return;
+        };
+        if let Some(me) = self.me.clone().filter(|_| !self.looking && self.second % LOOK == 0) {
+            self.looking = true;
+            let id = shown.id.clone();
+            std::thread::spawn(move || {
+                let processes = audio::processes();
+                me.update_if(move |h, _| {
+                    h.looking = false;
+                    if let Some(s) = h.shown.as_ref().filter(|s| s.id == id) {
+                        h.ending.look(now(), now() - s.started_at_ms, processes);
+                    }
+                    false
+                });
+            });
+        }
+        let before = self.ending.stops_at.is_some();
+        let due = self.ending.is_due(now(), ms, &self.heard, self.left_out, shown.event_end);
+        if due {
+            self.stop_now(tx);
+        } else if before != self.ending.stops_at.is_some() {
+            self.turn(tx);
+            if !before {
+                self.hint = None;
+                tx.announce("The call seems to be over. The recording stops in one minute.", LiveRegion::Polite);
+            }
+        }
+    }
+
+    fn keep_recording(&mut self, tx: &mut Tx) {
+        if self.settled(tx) {
+            self.ending.keep();
+            self.turn(tx);
+        }
+    }
+
+    fn stop_now(&mut self, tx: &mut Tx) {
+        // Were it refused, it would not ask the same again and again.
+        self.ending.keep();
+        self.turn(tx);
+        if let Some(shown) = self.shown.as_mut().filter(|s| !s.stopping) {
+            shown.stopping = true;
+            let id = shown.id.clone();
+            self.app.update(move |s: &mut State, tx| s.stop_shown(&id, tx));
+        }
     }
 
     /// Hands a click on a row of the question on.
@@ -530,7 +662,7 @@ impl Hud {
         self.heard = heard;
         let missing = heard.missing(self.left_out).map(|(who, _)| who);
         self.hint.take_if(|who| Some(*who) != missing);
-        if let Some(who) = missing.filter(|who| !self.hinted.contains(who)) {
+        if let Some(who) = missing.filter(|who| !self.hinted.contains(who) && self.ending.stops_at.is_none()) {
             self.hinted.push(who);
             self.hint = Some(who);
             let (what, next) = self.missing(who);
@@ -668,7 +800,8 @@ fn view(h: &Hud, _: &mut Cx<Hud>) -> El {
         })
         .on_press(|h: &mut Hud| h.open())
         .child(inside);
-    let asks = questions(h);
+    let question = h.question();
+    let asks = questions(h, question.as_ref());
     let out = h.mic.out == Some(true);
     let stopping = h.shown.as_ref().is_some_and(|s| s.stopping);
     let open = asks.is_some() || h.shown.is_some() && (h.hovered || h.armed.is_some() || stopping);
@@ -684,7 +817,7 @@ fn view(h: &Hud, _: &mut Cx<Hud>) -> El {
     // Without the pointer it must not go unnoticed that something is missing from the recording. With it, there is a
     // row for that, and here is what a click on the time does.
     // Without a link there is a row for that.
-    let leads = match &h.prompt {
+    let leads = match &question {
         Some(Prompt::Call { event, recording: false }) => calendar::join_link(event).is_some(),
         Some(Prompt::Waiting { .. }) => false,
         _ => true,
@@ -761,9 +894,9 @@ fn entry(k: &Kit, glyph: &'static Icon, label: &str, ink: Color) -> El {
 }
 
 /// What there is to decide and the rows to do so, with a key of its own.
-fn questions(h: &Hud) -> Option<(&'static str, Vec<El>)> {
+fn questions(h: &Hud, prompt: Option<&Prompt>) -> Option<(&'static str, Vec<El>)> {
     let k = &h.kit;
-    let prompt = h.prompt.as_ref()?;
+    let prompt = prompt?;
     let (what, more) = prompt.wording();
     let what = text(what).font(k.ty.ui_medium).color(k.c.text_strong).truncate();
     let more = text(more).font(k.ty.small).color(k.c.text_muted).truncate();
@@ -772,6 +905,16 @@ fn questions(h: &Hud) -> Option<(&'static str, Vec<El>)> {
         entry(k, glyph, label, if main { k.c.text_strong } else { k.c.text_muted }).key(key)
     };
     match prompt {
+        Prompt::Ending { .. } => {
+            let keep = row("keep", &RECORD, "Keep recording", true);
+            let keep = keep.on_press(|h: &mut Hud, tx: &mut Tx| h.keep_recording(tx));
+            let stop = row("stop-now", &STOP, "Stop now", false).on_press(|h: &mut Hud, tx: &mut Tx| {
+                if h.settled(tx) {
+                    h.stop_now(tx);
+                }
+            });
+            Some(("ending", vec![title, keep, stop]))
+        }
         Prompt::Waiting { starting: true } => None,
         Prompt::Waiting { .. } => {
             let drop = row("drop", &glyphs::CLOSE, "Don’t record", false)
@@ -910,16 +1053,31 @@ pub fn setting(s: &State, k: &Rc<Kit>) -> El {
         s.record.hud.problem.as_ref().map(|e| {
             muted(format!("Hex’s own indicator is unchanged. Meety tries again with the next recording. {e}"))
         });
-    let toggle = Button::new(if on { "Turn off" } else { "Turn on" })
-        .variant(ButtonVariant::Neutral)
-        .control_size(ControlSize::Regular)
-        .on_press(move |s: &mut State, _: &mut Tx| s.set_overlay(!on))
-        .build(k)
-        .key("overlay")
-        .label(if on { "Turn off the recording overlay" } else { "Turn on the recording overlay" });
-    let words = col().grow(1.0).min_w(0.0).child(state).children(problem);
-    let line = row().w_full().px(14.0).py(10.0).gap(12.0).center_y().child(words).child(toggle);
-    col().w_full().child(muted(about.into())).child(card(k).child(line))
+    let button = |on: bool, key: &'static str, what: &str, set: fn(&mut State, bool)| {
+        Button::new(if on { "Turn off" } else { "Turn on" })
+            .variant(ButtonVariant::Neutral)
+            .control_size(ControlSize::Regular)
+            .on_press(move |s: &mut State, _: &mut Tx| set(s, !on))
+            .build(k)
+            .key(key)
+            .label(format!("{} {what}", if on { "Turn off" } else { "Turn on" }))
+    };
+    let line = |words: El, button: El| {
+        row().w_full().px(14.0).py(10.0).gap(12.0).center_y().child(words.grow(1.0).min_w(0.0)).child(button)
+    };
+    let toggle = button(on, "overlay", "the recording overlay", State::set_overlay);
+    let card = card(k).child(line(col().child(state).children(problem), toggle));
+    // Nobody could see that it is about to happen without the capsule.
+    let ends = on.then(|| {
+        let ends = !s.record.hud.by_hand;
+        let what = text("Stop when the call is over").font(BODY).color(k.c.text_base);
+        let how = "Once the call app is done and nobody speaks, the capsule says so for a minute, and one click keeps \
+                   recording. Where Hex stops by itself, Meety leaves it to Hex.";
+        let words = col().child(what).child(muted(how.into()));
+        line(words, button(ends, "auto-stop", "stopping when the call is over", State::set_auto_stop))
+    });
+    let border = ends.is_some().then(|| el().w_full().h(1.0).fill(k.c.border_muted));
+    col().w_full().child(muted(about.into())).child(card.children(border).children(ends))
 }
 
 #[cfg(test)]
@@ -945,7 +1103,14 @@ pub mod tests {
         let hex = Hex { dir: "/nowhere".into(), cli: None };
         let hud = Hud::new(App::new(ui::spec()).handle(), hex, None);
         let mut rt = Runtime::new(hud, view, SIZE, Env { system_dark: false, scale: 1.0 });
-        let shown = Shown { id: "7-1".into(), started_at_ms: now() - 61_000, recording: true, stopping: false };
+        let shown = Shown {
+            id: "7-1".into(),
+            started_at_ms: now() - 61_000,
+            recording: true,
+            may_end: true,
+            event_end: None,
+            stopping: false,
+        };
         rt.update(|h, tx| h.show(Some(shown), None, tx));
         rt.frame(0.1);
         rt

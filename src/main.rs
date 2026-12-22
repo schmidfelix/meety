@@ -1,7 +1,8 @@
-#![deny(unsafe_code)] // calendar.rs is the only exception
+#![deny(unsafe_code)] // calendar.rs and audio.rs are the only exceptions
 
 mod actions;
 mod ai;
+mod audio;
 mod briefing;
 mod calendar;
 mod call;
@@ -10,6 +11,7 @@ mod connectors;
 mod copy;
 mod db;
 mod detail;
+mod ending;
 mod filing;
 mod find;
 mod folder;

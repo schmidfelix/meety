@@ -14,7 +14,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use crate::db::{self, Result, Segment, Transcript};
-use crate::{ai, calendar, hex, summary, trash};
+use crate::{ai, calendar, ending, hex, summary, trash};
 
 pub const NOT_RUNNING: &str = "Hex is not running. Open Hex and try again.";
 
@@ -27,6 +27,9 @@ const PATIENCE: Duration = Duration::from_secs(if cfg!(test) { 3 } else { 20 });
 
 /// Settings of Hex.
 pub const INDICATOR: &str = "meetings.show_recording_indicator";
+/// Every recording ends with its call, or only one Hex began by itself.
+const STOP_ANY: &str = "labs.stop_any_call_recording";
+const STOP_OWN: &str = "meetings.stop_when_call_ends";
 pub const REMINDER: &str = "meetings.calendar.remind";
 
 #[derive(Clone, Debug, PartialEq)]
@@ -192,6 +195,25 @@ impl Hex {
     pub fn setting(&self, key: &str) -> std::result::Result<bool, String> {
         let reply = self.call(&["settings", "get", key, "--json"]).map_err(|e| e.message)?;
         reply["settings"][0]["value"].as_bool().ok_or("Hex gave no clear answer. An update of Hex may help.".into())
+    }
+
+    /// Whether Hex ends this recording by itself once the call is over. In doubt it does.
+    pub fn ends(&self, id: &str) -> ending::Hex {
+        #[derive(Deserialize)]
+        struct Started {
+            app: Option<String>,
+        }
+        let manifest = fs::read(self.dir.join(id).join("manifest.json")).ok();
+        let started = manifest.and_then(|m| serde_json::from_slice::<Started>(&m).ok());
+        let (Some(started), Ok(any), Ok(own)) = (started, self.setting(STOP_ANY), self.setting(STOP_OWN)) else {
+            return ending::Hex::Any;
+        };
+        // It names the app of a call only if it found the call itself, and then it follows the app.
+        match started.app {
+            Some(_) if any || own => ending::Hex::Any,
+            None if any => ending::Hex::Native,
+            _ => ending::Hex::Never,
+        }
     }
 
     pub fn set(&self, key: &str, on: bool) -> std::result::Result<(), String> {
