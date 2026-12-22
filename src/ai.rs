@@ -5,6 +5,7 @@ use serde_json::Value;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{RecvTimeoutError, channel};
 use std::time::{Duration, Instant};
@@ -49,20 +50,53 @@ pub enum Event {
     Tool(String),
 }
 
+/// Process ids of the running calls. `None`: the app is quitting.
+static RUNNING: Mutex<Option<Vec<u32>>> = Mutex::new(Some(Vec::new()));
+
+/// When quitting: ends all calls, which would otherwise go on without anyone to read the answer.
+pub fn quit() {
+    let running = RUNNING.lock().unwrap().take();
+    running.iter().flatten().for_each(|pid| terminate(*pid));
+}
+
+/// Waits for the process to end. An error now would only come from quitting, and recorded with a meeting it would keep
+/// the app from trying again after the next start.
+fn wait_for_the_end() -> ! {
+    loop {
+        thread::park();
+    }
+}
+
 /// Returns the final text; it replaces the streamed one.
-pub fn run(req: &Request, cancel: &AtomicBool, mut on_event: impl FnMut(Event)) -> Result<String, String> {
-    let mut child = command(req)?.spawn().map_err(|e| format!("Claude could not be started: {e}"))?;
+pub fn run(req: &Request, cancel: &AtomicBool, on_event: impl FnMut(Event)) -> Result<String, String> {
+    let result = talk(command(req)?, req.input.to_owned(), cancel, on_event);
+    if RUNNING.lock().unwrap().is_none() { wait_for_the_end() } else { result }
+}
+
+fn talk(
+    mut command: Command,
+    input: String,
+    cancel: &AtomicBool,
+    mut on_event: impl FnMut(Event),
+) -> Result<String, String> {
+    let mut child = {
+        let mut running = RUNNING.lock().unwrap();
+        let Some(running) = running.as_mut() else { return Err(CANCELLED.into()) };
+        let child = command.spawn().map_err(|e| format!("Claude could not be started: {e}"))?;
+        running.push(child.id());
+        child
+    };
 
     let mut stdin = child.stdin.take().unwrap();
-    let input = req.input.to_owned();
     // Separate thread because large inputs fill the pipe buffer. EPIPE does not matter: the error comes through stdout.
     thread::spawn(move || drop(stdin.write_all(input.as_bytes())));
 
     let mut stderr = child.stderr.take().unwrap();
-    let stderr = thread::spawn(move || {
+    let (errors, detail) = channel();
+    thread::spawn(move || {
         let mut s = Vec::new();
         let _ = stderr.read_to_end(&mut s);
-        String::from_utf8_lossy(&s).trim().to_owned()
+        let _ = errors.send(String::from_utf8_lossy(&s).trim().to_owned());
     });
 
     let (tx, rx) = channel();
@@ -90,7 +124,8 @@ pub fn run(req: &Request, cancel: &AtomicBool, mut on_event: impl FnMut(Event)) 
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => {
                 stop(&mut child);
-                let detail = stderr.join().unwrap_or_default();
+                // A process the CLI left behind may keep the pipe open.
+                let detail = detail.recv_timeout(Duration::from_secs(1)).unwrap_or_default();
                 return Err(format!("Claude quit unexpectedly. {detail}").trim().to_owned());
             }
         }
@@ -182,9 +217,17 @@ fn account_from(status: &[u8]) -> Account {
     }
 }
 
+fn terminate(pid: u32) {
+    let _ = Command::new("/bin/kill").arg(pid.to_string()).stderr(Stdio::null()).status();
+}
+
 /// SIGTERM first so the CLI can finish e.g. a token refresh, SIGKILL after 2 s.
 fn stop(child: &mut Child) {
-    let _ = Command::new("/bin/kill").arg(child.id().to_string()).stderr(Stdio::null()).status();
+    terminate(child.id());
+    // Before the process is waited for: after that, its id can belong to another one.
+    if let Some(running) = RUNNING.lock().unwrap().as_mut() {
+        running.retain(|pid| *pid != child.id());
+    }
     for _ in 0..40 {
         if !matches!(child.try_wait(), Ok(None)) {
             return;
@@ -586,5 +629,28 @@ mod tests {
         let out = run(&req, &AtomicBool::new(false), |_| {});
         fs::remove_file(&file).unwrap();
         assert!(!out.unwrap().contains("4711"));
+    }
+
+    #[test]
+    fn calls_end_with_the_app_and_never_hang() {
+        let shell = |script: &str| {
+            let mut c = Command::new("/bin/sh");
+            c.args(["-c", script]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+            c
+        };
+        let cancel = AtomicBool::new(false);
+        // Something left behind holds on to stderr.
+        let start = Instant::now();
+        assert!(talk(shell("sleep 8 >/dev/null & echo oops >&2"), String::new(), &cancel, |_| {}).is_err());
+        assert!(start.elapsed() < Duration::from_secs(6));
+
+        let call = thread::spawn(move || talk(shell("exec sleep 60"), String::new(), &AtomicBool::new(false), |_| {}));
+        let pids = || RUNNING.lock().unwrap().clone().unwrap();
+        while pids().is_empty() {
+            thread::sleep(Duration::from_millis(5));
+        }
+        quit();
+        assert!(call.join().unwrap().is_err() && start.elapsed() < Duration::from_secs(20));
+        assert!(talk(shell("exit"), String::new(), &cancel, |_| {}).is_err(), "nothing new starts");
     }
 }

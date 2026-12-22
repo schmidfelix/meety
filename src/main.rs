@@ -92,7 +92,10 @@ fn main() {
             QuitResponse::Quit => CloseResponse::Close,
             QuitResponse::Defer => CloseResponse::Defer,
         })
-        .on_quit(|s, _| s.quit())
+        .on_quit(|s, _| {
+            s.quit();
+            ai::quit();
+        })
         .on_ready(move |_| {
             if !can_import {
                 return;
