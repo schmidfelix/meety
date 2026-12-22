@@ -16,7 +16,7 @@ If you turn it on, the chat also looks things up in Missive, Gmail, Google Calen
 
 ⌘, opens the settings: a few lines about you (name, role, company, spellings), prompt templates, saved questions, calendar, other services, the Claude account and the command that connects Claude Code. All of it is saved on this Mac.
 
-### Deleting meetings
+### Deleting meetings and passages
 
 ⌘⌫ deletes the meetings selected in the list, or the open one; it is also in the context menu and behind "…" in a meeting. Undo (⌘Z) brings everything back as long as the notice is there. After that, summary, notes, transcript and the chats about the meeting are erased from the database; if Meety quits earlier, the next start does it. Three things stay:
 
@@ -24,7 +24,11 @@ If you turn it on, the chat also looks things up in Missive, Gmail, Google Calen
 - **Backups** from before an update (see below) can still contain deleted meetings until newer ones replace them.
 - **Answers** in chats about a folder or all meetings, without a link to the meeting.
 
-Single passages of a transcript can be removed the same way (`remove_lines` in `src/trash.rs`, no button for it yet). Their text leaves the transcript, search, the chat, the MCP server and every later summary; only when it was said stays, so that the import leaves it out even if Hex cuts the transcript differently. To be safe, it then also leaves out what the same side said within two seconds of the passage. Besides Hex and backups, these can still contain it, and Meety does not change them on its own: the summary, its earlier versions, title and search keywords, your notes, and chat answers.
+To remove a passage, select it in the transcript and choose "Remove from transcript" (⌘⌫). That always takes whole lines and has an undo; a thin line with the time stays in the transcript. The text leaves the transcript, search, the chat, the MCP server and every later summary; only when it was said stays, so that the import leaves it out even if Hex cuts the transcript differently. To be safe, it then also leaves out what the same side said within two seconds of the passage. Besides Hex and backups, these can still contain it, and Meety does not change them on its own: the summary, its earlier versions, title and search keywords, your notes, and chat answers. "Clean up…" above the summary writes summary, title and keywords again and removes the earlier versions by the AI; versions with your own changes only if you tick them. Your notes, a title of your own and chats stay as they are.
+
+### Correcting names
+
+Select a misheard name in the transcript and choose "Correct spelling…". That corrects the transcript of this meeting, also after a new import, and leaves the summary to "Summarize again". With "Teach Hex", the name also goes into the vocabulary of Hex, for all future recordings and dictation. That is off at first for ordinary words and for those that occur often, because Hex replaces them every time. Hex has to be running for it; the correction in Meety works without. Undo takes back both.
 
 ### What is sent to Anthropic
 
@@ -158,7 +162,9 @@ Real meeting content does not belong in the repository, not even as a screenshot
 - `src/folder.rs`: emoji and color of a folder, its context for the AI and its template
 - `src/suggest.rs`: folder suggestions by the AI. `live_suggestions` checks them with the real AI, only on request
 - `src/briefing.rs`: what to know before an event, from its earlier meetings. `live_briefing` checks it with the real AI, only on request
+- `src/today.rs`: the next events above the list, with their briefing
 - `src/trash.rs`: deleting meetings and passages of a transcript, undo, and erasing them for good
+- `src/passage.rs`: what one can do with selected text in the transcript, and cleaning up after a removed passage
 - `src/unsaved.rs`: what the user wrote and the database does not have yet; retries, and quitting waits for it
 - `src/chat.rs`: questions and answers, references to meetings
 - `src/questions.rs`: saved questions, their defaults are in `prompts/questions.json`

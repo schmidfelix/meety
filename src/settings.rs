@@ -385,7 +385,10 @@ pub fn page(s: &State, settings: &Settings, k: &Rc<Kit>) -> El {
         .child(services(settings, k))
         .child(heading("Meetings in Claude Code"))
         .child(note("Run this once in Terminal so that Claude Code can read your meetings. It can’t change them."))
-        .child(line(text(command).font(mono).color(k.c.text_base).wrap().selectable(true), Some(copy)));
+        .child(line(
+            text(command).font(mono).color(k.c.text_base).wrap().selectable(true).selection_color(k.selection()),
+            Some(copy),
+        ));
     k.scroll_bar(scroller(PAGE.into(), page.pb(64.0)))
 }
 

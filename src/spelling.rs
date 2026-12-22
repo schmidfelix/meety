@@ -82,8 +82,8 @@ impl Hex {
 /// A sentence to show before `teach` if Hex would then replace more than a misheard name.
 // ponytail: English words come from the list in macOS, those of other languages only from what was said in meetings, and
 // nouns written in upper case only count by how often they occur. The spelling dictionaries of macOS would know more.
-pub fn warning(conn: &Connection, heard: &str, correct: &str) -> Result<Option<String>> {
-    let (heard, correct) = check(heard, correct)?;
+pub fn warning(conn: &Connection, heard: &str) -> Result<Option<String>> {
+    let heard = clean(heard);
     let mut q = conn.prepare("SELECT meeting_id, text FROM segments ORDER BY meeting_id")?;
     let mut rows = q.query([])?;
     let (mut lines, mut meetings, mut last, mut small) = (0, 0, String::new(), false);
@@ -102,7 +102,7 @@ pub fn warning(conn: &Connection, heard: &str, correct: &str) -> Result<Option<S
         let words = std::fs::read_to_string("/usr/share/dict/words").unwrap_or_default();
         words.lines().any(|w| w == heard.to_lowercase())
     };
-    let everywhere = format!("Hex would write “{correct}” every time, also in dictation.");
+    let everywhere = "Hex would replace it every time, also in dictation.";
     Ok(if small || listed() {
         Some(format!("“{heard}” also looks like an ordinary word. {everywhere}"))
     } else if lines >= 10 || meetings >= 3 {
@@ -111,6 +111,22 @@ pub fn warning(conn: &Connection, heard: &str, correct: &str) -> Result<Option<S
     } else {
         None
     })
+}
+
+/// The words that `range` touches, if they could be a name.
+pub fn name_at(text: &str, range: Range<usize>) -> Option<String> {
+    let mut chosen = text.get(range.clone())?.trim_matches(|c: char| !c.is_alphanumeric());
+    if chosen.is_empty() {
+        return None;
+    }
+    let mut at = range.start + text[range].find(chosen)?;
+    let before = text[..at].chars().rev().take_while(|c| c.is_alphanumeric()).map(char::len_utf8).sum::<usize>();
+    let end = at + chosen.len();
+    let after = text[end..].chars().take_while(|c| c.is_alphanumeric()).map(char::len_utf8).sum::<usize>();
+    at -= before;
+    chosen = &text[at..end + after];
+    // Any other spelling will do to see whether this one could be corrected.
+    (chosen.split_whitespace().count() <= 4 && check(chosen, "Aa").is_ok()).then(|| clean(chosen))
 }
 
 /// Misheard and correct, for one meeting.
@@ -276,6 +292,20 @@ mod tests {
     }
 
     #[test]
+    fn a_selection_becomes_whole_words() {
+        let text = "Frau Österle-Quarzig, und Müllers Büro";
+        let at = |part: &str| name_at(text, text.find(part).unwrap()..text.find(part).unwrap() + part.len());
+        for (part, name) in [("sterle-Qua", "Österle-Quarzig"), (" Mül", "Müllers"), ("g,", "Quarzig")] {
+            assert_eq!(at(part).as_deref(), Some(name));
+        }
+        assert_eq!((at(", "), at("Quarzig, und")), (None, None));
+        assert_eq!(
+            (name_at("Anna von der Au", 0..15).is_some(), name_at("a sentence is no name", 0..21)),
+            (true, None)
+        );
+    }
+
+    #[test]
     fn warns_about_words_hex_would_replace_too_often() {
         let mut conn = db::open(&crate::hex::tests::temp_dir("alltagswort")).unwrap();
         for i in 1..=3 {
@@ -284,12 +314,11 @@ mod tests {
             m.segments[0].text += if i == 1 { " Frau Brömsel auch." } else { "" };
             db::save(&mut conn, &m).unwrap();
         }
-        let warn = |heard| warning(&conn, heard, "Xaver").unwrap().unwrap_or_default();
+        let warn = |heard| warning(&conn, heard).unwrap().unwrap_or_default();
         assert!(warn("quarzig").contains("3 lines of 3 meetings"));
         assert!(warn("Wobei").contains("ordinary word"), "in lower case in the transcripts");
         assert!(warn("Center").contains("ordinary word"), "in the list of macOS");
         assert_eq!(warn("Brömsel"), "");
         assert_eq!(warn("Quarz"), "", "only a part of a word");
-        assert!(warning(&conn, "", "x").is_err());
     }
 }

@@ -25,7 +25,7 @@ use crate::manage::{self, Tick};
 use crate::summary::{self, Source, TaskKey};
 use crate::ui::{Answer, BODY, QUICK, State, TIME, TITLE, clock, fold, pressable, rows, scroller};
 use crate::unsaved::{self, Place};
-use crate::{live, record};
+use crate::{live, passage, record, trash};
 
 /// How long a transcript line stays highlighted after jumping to it.
 const MARK_SECONDS: f64 = 2.5;
@@ -87,6 +87,12 @@ pub struct Open {
     /// The heading is scrolled out of view; the title then shows in the toolbar.
     title_hidden: bool,
     pub transcript: Option<Answer<Transcript>>,
+    /// Its lines and gaps.
+    rows: Vec<passage::Row>,
+    /// Selected in the transcript.
+    pub selected: Option<passage::Selected>,
+    /// What still has a removed passage.
+    pub leftovers: Option<trash::Leftovers>,
     /// Key and name of the speakers in the order they first speak.
     pub people: Vec<(String, String)>,
 
@@ -139,6 +145,13 @@ pub enum Overlay {
         name: TextEdit,
     },
     Regenerate,
+    Correct(passage::Correcting),
+    /// What still has a removed passage. `own`: versions with text of the user go as well.
+    /// `at`: where it was asked for, else at its button.
+    Leftovers {
+        own: bool,
+        at: Option<[f32; 4]>,
+    },
     /// Details behind the date.
     Info,
     People,
@@ -165,6 +178,9 @@ impl Open {
             marked: None,
             title_hidden: false,
             transcript: None,
+            rows: Vec::new(),
+            selected: None,
+            leftovers: None,
             people: Vec::new(),
             title: TextEdit::new(title),
             doc: summary::load(""),
@@ -295,6 +311,7 @@ impl State {
                 open.people.push((line.key.clone(), line.speaker.clone()));
             }
         }
+        open.rows = transcript.as_ref().map(passage::rows).unwrap_or_default();
         open.transcript = Some(transcript);
         self.reveal(tx);
     }
@@ -313,7 +330,8 @@ impl State {
                     Ok(None) => None,
                     _ => Some(db::summary(conn, &id).map_err(|e| e.to_string())),
                 };
-                (summary, live::notes(conn, &id).map_err(|e| e.to_string()), id, edits)
+                let leftovers = trash::leftovers(conn, &id).ok().flatten();
+                (summary, live::notes(conn, &id).map_err(|e| e.to_string()), id, edits, leftovers)
             });
             app.update(move |s, tx| {
                 if let Some(loose) = loose {
@@ -323,7 +341,10 @@ impl State {
                     s.set_library(library);
                 }
                 s.stay_on_top(tx);
-                if let Some((summary, notes, id, edits)) = loaded {
+                if let Some((summary, notes, id, edits, leftovers)) = loaded {
+                    if let Some(open) = s.open.as_mut().filter(|o| o.id == id) {
+                        open.leftovers = leftovers;
+                    }
                     s.loaded(&id, edits, summary, notes, tx);
                 }
             });
@@ -469,6 +490,9 @@ impl State {
                 if let Some(open) = self.open.as_mut().filter(|o| o.id == id) {
                     open.fresh_version = touched;
                 }
+                if let Some(own) = self.cleaning.remove(id) {
+                    return self.clean(id.to_owned(), own, false);
+                }
                 self.reload();
             }
         }
@@ -595,7 +619,7 @@ impl State {
     }
 }
 
-fn close_overlay(s: &mut State, tx: &mut Tx) {
+pub fn close_overlay(s: &mut State, tx: &mut Tx) {
     tx.instant();
     if let Some(open) = &mut s.open {
         open.overlay = None;
@@ -935,6 +959,10 @@ fn status(open: &Open, summary: &db::Summary, live: bool, blank: bool, k: &Kit) 
         let show = button("View", "view").on_press(|s: &mut State, _: &mut Tx| s.swap());
         return Some(line("A new version is ready. Your text is unchanged.").child(show));
     }
+    if let Some(left) = open.leftovers.as_ref().filter(|_| !open.notes && summary.error.is_none()) {
+        let (label, button) = passage::offer(left, k);
+        return Some(line(&label).child(button));
+    }
     if open.notes && !blank && summary.error.is_none() {
         // Made without them, for example because they were written after the meeting.
         return match &open.written {
@@ -1146,6 +1174,8 @@ fn overlay_view(s: &State, open: &Open, m: &Meeting, overlay: &Overlay, k: &Rc<K
                     "This reference is outdated: the transcript has been recreated since, so the lines can no longer be \
                      matched reliably.",
                 ));
+            } else if !source.seqs.iter().any(|seq| open.lines().iter().any(|l| l.seq == *seq)) {
+                body = body.child(note("You removed the passage this line rests on from the transcript."));
             } else {
                 if *changed {
                     body = body.child(note("You changed this line. The references are for the original wording."));
@@ -1236,6 +1266,12 @@ fn overlay_view(s: &State, open: &Open, m: &Meeting, overlay: &Overlay, k: &Rc<K
                 .child(manage::people(m, open, k))
                 .build_overlay(k, layer);
         }
+        Overlay::Correct(c) => passage::correct_view(c, k, glass, layer),
+        Overlay::Leftovers { own, at } => {
+            if let Some(left) = &open.leftovers {
+                passage::leftovers_view(open, left, (*own, *at), k, glass, layer);
+            }
+        }
         Overlay::Regenerate => {
             let go = Button::new("Summarize again")
                 .variant(ButtonVariant::Contrast)
@@ -1294,7 +1330,9 @@ fn transcript(s: &State, open: &Open, k: &Rc<Kit>) -> El {
         None => col(),
         Some(Err(e)) => Callout::danger().title("The transcript can’t be loaded").description(e.clone()).build(k),
         Some(Ok(t)) if t.lines.is_empty() => {
-            let label = if s.record.is_open(&open.id) {
+            let label = if !t.removed.is_empty() {
+                "You removed the whole transcript."
+            } else if s.record.is_open(&open.id) {
                 "Listening…"
             } else if t.version == 0 {
                 "There is no transcript yet."
@@ -1303,14 +1341,24 @@ fn transcript(s: &State, open: &Open, k: &Rc<Kit>) -> El {
             };
             text(label).font(BODY).color(k.c.text_muted).wrap()
         }
-        Some(Ok(t)) => {
+        Some(Ok(_)) => {
             let kit = k.clone();
             rows(
-                t.lines.len(),
+                open.rows.len(),
                 30.0,
-                |s, i| Cow::Owned(line(s, i).map_or_else(String::new, |(_, l, _)| line_key(l.seq))),
-                move |s, i| line(s, i).map_or_else(col, |(open, l, first)| line_row(open, l, first, &kit)),
+                |s, i| {
+                    Cow::Owned(match s.open.as_ref().and_then(|o| o.rows.get(i)) {
+                        Some(passage::Row::Gap(from, _)) => format!("gap-{from}"),
+                        _ => line(s, i).map_or_else(String::new, |(_, l, _)| line_key(l.seq)),
+                    })
+                },
+                move |s, i| match s.open.as_ref().and_then(|o| o.rows.get(i)) {
+                    Some(passage::Row::Gap(from, to)) => passage::gap(*from, *to, &kit),
+                    _ => line(s, i).map_or_else(col, |(open, l, first)| line_row(open, l, first, &kit)),
+                },
             )
+            .selection_group(true)
+            .on_selection_change(|s: &mut State, change, _| s.selection_changed(change))
         }
     }
 }
@@ -1318,9 +1366,12 @@ fn transcript(s: &State, open: &Open, k: &Rc<Kit>) -> El {
 /// Transcript line `i` and whether a new turn starts with it.
 fn line(s: &State, i: usize) -> Option<(&Open, &Segment, bool)> {
     let open = s.open.as_ref()?;
-    let lines = open.lines();
-    let l = lines.get(i)?;
-    Some((open, l, i == 0 || lines[i - 1].speaker != l.speaker))
+    let at = |i: usize| match open.rows.get(i)? {
+        passage::Row::Line(line) => open.lines().get(*line),
+        passage::Row::Gap(..) => None,
+    };
+    let l = at(i)?;
+    Some((open, l, i.checked_sub(1).and_then(at).is_none_or(|before| before.speaker != l.speaker)))
 }
 
 fn line_row(open: &Open, l: &Segment, first: bool, k: &Kit) -> El {
@@ -1337,7 +1388,15 @@ fn line_row(open: &Open, l: &Segment, first: bool, k: &Kit) -> El {
             .child(if live { name } else { renamable(name, anchor, &l.key, k) })
             .child(text(clock(l.start_ms)).font(TIME).color(k.c.text_faint))
     });
-    let mut said = text(l.text.clone()).font(BODY).color(k.c.text_base).py(1.0).wrap().selectable(true);
+    let mut said = text(l.text.clone())
+        .key(passage::text_key(l.seq))
+        .font(BODY)
+        .color(k.c.text_base)
+        .py(1.0)
+        .wrap()
+        .selectable(true);
+    // As in the fields.
+    said = said.selection_color(k.selection());
     if open.marked.is_some_and(|(seq, _)| seq == l.seq) {
         said = said.radius(8.0).px(8.0).mx(-8.0).fill(k.c.bg_accent.alpha(0.2));
     }

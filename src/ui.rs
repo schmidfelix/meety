@@ -2,7 +2,7 @@
 
 use std::borrow::Cow;
 use std::cell::Cell;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::mpsc::Sender;
@@ -29,6 +29,7 @@ use crate::filing::{self, Field, Library};
 use crate::jobs::Store;
 use crate::live;
 use crate::manage::{self, Manage, Place};
+use crate::passage;
 use crate::questions::{self, Question};
 use crate::record::{self, Recorder};
 use crate::settings::{self, Settings};
@@ -44,6 +45,8 @@ pub const TITLE: TextStyle =
     TextStyle::new(22.0, 500.0).family(Family::Named("ui-serif, Charter")).lh(28.0).tracking(-0.2);
 /// Key of the meeting list on the home page.
 const LIST: &str = "home";
+/// Least width of the page next to the sidebar.
+const MAIN_MIN: f32 = 420.0;
 /// Points per arrow key press in the transcript.
 const LINE_STEP: f64 = 66.0;
 /// Duration of the motion with which a view appears after a click.
@@ -89,6 +92,8 @@ pub struct State {
     pub record: Recorder,
     /// Meetings the user wants summarized again and the AI has not finished yet.
     pub asked: HashSet<String>,
+    /// Among them those whose versions with a removed passage go once it has; `true`: also those with own text.
+    pub cleaning: HashMap<String, bool>,
     /// The transcript is shown; applies to all meetings.
     pub transcript_open: bool,
     /// Chosen meeting, by its position in the list.
@@ -142,6 +147,7 @@ impl State {
             live: None,
             record: Recorder::default(),
             asked: HashSet::new(),
+            cleaning: HashMap::new(),
             transcript_open: false,
             cursor: None,
             manage: Manage::default(),
@@ -503,7 +509,10 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     let glass = !cx.system_reduced_transparency();
     s.height.set(cx.window_height());
     let mut layer = Vec::new();
-    let sidebar_width = if s.sidebar.is_open() { s.sidebar.width() } else { 0.0 };
+    // Without the room for both, Rune hides it by itself.
+    // ponytail: opened again in spite of that, it does not count here, and Rune does not tell.
+    let docked = s.sidebar.is_open() && cx.window_width() >= s.sidebar.width() + MAIN_MIN;
+    let sidebar_width = if docked { s.sidebar.width() } else { 0.0 };
     let main = if let Some(error) = &s.fatal {
         message(k, "Meety can’t open its database", error)
     } else if let Some(settings) = &s.settings {
@@ -555,13 +564,17 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         // Keeps the space of the back arrow so that the bar does not grow when opening.
         toolbar = toolbar.leading(el().size(28.0, 28.0).mount_whole().key("spacer"));
     }
+    // Reading them draws the view anew while a selection moves, so only when they are needed.
+    if s.open.as_ref().is_some_and(|o| o.selected.is_some()) {
+        layer.extend(passage::bar(s, &cx.selection_rects(), (cx.window_width(), cx.window_height()), k));
+    }
     manage::overlays(s, k, (sidebar_width, cx.window_height()), glass, &mut layer);
     let slides = s.settings.is_none() && s.open.as_ref().is_some_and(|o| o.slides);
     let main = if slides { slide_in(main) } else { main };
     let ms = Duration::from_millis;
     let shell = SplitView::new(main)
         .sidebar(&s.sidebar, |s: &mut State| &mut s.sidebar, sidebar(s, k))
-        .main_min_width(420.0)
+        .main_min_width(MAIN_MIN)
         .toolbar(toolbar)
         .toolbar_in_panel()
         .no_background()

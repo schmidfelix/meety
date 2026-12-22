@@ -15,10 +15,10 @@ mod jobs;
 mod live;
 mod manage;
 mod mcp;
+mod passage;
 mod questions;
 mod record;
 mod settings;
-#[allow(dead_code)] // The interface follows.
 mod spelling;
 mod suggest;
 mod summary;

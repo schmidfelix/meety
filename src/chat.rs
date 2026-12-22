@@ -1230,7 +1230,13 @@ fn foot(s: &State, talk: &Talk, margin: f32, k: &Kit) -> El {
 fn thread(s: &State, talk: &Talk, margin: f32, up_to: Option<f32>, k: &Rc<Kit>) -> El {
     let mut turns = col().w_full().max_w(760.0).px(margin).pt(12.0).pb(12.0).gap(18.0);
     for (i, turn) in talk.turns.iter().enumerate() {
-        let question = text(turn.question.clone()).font(BODY).color(k.c.text_base).wrap().min_w(0.0).selectable(true);
+        let question = text(turn.question.clone())
+            .font(BODY)
+            .color(k.c.text_base)
+            .wrap()
+            .min_w(0.0)
+            .selectable(true)
+            .selection_color(k.selection());
         let bubble =
             col().max_w(560.0).min_w(0.0).shrink().px(14.0).py(8.0).radius(16.0).fill(k.c.layer_02).child(question);
         let asked = row().key(format!("question-{}", turn.id)).w_full().justify_end().pl(40.0).child(bubble);

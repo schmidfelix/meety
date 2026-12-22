@@ -19,7 +19,7 @@ use crate::folder;
 use crate::questions::{self, Question};
 use crate::summary::TaskKey;
 use crate::ui::{QUICK, State, duration, fold};
-use crate::{live, suggest, trash, unsaved};
+use crate::{live, spelling, suggest, trash, unsaved};
 
 const FOLDER_FIELD: &str = "folder-name";
 const PICKER_FIELD: &str = "picker-field";
@@ -69,7 +69,7 @@ pub struct Manage {
     pub folder: Option<folder::Editing>,
     pub picker: Option<Picker>,
     pub menu: Option<(MenuFor, f32, f32)>,
-    note: Option<Note>,
+    pub note: Option<Note>,
     /// Folder that dragged meetings are hovering over.
     drop_on: Option<i64>,
     /// `None`: not known yet.
@@ -126,7 +126,7 @@ pub enum MenuFor {
     Folder(i64),
 }
 
-enum Revert {
+pub enum Revert {
     Filing(Undo),
     /// Brings a deleted chat back.
     Chat(i64),
@@ -138,6 +138,17 @@ enum Revert {
     Deleted(i64, Vec<String>),
     /// Tasks ticked or unticked, one after the other. Taken back one by one.
     Ticks(Vec<Tick>),
+    /// The corrections of a meeting before, and what Hex has learned.
+    Spelling {
+        id: String,
+        before: spelling::Corrections,
+        forget: Option<(String, String)>,
+    },
+    /// Brings lines back into the transcript.
+    Passage {
+        batch: i64,
+        id: String,
+    },
 }
 
 /// `task` of the meeting `id` was ticked, or its tick taken off.
@@ -148,12 +159,20 @@ pub struct Tick {
     pub text: String,
 }
 
-struct Note {
-    text: String,
-    undo: Option<Revert>,
+/// What the notice offers for a meeting besides undo.
+#[derive(Clone, Copy)]
+pub enum Next {
+    Again,
+    CleanUp,
+}
+
+pub struct Note {
+    pub text: String,
+    pub undo: Option<Revert>,
     /// The same again, but for the whole series or only for these events.
-    instead: Option<(&'static str, Vec<String>, Option<i64>, Scope)>,
-    until: f64,
+    pub instead: Option<(&'static str, Vec<String>, Option<i64>, Scope)>,
+    pub next: Option<(Next, String)>,
+    pub until: f64,
 }
 
 /// Meetings being dragged.
@@ -286,17 +305,19 @@ impl State {
 
     /// Something the user asked for did not work.
     pub fn failed(&mut self, error: String, tx: &mut Tx) {
-        self.note(Note { text: error, undo: None, instead: None, until: 0.0 }, tx);
+        self.note(Note { text: error, undo: None, instead: None, next: None, until: 0.0 }, tx);
     }
 
-    fn note(&mut self, mut note: Note, tx: &mut Tx) {
+    pub fn note(&mut self, mut note: Note, tx: &mut Tx) {
         note.until = tx.clock() + NOTE_SECONDS;
         tx.wake_at(note.until);
         tx.instant();
         tx.announce(note.text.clone(), LiveRegion::Polite);
         match self.manage.note.take() {
             // Something else to say must not make deleting final.
-            Some(Note { text, undo: undo @ Some(Revert::Deleted(..)), .. }) if note.undo.is_none() => {
+            Some(Note { text, undo: undo @ Some(Revert::Deleted(..) | Revert::Passage { .. }), .. })
+                if note.undo.is_none() =>
+            {
                 (note.text, note.undo) = (format!("{text} {}", note.text), undo);
             }
             old => self.expire(old),
@@ -306,11 +327,13 @@ impl State {
 
     /// The notice is gone and with it the way back: what it deleted now goes for good.
     fn expire(&self, note: Option<Note>) {
-        if let (Some(Revert::Deleted(batch, _)), Some(back)) = (note.and_then(|n| n.undo), &self.back) {
+        if let (Some(Revert::Deleted(batch, _) | Revert::Passage { batch, .. }), Some(back)) =
+            (note.and_then(|n| n.undo), &self.back)
+        {
             back.store.run(move |conn| {
                 if let Err(e) = trash::purge(conn, Some(batch)) {
                     // The next start tries again.
-                    eprintln!("Cannot remove deleted meetings: {e}");
+                    eprintln!("Cannot remove what was deleted: {e}");
                 }
             });
         }
@@ -357,7 +380,7 @@ impl State {
                     );
                 }
                 let text = format!("Moved {} meetings to {} folders.", list.len(), folders.len());
-                s.note(Note { text, undo: Some(Revert::Filing(undo)), instead: None, until: 0.0 }, tx);
+                s.note(Note { text, undo: Some(Revert::Filing(undo)), instead: None, next: None, until: 0.0 }, tx);
             },
         );
     }
@@ -372,7 +395,10 @@ impl State {
             move |s, ids, tx| {
                 if declined {
                     let undo = Some(Revert::Declined(ids));
-                    s.note(Note { text: "Dismissed the suggestion.".into(), undo, instead: None, until: 0.0 }, tx);
+                    s.note(
+                        Note { text: "Dismissed the suggestion.".into(), undo, instead: None, next: None, until: 0.0 },
+                        tx,
+                    );
                 }
             },
         );
@@ -424,7 +450,7 @@ impl State {
             Placed::Series => Some((only, ids, folder, Scope::Single)),
             Placed::Exception => Some(("Whole series", ids, folder, Scope::Series)),
         };
-        self.note(Note { text, undo: Some(Revert::Filing(undo)), instead, until: 0.0 }, tx);
+        self.note(Note { text, undo: Some(Revert::Filing(undo)), instead, next: None, until: 0.0 }, tx);
     }
 
     pub fn undo(&mut self, tx: &mut Tx) {
@@ -434,6 +460,32 @@ impl State {
             Some(Revert::Declined(ids)) => self.decline(ids, false),
             Some(Revert::Question(i, question)) => self.restore_question(i, question),
             Some(Revert::Deleted(batch, _)) => self.undelete(batch),
+            Some(Revert::Passage { batch, .. }) => self.change(
+                move |conn| trash::restore_lines(conn, batch),
+                |s, _, tx| {
+                    s.load_transcript(tx);
+                    s.reload_talks();
+                },
+            ),
+            Some(Revert::Spelling { id, before, forget }) => {
+                self.change(
+                    move |conn| spelling::set_corrections(conn, &id, &before),
+                    |s, (), tx| {
+                        s.load_transcript(tx);
+                        s.reload_talks();
+                    },
+                );
+                if let (Some((heard, correct)), Some(back)) = (forget, &self.back) {
+                    let (hex, app) = (back.hex.clone(), back.app.clone());
+                    std::thread::spawn(move || {
+                        if let Err(e) = hex.forget(&heard, &correct) {
+                            app.update(move |s: &mut State, tx: &mut Tx| {
+                                s.failed(format!("Undone here, but Hex still knows “{correct}”: {e}"), tx);
+                            });
+                        }
+                    });
+                }
+            }
             Some(Revert::Ticks(mut ticks)) => {
                 if let Some(last) = ticks.pop() {
                     self.tick_task(&last.id, last.task, !last.done, tx);
@@ -457,7 +509,7 @@ impl State {
                 s.chat.list = chats;
                 if deleted {
                     let undo = Some(Revert::Chat(id));
-                    s.note(Note { text: "Deleted the chat.".into(), undo, instead: None, until: 0.0 }, tx);
+                    s.note(Note { text: "Deleted the chat.".into(), undo, instead: None, next: None, until: 0.0 }, tx);
                 }
             },
         );
@@ -468,7 +520,7 @@ impl State {
             "" => "Deleted the question.".into(),
             name => format!("Deleted “{name}”."),
         };
-        self.note(Note { text, undo: Some(Revert::Question(i, question)), instead: None, until: 0.0 }, tx);
+        self.note(Note { text, undo: Some(Revert::Question(i, question)), instead: None, next: None, until: 0.0 }, tx);
     }
 
     /// Every tick can be taken back as long as the notice about the last one is there.
@@ -486,7 +538,7 @@ impl State {
         let short: String = last.text.chars().take(60).collect();
         let more = if short.len() < last.text.len() { "…" } else { "" };
         let text = format!("{} “{short}{more}”", if last.done { "Done:" } else { "Open again:" });
-        self.note(Note { text, undo: Some(Revert::Ticks(ticks)), instead: None, until: 0.0 }, tx);
+        self.note(Note { text, undo: Some(Revert::Ticks(ticks)), instead: None, next: None, until: 0.0 }, tx);
     }
 
     /// What ⌘⌫ applies to: like `targets`, and notes without a meeting while they are open.
@@ -561,7 +613,7 @@ impl State {
                 s.reload_talks();
             },
         );
-        self.note(Note { text, undo: Some(Revert::Deleted(batch, all)), instead: None, until: 0.0 }, tx);
+        self.note(Note { text, undo: Some(Revert::Deleted(batch, all)), instead: None, next: None, until: 0.0 }, tx);
     }
 
     fn undelete(&mut self, batch: i64) {
@@ -615,7 +667,7 @@ impl State {
             move |conn| filing::delete_folder(conn, id),
             move |s, undo, tx| {
                 let text = format!("Deleted the folder “{name}”. Its meetings are still there.");
-                s.note(Note { text, undo: Some(Revert::Filing(undo)), instead: None, until: 0.0 }, tx);
+                s.note(Note { text, undo: Some(Revert::Filing(undo)), instead: None, next: None, until: 0.0 }, tx);
             },
         );
     }
@@ -944,6 +996,11 @@ pub fn on_free_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if ev.is_command('z') && s.manage.note.as_ref().is_some_and(|n| n.undo.is_some()) {
         tx.instant();
         s.undo(tx);
+    } else if ev.key == Key::Escape && s.open.as_ref().is_some_and(|o| o.selected.is_some()) {
+        tx.clear_text_selection();
+    } else if ev.key == Key::Backspace && ev.mods.cmd && !tx.key_repeat() && !tx.text_focused() && s.passage_selected()
+    {
+        s.remove_passage(tx);
     } else if ev.key == Key::Backspace && ev.mods.cmd && !tx.key_repeat() && !tx.text_focused() && !s.floating() {
         s.delete(s.deletable(), tx);
     } else if ev.is_command('a') && s.open.is_none() {
@@ -1440,7 +1497,9 @@ pub fn page_menu(s: &State, id: &str, k: &Kit) -> Option<El> {
 pub fn overlays(s: &State, k: &Rc<Kit>, (left, height): (f32, f32), glass: bool, layer: &mut Vec<El>) {
     let m = &s.manage;
     let mut bars = Vec::new();
-    if let Some(note) = &m.note {
+    // It says the same, and in a small window it would cover the buttons.
+    let cleaning = matches!(s.open.as_ref().and_then(|o| o.overlay.as_ref()), Some(Overlay::Leftovers { .. }));
+    if let Some(note) = m.note.as_ref().filter(|_| !cleaning) {
         bars.push(note_bar(note, k));
     }
     if !m.marked.is_empty() && s.open.is_none() {
@@ -1503,9 +1562,28 @@ fn note_bar(note: &Note, k: &Kit) -> El {
                 | Revert::Declined(_)
                 | Revert::Question(..)
                 | Revert::Deleted(..)
-                | Revert::Ticks(_) => None,
+                | Revert::Ticks(_)
+                | Revert::Spelling { .. }
+                | Revert::Passage { .. } => None,
             });
             s.place(ids.clone(), folder, scope, before);
+        }));
+    }
+    if let Some((next, id)) = &note.next {
+        let (next, id) = (*next, id.clone());
+        let label = if matches!(next, Next::Again) { "Summarize again" } else { "Clean up…" };
+        bar = bar.child(button(label, "next").on_press(move |s: &mut State, tx: &mut Tx| {
+            // The page may be another one by now.
+            let at = tx.press_point().map(|p| [p.window_x, p.window_y - 32.0, 1.0, 1.0]);
+            s.open(id.clone(), None, tx);
+            match next {
+                Next::Again => {
+                    let old = s.manage.note.take();
+                    s.expire(old);
+                    s.regenerate(false, tx);
+                }
+                Next::CleanUp => s.show(Overlay::Leftovers { own: false, at }, tx),
+            }
         }));
     }
     if note.undo.is_some() {
