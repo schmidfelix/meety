@@ -397,7 +397,7 @@ impl State {
 }
 
 /// What Meety adds to the menu bar. It also works while the window is closed.
-pub fn menu(recording: bool) -> [MenuItem<State>; 4] {
+pub fn menu(recording: bool) -> [MenuItem<State>; 5] {
     let keys = |keys: &str| keys.parse().expect("valid shortcut");
     [
         MenuItem::new("Settings…", |s: &mut State, tx| {
@@ -411,6 +411,12 @@ pub fn menu(recording: bool) -> [MenuItem<State>; 4] {
         })
         .menu("File")
         .key_equivalent(keys("cmd+n")),
+        MenuItem::new("New Notes Without Recording", |s: &mut State, tx| {
+            s.show_window();
+            s.take_notes(tx);
+        })
+        .menu("File")
+        .key_equivalent(keys("cmd+alt+n")),
         MenuItem::new("Mark This Moment", |s: &mut State, tx| s.mark_moment(tx))
             .menu("File")
             .key_equivalent(keys("cmd+d"))
@@ -424,7 +430,9 @@ pub fn menu(recording: bool) -> [MenuItem<State>; 4] {
 }
 
 pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
-    if ev.is_command('n') && !ev.mods.shift {
+    if ev.is_command('n') && ev.mods.alt {
+        s.take_notes(tx);
+    } else if ev.is_command('n') && !ev.mods.shift {
         s.record(tx);
     } else if ev.is_command('s') && ev.mods.shift {
         s.stop(tx);
@@ -475,9 +483,13 @@ pub fn toolbar(s: &State, k: &Kit) -> Option<El> {
         });
         // On a page of its own it would only distract; ⌘N works there as well.
         let home = s.open.is_none() && s.settings.is_none();
+        // Notes nobody records yet. After an error, "Try again" is above them.
+        let quiet = |o: &&Open| live::is_draft(&o.id) && !s.record.is_busy(&o.id) && !s.record.has_failed(&o.id);
+        let notes = s.open.as_ref().filter(|_| s.settings.is_none() && last.is_none()).filter(quiet);
+        let notes = notes.map(|o| o.id.clone());
         let starting = s.record.starting.is_some();
         let call = event.as_ref().is_some_and(|e| calendar::join_link(e).is_some());
-        let begin = ((home || event.is_some()) && s.back.is_some()).then(|| {
+        let begin = ((home || event.is_some() || notes.is_some()) && s.back.is_some()).then(|| {
             let due = s.due().filter(|_| !starting && home);
             let label = match due {
                 // The event itself has "Join & record" then.
@@ -501,9 +513,17 @@ pub fn toolbar(s: &State, k: &Kit) -> Option<El> {
                 Some(event) => chip
                     .help("Record this meeting")
                     .on_press(move |s: &mut State, tx: &mut Tx| s.record_event(&event, tx)),
-                None => {
-                    chip.help("Record a meeting and take notes  ⌘N").on_press(|s: &mut State, tx: &mut Tx| s.record(tx))
-                }
+                None => match notes {
+                    Some(id) => {
+                        chip.help("Record along with these notes").on_press(move |s: &mut State, _: &mut Tx| {
+                            s.save();
+                            s.start(id.clone(), None, None);
+                        })
+                    }
+                    None => chip
+                        .help("Record a meeting and take notes  ⌘N")
+                        .on_press(|s: &mut State, tx: &mut Tx| s.record(tx)),
+                },
             }
         });
         return match (last, begin) {
@@ -575,7 +595,8 @@ pub fn status(s: &State, open: &Open, k: &Kit) -> Option<El> {
     if r.ended.as_deref() == Some(&open.id) {
         return busy("The recording is on its way into Meety. Your notes stay here.");
     }
-    if live::is_event(&open.id) && !r.failed.contains_key(&open.id) {
+    // Nobody wanted a recording, or not anymore.
+    if (live::is_event(&open.id) || live::is_draft(&open.id)) && !r.failed.contains_key(&open.id) {
         return None;
     }
     let button = |label: &str, key: &str| {

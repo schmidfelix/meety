@@ -948,8 +948,11 @@ impl State {
             return false;
         }
         if draft || self.waiting().is_some() {
-            let why =
-                if draft { "Available once the recording has started" } else { "Wait for the answer, or stop it" };
+            let why = match draft {
+                true if self.record.starting.is_some() => "Available once the recording has started",
+                true => "Available once this is a meeting",
+                false => "Wait for the answer, or stop it",
+            };
             self.hint(why, tx);
             return false;
         }

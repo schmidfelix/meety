@@ -65,9 +65,9 @@ Record (⌘N) starts a recording in Hex and opens a page for notes; from a folde
 
 Stop (⇧⌘S) ends the recording, and the summary builds on your notes: your lines stay word for word, the AI adds to them in gray. The notes themselves remain (⇧⌘M) and can be changed to summarize again. If nothing comes of a recording, its notes stay in the list.
 
-For a call nobody recorded, such as one on the phone, "Make it a meeting" below your notes turns them into a meeting with a summary, tasks and next steps like any other, marked "From your notes" and without a transcript. The button shows as soon as something is written, for an event once it has begun, and Undo turns the meeting back into notes.
+For a call nobody records, such as one on the phone, "New Notes Without Recording" in the File menu (⌥⌘N) opens an empty page; from a folder, it belongs there. "Make it a meeting" below your notes turns them into a meeting with a summary, tasks and next steps like any other, marked "From your notes" and without a transcript. The button shows as soon as something is written, for an event once it has begun, and Undo turns the meeting back into notes.
 
-Closing the window leaves Meety running, so imports, summaries and answers go on. With "Open at login" in the settings, macOS opens it after every login, without its window: only while Meety is running does it remind you of calls, show the overlay and stop a recording after its call. It stays on through updates; macOS lists it in System Settings under General, Login Items. The Dock icon brings the window back, ⌘Q quits. "New Meeting", "Mark This Moment" and "Stop Recording" are also in the File menu, so they work without the window.
+Closing the window leaves Meety running, so imports, summaries and answers go on. With "Open at login" in the settings, macOS opens it after every login, without its window: only while Meety is running does it remind you of calls, show the overlay and stop a recording after its call. It stays on through updates; macOS lists it in System Settings under General, Login Items. The Dock icon brings the window back, ⌘Q quits. "New Meeting", "New Notes Without Recording", "Mark This Moment" and "Stop Recording" are in the File menu, so they work without the window.
 
 ### Recording overlay
 
@@ -173,6 +173,7 @@ All others:
 
 | Keys | Where | What |
 | --- | --- | --- |
+| ⌥⌘N | everywhere | notes without a recording |
 | ⇧⌘J | chat | large or floating |
 | / | empty question field | saved questions |
 | ⌘O | meeting, list | move to a folder |

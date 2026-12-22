@@ -12,7 +12,7 @@ use crate::calendar::{self, Assignment, Event};
 use crate::db::{self, Result, Segment};
 use crate::detail::Open;
 use crate::jobs::Wanted;
-use crate::manage::{Note, Revert};
+use crate::manage::{self, Note, Revert};
 use crate::ui::State;
 use crate::unsaved::Place;
 use crate::{ai, chat, filing, gate, live, moment, summary, trash};
@@ -308,7 +308,8 @@ pub const FROM_NOTES: &str = "From your notes";
 /// Below notes nobody recorded, once there is something in them and their event has begun.
 pub fn offer(s: &State, open: &Open, k: &Kit) -> Option<El> {
     let known = |m: &db::Meeting| m.id == open.id;
-    if s.record.is_busy(&open.id) || s.meetings.iter().any(known) {
+    // About to be recorded, it becomes one by itself.
+    if s.record.is_busy(&open.id) || s.is_next(Some(open)) || s.meetings.iter().any(known) {
         return None;
     }
     let planned = s.record.loose.iter().find(|l| l.id == open.id).and_then(|l| Some(l.event.as_ref()?.start_ms));
@@ -328,6 +329,19 @@ pub fn offer(s: &State, open: &Open, k: &Kit) -> Option<El> {
 }
 
 impl State {
+    /// A page for notes of a call nobody records, such as one on the phone.
+    pub fn take_notes(&mut self, tx: &mut Tx) {
+        let (draft, folder) = (live::draft_id(), self.manage.place);
+        self.open_recording(draft.clone(), tx);
+        if let (Some(back), manage::Place::Folder(folder)) = (&self.back, folder) {
+            back.store.run(move |conn| {
+                if let Err(e) = live::begin(conn, &draft, Some(folder), None) {
+                    eprintln!("Cannot note the folder: {e}");
+                }
+            });
+        }
+    }
+
     /// Makes a meeting from notes without a recording, on the page or in the list, and has it summarized.
     pub fn make_meeting(&mut self, notes: String, tx: &mut Tx) {
         if self.record.is_busy(&notes) || self.meetings.iter().any(|m| m.id == notes) {
@@ -830,6 +844,29 @@ mod tests {
         rt.update(|s, tx| s.open_recording("draft-6".into(), tx));
         rt.update(|s, tx| s.make_meeting("draft-6".into(), tx));
         wait(&mut rt, |s| s.open.as_ref().unwrap().id == "draft-6");
+    }
+
+    #[test]
+    fn notes_without_a_recording_have_a_quiet_page_and_the_folder_they_began_in() {
+        let (mut rt, dir, _say) = opened("notes-new", "Text");
+        rt.update(|s, tx| s.back(tx));
+        let conn = db::open(&dir).unwrap();
+        conn.execute("INSERT INTO folders (id, name) VALUES (7, 'Client')", []).unwrap();
+        rt.update(|s, _| s.reload());
+        wait(&mut rt, |s| s.folder(Some(7)).is_some());
+        rt.update(|s, tx| s.go(manage::Place::Folder(7), tx));
+        rt.frame(1.0 / 60.0);
+        let mods = rune::Mods { cmd: true, alt: true, ..Default::default() };
+        rt.key(rune::KeyEvent { key: rune::Key::Command('n'), mods });
+        rt.frame(1.0 / 60.0);
+        let id = rt.state.open.as_ref().unwrap().id.clone();
+        assert!(live::is_draft(&id) && rt.state.record.idle(), "nothing records");
+        rt.frame(1.0 / 60.0);
+        write(&mut rt, "Phone with Anna");
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("record").is_some() && rt.find("record-again").is_none());
+        crate::steps::tests::click(&mut rt, "make-meeting");
+        wait(&mut rt, |s| s.meetings.iter().any(|m| m.from_notes && m.folder == Some(7)));
     }
 
     #[test]
