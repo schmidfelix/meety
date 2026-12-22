@@ -13,6 +13,7 @@ use crate::detail::{DOC, NOTES, Open, line_icon};
 use crate::hud;
 use crate::live::{self, Event, Loose, Recording, Status};
 use crate::manage::{self, MenuFor};
+use crate::moment;
 use crate::ui::{BODY, State, TIME, clock, list_row};
 use crate::unsaved::Place;
 
@@ -343,7 +344,7 @@ impl State {
 }
 
 /// What Meety adds to the menu bar. It also works while the window is closed.
-pub fn menu(recording: bool) -> [MenuItem<State>; 3] {
+pub fn menu(recording: bool) -> [MenuItem<State>; 4] {
     let keys = |keys: &str| keys.parse().expect("valid shortcut");
     [
         MenuItem::new("Settings…", |s: &mut State, tx| {
@@ -357,6 +358,10 @@ pub fn menu(recording: bool) -> [MenuItem<State>; 3] {
         })
         .menu("File")
         .key_equivalent(keys("cmd+n")),
+        MenuItem::new("Mark This Moment", |s: &mut State, tx| s.mark_moment(tx))
+            .menu("File")
+            .key_equivalent(keys("cmd+d"))
+            .enabled(recording),
         // Without opening the window: often the next call is waiting.
         MenuItem::new("Stop Recording", |s: &mut State, tx| s.stop(tx))
             .menu("File")
@@ -514,7 +519,7 @@ pub fn loose_row(l: &Loose, k: &Kit) -> El {
 /// The user's title, otherwise the first line.
 pub fn loose_title(l: &Loose) -> String {
     let first = || {
-        let text = crate::summary::plain(&l.html);
+        let text = moment::own_words(&crate::summary::plain(&l.html));
         text.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("Notes").chars().take(80).collect()
     };
     let event = || l.event.as_ref().map(|e| e.title.clone());

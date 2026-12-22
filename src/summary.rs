@@ -13,7 +13,7 @@ use rune::{Block, ClipboardContent, Key, KeyEvent, Mark, MarkRange, TextEdit};
 use crate::ai;
 
 /// A pill needs a label; all you see is its symbol.
-const LABEL: &str = "\u{2060}";
+pub const LABEL: &str = "\u{2060}";
 pub const TODO: &str = "todo";
 pub const DONE: &str = "done";
 

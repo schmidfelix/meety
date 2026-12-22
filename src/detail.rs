@@ -27,7 +27,7 @@ use crate::manage::{self, Tick};
 use crate::summary::{self, Source, TaskKey};
 use crate::ui::{Answer, BODY, QUICK, State, TIME, TITLE, clock, fold, pressable, rows, scroller};
 use crate::unsaved::{self, Place};
-use crate::{find, live, passage, prep, record, steps, trash};
+use crate::{find, live, moment, passage, prep, record, steps, trash};
 
 /// How long a transcript line stays highlighted after jumping to it.
 const MARK_SECONDS: f64 = 2.5;
@@ -724,7 +724,13 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         s.regenerate(false, tx);
     } else if ev.is_command('e') {
         // References of the line the cursor is in.
-        let Some(byte) = s.open.as_ref().map(|o| o.doc.range().1) else { return true };
+        let Some((byte, at)) = s.open.as_ref().map(|o| (o.doc.range().1, moment::at(&o.doc, o.doc.range().1))) else {
+            return true;
+        };
+        if let Some(at) = at {
+            s.go_to_moment(at, tx);
+            return true;
+        }
         tx.text_line(DOC, byte, move |s: &mut State, line, tx| {
             if let Some(line) = line {
                 s.show_sources(byte, line.rect, tx);
@@ -739,6 +745,7 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
 fn doc_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if manage::on_key(s, ev, tx)
         || record::on_key(s, ev, tx)
+        || moment::on_key(s, ev, tx)
         || copy::on_key(s, ev, tx)
         || chat::on_key(s, ev, tx)
         || on_key(s, ev, tx)
@@ -1111,7 +1118,11 @@ fn editor(open: &Open, width: f32, k: &Kit) -> El {
             s.doc_edited(tx);
             true
         })
-        .on_pill_press(|_: &mut State, id, at, tx| {
+        .on_pill_press(|s: &mut State, id, at, tx| {
+            if let Some(at) = moment::parse(id) {
+                s.go_to_moment(at, tx);
+                return true;
+            }
             let is_todo = !id.starts_with('q');
             tx.text_offset_at(DOC, at.x, at.y, move |s: &mut State, byte, tx| {
                 let Some(byte) = byte else { return };
@@ -1229,6 +1240,7 @@ fn doc_input(doc: &TextEdit, open: &Open, read_only: bool, k: &Kit) -> El {
             let (icon, color, label) = match id {
                 summary::TODO => (&BOX, strong, "To do"),
                 summary::DONE => (&BOX_DONE, accent, "Done"),
+                _ if moment::parse(id).is_some() => (&moment::FLAG, accent, "Show this moment in the transcript"),
                 _ if near.iter().any(|n| n == id) => (&QUOTE, strong, "References"),
                 _ => (&QUOTE, Color::TRANSPARENT, "References"),
             };

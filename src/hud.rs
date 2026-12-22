@@ -17,6 +17,7 @@ use rune_kit::{Button, ButtonVariant, ControlSize, Kit, glyphs};
 use crate::db;
 use crate::detail::line_icon;
 use crate::live::{Heard, Hex, Missing, Status};
+use crate::moment;
 use crate::record::now;
 use crate::ui::{self, BODY, Back, State, card, clock};
 use crate::unsaved::Place;
@@ -53,14 +54,13 @@ const CLOSE: Spring = Spring::new(0.24, 0.0);
 const ENTER: Spring = Spring::new(0.2, 0.0);
 const EXIT: Spring = Spring::new(0.16, 0.0);
 static STOP: Icon = line_icon("stop", r#"<rect x="3" y="3" width="10" height="10" rx="1" fill="currentColor"/>"#);
-static SHOW: Icon =
-    line_icon("show", r#"<path d="M7 2.5H2.5V13.5H13.5V9M9.5 2.5H13.5V6.5M13.5 2.5L8 8" stroke="currentColor"/>"#);
 const TICK: WakeKey = WakeKey::new(1);
 /// Seconds between two looks at the microphone switch. Each one is a process of about 15 ms.
 const LOOK: i64 = 3;
 /// "Stop now?" takes no click right away, as it may be the second one of a double click, and gives up after a while.
 const ARMED: std::ops::Range<f64> = 0.5..4.0;
 const NOTE_SECONDS: f64 = 12.0;
+const MARKED_SECONDS: f64 = 2.5;
 
 /// What the app knows about the overlay.
 #[derive(Default)]
@@ -110,6 +110,17 @@ impl Overlay {
         let error = error.to_owned();
         if let Some(handle) = &self.handle {
             handle.update(move |h, tx| h.say(error, tx));
+        }
+    }
+
+    pub fn is_off(&self) -> bool {
+        self.off
+    }
+
+    /// A moment was marked, so far into the recording.
+    pub fn marked(&self, ms: i64) {
+        if let Some(handle) = &self.handle {
+            handle.update(move |h, tx| h.confirm(ms, tx));
         }
     }
 
@@ -253,6 +264,8 @@ struct Hud {
     /// Says that someone seems to be missing, once per recording for each of them.
     hint: Option<Missing>,
     hinted: Vec<Missing>,
+    /// The moment just marked, in milliseconds of the recording, and until when to say so.
+    marked: Option<(i64, f64)>,
     /// Where the user wants the middle of the time, in points of the whole desktop.
     place: Option<[f32; 2]>,
     /// Where Meety put it, and where it was last seen.
@@ -300,6 +313,7 @@ impl Hud {
             left_out: 0,
             hint: None,
             hinted: Vec::new(),
+            marked: None,
             place,
             put: None,
             seen: [0.0; 2],
@@ -318,6 +332,7 @@ impl Hud {
             self.mic = Mic { asked: self.mic.asked + 1, ..Mic::default() };
             (self.armed, self.note, self.hovered, self.touched) = (None, None, false, false);
             (self.heard, self.left_out, self.hint, self.hinted) = (Heard::default(), 0, None, Vec::new());
+            self.marked = None;
             self.settle(&rune::displays());
         }
         if new.recording && before.is_none_or(|b| !b.recording) {
@@ -339,6 +354,7 @@ impl Hud {
         }
         let clock = tx.clock();
         self.armed.take_if(|at| clock - *at > ARMED.end);
+        self.marked.take_if(|(_, until)| clock > *until);
         self.note.take_if(|(_, until)| clock > *until && !self.hovered);
         if self.mic.follow && self.second % LOOK == 0 {
             self.ask(None);
@@ -414,6 +430,11 @@ impl Hud {
         tx.instant();
         tx.announce(text.clone(), LiveRegion::Polite);
         self.note = Some((text, tx.clock() + NOTE_SECONDS));
+    }
+
+    fn confirm(&mut self, ms: i64, tx: &mut Tx) {
+        tx.announce(moment::label(ms), LiveRegion::Polite);
+        self.marked = Some((ms, tx.clock() + MARKED_SECONDS));
     }
 
     /// Speaks up once if someone seems to be missing, and takes it back as soon as they are heard.
@@ -541,25 +562,31 @@ fn view(h: &Hud, _: &mut Cx<Hud>) -> El {
         .child(threads(h, shown, FIELD + 38.0 - digits))
         .child(elapsed.w(digits).align(Align::End));
     let out = h.mic.out == Some(true);
-    // Without the pointer too: it must not go unnoticed that something is missing from the recording.
-    let missing = out.then(|| {
-        let words = text("Not recording you").font(k.ty.small).color(k.c.text_muted);
-        let from = if h.left { 16.0 } else { -6.0 };
-        el().key("missing")
-            .size(PANEL - LEAD, HEIGHT)
-            .child(row().absolute(from, 0.0).h(HEIGHT).center_y().child(words))
-    });
     let open = h.hovered || h.armed.is_some() || shown.stopping;
+    let fade = |e: El, on: bool| {
+        let e = e.opacity(if on { 1.0 } else { 0.0 }).opacity_motion(if on { ENTER } else { EXIT });
+        if on { e } else { e.inert().a11y_hidden() }
+    };
+    let beside = |words: &'static str, on: bool| {
+        let line = text(words).font(k.ty.small).color(k.c.text_muted);
+        let from = if h.left { 16.0 } else { -6.0 };
+        fade(row().key(words).absolute(from, 0.0).h(HEIGHT).center_y().child(line), on)
+    };
+    // Without the pointer it must not go unnoticed that something is missing from the recording. With it, there is a
+    // row for that, and here is what a click on the time does.
+    let beside =
+        el().key("beside").size(PANEL - LEAD, HEIGHT).child(beside("Not recording you", out && !open)).child(
+            beside("Open in Meety", open).role("button").label("Open in Meety").on_press(|h: &mut Hud| h.open()),
+        );
     let known = h.mic.known;
     let (stop, mic) = (stop(h, shown), known.then(|| mic(h, shown)));
-    let show = entry(k, &SHOW, "Open in Meety", k.c.text_muted).on_press(|h: &mut Hud| h.open()).key("show");
+    let mark = mark(h, shown);
     // Stop is next to the time, whichever way it opens.
-    let rows = if h.above { [mic, Some(show), Some(stop)] } else { [Some(stop), mic, Some(show)] };
+    let rows = if h.above { [mic, Some(mark), Some(stop)] } else { [Some(stop), Some(mark), mic] };
     let (above, below) = if h.above { (PAD, 0.0) } else { (0.0, PAD) };
     let rows = col().key("rows").w(PANEL).px(PAD).pt(above).pb(below).gap(GAP).children(rows.into_iter().flatten());
     // They are there before it opens: a row that only arrives with the edge would travel with it, over the time.
-    let rows = rows.opacity(if open { 1.0 } else { 0.0 }).opacity_motion(if open { ENTER } else { EXIT });
-    let rows = if open { rows } else { rows.inert().a11y_hidden() };
+    let rows = fade(rows, open);
     let full = HEIGHT + PAD + 2.0 * ROW + GAP + if known { ROW + LINE + GAP } else { 0.0 };
     let (width, height) = (if open || out { PANEL } else { LEAD }, if open { full } else { HEIGHT });
 
@@ -570,7 +597,7 @@ fn view(h: &Hud, _: &mut Cx<Hud>) -> El {
         e.pin(left, top, right, bottom)
     };
     let header = pin(row().key("header").h(HEIGHT).center_y(), 0.0, 0.0);
-    let header = if h.left { header.children(missing).child(lead) } else { header.child(lead).children(missing) };
+    let header = if h.left { header.child(beside).child(lead) } else { header.child(lead).child(beside) };
     // Clipped one level further in, as the clip would take the shadow too.
     let inside = el().size(width, height).clip_rounded(RADIUS).child(header).child(pin(rows, 0.0, HEIGHT));
     let capsule = surface(pin(el().key("capsule"), REST.0, REST.1).size(width, height))
@@ -583,8 +610,12 @@ fn view(h: &Hud, _: &mut Cx<Hud>) -> El {
         let line = text(note.clone()).font(k.ty.ui).color(k.c.danger.fg).wrap().max_lines(4).max_w(PANEL - 32.0);
         bubble("note").child(line)
     });
+    // Marked by its key: its row can't say so.
+    let marked = h.marked.filter(|_| note.is_none() && !open);
+    let marked =
+        marked.map(|(ms, _)| bubble("marked").child(text(moment::label(ms)).font(k.ty.ui).color(k.c.text_base)));
     // No fault for sure, so it is no red either, and an error goes first.
-    let hint = h.hint.filter(|_| note.is_none() && !shown.stopping).map(|who| {
+    let hint = h.hint.filter(|_| note.is_none() && marked.is_none() && !shown.stopping).map(|who| {
         let (what, next) = h.missing(who);
         let line = |s: &str, font, ink| text(s.to_owned()).font(font).color(ink).wrap().a11y_hidden();
         let words = col().gap(2.0).max_w(PANEL - 40.0);
@@ -594,7 +625,7 @@ fn view(h: &Hud, _: &mut Cx<Hud>) -> El {
         let hint = hint.pr(12.0).gap(10.0).hover(Color::srgb_u8(32, 32, 32)).child(words).child(close);
         hint.on_press(|h: &mut Hud| h.hint = None)
     });
-    window.child(capsule).children(note).children(hint)
+    window.child(capsule).children(note).children(marked).children(hint)
 }
 
 fn entry(k: &Kit, glyph: &'static Icon, label: &str, ink: Color) -> El {
@@ -615,6 +646,18 @@ fn mic(h: &Hud, shown: &Shown) -> El {
     let entry = entry.disabled(idle).opacity(if idle { 0.5 } else { 1.0 });
     let line = text("Others in the call still hear you").font(k.ty.small).color(k.c.text_faint);
     col().key("mic").child(entry).child(row().h(LINE).pl(34.0).child(line))
+}
+
+/// It says in its own place that it worked.
+fn mark(h: &Hud, shown: &Shown) -> El {
+    let k = &h.kit;
+    let row = match h.marked {
+        Some((ms, _)) => entry(k, &glyphs::CHECK, &moment::label(ms), k.c.text_strong),
+        None => entry(k, &moment::FLAG, "Mark this moment", k.c.text_muted),
+    };
+    let idle = !shown.recording || shown.stopping;
+    let row = row.key("mark").disabled(idle || h.marked.is_some()).opacity(if idle { 0.5 } else { 1.0 });
+    row.on_press(|h: &mut Hud| h.app.update(|s: &mut State, tx| s.mark_moment(tx)))
 }
 
 fn stop(h: &Hud, shown: &Shown) -> El {

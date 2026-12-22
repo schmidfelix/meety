@@ -30,6 +30,7 @@ use crate::jobs::{Store, Wanted};
 use crate::listen::{self, Listening};
 use crate::live;
 use crate::manage::{self, Manage, Place};
+use crate::moment;
 use crate::passage;
 use crate::questions::{self, Question};
 use crate::record::{self, Recorder};
@@ -473,6 +474,7 @@ fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         return settings::on_key(s, ev, tx);
     } else if manage::on_key(s, ev, tx)
         || record::on_key(s, ev, tx)
+        || moment::on_key(s, ev, tx)
         || copy::on_key(s, ev, tx)
         || chat::on_key(s, ev, tx)
         || s.open.is_some() && detail::on_key(s, ev, tx)

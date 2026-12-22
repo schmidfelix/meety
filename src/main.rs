@@ -22,6 +22,7 @@ mod listen;
 mod live;
 mod manage;
 mod mcp;
+mod moment;
 mod passage;
 mod prep;
 mod questions;

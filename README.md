@@ -63,18 +63,19 @@ Record (⌘N) starts a recording in Hex and opens a page for notes; from a folde
 
 Stop (⇧⌘S) ends the recording, and the summary builds on your notes: your lines stay word for word, the AI adds to them in gray. The notes themselves remain (⇧⌘M) and can be changed to summarize again. If nothing comes of a recording, its notes stay in the list.
 
-Closing the window leaves Meety running, so imports, summaries and answers go on. The Dock icon brings the window back, ⌘Q quits. "New Meeting" and "Stop Recording" are also in the File menu, so they work without the window.
+Closing the window leaves Meety running, so imports, summaries and answers go on. The Dock icon brings the window back, ⌘Q quits. "New Meeting", "Mark This Moment" and "Stop Recording" are also in the File menu, so they work without the window.
 
 ### Recording overlay
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/overlay-dark.webp">
-  <img src="docs/overlay-light.webp" width="560" alt="The recording overlay: a small black capsule with the time, and the same capsule opened with Leave me out, Open in Meety and Stop">
+  <img src="docs/overlay-light.webp" width="560" alt="The recording overlay: a small black capsule with the time, and the same capsule opened with Leave me out, Mark this moment and Stop">
 </picture>
 
 While Hex records, a small capsule with the time stays above all windows, also with the window of Meety closed and no matter where the recording was started. A click on the time opens the meeting, everything around it drags the capsule. Under the pointer it opens and offers Stop, which asks once more.
 
 - **Leave me out** keeps your own microphone out of the recording, for a word with someone in the room. It does not mute you in the call; the others still hear you. The button needs a version of Hex with `hex meetings mute` and, in Hex under Labs, "Mute the microphone while recording".
+- **Mark this moment** (also ⌘D in the window) puts a line with a flag and the time into your notes, also if the page is not open or there are no notes yet. The summary then takes care to cover what was said in the minute before it, without making more of it than was said. A click on the flag leads to that place in the transcript. Delete the line and the mark is gone; what you write next to it is a note like any other.
 - **If someone is missing**, the capsule says so once and calmly, instead of the summary after the call: the others for five minutes although you keep waiting for an answer, you for fifteen minutes (ten if you never said a word) or at once if Hex reports a silent microphone, or nobody for ten. It goes by what Hex has transcribed so far, so a late transcript or a microphone you left out raises nothing, and it goes away by itself as soon as they are heard, or with a click. Around one table, where only your microphone hears everyone, it can be wrong.
 - **Hex's own indicator** is replaced by the capsule: Meety turns it off once and puts it back when you turn off "Recording overlay" in the settings. While Meety is not running, neither shows.
 - **Screen sharing**: the capsule asks macOS to stay out of it, which not every app respects, so it never shows a title.
@@ -133,6 +134,7 @@ That corrects the transcript of this meeting, also after a new import, and leave
 | / | empty question field | saved questions |
 | ⌘N | everywhere | record, or show the running recording |
 | ⇧⌘S | everywhere | stop the recording |
+| ⌘D | everywhere | mark this moment of the recording |
 | ⌘O | meeting, list | move to a folder |
 | ⇧⌘T | meeting, list | tags |
 | ⇧⌘N | everywhere | new folder |
@@ -146,7 +148,7 @@ That corrects the transcript of this meeting, also after a new import, and leave
 | ⌘T | meeting | show or hide the transcript |
 | ⇧⌘M | meeting | your notes or the summary |
 | ⌘R | meeting | summarize again |
-| ⌘E | meeting | references of the line with the cursor |
+| ⌘E | meeting | references of the line with the cursor, or its marked moment |
 | ⇧⌘A | meeting | go to the next steps |
 | ⇧⌘I | meeting | details: event, times, title from the calendar |
 | ⇧⌘P | meeting | people and the names of the speakers |
@@ -316,6 +318,7 @@ Real meeting content does not belong in the repository, not even as a screenshot
 - `src/record.rs`: the recording in the interface: start, stop, notes without a meeting
 - `src/listen.rs`: plays a line of the transcript from the recording in the Hex folder, never into a removed passage or during a recording
 - `src/hud.rs`: the capsule above all windows during a recording, the microphone switch and Hex's own indicator
+- `src/moment.rs`: moments marked during the recording, as lines in the notes. `live_marked` in `src/jobs.rs` checks them with the real AI, only on request
 - `src/spelling.rs`: teaches misheard names to Hex and corrects them in existing meetings; the database keeps what Hex wrote
 - `src/gate.rs`: meetings and folders without AI, and the check every request to Claude passes. Whoever adds one adds it to the tests there
 - `src/ai.rs`, `prompts/`: calling the `claude` CLI and taking its answer apart. Each purpose has a template (`*.md`) the user can replace and fixed rules (`*.rules.md`) that are always added; `about.rules.md` says what may become of the lines about the user

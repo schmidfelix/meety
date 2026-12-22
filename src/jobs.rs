@@ -12,7 +12,7 @@ use rusqlite::Connection;
 
 use crate::db::{self, Result};
 use crate::gate::{self, About, Checked};
-use crate::{ai, filing, folder, live, summary, trash};
+use crate::{ai, filing, folder, live, moment, summary, trash};
 
 /// How long quitting waits for the writer: two attempts at a database that is locked for its full time limit.
 pub const PATIENCE: Duration = Duration::from_secs(12);
@@ -153,7 +153,7 @@ fn generate(
     let seqs: Vec<i64> = transcript.lines.iter().map(|l| l.seq).collect();
     let written = live::notes(conn, id)?;
     let (written, prep) = written.map(|n| (n.html, n.prep.unwrap_or_default())).unwrap_or_default();
-    let notes = summary::markdown(&written);
+    let notes = moment::own_words(&summary::markdown(&written));
     let document = |text: &str, done| {
         let lines = ai::lines(ai::split_summary(text).markdown, &notes, seqs.len(), done);
         summary::document(&lines, transcript.version, &seqs)
@@ -180,6 +180,11 @@ fn generate(
     if !done.is_empty() {
         system += include_str!("../prompts/done.rules.md");
         input += &ai::block("done", &done.join("\n"));
+    }
+    let marked = moment::for_ai(&written, meeting.started_at_ms, &transcript.lines);
+    if !marked.is_empty() {
+        system += include_str!("../prompts/marked.rules.md");
+        input += &marked;
     }
     let request = ai::Request { system: &system, input: &input, model: "sonnet", effort: "low", mcp: None };
     let about = About { meetings: &[id.to_owned()], folder: meeting.folder, others: false, confirmed };
@@ -360,6 +365,27 @@ mod tests {
     }
 
     #[test]
+    fn marked_moments_are_no_notes_but_point_at_the_transcript() {
+        let mut conn = db::open(&crate::hex::tests::temp_dir("marken")).unwrap();
+        let mark = "<p><span data-pill=\"m9001\">\u{2060}</span>Marked at 0:09</p>";
+        live::save_notes(&conn, "m1", mark).unwrap();
+        db::save(&mut conn, &db::tests::meeting("m1", 1)).unwrap();
+        for notes in [mark.to_owned(), format!("<p>Beet</p>{mark}")] {
+            live::save_notes(&conn, "m1", &notes).unwrap();
+            let own = notes.contains("Beet");
+            let ask = |r: &Checked, _: &AtomicBool, _: &mut dyn FnMut(ai::Event)| {
+                assert!(r.system.contains("## Marked moments"));
+                assert!(r.input.ends_with("<marked>\n0:09: lines 1-1\n</marked>\n"), "{}", r.input);
+                assert_eq!(r.input.contains("<notes>\n{{N1}} Beet\n</notes>"), own, "{}", r.input);
+                Ok("TITLE: Rabatt\n\n- Nachlass steht ⟦1⟧".to_owned())
+            };
+            assert!(generate(&mut conn, "m1", false, &ask, &|_, _| {}).unwrap());
+            assert!(!marked(&conn, "m1").iter().any(|l| l.contains("Marked at")));
+            assert_eq!(live::notes(&conn, "m1").unwrap().unwrap().html, notes, "still there for the next time");
+        }
+    }
+
+    #[test]
     fn ticks_survive_a_new_version() {
         let mut conn = db::open(&crate::hex::tests::temp_dir("jobs-done")).unwrap();
         db::save(&mut conn, &db::tests::meeting("m1", 1)).unwrap();
@@ -480,6 +506,53 @@ mod tests {
         }
         let ai = lines.iter().filter(|l| !l.starts_with("* ")).cloned().collect::<String>().to_lowercase();
         assert!(!ai.contains("newsletter") && !ai.contains("anwalt"), "nobody said that");
+    }
+
+    /// Asks the real AI, so it costs one call: `cargo test -- --ignored --nocapture live_marked`
+    #[test]
+    #[ignore]
+    fn live_marked() {
+        let mut conn = db::open(&crate::hex::tests::temp_dir("live-marken")).unwrap();
+        // Ten seconds each. The first mark is on a side issue, the second one on small talk.
+        let talk = [
+            "system|Guten Morgen. Heute geht es um den neuen Webshop der Gärtnerei.",
+            "microphone|Genau. Unser Angebot liegt bei 48.000 Euro, darin ist die Schulung enthalten.",
+            "system|Unser Budget für dieses Jahr sind 42.000 Euro.",
+            "microphone|Wir könnten die Schulung ins nächste Jahr schieben, dann sind es 41.500 Euro.",
+            "system|Gut, so machen wir das. Die Schulung kommt im Januar.",
+            "microphone|Dann schicke ich das geänderte Angebot bis Freitag.",
+            "system|Der Start soll am 15. März sein, weil vorher noch die Inventur läuft.",
+            "microphone|Der 15. März passt uns gut.",
+            "system|Ach, und wenn Sie kommen: Der Hof vorne ist gesperrt, da wird gebaut.",
+            "microphone|Wo können wir dann parken?",
+            "system|Hinten am Tor 3, da ist auch der Aufzug.",
+            "microphone|Gut zu wissen.",
+            "system|Die Produktbilder macht Frau Winkler. Sie braucht noch die Vorgaben zur Größe.",
+            "microphone|Die bekommt sie morgen von mir.",
+            "system|Und der alte Server fällt ständig aus. Können Sie den Shop auch betreiben?",
+            "microphone|Ja, das kostet 90 Euro im Monat. Ich nehme es als Option ins Angebot auf.",
+            "system|Prima. Bei uns regnet es übrigens schon den ganzen Tag.",
+            "microphone|Hier auch, richtiges Novemberwetter.",
+            "system|Na ja, die Pflanzen freuen sich.",
+            "microphone|Das stimmt.",
+            "system|So ein Regen tut auch mal gut.",
+            "microphone|Ja, wirklich.",
+            "system|Morgen soll es besser werden.",
+            "microphone|Hoffen wir es.",
+        ];
+        let segments = (0..).zip(talk).map(|(i, line)| {
+            let (source, text) = line.split_once('|').unwrap();
+            let start_ms = i * 10_000;
+            db::NewSegment { source, speaker: None, start_ms, end_ms: start_ms + 9000, text: text.into() }
+        });
+        db::save(&mut conn, &db::NewMeeting { segments: segments.collect(), ..db::tests::meeting("m1", 1) }).unwrap();
+        let mark = |s: i64| format!("<p><span data-pill=\"m{}\">\u{2060}</span>Marked at x</p>", s * 1000 + 1);
+        live::save_notes(&conn, "m1", &(mark(113) + &mark(238)).replace("at x", "at 1:00")).unwrap();
+        assert!(generate(&mut conn, "m1", false, &ask_claude, &|_, _| {}).unwrap());
+        let text = marked(&conn, "m1").join("\n");
+        println!("{}\n{text}", db::meetings(&conn).unwrap()[0].title);
+        assert!(text.contains("Tor 3"));
+        assert!(!["Regen", "Wetter", "arkiert", "Mark"].iter().any(|w| text.contains(w)));
     }
 
     /// Asks the real AI, so it costs one call. Summarizes the made-up meeting in `MEETY_LIVE_HEX`, a folder
