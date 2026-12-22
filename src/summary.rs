@@ -189,6 +189,13 @@ pub fn markdown(html: &str) -> String {
     lines(&edit, 0..edit.text.len())
 }
 
+/// The same without what the user wrote: their notes, and lines they added or changed.
+pub fn markdown_by_ai(html: &str) -> String {
+    let (edit, ai) = (load(html), ai_lines(html));
+    let by_ai = edit.paragraphs().into_iter().filter(|p| is_ai(&edit, p.range.start, &ai));
+    by_ai.map(|p| lines(&edit, p.range).trim_end().to_owned() + "\n").collect()
+}
+
 /// The lines as in `markdown`, each with its references. Without blank ones.
 pub fn cited(html: &str) -> Vec<(String, Vec<Source>)> {
     let edit = load(html);

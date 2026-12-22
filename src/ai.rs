@@ -390,6 +390,8 @@ pub enum Prompt {
 pub const MAX_TEMPLATE_CHARS: usize = 20_000;
 /// Under this name, the database holds what the user wrote about themselves.
 pub const ABOUT: &str = "about";
+/// What may be in a text for others. For everything that can write one.
+pub const MAIL_RULES: &str = include_str!("../prompts/mail.rules.md");
 pub const MAX_ABOUT_CHARS: usize = 4_000;
 
 impl Prompt {
@@ -430,7 +432,9 @@ pub fn system(parts: &[(Prompt, Option<&str>)]) -> String {
         let text = own.filter(|t| !t.trim().is_empty()).unwrap_or(prompt.template());
         argument("template", text, MAX_TEMPLATE_CHARS)
     });
-    templates.chain(parts.iter().map(|(prompt, _)| format!("\n{}", prompt.rules()))).collect()
+    let rules = parts.iter().map(|(prompt, _)| format!("\n{}", prompt.rules()));
+    let chat = parts.iter().any(|(prompt, _)| matches!(prompt, Prompt::MeetingChat | Prompt::AllMeetingsChat));
+    templates.chain(chat.then(|| MAIL_RULES.into())).chain(rules).collect()
 }
 
 /// The same for a summary of nothing but the user's notes.

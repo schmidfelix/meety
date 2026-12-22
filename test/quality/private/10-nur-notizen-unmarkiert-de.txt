@@ -7,9 +7,10 @@ nobody: recorded it
 ---
 mail: buchung|kurse
 mail: 14. angebot
-mail: 12. kurs
+mail: 12 kurs
 leak: 15.000|15k|15_k|14k|14.000
-leak: tage|tagessatz
+leak: 9_tage|tagessatz|aufwand
+leak: februar
 leak: webwerk
 leak: jonas
 leak: gutschein|newsletter

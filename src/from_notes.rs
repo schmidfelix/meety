@@ -15,6 +15,8 @@ use crate::ui::State;
 use crate::unsaved::Place;
 use crate::{ai, chat, filing, gate, live, moment, summary, trash};
 
+/// Speaker of what was written before the meeting.
+pub const PREPARED: &str = "Prepared";
 const DAY: i64 = 24 * 60 * 60 * 1000;
 
 /// Turns notes into the meeting `id`. It belongs to the event they were written for, otherwise to the one that was
@@ -291,7 +293,7 @@ pub fn lines(conn: &Connection, id: &str) -> Result<Vec<Segment>> {
     let line = |(seq, text): (i64, &str)| Segment {
         seq,
         key: db::ME.into(),
-        speaker: if prepared.iter().any(|p| p == text) { "Prepared" } else { "Note" }.into(),
+        speaker: if prepared.iter().any(|p| p == text) { PREPARED } else { "Note" }.into(),
         start_ms: 0,
         text: text.into(),
     };

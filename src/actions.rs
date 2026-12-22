@@ -300,7 +300,9 @@ pub fn suggest(conn: &mut Connection, ask: &Ask, id: &str, now: i64) -> Result<(
     let Some(meeting) = db::meetings(conn)?.into_iter().find(|m| m.id == id) else { return Ok(()) };
     let state: String =
         conn.query_row(&format!("SELECT {} FROM (SELECT ?1 AS meeting_id)", db::TRANSCRIPT_STATE), [id], |r| r.get(0))?;
-    let lines = if meeting.from_notes { from_notes::lines(conn, id)? } else { db::transcript(conn, id)?.lines };
+    let mut lines = if meeting.from_notes { from_notes::lines(conn, id)? } else { db::transcript(conn, id)?.lines };
+    // Only what they wanted to raise, never a reason for a suggestion.
+    lines.retain(|l| !meeting.from_notes || l.speaker != from_notes::PREPARED);
     let handled = handled(conn, id)?;
     let (system, input) = prompt(conn, &meeting, &lines, &handled, now)?;
     // Counted before, so that a crash costs a call as well.
@@ -402,7 +404,8 @@ fn prompt(
 ) -> Result<(String, String)> {
     let about = ai::about(db::setting(conn, ai::ABOUT)?.as_deref());
     let notes = if m.from_notes { include_str!("../prompts/actions-notes.rules.md") } else { "" };
-    let system = about + &folder::for_ai(conn, m.folder)?.0 + include_str!("../prompts/actions.md") + notes;
+    let system =
+        about + &folder::for_ai(conn, m.folder)?.0 + include_str!("../prompts/actions.md") + ai::MAIL_RULES + notes;
 
     let (met, today) = (date(conn, m.started_at_ms)?, date(conn, now)?);
     let mut days = format!("Today is {today}, the meeting was on {met}.\n");
@@ -418,7 +421,8 @@ fn prompt(
         .collect();
     let handled: Vec<String> =
         handled.iter().filter_map(|h| Some(format!("- {}: {}", h.kind, h.title.as_ref()?))).collect();
-    let notes = summary::markdown(&db::summary(conn, &m.id)?.html.unwrap_or_default());
+    // What the user wrote is for them alone, but a mail could repeat it.
+    let notes = summary::markdown_by_ai(&db::summary(conn, &m.id)?.html.unwrap_or_default());
     let transcript = ai::numbered_transcript(jobs::spoken(lines).iter().map(String::as_str));
     let parts = [
         ("days", days.trim_end()),
@@ -1656,6 +1660,30 @@ mod tests {
             assert!(mailto(&to(bad), "", "").is_err(), "{bad}");
         }
         assert_eq!(mailto(&[], "a", "").unwrap(), "mailto:?subject=a&body=");
+    }
+
+    #[test]
+    fn what_the_user_wrote_is_not_there_for_a_mail() {
+        let mut s = setup("actions-private");
+        let answer = |r: &gate::Checked, _: &AtomicBool, _: &mut dyn FnMut(ai::Event)| {
+            assert!(!r.input.contains("SECRET"), "{}", r.input);
+            Ok(r#"[{"kind":"reminder","title":"Call","lines":[1]}]"#.into())
+        };
+        let edit = summary::load("<p>By the AI</p>");
+        let ai = summary::ai_lines("<p>By the AI</p>");
+        db::save_summary(&mut s.conn, "m", &summary::to_html(&edit, &ai)).unwrap();
+        let html: String = s.conn.query_row("SELECT html FROM summaries", [], |r| r.get(0)).unwrap();
+        s.conn.execute("UPDATE summaries SET html = ?1", ["<p>SECRET 9,000</p>".to_owned() + &html]).unwrap();
+        crate::live::save_notes(&s.conn, "m", "<p>SECRET plan</p><p>Call Anna</p>").unwrap();
+        s.conn.execute("UPDATE notes SET prep = '<p>SECRET plan</p>'", []).unwrap();
+        let input = prompt(&s.conn, &db::meetings(&s.conn).unwrap()[0], &[], &[], s.now).unwrap().1;
+        assert!(input.contains("By the AI"), "{input}");
+        suggest(&mut s.conn, &answer, "m", s.now).unwrap();
+        s.conn.execute("UPDATE meetings SET from_notes = 1", []).unwrap();
+        suggest(&mut s.conn, &answer, "m", s.now).unwrap();
+        // The first line it got is the second note.
+        let sources: String = s.conn.query_row("SELECT sources FROM actions", [], |r| r.get(0)).unwrap();
+        assert_eq!(sources, "[[1,0]]");
     }
 
     #[test]

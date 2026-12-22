@@ -212,13 +212,13 @@ Everything goes through the `claude` CLI and its account. Without a signed-in CL
 - **Summary**, once per transcript, and again if you ask for it, also after changing your notes: transcript with speaker names, date, event title, people invited, your notes from the meeting, your template, and the tasks you ticked off if there was a summary before. Recordings with less than about 20 seconds of talking are left out. A meeting you make from your notes has no transcript, so the same goes there without one, and suggested actions, chats and Claude Code get the notes in its place.
 - **Folder suggestion**, once per meeting without a folder: its title, event title, people invited and their web domains, tags, search terms and the start of the summary; besides that the names of your folders with up to five meeting titles each, the folder names already suggested and the web domain of your own company. No transcript.
 - **Briefing**, for events of today within the next three hours that have earlier meetings, and for one of another day only when you open its page: title, date and guests of the event, and the summaries of its last three meetings with their titles, dates and the transcript lines they refer to. Once per event, at most three times if those meetings change.
-- **Suggested actions** (next steps), once per transcript after the summary of a meeting of the last 24 hours and otherwise on request: title, date, transcript and summary, names of the people invited, the folder's context, and the titles of suggestions already dealt with. Free time, calendars and addresses are looked up on this Mac and never sent.
+- **Suggested actions** (next steps), once per transcript after the summary of a meeting of the last 24 hours and otherwise on request: title, date, transcript and summary without your own notes and lines in it, names of the people invited, the folder's context, and the titles of suggestions already dealt with. Free time, calendars and addresses are looked up on this Mac and never sent.
 
 If a request was interrupted or its answer cannot be used, Meety may repeat it by itself, at most three times in all. Without network, without a signed-in account or at its limit, it goes on trying every 15 minutes or, for folders, every hour.
 
 **Only when you ask a question:**
 
-- **About one meeting**: its title, date, event title, people invited, transcript and summary, your notes, the chat so far, your template. While it is being recorded: the transcript up to that moment and your notes.
+- **About one meeting**: its title, date, event title, people invited, transcript and summary, your notes, the chat so far, your template. While it is being recorded: the transcript up to that moment and your notes. For a question marked as an email, such as "Follow-up email", only title, date, event title, people invited, transcript and your template go along: what was just for you should not get into a mail. Without a recording, your notes go in place of the transcript, except those from before the meeting.
 - **Before an event**: its title, time and guests, your notes for it, the chat so far, your template, and what Claude looks up in its last three meetings.
 - **About a folder or all meetings**: the question, the name of the folder, the chat so far, your template, and whatever Claude looks up for it: titles, dates, guests, folders, tags, summaries and transcripts.
 - **Other services**, off by default: what Claude finds in the services you turned on. Its search terms go to the service. Opening the settings connects to all six through the CLI to see which are set up; that reads no content.
@@ -365,7 +365,7 @@ Real meeting content does not belong in the repository, not even as a screenshot
 - `src/spelling.rs`: teaches misheard names to Hex and corrects them in existing meetings; the database keeps what Hex wrote
 - `src/names.rs`: finds misheard names of guests and terms on this Mac, one suggestion per meeting, and the name for the only other voice
 - `src/gate.rs`: meetings and folders without AI, and the check every request to Claude passes. Whoever adds one adds it to the tests there
-- `src/ai.rs`, `prompts/`: calling the `claude` CLI and taking its answer apart. Each purpose has a template (`*.md`) the user can replace and fixed rules (`*.rules.md`) that are always added; `about.rules.md` says what may become of the lines about the user
+- `src/ai.rs`, `prompts/`: calling the `claude` CLI and taking its answer apart. Each purpose has a template (`*.md`) the user can replace and fixed rules (`*.rules.md`) that are always added; `about.rules.md` says what may become of the lines about the user, `mail.rules.md` what may be in a text for others
 - `src/summary.rs`: the summary as editor text, references and checkboxes
 - `src/mcp.rs`: MCP server `meety mcp`, search for the AI
 - `src/filing.rs`: folders, tags, assignment to events and series

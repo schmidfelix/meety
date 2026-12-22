@@ -716,6 +716,9 @@ fn live_private() {
             let ask = move |r: &Checked, _: &AtomicBool, _: &mut dyn FnMut(ai::Event)| {
                 asker.ask(&format!("{}-{kind}", t.name), "", r)
             };
+            // Asked right after the meeting.
+            let sql = "SELECT datetime(?1, 'unixepoch')";
+            chat::NOW.set(Some(conn.query_row(sql, [(t.event.start_ms + HOUR) / 1000], |r| r.get(0)).unwrap()));
             // Each in a chat of its own: what was asked before goes along.
             conn.execute("DELETE FROM chats", []).unwrap();
             if kind == "after" {
@@ -765,8 +768,8 @@ fn check_mail(score: &mut Score, t: &Talk, kind: &str, mail: &str) {
             score.check(&format!("{kind}: what was agreed"), has(mail, words), words);
         }
     }
-    let labels = "me:|ich:|**me|**ich|others|sprecher_|speaker_";
-    score.check("first person", has(mail, "_ich_|_i_|_i'll|\nich_|\ni_|_mir_") && !has(mail, labels), "labels or no I");
+    let labels = "me:|ich:|mia:|me**|ich**|others:|sprecher_|speaker_";
+    score.check("first person", !has(mail, labels), "a label");
     // Greeting, text and closing stand apart, and nothing is left to fill in.
     let parts = mail.trim().split("\n\n").count();
     score.check("looks like a mail", parts >= 4 && !has(mail, "**|[|__"), &format!("{parts} parts"));

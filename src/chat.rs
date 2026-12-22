@@ -494,9 +494,12 @@ pub fn answer(
     let (prompt, input, read) = input(conn, hex_dir, chat, turn, &scope, event.as_ref(), &off)?;
     let own = db::setting(conn, prompt.key())?;
     let about = ai::about(db::setting(conn, ai::ABOUT)?.as_deref());
-    // Never for a chat about everything: it would take what holds for one client for the others.
+    let question: String = conn.query_row("SELECT question FROM turns WHERE id = ?1", [turn], |r| r.get(0))?;
     let folder = match &scope {
+        // Never for a chat about everything: it would take what holds for one client for the others.
         Scope::All => None,
+        // It is for the user, not for the guests.
+        _ if is_mail(conn, &scope, &question)? => None,
         Scope::Folder(id) => *id,
         Scope::Meeting(id) if live::is_event(id) => event.as_ref().and_then(|e| e.folder),
         Scope::Meeting(id) => folder::of_meeting(conn, id)?,
@@ -668,6 +671,13 @@ thread_local! {
     pub static NOW: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
 }
 
+/// Whether the answer will be offered as a mail to the guests, see reply_mail.rs.
+fn is_mail(conn: &Connection, scope: &Scope, question: &str) -> Result<bool> {
+    let saved = questions::saved(db::setting(conn, questions::KEY)?.as_deref());
+    let meeting = matches!(scope, Scope::Meeting(id) if !live::is_event(id));
+    Ok(meeting && saved.iter().any(|q| q.mail && q.text == question))
+}
+
 /// Everything the AI gets to see besides the rules, and what is in the earlier answers among it.
 fn input(
     conn: &Connection,
@@ -687,6 +697,7 @@ fn input(
         params![turn, now],
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
     )?;
+    let mail = is_mail(conn, scope, &question)?;
     let weekday = "SELECT CAST(strftime('%w', ?1, 'localtime') AS INTEGER)";
     let weekday = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"]
         [conn.query_row(weekday, [now], |r| r.get::<_, usize>(0))?];
@@ -726,7 +737,9 @@ fn input(
             } else {
                 input += &ai::block("transcript", &shortened(&spoken(&transcript.lines)));
             }
-            let summary = summary::markdown(&summary);
+            // What was only for the user must not get into a mail, so it is not even there: the summary mixes it with
+            // the rest, and earlier answers may be about it. Without a recording, the notes are all there is.
+            let summary = if mail { String::new() } else { summary::markdown(&summary) };
             if !summary.trim().is_empty() {
                 input += &ai::block("summary", &summary);
             }
@@ -735,7 +748,14 @@ fn input(
             // What was deleted since then is not sent anymore.
             let left = ai::note_lines(&notes);
             let prep: Vec<_> = ai::note_lines(&prep).into_iter().filter(|l| left.contains(l)).collect();
-            for (tag, text) in [("notes", notes.as_str()), ("prepared", &prep.join("\n"))] {
+            let from_notes = meeting.as_ref().is_some_and(|m| m.from_notes);
+            let noted: Vec<_> = left.iter().filter(|l| from_notes && !prep.contains(l)).copied().collect();
+            let texts = if mail {
+                [("notes", noted.join("\n")), ("prepared", String::new())]
+            } else {
+                [("notes", notes.clone()), ("prepared", prep.join("\n"))]
+            };
+            for (tag, text) in &texts {
                 if !text.trim().is_empty() {
                     input += &ai::block(tag, text);
                 }
@@ -756,7 +776,7 @@ fn input(
          ORDER BY id DESC LIMIT ?3",
     )?;
     let mut links = Links::new(conn, hex_dir, scope);
-    let earlier = q.query_map([chat, turn, HISTORY_TURNS], |r| {
+    let earlier = q.query_map([chat, turn, if mail { 0 } else { HISTORY_TURNS }], |r| {
         let answer: String = r.get(1)?;
         let read: Read = r.get::<_, Option<String>>(3)?.and_then(|json| serde_json::from_str(&json).ok());
         // From before AI was turned off for a meeting it has something from, or may have.
@@ -783,7 +803,7 @@ fn input(
         input += &ai::block("history", history.concat().trim_end());
     }
     let saved = questions::saved(db::setting(conn, questions::KEY)?.as_deref());
-    if matches!(prompt, Prompt::MeetingChat) && saved.iter().any(|q| q.mail && q.text == question) {
+    if mail {
         input += "Email: yes\n";
     }
     if QUICK.contains(&question.as_str()) || saved.iter().any(|q| q.text == question) {
@@ -1625,6 +1645,38 @@ mod tests {
             (&command[1], &command[2], &command[3]),
             (&"mcp".into(), &"--folder".into(), &folder.to_string().into())
         );
+    }
+
+    #[test]
+    fn a_mail_never_sees_what_was_only_for_the_user() {
+        let (dir, mut conn, folder) = setup("chat-private");
+        db::set_setting(&conn, questions::KEY, Some(r#"[{"text":"Mail?","mail":true}]"#)).unwrap();
+        conn.execute("UPDATE folders SET context = 'SECRET folder' WHERE id = ?1", [folder]).unwrap();
+        filing::place(&mut conn, &["m1".into()], Some(folder), filing::Scope::Auto).unwrap();
+        db::save_summary(&mut conn, "m1", "<p>SECRET summary</p>").unwrap();
+        live::save_notes(&conn, "m1", "<p>SECRET note</p><p>SECRET plan</p>").unwrap();
+        conn.execute("UPDATE notes SET prep = '<p>SECRET plan</p>' WHERE id = 'm1'", []).unwrap();
+        let seen = Arc::new(Mutex::new(String::new()));
+        let requests = seen.clone();
+        let ask = move |r: &Checked, _: &AtomicBool, _: &mut dyn FnMut(ai::Event)| {
+            *requests.lock().unwrap() = r.system.to_owned() + r.input;
+            Ok("SECRET answer".into())
+        };
+        let run = |conn: &mut Connection, turn, question| {
+            save_question(conn, 1, &Scope::Meeting("m1".into()), &new_turn(turn, question)).unwrap();
+            answer(conn, (&dir, NOWHERE.as_ref()), (1, turn), &ask, &AtomicBool::new(false), |_, _| {}).unwrap();
+            seen.lock().unwrap().clone()
+        };
+        let all = ["folder", "summary", "note", "plan"].map(|s| format!("SECRET {s}"));
+        let asked = run(&mut conn, 1, "Else?");
+        assert!(all.iter().all(|s| asked.contains(s)), "{asked}");
+        assert!(run(&mut conn, 2, "Else?").contains("SECRET answer"));
+        let mail = run(&mut conn, 3, "Mail?");
+        assert!(mail.contains("<transcript>") && !mail.contains("SECRET"), "{mail}");
+        // Without a recording, there is nothing but the notes.
+        conn.execute("UPDATE meetings SET from_notes = 1 WHERE id = 'm1'", []).unwrap();
+        let mail = run(&mut conn, 4, "Mail?");
+        assert!(mail.contains("<notes>\nSECRET note\n</notes>") && mail.matches("SECRET").count() == 1, "{mail}");
     }
 
     #[test]
