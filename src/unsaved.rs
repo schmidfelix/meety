@@ -9,8 +9,8 @@ use rune_kit::{Callout, Kit};
 use rusqlite::Connection;
 
 use crate::db::{self, Result};
-use crate::jobs;
 use crate::ui::State;
+use crate::{jobs, live};
 
 /// Tries again this long after a failed write.
 const RETRY_SECONDS: f64 = 5.0;
@@ -20,6 +20,7 @@ pub enum Place {
     /// Of the meeting with this id.
     Title(String),
     Summary(String),
+    Notes(String),
     /// Key of a setting; without a value it returns to the default.
     Setting(&'static str),
 }
@@ -51,6 +52,7 @@ fn write(conn: &mut Connection, place: &Place, value: Option<&str>) -> Result<()
     match place {
         Place::Title(id) => db::rename_meeting(conn, id, value.unwrap_or_default()),
         Place::Summary(id) => db::save_summary(conn, id, value.unwrap_or_default()),
+        Place::Notes(id) => live::save_notes(conn, id, value.unwrap_or_default()),
         Place::Setting(key) => db::set_setting(conn, key, value),
     }
 }
@@ -86,6 +88,15 @@ impl State {
                 }
             });
         });
+    }
+
+    /// The notes and the title written for `from` now belong to `to`.
+    pub fn move_unsaved(&mut self, from: &str, to: &str) {
+        for place in [Place::Title, Place::Notes] {
+            if let Some(change) = self.unsaved.changes.remove(&place(from.to_owned())) {
+                self.keep(place(to.to_owned()), change.value);
+            }
+        }
     }
 
     fn written(&mut self, place: &Place, number: Option<u64>, error: Option<String>, tx: &mut Tx) {
@@ -171,6 +182,7 @@ pub fn notice(s: &State, k: &Kit) -> Option<El> {
     let what = match place {
         Place::Title(id) => format!("The title of “{}”", title(id)),
         Place::Summary(id) => format!("Your text in “{}”", title(id)),
+        Place::Notes(_) => "Your notes".into(),
         Place::Setting(_) => "Your settings".into(),
     };
     let quit = if s.unsaved.warned { "Quit again to leave without it." } else { "Quitting now would lose it." };

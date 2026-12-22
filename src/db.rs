@@ -210,6 +210,23 @@ const MIGRATIONS: &[&str] = &[
         created_at_ms INTEGER NOT NULL DEFAULT (CAST(unixepoch('subsec') * 1000 AS INTEGER))
     );
 ",
+    "
+    -- Folder the recording was started from; moves to the meeting on import.
+    ALTER TABLE notes ADD COLUMN folder_id INTEGER REFERENCES folders(id) ON DELETE SET NULL;
+    -- How far the recording was when the question was asked. NULL: the meeting was over.
+    ALTER TABLE turns ADD COLUMN as_of_ms INTEGER;
+    -- Without the foreign key to meetings: questions come before the meeting, like notes, and stay with its id.
+    CREATE TABLE chats_new (
+        id         INTEGER PRIMARY KEY,
+        scope      TEXT NOT NULL CHECK (scope IN ('all', 'folder', 'meeting')),
+        meeting_id TEXT,
+        folder_id  INTEGER,
+        deleted    INTEGER NOT NULL DEFAULT 0
+    );
+    INSERT INTO chats_new SELECT id, scope, meeting_id, folder_id, deleted FROM chats;
+    DROP TABLE chats;
+    ALTER TABLE chats_new RENAME TO chats;
+",
 ];
 
 /// A meeting as it comes from the source.
@@ -248,6 +265,7 @@ pub struct Meeting {
     pub day: String,
     /// Start in local time, `HH:MM`.
     pub time: String,
+    pub started_at_ms: i64,
     pub duration_ms: Option<i64>,
     pub folder: Option<i64>,
     pub tags: Vec<String>,
@@ -455,10 +473,17 @@ pub fn save(conn: &mut Connection, m: &NewMeeting) -> Result<()> {
          WHERE meetings.id = ?1 AND n.id = ?1 AND n.title IS NOT NULL",
         [&m.id],
     )?;
-    tx.execute("UPDATE notes SET title = NULL WHERE id = ?1", [&m.id])?;
+    let filed = tx.execute(
+        "UPDATE meetings SET folder_id = n.folder_id, folder_by_user = 1 FROM notes n
+         WHERE meetings.id = ?1 AND n.id = ?1 AND n.folder_id IS NOT NULL",
+        [&m.id],
+    )?;
+    tx.execute("UPDATE notes SET title = NULL, folder_id = NULL WHERE id = ?1", [&m.id])?;
     // Tags from Hex only count while Meety knows none; otherwise removed ones would come back.
     let tags = m.tags.join("\n");
-    if tx.execute("UPDATE meetings SET tags = ?2 WHERE id = ?1 AND tags IS NULL AND ?2 <> ''", [&m.id, &tags])? > 0 {
+    let tagged =
+        tx.execute("UPDATE meetings SET tags = ?2 WHERE id = ?1 AND tags IS NULL AND ?2 <> ''", [&m.id, &tags])?;
+    if tagged + filed > 0 {
         index_filing(&tx)?;
     }
     save_details(&tx, m)?;
@@ -569,6 +594,7 @@ fn meeting(r: &Row) -> rusqlite::Result<Meeting> {
         attendees: split_lines(r.get(14)?),
         event_by_user: r.get(15)?,
         suggested: r.get(16)?,
+        started_at_ms: r.get(17)?,
     })
 }
 
@@ -648,7 +674,7 @@ pub fn meetings(conn: &Connection) -> Result<Vec<Meeting>> {
              CASE WHEN {FOLDER} IS NULL AND NOT folder_by_user THEN
                  (SELECT coalesce(f.name, s.name) FROM suggestions s
                   LEFT JOIN folders f ON f.id = s.folder_id OR f.name = s.name
-                  WHERE s.meeting_id = meetings.id AND NOT s.dismissed LIMIT 1) END
+                  WHERE s.meeting_id = meetings.id AND NOT s.dismissed LIMIT 1) END, started_at_ms
          FROM meetings ORDER BY started_at_ms DESC, id"
     ))?;
     let rows = q.query_map([], meeting)?;

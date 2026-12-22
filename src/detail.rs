@@ -24,6 +24,7 @@ use crate::manage;
 use crate::summary::{self, Source};
 use crate::ui::{Answer, BODY, QUICK, State, TIME, TITLE, clock, fold, pressable, rows, scroller};
 use crate::unsaved::{self, Place};
+use crate::{live, record};
 
 /// How long a transcript line stays highlighted after jumping to it.
 const MARK_SECONDS: f64 = 2.5;
@@ -62,6 +63,10 @@ static SWAP: Icon = line_icon(
     "other-version",
     r#"<path d="M3 3.25V6H5.75 M3.3 6C4.1 4.2 5.9 3 8 3C10.76 3 13 5.24 13 8C13 10.76 10.76 13 8 13C5.9 13 4.1 11.8 3.3 10 M8 5.5V8L9.75 9.25" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/>"#,
 );
+pub static NOTES: Icon = line_icon(
+    "notes",
+    r#"<path d="M13.5 8.25V11.5C13.5 12.6 12.6 13.5 11.5 13.5H4.5C3.4 13.5 2.5 12.6 2.5 11.5V4.5C2.5 3.4 3.4 2.5 4.5 2.5H7.75 M6.25 9.75L6.5 7.75L11.9 2.35C12.35 1.9 13.1 1.9 13.55 2.35C14 2.8 14 3.55 13.55 4L8.25 9.5L6.25 9.75Z" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/>"#,
+);
 static TRANSCRIPT: Icon = line_icon(
     "transcript",
     r#"<path d="M2.5 4.5C2.5 3.4 3.4 2.5 4.5 2.5H11.5C12.6 2.5 13.5 3.4 13.5 4.5V11.5C13.5 12.6 12.6 13.5 11.5 13.5H4.5C3.4 13.5 2.5 12.6 2.5 11.5V4.5Z M9 2.75V13.25 M10.9 5.5H11.6 M10.9 8H11.6 M10.9 10.5H11.6" stroke="currentColor" stroke-linecap="round"/>"#,
@@ -70,6 +75,8 @@ static TRANSCRIPT: Icon = line_icon(
 /// The open meeting.
 pub struct Open {
     pub id: String,
+    /// The id it was opened with. Keys of the page rest on it, as a draft gets its id while the user is writing.
+    pub page: String,
     /// Transcript line (`Segment::seq`) still to jump to.
     target: Option<i64>,
     /// Opened by click, so the page moves into place.
@@ -83,7 +90,16 @@ pub struct Open {
     pub people: Vec<(String, String)>,
 
     title: TextEdit,
+    /// The summary or the user's notes, see `notes`.
     pub doc: TextEdit,
+    /// `doc` holds the notes.
+    pub notes: bool,
+    /// Which of them the user asked for; otherwise the notes give way once there is a summary.
+    wanted: Option<bool>,
+    /// Notes were written after the recording had ended, so they stay until the user is done.
+    wrote: bool,
+    /// The notes as saved.
+    written: Option<live::Notes>,
     /// Wording of the lines that come from the AI.
     ai: HashSet<u32>,
     pub summary: Option<Answer<db::Summary>>,
@@ -141,7 +157,12 @@ pub struct Live {
 impl Open {
     pub fn new(id: String, target: Option<i64>, title: &str) -> Self {
         Open {
+            page: id.clone(),
             id,
+            notes: false,
+            wanted: None,
+            wrote: false,
+            written: None,
             target,
             slides: false,
             marked: None,
@@ -177,8 +198,23 @@ impl Open {
         self.transcript.as_ref().and_then(|t| t.as_ref().ok()).map_or(&[], |t| &t.lines)
     }
 
-    fn is_blank(&self) -> bool {
+    pub fn is_blank(&self) -> bool {
         summary::is_blank(&self.doc)
+    }
+
+    /// There is no summary to read yet.
+    fn unsummarized(&self) -> bool {
+        if self.notes {
+            let html = self.summary.as_ref().and_then(|s| s.as_ref().ok()?.html.as_deref());
+            summary::plain(html.unwrap_or_default()).trim().is_empty()
+        } else {
+            self.is_blank()
+        }
+    }
+
+    /// The first line of the transcript in this second.
+    pub fn line_at(&self, second: i64) -> Option<i64> {
+        self.lines().iter().find(|l| l.start_ms.max(0) / 1000 == second).map(|l| l.seq)
     }
 }
 
@@ -194,9 +230,13 @@ impl State {
             return self.reveal(tx);
         }
         self.close();
-        let title = self.meetings.iter().find(|m| m.id == id).map_or("", |m| &m.title);
-        self.open = Some(Open::new(id, target, title));
-        self.load_transcript();
+        let mut open = match self.meetings.iter().find(|m| m.id == id) {
+            Some(m) => Open::new(id, target, &m.title),
+            None => Open { notes: true, title: record::title(self, &id), ..Open::new(id, target, "") },
+        };
+        open.slides = false;
+        self.open = Some(open);
+        self.load_transcript(tx);
         self.reload();
         self.load_choices();
     }
@@ -217,7 +257,7 @@ impl State {
             let until = tx.clock() + MARK_SECONDS;
             open.marked = Some((seq, until));
             tx.wake_at(until);
-            tx.scroll_center_in_instant(transcript_key(&open.id), line_key(seq));
+            tx.scroll_center_in_instant(transcript_key(&open.page), line_key(seq));
         }
     }
 
@@ -240,33 +280,59 @@ impl State {
         let app = back.app.clone();
         back.store.run(move |conn| {
             let library = filing::library(conn).ok();
+            let loose = live::loose_notes(conn).ok();
             let loaded = open.map(|(id, edits)| {
-                let summary = db::summary(conn, &id).map_err(|e| e.to_string());
-                (id, edits, summary)
+                // Without a meeting there is no summary to speak of.
+                let summary = match db::title(conn, &id) {
+                    Ok(None) => None,
+                    _ => Some(db::summary(conn, &id).map_err(|e| e.to_string())),
+                };
+                (summary, live::notes(conn, &id).map_err(|e| e.to_string()), id, edits)
             });
-            app.update(move |s, _| {
+            app.update(move |s, tx| {
+                if let Some(loose) = loose {
+                    s.set_loose(loose);
+                }
                 if let Some(library) = library {
                     s.set_library(library);
                 }
-                if let Some((id, edits, summary)) = loaded {
-                    s.loaded(&id, edits, summary);
+                if let Some((summary, notes, id, edits)) = loaded {
+                    s.loaded(&id, edits, summary, notes, tx);
                 }
             });
         });
     }
 
-    fn loaded(&mut self, id: &str, edits: u64, mut summary: Answer<db::Summary>) {
+    fn loaded(
+        &mut self,
+        id: &str,
+        edits: u64,
+        mut summary: Option<Answer<db::Summary>>,
+        notes: Answer<Option<live::Notes>>,
+        tx: &mut Tx,
+    ) {
         let title = self.meetings.iter().find(|m| m.id == id).map(|m| m.title.clone());
         // What could not be written yet counts, not what the database has.
         let unsaved = |place| self.unsaved.value(&place).cloned().flatten();
         let title = unsaved(Place::Title(id.to_owned())).filter(|t| !t.trim().is_empty()).or(title);
-        if let Ok(summary) = &mut summary {
+        if let Some(Ok(summary)) = &mut summary {
             // The request may not have reached the AI yet.
             summary.pending |= self.asked.contains(id);
         }
-        if let (Ok(summary), Some(html)) = (&mut summary, unsaved(Place::Summary(id.to_owned()))) {
+        if let (Some(Ok(summary)), Some(html)) = (&mut summary, unsaved(Place::Summary(id.to_owned()))) {
             (summary.html, summary.edited) = (Some(html), true);
         }
+        let mut notes = match notes {
+            Ok(notes) => notes,
+            Err(e) => return self.failed(format!("Your notes can’t be loaded: {e}"), tx),
+        };
+        if let Some(html) = unsaved(Place::Notes(id.to_owned())) {
+            let old = notes.take();
+            let (original, title) = old.map_or((None, None), |n| (n.original, n.title));
+            notes = Some(live::Notes { html, original, title, changed: true });
+        }
+        // Until the first pass of the import, a meeting that just ended is not in the list.
+        let title = title.or(notes.as_ref().and_then(|n| n.title.clone())).or_else(|| self.record.title(id));
         let Some(open) = self.open.as_mut().filter(|o| o.id == id) else { return };
         if open.edits != edits {
             return self.reload();
@@ -274,24 +340,40 @@ impl State {
         if let Some(title) = title.filter(|t| *t != open.title.text && !open.title_changed) {
             open.title = TextEdit::new(&title);
         }
-        if let Ok(new) = &summary
-            && !open.doc_changed
-        {
-            let html = new.html.as_deref().unwrap_or_default();
+        open.summary = summary;
+        open.written = notes;
+        if !open.doc_changed {
+            let text = match &open.summary {
+                Some(Ok(s)) => s.html.as_deref().unwrap_or_default(),
+                _ => "",
+            };
+            let own = open.written.as_ref().map_or("", |n| &n.html);
+            let ready = !summary::plain(text).trim().is_empty();
+            let noted = !summary::plain(own).trim().is_empty();
+            let show_notes = open.wanted.unwrap_or(open.summary.is_none() || noted && (!ready || open.wrote));
+            if show_notes != open.notes {
+                open.notes = show_notes;
+                // The cursor was in the other text.
+                tx.instant();
+                if open.doc.focused {
+                    tx.blur();
+                }
+            }
+            let html = if show_notes { own } else { text };
             // Leave unchanged text alone: otherwise cursor and undo history would be gone.
             if summary::text_of(html) != open.doc.to_html() {
                 (open.doc, open.ai) = (summary::load(html), summary::ai_lines(html));
                 (open.overlay, open.hover) = (None, None);
             }
         }
-        open.summary = Some(summary);
     }
 
     fn doc_edited(&mut self, tx: &mut Tx) {
         let Some(open) = &mut self.open else { return };
         open.doc_changed = true;
         (open.overlay, open.hover) = (None, None);
-        if let Some(live) = self.live.as_ref().filter(|l| l.id == open.id) {
+        open.wrote |= open.notes && !self.record.is_open(&open.id);
+        if let Some(live) = self.live.as_ref().filter(|l| l.id == open.id && !open.notes) {
             live.run.touched.store(true, Ordering::SeqCst);
         }
         self.edited(tx);
@@ -317,7 +399,11 @@ impl State {
         // Whatever is still being loaded does not know this change.
         open.edits += 1;
         let id = open.id.clone();
-        if html.is_some() {
+        if html.is_some() && open.notes {
+            self.keep(Place::Notes(id.clone()), html);
+            // Whether the summary knows them, and the list of notes without a meeting.
+            self.reload();
+        } else if html.is_some() {
             if let Some(Ok(summary)) = &mut open.summary {
                 summary.edited = true;
             }
@@ -370,7 +456,7 @@ impl State {
         self.save();
         let (Some(open), Some(back)) = (&mut self.open, &self.back) else { return };
         let edited = matches!(&open.summary, Some(Ok(s)) if s.edited);
-        if edited && !open.is_blank() && !confirmed {
+        if edited && !open.unsummarized() && !confirmed {
             tx.instant();
             open.overlay = Some(Overlay::Regenerate);
             return;
@@ -379,6 +465,8 @@ impl State {
         if let Some(Ok(summary)) = &mut open.summary {
             (summary.pending, summary.error) = (true, None);
         }
+        // The new version is what counts now.
+        (open.wanted, open.wrote) = (None, false);
         // Not before the user's text is written, or the new version would not know that it replaces it.
         let (id, wanted) = (open.id.clone(), back.wanted.clone());
         self.asked.insert(id.clone());
@@ -389,9 +477,23 @@ impl State {
     pub fn swap(&mut self) {
         self.save();
         let Some(open) = &mut self.open else { return };
-        open.fresh_version = false;
         let id = open.id.clone();
+        if open.notes {
+            self.write_then(Place::Notes(id.clone()), move |conn| live::swap_notes(conn, &id));
+            return self.reload();
+        }
+        open.fresh_version = false;
         self.write_then(Place::Summary(id.clone()), move |conn| db::swap_summary(conn, &id));
+        self.reload();
+    }
+
+    /// Changes between the summary and the user's notes.
+    fn toggle_notes(&mut self, tx: &mut Tx) {
+        self.save();
+        let Some(open) = self.open.as_mut().filter(|o| o.summary.is_some()) else { return };
+        // The page only changes together with its text, once that is loaded.
+        (open.wanted, open.wrote) = (Some(!open.notes), false);
+        tx.scroll_to_y(page_key(&open.page), 0.0);
         self.reload();
     }
 
@@ -440,7 +542,7 @@ impl State {
                 if let Some(e) = error {
                     s.failed(e, tx);
                 }
-                s.load_transcript();
+                s.load_transcript(tx);
             });
         });
     }
@@ -463,12 +565,19 @@ fn close_overlay(s: &mut State, tx: &mut Tx) {
 
 /// Keys of the page, also while writing in the text.
 pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    // Before there is a meeting, there are no details, people or summary.
+    let meeting = s.open.as_ref().is_some_and(|o| s.meetings.iter().any(|m| m.id == o.id));
+    if !meeting && ['i', 'p', 'r', 'e'].into_iter().any(|c| ev.is_command(c)) {
+        return true;
+    }
     if ev.is_command('i') && ev.mods.shift {
         s.show(Overlay::Info, tx);
     } else if ev.is_command('p') && ev.mods.shift {
         s.show(Overlay::People, tx);
     } else if ev.is_command('t') {
         s.toggle_transcript(tx);
+    } else if ev.is_command('m') && ev.mods.shift {
+        s.toggle_notes(tx);
     } else if ev.is_command('r') {
         s.regenerate(false, tx);
     } else if ev.is_command('e') {
@@ -486,7 +595,7 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
 }
 
 fn doc_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
-    if manage::on_key(s, ev, tx) || chat::on_key(s, ev, tx) || on_key(s, ev, tx) {
+    if manage::on_key(s, ev, tx) || record::on_key(s, ev, tx) || chat::on_key(s, ev, tx) || on_key(s, ev, tx) {
         return true;
     }
     let Some(open) = &mut s.open else { return false };
@@ -514,14 +623,16 @@ const SPLIT_MIN: f32 = 700.0;
 
 /// `width`: width of the content card.
 pub fn view(s: &State, open: &Open, k: &Rc<Kit>, width: f32, glass: bool, layer: &mut Vec<El>) -> El {
-    let Some(m) = s.meetings.iter().find(|m| m.id == open.id) else {
-        return crate::ui::message(k, "Meeting not found", "It is no longer in the Meety database.");
-    };
-    if let Some(overlay) = &open.overlay {
+    // Missing while it is recorded and for notes whose recording came to nothing.
+    let m = s.meetings.iter().find(|m| m.id == open.id);
+    if let (Some(overlay), Some(m)) = (&open.overlay, m) {
         overlay_view(s, open, m, overlay, k, glass, layer);
     }
     let talk = open.talk.as_ref().filter(|_| open.talk_shown);
-    let ask = || chat::docked(chat::field(s, "Ask about this meeting…", k), 40.0);
+    let ask = || {
+        let field = chat::field(s, "Ask about this meeting…", k);
+        chat::docked(col().w_full().children(chat::quick(s, k)).child(field), 40.0)
+    };
     // The field for questions has its own space below the text. An open chat brings its own.
     let above = |main: El| {
         let main = col().key("text").w_full().grow(1.0).min_h(0.0).child(main);
@@ -530,7 +641,7 @@ pub fn view(s: &State, open: &Open, k: &Rc<Kit>, width: f32, glass: bool, layer:
     let split =
         ((s.transcript_open || talk.is_some()) && width >= SPLIT_MIN).then(|| (width * 0.42).clamp(300.0, 440.0));
     let page_width = width - split.unwrap_or(0.0);
-    let main = k.scroll_bar(scroller(page_key(&open.id), summary_page(s, open, m, page_width, k)));
+    let main = k.scroll_bar(scroller(page_key(&open.page), summary_page(s, open, m, page_width, k)));
     if !s.transcript_open && talk.is_none() {
         return above(main).key("page");
     }
@@ -548,7 +659,9 @@ pub fn view(s: &State, open: &Open, k: &Rc<Kit>, width: f32, glass: bool, layer:
             .center_y()
             .children(to_chat)
             .child(text("Transcript").font(k.ty.ui_medium).color(k.c.text_muted).role("heading"));
-        let list = k.scroll_bar(scroller(transcript_key(&open.id), transcript(open, k)).key(transcript_key(&open.id)));
+        // During the recording it moves along, as long as nobody has scrolled up.
+        let list = scroller(transcript_key(&open.page), transcript(s, open, k));
+        let list = k.scroll_bar(list.scroll(rune::ScrollSpec { stick_bottom: s.record.is_open(&open.id) }));
         let transcript =
             col().key("transcript").h_full().child(head).child(col().w_full().grow(1.0).min_h(0.0).child(list));
         let column = talk.map_or(transcript, |talk| chat::column(s, talk, k));
@@ -617,11 +730,26 @@ pub fn toolbar(s: &State, k: &Kit) -> El {
             .child(el().size(1.0, 16.0).mx(6.0).fill(k.c.border_base));
     }
     if let Some(Ok(summary)) = &open.summary {
-        if summary.has_previous {
+        let notes = open.written.as_ref();
+        if open.notes || notes.is_some_and(|n| !summary::plain(&n.html).trim().is_empty()) {
+            let label = if open.notes { "Show summary  ⇧⌘M" } else { "Show my notes  ⇧⌘M" };
+            bar = bar.child(
+                IconButton::new(&NOTES)
+                    .variant(IconButtonVariant::GhostMuted)
+                    .control_size(ControlSize::Large)
+                    .help(label)
+                    .pressed(open.notes)
+                    .build(k)
+                    .key("notes-button")
+                    .on_press(|s: &mut State, tx: &mut Tx| s.toggle_notes(tx)),
+            );
+        }
+        let other = notes.and_then(|n| n.original.as_ref().filter(|o| **o != n.html));
+        if if open.notes { other.is_some() } else { summary.has_previous } {
             bar =
                 bar.child(button(&SWAP, "Show other version", "other").on_press(|s: &mut State, _: &mut Tx| s.swap()));
         }
-        if summary.worthwhile && !summary.pending && !is_live(s, open) && !open.is_blank() {
+        if summary.worthwhile && !summary.pending && !is_live(s, open) && !open.unsummarized() {
             bar = bar.child(
                 button(&glyphs::SPARKLE, "Summarize again  ⌘R", AGAIN)
                     .on_press(|s: &mut State, tx: &mut Tx| s.regenerate(false, tx)),
@@ -651,14 +779,14 @@ fn is_live(s: &State, open: &Open) -> bool {
     s.live.as_ref().is_some_and(|l| l.id == open.id)
 }
 
-fn summary_page(s: &State, open: &Open, m: &Meeting, width: f32, k: &Rc<Kit>) -> El {
+fn summary_page(s: &State, open: &Open, m: Option<&Meeting>, width: f32, k: &Rc<Kit>) -> El {
     let title = text_input(&open.title, TITLE)
         .key(TITLE_FIELD)
         .label("Title")
         .w_full()
         .color(k.c.text_base)
         .caret_color(k.c.text_accent)
-        .placeholder("Untitled", k.c.text_faint)
+        .placeholder(if m.is_some() { "Untitled" } else { "New meeting" }, k.c.text_faint)
         .on_edit_opt(|s: &mut State| s.open.as_mut().map(|o| &mut o.title))
         .on_input_change(|s: &mut State, tx: &mut Tx| {
             if let Some(open) = &mut s.open {
@@ -678,12 +806,19 @@ fn summary_page(s: &State, open: &Open, m: &Meeting, width: f32, k: &Rc<Kit>) ->
         });
     let mut page = col()
         .child(rune::auto_grow(title, 1, 2))
-        .child(manage::meta(s, m, open, (width - 80.0).min(680.0), k))
+        .child(match m {
+            Some(m) => manage::meta(s, m, open, (width - 80.0).min(680.0), k),
+            None => record::meta(s, open, k),
+        })
         .child(el().h(10.0));
     if let Some(notice) = unsaved::notice(s, k) {
         page = page.child(notice.mb(16.0));
     }
     let live = s.live.as_ref().filter(|l| l.id == open.id);
+    if open.notes && !matches!(open.summary, Some(Ok(_))) {
+        let status = record::status(s, open, k).filter(|_| m.is_none()).map(|el| el.key("status"));
+        return page.children(status).child(editor(open, width, k));
+    }
     let summary = match &open.summary {
         None => return page,
         Some(Err(e)) => {
@@ -692,15 +827,15 @@ fn summary_page(s: &State, open: &Open, m: &Meeting, width: f32, k: &Rc<Kit>) ->
         }
         Some(Ok(summary)) => summary,
     };
-    let blank = open.is_blank();
+    let blank = open.unsummarized();
     let status = status(open, summary, live.is_some(), blank, k).map(|el| el.key("status"));
-    match live.and_then(|l| l.text.as_ref()) {
+    match live.and_then(|l| l.text.as_ref()).filter(|_| !open.notes) {
         // As long as the user has written nothing, the AI's writing is visible. Progress is shown below it
         // so that nothing jumps at the end.
         Some(text) if blank => {
             page.child(doc_input(text, open, true, k).key("draft")).child(el().h(12.0)).children(status)
         }
-        _ if blank && (live.is_some() || summary.pending) => page.children(status),
+        _ if blank && !open.notes && (live.is_some() || summary.pending) => page.children(status),
         _ => page.children(status).child(editor(open, width, k)),
     }
 }
@@ -745,6 +880,21 @@ fn status(open: &Open, summary: &db::Summary, live: bool, blank: bool, k: &Kit) 
         let show = button("View", "view").on_press(|s: &mut State, _: &mut Tx| s.swap());
         return Some(line("A new version is ready. Your text is unchanged.").child(show));
     }
+    if open.notes && !blank && summary.error.is_none() {
+        // Made without them, for example because they were written after the meeting.
+        return match &open.written {
+            Some(n) if n.changed && summary.worthwhile => {
+                let again = button("Summarize again", "again-with-notes")
+                    .on_press(|s: &mut State, tx: &mut Tx| s.regenerate(false, tx));
+                Some(line("The summary doesn’t know your latest notes yet.").child(again))
+            }
+            _ if open.wrote => {
+                let show = button("View", "view").on_press(|s: &mut State, tx: &mut Tx| s.toggle_notes(tx));
+                Some(line("The summary is ready.").child(show))
+            }
+            _ => None,
+        };
+    }
     match &summary.error {
         Some(e) if e == ai::CANCELLED && blank => Some(line("Summary canceled.").child(start("Summarize"))),
         Some(e) if e == ai::CANCELLED => None,
@@ -767,7 +917,7 @@ fn status(open: &Open, summary: &db::Summary, live: bool, blank: bool, k: &Kit) 
 fn editor(open: &Open, width: f32, k: &Kit) -> El {
     let input = doc_input(&open.doc, open, false, k)
         .key(DOC)
-        .placeholder("Your notes", k.c.text_faint)
+        .placeholder(if open.notes { "Write notes…" } else { "Your notes" }, k.c.text_faint)
         .return_inserts_newline(true)
         .line_home_end(true)
         .on_edit_opt(|s: &mut State| s.open.as_mut().map(|o| &mut o.doc))
@@ -871,7 +1021,7 @@ fn doc_input(doc: &TextEdit, open: &Open, read_only: bool, k: &Kit) -> El {
         doc.pills().filter(|(_, id)| id.starts_with('q')).map(|(r, _)| with_word(r.start)..r.end).collect();
     let mut input = text_input(doc, BODY)
         .no_wrap_ranges(glued)
-        .label("Summary")
+        .label(if open.notes { "Notes" } else { "Summary" })
         .w_full()
         .read_only(read_only)
         .color(k.c.text_base)
@@ -1064,12 +1214,19 @@ pub fn renamable(name: El, anchor: String, key: &str, k: &Kit) -> El {
         .on_press(move |s: &mut State, tx: &mut Tx| s.rename(anchor.clone(), key.clone(), tx))
 }
 
-fn transcript(open: &Open, k: &Rc<Kit>) -> El {
+fn transcript(s: &State, open: &Open, k: &Rc<Kit>) -> El {
     match &open.transcript {
         None => col(),
         Some(Err(e)) => Callout::danger().title("The transcript can’t be loaded").description(e.clone()).build(k),
         Some(Ok(t)) if t.lines.is_empty() => {
-            text("Hex didn’t detect any speech in this meeting.").font(BODY).color(k.c.text_muted).wrap()
+            let label = if s.record.is_open(&open.id) {
+                "Listening…"
+            } else if t.version == 0 {
+                "There is no transcript yet."
+            } else {
+                "Hex didn’t detect any speech in this meeting."
+            };
+            text(label).font(BODY).color(k.c.text_muted).wrap()
         }
         Some(Ok(t)) => {
             let kit = k.clone();
@@ -1092,6 +1249,7 @@ fn line(s: &State, i: usize) -> Option<(&Open, &Segment, bool)> {
 }
 
 fn line_row(open: &Open, l: &Segment, first: bool, k: &Kit) -> El {
+    let live = matches!(&open.transcript, Some(Ok(t)) if t.version == 0);
     let speaker = first.then(|| {
         let anchor = format!("speaker-{}", l.seq);
         let name = text(l.speaker.clone()).font(k.ty.ui_medium).color(color_of(open, l, k));
@@ -1101,14 +1259,20 @@ fn line_row(open: &Open, l: &Segment, first: bool, k: &Kit) -> El {
             .pt(14.0)
             .pb(2.0)
             .center_y()
-            .child(renamable(name, anchor, &l.key, k))
+            .child(if live { name } else { renamable(name, anchor, &l.key, k) })
             .child(text(clock(l.start_ms)).font(TIME).color(k.c.text_faint))
     });
     let mut said = text(l.text.clone()).font(BODY).color(k.c.text_base).py(1.0).wrap().selectable(true);
     if open.marked.is_some_and(|(seq, _)| seq == l.seq) {
         said = said.radius(8.0).px(8.0).mx(-8.0).fill(k.c.bg_accent.alpha(0.2));
     }
-    col().w_full().children(speaker).child(said)
+    let line = col().w_full().children(speaker).child(said);
+    if live {
+        // What is new comes in calmly; scrolling back never shows it again.
+        let fade = rune::Curve::tween(0.12, rune::Easing::EASE_OUT);
+        return line.transition(rune::Transition::opacity()).transition_motion(fade, rune::Anim::INSTANT);
+    }
+    line
 }
 
 fn color_of(open: &Open, l: &Segment, k: &Kit) -> Color {

@@ -18,9 +18,9 @@ use crate::unsaved::{self, Place};
 const SAVE_SECONDS: f64 = 0.6;
 const PAGE: &str = "settings";
 const FIELD: &str = "template";
-/// Notes follow once meetings can have some.
-const PROMPTS: [(Prompt, &str, &str); 3] = [
+const PROMPTS: [(Prompt, &str, &str); 4] = [
     (Prompt::Summary, "Summaries", "What belongs in a summary, how it is structured, and how titles are chosen"),
+    (Prompt::Notes, "Summaries with your own notes", "How your notes from the meeting shape its summary"),
     (Prompt::MeetingChat, "Questions about one meeting", "Tone and length of the answers"),
     (Prompt::AllMeetingsChat, "Questions about all meetings", "Tone and length of the answers, also in folders"),
 ];

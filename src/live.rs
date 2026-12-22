@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use rusqlite::{Connection, OptionalExtension};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -390,6 +390,8 @@ pub struct Notes {
     pub original: Option<String>,
     /// The summary does not know them in this form.
     pub changed: bool,
+    /// Set by the user before there was a meeting.
+    pub title: Option<String>,
 }
 
 /// Notes without a meeting, because the recording failed, was discarded, never started or is still running.
@@ -398,6 +400,9 @@ pub struct Loose {
     pub id: String,
     pub title: Option<String>,
     pub day: String,
+    /// `HH:MM`
+    pub time: String,
+    pub at_ms: i64,
     pub html: String,
 }
 
@@ -406,9 +411,14 @@ pub fn draft_id() -> String {
     format!("draft-{}", age(UNIX_EPOCH).as_micros())
 }
 
+pub fn is_draft(id: &str) -> bool {
+    id.starts_with("draft-")
+}
+
 pub fn notes(conn: &Connection, id: &str) -> Result<Option<Notes>> {
-    let sql = "SELECT html, original, html <> coalesce(used, '') FROM notes WHERE id = ?1";
-    let notes = |r: &rusqlite::Row| Ok(Notes { html: r.get(0)?, original: r.get(1)?, changed: r.get(2)? });
+    let sql = "SELECT html, original, html <> coalesce(used, ''), title FROM notes WHERE id = ?1";
+    let notes =
+        |r: &rusqlite::Row| Ok(Notes { html: r.get(0)?, original: r.get(1)?, changed: r.get(2)?, title: r.get(3)? });
     Ok(conn.query_row(sql, [id], notes).optional()?)
 }
 
@@ -431,6 +441,42 @@ pub fn adopt_draft(conn: &Connection, draft: &str, id: &str) -> Result<bool> {
     Ok(conn.execute("UPDATE OR IGNORE notes SET id = ?2 WHERE id = ?1", [draft, id])? > 0)
 }
 
+/// Prepares the notes for a recording about to start, or tried again; it is to land in `folder`.
+pub fn begin(conn: &Connection, draft: &str, folder: Option<i64>) -> Result<()> {
+    conn.execute(
+        "INSERT INTO notes (id, folder_id) VALUES (?1, ?2) ON CONFLICT (id) DO UPDATE
+         SET created_at_ms = CAST(unixepoch('subsec') * 1000 AS INTEGER)",
+        params![draft, folder],
+    )?;
+    Ok(())
+}
+
+/// For a recording that turned up without Meety knowing whose it is, for example because it quit while Hex was still
+/// starting: takes the draft from right before, if there is one.
+pub fn adopt_recent(conn: &Connection, id: &str, started_at_ms: i64) -> Result<bool> {
+    let sql = "SELECT id FROM notes WHERE id LIKE 'draft-%' AND abs(created_at_ms - ?1) < 60000
+               ORDER BY abs(created_at_ms - ?1) LIMIT 1";
+    let draft: Option<String> = conn.query_row(sql, [started_at_ms], |r| r.get(0)).optional()?;
+    draft.map_or(Ok(false), |draft| adopt_draft(conn, &draft, id))
+}
+
+/// Changes between the notes and their other version: the original, or what replaced it.
+pub fn swap_notes(conn: &Connection, id: &str) -> Result<()> {
+    conn.execute("UPDATE notes SET html = original, original = html WHERE id = ?1 AND original IS NOT NULL", [id])?;
+    Ok(())
+}
+
+/// Hides notes without a meeting, or brings them back. If Hex does finish the recording later, they are its original.
+pub fn discard_notes(conn: &Connection, id: &str, discard: bool) -> Result<()> {
+    let sql = if discard {
+        "UPDATE notes SET original = html, html = '' WHERE id = ?1 AND html <> ''"
+    } else {
+        "UPDATE notes SET html = original, original = NULL WHERE id = ?1 AND html = '' AND original IS NOT NULL"
+    };
+    conn.execute(sql, [id])?;
+    Ok(())
+}
+
 /// The current summary was made with these notes.
 pub fn notes_used(conn: &Connection, id: &str, html: &str) -> Result<()> {
     conn.execute("UPDATE notes SET used = ?2 WHERE id = ?1", [id, html])?;
@@ -440,7 +486,8 @@ pub fn notes_used(conn: &Connection, id: &str, html: &str) -> Result<()> {
 /// Newest first.
 pub fn loose_notes(conn: &Connection) -> Result<Vec<Loose>> {
     let mut q = conn.prepare(
-        "SELECT id, title, created_at_ms, html FROM notes WHERE id NOT IN (SELECT id FROM meetings)
+        "SELECT id, title, created_at_ms, html, strftime('%H:%M', created_at_ms / 1000, 'unixepoch', 'localtime')
+         FROM notes WHERE id NOT IN (SELECT id FROM meetings)
          ORDER BY created_at_ms DESC, id DESC",
     )?;
     let mut rows = q.query([])?;
@@ -448,7 +495,15 @@ pub fn loose_notes(conn: &Connection) -> Result<Vec<Loose>> {
     while let Some(r) = rows.next()? {
         let html: String = r.get(3)?;
         if !summary::plain(&html).trim().is_empty() {
-            loose.push(Loose { id: r.get(0)?, title: r.get(1)?, day: db::day_of(conn, r.get(2)?)?, html });
+            let at_ms = r.get(2)?;
+            loose.push(Loose {
+                id: r.get(0)?,
+                title: r.get(1)?,
+                day: db::day_of(conn, at_ms)?,
+                time: r.get(4)?,
+                at_ms,
+                html,
+            });
         }
     }
     Ok(loose)
@@ -664,12 +719,12 @@ mod tests {
         db::save(&mut conn, &db::tests::meeting("m1", 1)).unwrap();
         assert_eq!(db::meetings(&conn).unwrap()[0].title, "Mein Titel");
         let get = |c: &Connection| notes(c, "m1").unwrap().unwrap();
-        assert_eq!(get(&conn), Notes { html: "<p>eins zwei</p>".into(), original: None, changed: true });
+        assert_eq!(get(&conn), Notes { html: "<p>eins zwei</p>".into(), original: None, changed: true, title: None });
         for html in ["<p>eins zwei</p>", "<p>später</p>", "<p>noch später</p>"] {
             save_notes(&conn, "m1", html).unwrap();
         }
         let original = Some("<p>eins zwei</p>".to_owned());
-        assert_eq!(get(&conn), Notes { html: "<p>noch später</p>".into(), original, changed: true });
+        assert_eq!(get(&conn), Notes { html: "<p>noch später</p>".into(), original, changed: true, title: None });
         // A title removed later does not come back with the next import.
         db::rename_meeting(&mut conn, "m1", "").unwrap();
         db::save(&mut conn, &db::tests::meeting("m1", 1)).unwrap();

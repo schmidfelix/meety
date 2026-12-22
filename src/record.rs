@@ -1,0 +1,566 @@
+//! Recording from the interface: starting, stopping, notes during the meeting and what becomes of them afterwards.
+//! An open recording is an ordinary open meeting (`Open`) whose text is the notes and that has no `Meeting` yet.
+
+use std::collections::HashMap;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use rune::{El, KeyEvent, TextEdit, Tx, WakeKey, col, el, row, text};
+use rune_kit::{Button, ButtonVariant, Callout, ControlSize, Kit, Spinner};
+
+use crate::db::{Segment, Transcript};
+use crate::detail::{DOC, NOTES, Open};
+use crate::live::{self, Event, Loose, Recording, Status};
+use crate::manage;
+use crate::ui::{BODY, State, TIME, clock, list_row};
+use crate::unsaved::Place;
+
+const CLOCK: WakeKey = WakeKey::new(1);
+
+#[derive(Default)]
+pub struct Recorder {
+    /// What Hex is recording or transcribing right now, no matter who started it.
+    pub current: Option<Recording>,
+    /// Its transcript so far.
+    lines: Vec<Segment>,
+    /// Draft for which Hex is being asked to start.
+    starting: Option<String>,
+    /// Hex was asked to stop the current recording.
+    stopping: bool,
+    /// Finished in Hex, on its way through the import.
+    ended: Option<String>,
+    /// Why there is no transcript for these notes.
+    failed: HashMap<String, String>,
+    /// Notes without a meeting, newest first.
+    pub loose: Vec<Loose>,
+    /// The time last shown, in seconds.
+    shown: i64,
+}
+
+impl Recorder {
+    fn is_current(&self, id: &str) -> bool {
+        self.current.as_ref().is_some_and(|r| r.id == id)
+    }
+
+    /// How long this recording has been going on; `None` if it is not being recorded.
+    pub fn elapsed(&self, id: &str) -> Option<i64> {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64);
+        let r = self.current.as_ref().filter(|r| r.id == id && r.status != Status::Transcribing)?;
+        Some((now - r.started_at_ms).max(0))
+    }
+
+    /// The title Hex has for the current recording.
+    pub fn title(&self, id: &str) -> Option<String> {
+        self.current.as_ref().filter(|r| r.id == id)?.title.clone()
+    }
+
+    /// The transcript of the current recording.
+    pub fn transcript(&self, id: &str) -> Option<Transcript> {
+        self.is_current(id).then(|| Transcript { version: 0, lines: self.lines.clone() })
+    }
+
+    /// Words said now still reach the recording with this id.
+    pub fn is_open(&self, id: &str) -> bool {
+        self.is_current(id) || self.starting.as_deref() == Some(id)
+    }
+}
+
+impl State {
+    /// Starts a recording and opens its page, ready for notes. If there is one already, shows it.
+    pub fn record(&mut self, tx: &mut Tx) {
+        if let Some(id) = self.record.current.as_ref().map(|r| r.id.clone()).or(self.record.starting.clone()) {
+            return self.open_recording(id, tx);
+        }
+        let folder = match self.manage.place {
+            manage::Place::Folder(id) => Some(id),
+            manage::Place::All => None,
+        };
+        let draft = live::draft_id();
+        self.open_recording(draft.clone(), tx);
+        self.start(draft, folder);
+    }
+
+    fn start(&mut self, draft: String, folder: Option<i64>) {
+        let Some(back) = &self.back else { return };
+        let (hex, app) = (back.hex.clone(), back.app.clone());
+        let id = draft.clone();
+        self.record.failed.remove(&draft);
+        self.record.starting = Some(draft.clone());
+        back.store.run(move |conn| {
+            // Only costs the folder and the way back after a crash.
+            if let Err(e) = live::begin(conn, &id, folder) {
+                eprintln!("Cannot prepare notes: {e}");
+            }
+        });
+        std::thread::spawn(move || {
+            let result = hex.start(None);
+            app.update(move |s: &mut State, tx: &mut Tx| {
+                // Hex reported the recording in the meantime, and the draft belongs to it already.
+                if s.record.starting.as_ref() != Some(&draft) {
+                    return;
+                }
+                s.record.starting = None;
+                match result {
+                    Ok(Some(id)) => s.adopt(&draft, id),
+                    // Whatever Hex reports next takes the open draft along.
+                    Ok(None) => _ = s.record.failed.insert(draft, "Hex has not confirmed the recording yet.".into()),
+                    Err(e) => {
+                        tx.announce(e.clone(), rune::LiveRegion::Assertive);
+                        s.record.failed.insert(draft, e);
+                    }
+                }
+            });
+        });
+    }
+
+    /// Stops the recording on the open page, never another one.
+    fn stop(&mut self, tx: &mut Tx) {
+        let Some(open) = &self.open else { return };
+        if self.record.stopping || self.record.elapsed(&open.id).is_none() {
+            return;
+        }
+        let id = open.id.clone();
+        self.save();
+        // Without the cursor in the notes, the summary can take their place.
+        tx.blur();
+        let Some(back) = &self.back else { return };
+        let (hex, app) = (back.hex.clone(), back.app.clone());
+        self.record.stopping = true;
+        std::thread::spawn(move || {
+            let result = hex.stop(&id);
+            app.update(move |s: &mut State, tx: &mut Tx| {
+                if let (Err(e), true) = (result, s.record.is_current(&id)) {
+                    s.record.stopping = false;
+                    s.failed(e, tx);
+                }
+            });
+        });
+    }
+
+    fn open_recording(&mut self, id: String, tx: &mut Tx) {
+        self.open(id, None, tx);
+        tx.focus_when_shown(DOC, false);
+    }
+
+    /// The draft was written for the recording that now has an id. The page stays as it is, with cursor and undo.
+    fn adopt(&mut self, draft: &str, id: String) {
+        if let Some(open) = self.open.as_mut().filter(|o| o.id == draft) {
+            open.id = id.clone();
+        }
+        let (from, to) = (draft.to_owned(), id.clone());
+        if let Some(back) = &self.back {
+            back.store.run(move |conn| match live::adopt_draft(conn, &from, &to) {
+                Ok(_) => {}
+                // The text follows below; the draft at least stays among the notes without a recording.
+                Err(e) => eprintln!("Cannot assign notes: {e}"),
+            });
+        }
+        self.move_unsaved(draft, &id);
+        self.record.failed.remove(draft);
+        self.save();
+        self.reload();
+    }
+
+    /// News from Hex.
+    pub fn recorded(&mut self, event: Event, tx: &mut Tx) {
+        match event {
+            Event::Lines { id, from, lines } => {
+                if !self.record.is_current(&id) {
+                    return;
+                }
+                self.record.lines.truncate(from);
+                self.record.lines.extend(lines);
+                if self.open.as_ref().is_some_and(|o| o.id == id) {
+                    self.load_transcript(tx);
+                    // Nobody in this window caused it, so Rune would not show the motion otherwise.
+                    tx.animated();
+                }
+            }
+            Event::Changed(r) if r.status.active() => {
+                if self.record.current.as_ref().is_some_and(|c| c.id != r.id && c.started_at_ms > r.started_at_ms) {
+                    return;
+                }
+                if !self.record.is_current(&r.id) {
+                    (self.record.lines, self.record.stopping) = (Vec::new(), false);
+                    let open = self.open.as_ref().map(|o| o.id.clone()).filter(|id| live::is_draft(id));
+                    let (id, started) = (r.id.clone(), r.started_at_ms);
+                    if let Some(draft) = self.record.starting.take().or(open) {
+                        self.adopt(&draft, id);
+                    } else if let Some(back) = &self.back {
+                        back.store.run(move |conn| {
+                            if let Err(e) = live::adopt_recent(conn, &id, started) {
+                                eprintln!("Cannot assign notes: {e}");
+                            }
+                        });
+                    }
+                }
+                self.record.failed.remove(&r.id);
+                self.record.ended = None;
+                self.record.current = Some(r);
+                self.reload();
+            }
+            Event::Changed(r) => {
+                if self.record.is_current(&r.id) {
+                    self.save();
+                    (self.record.current, self.record.stopping) = (None, false);
+                }
+                match r.status {
+                    Status::Failed(why) => _ = self.record.failed.insert(r.id, why),
+                    _ => self.record.ended = Some(r.id),
+                }
+                self.reload();
+            }
+        }
+        self.record_tick(tx);
+    }
+
+    /// Keeps the shown time going. `true`: it has changed.
+    pub fn record_tick(&mut self, tx: &mut Tx) -> bool {
+        let Some(ms) = self.record.current.as_ref().and_then(|r| self.record.elapsed(&r.id)) else { return false };
+        tx.wake_after_key(CLOCK, Duration::from_millis(1000 - (ms % 1000) as u64));
+        std::mem::replace(&mut self.record.shown, ms / 1000) != ms / 1000
+    }
+
+    fn discard_notes(&mut self, tx: &mut Tx) {
+        let Some(id) = self.open.as_ref().map(|o| o.id.clone()) else { return };
+        self.back(tx);
+        self.hide_notes(id, true);
+    }
+}
+
+pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if ev.is_command('n') && !ev.mods.shift {
+        s.record(tx);
+    } else if ev.is_command('s') && ev.mods.shift {
+        s.stop(tx);
+    } else {
+        return false;
+    }
+    true
+}
+
+// Views
+
+fn dot(k: &Kit) -> El {
+    el().size(8.0, 8.0).radius(4.0).fill(k.c.danger.fg)
+}
+
+fn time(ms: i64, k: &Kit) -> El {
+    text(clock(ms)).font(TIME).color(k.c.text_base)
+}
+
+/// Always at the same place in the toolbar: what is being recorded, or the button to begin.
+pub fn toolbar(s: &State, k: &Kit) -> Option<El> {
+    let small = |label: &str| Button::new(label).variant(ButtonVariant::Neutral).control_size(ControlSize::Small);
+    let Some(r) = &s.record.current else {
+        // On a page of its own it would only distract; ⌘N works there as well.
+        let home = s.open.is_none() && s.settings.is_none();
+        let starting = s.record.starting.is_some();
+        return (home && s.back.is_some()).then(|| {
+            let label = if starting { "Starting…" } else { "Record" };
+            small(label)
+                .on_press(|s: &mut State, tx: &mut Tx| s.record(tx))
+                .build(k)
+                .radius(14.0)
+                .key("record")
+                .help("Record a meeting and take notes  ⌘N")
+        });
+    };
+    let here = s.settings.is_none() && s.open.as_ref().is_some_and(|o| o.id == r.id);
+    let state = match s.record.elapsed(&r.id) {
+        Some(ms) => row().gap(7.0).center_y().child(dot(k)).child(time(ms, k)),
+        None => text("Transcribing…").font(k.ty.ui).color(k.c.text_muted),
+    };
+    let line = row().gap(7.0).px(10.0).py(3.0).radius(14.0).center_y().key("recording").child(state);
+    if !here {
+        let line = k.focus_ring(k.interactive(line.role("button").focusable(true)), 2.0, 0.0);
+        return Some(
+            line.label("Show the recording")
+                .help("Show the recording  ⌘N")
+                .on_press(|s: &mut State, tx: &mut Tx| s.record(tx)),
+        );
+    }
+    let stop = s.record.elapsed(&r.id).map(|_| {
+        let label = if s.record.stopping { "Stopping…" } else { "Stop" };
+        small(label)
+            .on_press(|s: &mut State, tx: &mut Tx| s.stop(tx))
+            .build(k)
+            .radius(14.0)
+            .key("stop-recording")
+            .help("Stop the recording  ⇧⌘S")
+    });
+    Some(row().center_y().gap(2.0).child(line).children(stop))
+}
+
+/// The line below the title while there is no meeting.
+pub fn meta(s: &State, open: &Open, k: &Kit) -> El {
+    let loose = s.record.loose.iter().find(|l| l.id == open.id);
+    let label = match (s.record.is_open(&open.id), loose) {
+        (true, _) => "Recording".into(),
+        (false, Some(l)) if !live::is_draft(&open.id) || s.record.failed.contains_key(&open.id) => {
+            format!("Notes, {}, {}", l.day, l.time)
+        }
+        _ => "Notes".to_owned(),
+    };
+    row().key("meta").w_full().py(5.0).child(text(label).font(k.ty.ui).color(k.c.text_muted))
+}
+
+/// What is above the notes while there is no meeting.
+pub fn status(s: &State, open: &Open, k: &Kit) -> Option<El> {
+    let busy = |label: &str| {
+        let label = text(label.to_owned()).font(BODY).color(k.c.text_muted);
+        let spinner = Spinner::new().size(14.0).color(k.c.text_muted).build(k);
+        Some(row().w_full().gap(10.0).center_y().pb(16.0).child(spinner).child(label))
+    };
+    let r = &s.record;
+    if r.starting.as_deref() == Some(&open.id) {
+        return busy("Starting the recording in Hex…");
+    }
+    if r.elapsed(&open.id).is_some() {
+        return None;
+    }
+    if r.is_current(&open.id) {
+        return busy("Hex is transcribing the recording. Your notes stay here.");
+    }
+    if r.ended.as_deref() == Some(&open.id) {
+        return busy("The recording is on its way into Meety. Your notes stay here.");
+    }
+    let button = |label: &str, key: &str| {
+        Button::new(label)
+            .variant(ButtonVariant::Neutral)
+            .control_size(ControlSize::Regular)
+            .build(k)
+            .key(key.to_owned())
+    };
+    let draft = live::is_draft(&open.id);
+    let again = (draft && r.current.is_none() && r.starting.is_none()).then(|| {
+        let id = open.id.clone();
+        button("Try again", "record-again").on_press(move |s: &mut State, _: &mut Tx| {
+            s.save();
+            s.start(id.clone(), None);
+        })
+    });
+    let delete = (!open.is_blank())
+        .then(|| button("Delete notes", "delete-notes").on_press(|s: &mut State, tx: &mut Tx| s.discard_notes(tx)));
+    let why = r.failed.get(&open.id).cloned();
+    let title = if draft { "The recording has not started" } else { "There is no transcript for these notes" };
+    let callout = Callout::warning().title(title).description(why.unwrap_or_else(|| {
+        "Your notes are kept. If Hex finishes the recording later, they join it on their own.".into()
+    }));
+    let buttons = row().gap(8.0).children(again).children(delete);
+    Some(col().w_full().gap(10.0).pb(16.0).items_start().child(callout.build(k)).child(buttons))
+}
+
+/// Notes without a meeting, in the list of meetings.
+pub fn loose_row(l: &Loose, k: &Kit) -> El {
+    let id = l.id.clone();
+    list_row(&NOTES, loose_title(l), "Only notes, no recording".into(), None, &l.time, false, k)
+        .on_press(move |s: &mut State, tx: &mut Tx| s.open(id.clone(), None, tx))
+}
+
+/// The user's title, otherwise the first line.
+pub fn loose_title(l: &Loose) -> String {
+    let first = || {
+        let text = crate::summary::plain(&l.html);
+        text.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("Notes").chars().take(80).collect()
+    };
+    l.title.clone().filter(|t| !t.is_empty()).unwrap_or_else(first)
+}
+
+/// The title a page starts with before there is a meeting.
+pub fn title(s: &State, id: &str) -> TextEdit {
+    let own = s.record.loose.iter().find(|l| l.id == id).and_then(|l| l.title.clone());
+    let unsaved = s.unsaved.value(&Place::Title(id.to_owned())).cloned().flatten();
+    TextEdit::new(unsaved.or(own).or(s.record.title(id)).unwrap_or_default())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::{self, Segment};
+    use crate::ui::tests::{opened, wait};
+    use crate::{calendar::Access, filing};
+    use rune::{Key, Mods, Runtime};
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::Path;
+
+    /// A stand-in for the `hex` CLI that notes its arguments.
+    fn cli(dir: &Path, reply: &str) {
+        let script = format!("#!/bin/sh\necho \"$@\" >> \"$(dirname \"$0\")/args\"\necho '{reply}'\n");
+        // Never in place: a script being written can’t be run.
+        fs::write(dir.join("new"), script).unwrap();
+        fs::set_permissions(dir.join("new"), fs::Permissions::from_mode(0o755)).unwrap();
+        fs::rename(dir.join("new"), dir.join("hex-cli")).unwrap();
+        fs::create_dir_all(dir.join("hex")).unwrap();
+    }
+
+    fn cmd(rt: &mut Runtime<State>, c: char, shift: bool) {
+        rt.key(KeyEvent { key: Key::Command(c), mods: Mods { cmd: true, shift, ..Default::default() } });
+        rt.frame(1.0 / 60.0);
+    }
+
+    fn write(rt: &mut Runtime<State>, text: &str) {
+        rt.key(KeyEvent { key: Key::Text(text.into()), mods: Mods::default() });
+        rt.frame(1.0 / 60.0);
+    }
+
+    fn news(rt: &mut Runtime<State>, id: &str, status: Status) {
+        let started = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as i64 - 760_000;
+        let r = Recording { id: id.into(), title: None, started_at_ms: started, status };
+        rt.update(|s, tx| s.recorded(Event::Changed(r), tx));
+        rt.frame(1.0 / 60.0);
+    }
+
+    fn said(rt: &mut Runtime<State>, from: i64, count: i64) {
+        let line = |seq| Segment {
+            seq,
+            key: db::OTHERS.into(),
+            speaker: "Others".into(),
+            start_ms: seq * 5000,
+            text: format!("Satz {seq}"),
+        };
+        let lines = (from..from + count).map(line).collect();
+        rt.update(|s, tx| s.recorded(Event::Lines { id: "r1".into(), from: from as usize, lines }, tx));
+        rt.frame(1.0 / 60.0);
+    }
+
+    fn page(s: &State) -> (&str, &str, bool) {
+        s.open.as_ref().map_or(("", "", false), |o| (&o.id, &o.doc.text, o.notes))
+    }
+
+    fn import(rt: &mut Runtime<State>, dir: &Path, text: &str) {
+        let mut conn = db::open(dir).unwrap();
+        let mut m = db::tests::meeting("r1", 1_767_270_000_000);
+        m.segments[0].text = text.into();
+        db::save(&mut conn, &m).unwrap();
+        let library = filing::library(&conn).unwrap();
+        rt.update(|s, tx| s.imported(Some(library), Access::Denied, true, vec![], tx));
+    }
+
+    #[test]
+    fn notes_accompany_the_recording_and_turn_into_its_summary() {
+        let (mut rt, dir, say) = opened("aufnahme", "Text");
+        cli(&dir, r#"{"status":"done","changed":true,"id":"r1"}"#);
+        let folder = filing::create_folder(&db::open(&dir).unwrap(), "Kiesel").unwrap();
+        rt.update(|s, _| s.reload());
+        wait(&mut rt, |s| s.folder(Some(folder)).is_some());
+        rt.update(|s, tx| s.go(manage::Place::Folder(folder), tx));
+        cmd(&mut rt, 'n', false);
+        assert!(live::is_draft(page(&rt.state).0));
+        // Right away, before Hex has answered.
+        write(&mut rt, "Preis 42");
+        wait(&mut rt, |s| page(s).0 == "r1");
+        news(&mut rt, "r1", Status::Recording);
+        for i in 0..5 {
+            write(&mut rt, "!");
+            said(&mut rt, i * 2, 2);
+        }
+        assert_eq!(page(&rt.state), ("r1", "Preis 42!!!!!", true), "the cursor stays while lines arrive");
+        // A line that moves up changes nothing either.
+        said(&mut rt, 3, 9);
+        write(&mut rt, "?");
+        assert_eq!(page(&rt.state).1, "Preis 42!!!!!?");
+
+        // ⌘J asks about what was said so far.
+        cmd(&mut rt, 'j', false);
+        write(&mut rt, "Wie viel?");
+        rt.key(KeyEvent { key: Key::Enter, mods: Mods::default() });
+        wait(&mut rt, |_| {
+            let conn = db::open(&dir).unwrap();
+            let sql = "SELECT count(*) FROM turns WHERE answer IS NOT NULL AND as_of_ms BETWEEN 760000 AND 800000";
+            conn.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap() == 1
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("as-of").is_some());
+
+        cmd(&mut rt, 's', true);
+        wait(&mut rt, |_| fs::read_to_string(dir.join("args")).unwrap().contains("stop"));
+        assert_eq!(
+            fs::read_to_string(dir.join("args")).unwrap(),
+            "meetings record --json\nmeetings stop --json --id=r1\n"
+        );
+        news(&mut rt, "r1", Status::Transcribing);
+        news(&mut rt, "r1", Status::Finished);
+        assert_eq!(page(&rt.state).1, "Preis 42!!!!!?");
+        import(&mut rt, &dir, &"Das Angebot liegt bei 42 Euro. ".repeat(12));
+        wait(&mut rt, |s| s.open.as_ref().is_some_and(|o| o.summary.is_some()));
+        assert_eq!(page(&rt.state), ("r1", "Preis 42!!!!!?", true), "until there is a summary");
+        assert_eq!(rt.state.meetings[0].folder, Some(folder));
+        rt.update(|s, _| s.back.as_ref().unwrap().wanted.send("r1".into()).unwrap());
+        say.send("TITLE: Angebot\n\n- {{N1}}\n  - Von der KI ⟦1⟧").unwrap();
+        wait(&mut rt, |s| page(s).1.contains("Von der KI"));
+        let (_, text, notes) = page(&rt.state);
+        assert!(!notes && text.starts_with("Preis 42!!!!!?"), "{text}");
+
+        // The notes stay within reach, can be changed and count for the next version.
+        cmd(&mut rt, 'm', true);
+        wait(&mut rt, |s| page(s) == ("r1", "Preis 42!!!!!?", true));
+        rt.update(|_, tx| tx.focus(DOC, false));
+        rt.frame(1.0 / 60.0);
+        write(&mut rt, "Neu ");
+        rt.update(|s, _| s.save());
+        wait(&mut rt, |_| {
+            let notes = live::notes(&db::open(&dir).unwrap(), "r1").unwrap().unwrap();
+            notes.changed && notes.html.contains("Neu") && notes.original.is_some()
+        });
+        for _ in 0..20 {
+            rt.frame(1.0 / 60.0);
+            std::thread::sleep(Duration::from_millis(3));
+        }
+        assert!(rt.find("again-with-notes").is_some());
+        cmd(&mut rt, 'm', true);
+        wait(&mut rt, |s| !page(s).2 && page(s).1.contains("Von der KI"));
+    }
+
+    #[test]
+    fn notes_without_a_meeting_stay_within_reach() {
+        let (mut rt, dir, _say) = opened("lose", "Text");
+        cli(&dir, r#"{"status":"error","code":"not-running"}"#);
+        cmd(&mut rt, 'n', false);
+        write(&mut rt, "Wichtig");
+        wait(&mut rt, |s| !s.record.failed.is_empty());
+        assert!(rt.find("record-again").is_some());
+        assert_eq!(page(&rt.state).1, "Wichtig");
+        // The user starts it in Hex; the open notes belong to it.
+        news(&mut rt, "r1", Status::Recording);
+        assert_eq!(page(&rt.state).0, "r1");
+        rt.update(|s, tx| s.back(tx));
+        assert!(rt.find("recording").is_some(), "in view everywhere");
+        news(&mut rt, "r1", Status::Failed("Hex discarded this recording.".into()));
+        wait(&mut rt, |s| s.record.loose.len() == 1);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("notes/r1").is_some(), "in the list");
+
+        rt.update(|s, tx| s.open("r1".into(), None, tx));
+        wait(&mut rt, |s| page(s) == ("r1", "Wichtig", true));
+        rt.update(|s, tx| s.discard_notes(tx));
+        wait(&mut rt, |s| s.record.loose.is_empty());
+        rt.update(|s, _| s.hide_notes("r1".into(), false));
+        wait(&mut rt, |s| s.record.loose.len() == 1);
+
+        // Too short for a summary: the notes are what there is.
+        import(&mut rt, &dir, "Ja.");
+        wait(&mut rt, |s| s.record.loose.is_empty());
+        rt.update(|s, tx| s.open("r1".into(), None, tx));
+        wait(&mut rt, |s| page(s) == ("r1", "Wichtig", true) && s.open.as_ref().unwrap().summary.is_some());
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("status").is_some(), "says why");
+    }
+
+    #[test]
+    fn a_draft_finds_its_recording_after_a_restart() {
+        let (mut rt, dir, _say) = opened("neustart", "Text");
+        let conn = db::open(&dir).unwrap();
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as i64;
+        let draft = live::draft_id();
+        live::begin(&conn, &draft, None).unwrap();
+        live::save_notes(&conn, &draft, "<p>vor dem Absturz</p>").unwrap();
+        let r =
+            Recording { id: "r1".into(), title: Some("Beet".into()), started_at_ms: now, status: Status::Recording };
+        rt.update(|s, tx| s.recorded(Event::Changed(r), tx));
+        rt.frame(1.0 / 60.0);
+        cmd(&mut rt, 'n', false);
+        wait(&mut rt, |s| page(s) == ("r1", "vor dem Absturz", true));
+        assert!(!dir.join("args").exists(), "shows the running one instead of starting another");
+    }
+}

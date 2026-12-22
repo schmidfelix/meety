@@ -9,10 +9,10 @@ mod detail;
 mod filing;
 mod hex;
 mod jobs;
-#[allow(dead_code)] // The interface follows.
 mod live;
 mod manage;
 mod mcp;
+mod record;
 mod settings;
 mod suggest;
 mod summary;
@@ -78,6 +78,7 @@ fn main() {
         store: Store::start(conn),
         wanted,
         dir: data_dir.clone(),
+        hex: live::Hex::new(&hex_dir),
         ask: Arc::new(jobs::ask_claude),
     });
     app.init(move || ui::State::new(reader, back, force_dark))
@@ -116,6 +117,10 @@ fn main() {
                 Ok(mut conn) => suggest::watch(&mut conn, &jobs::ask_claude, || app.update(|s, _| s.reload())),
                 Err(e) => eprintln!("Cannot suggest folders: {e}"),
             });
+            let (app, recorder) = (handle.clone(), live::Hex::new(&hex_dir));
+            std::thread::spawn(move || {
+                live::watch(recorder, |event| app.update(move |s: &mut ui::State, tx| s.recorded(event, tx)))
+            });
             let (handle, hex_dir, data_dir) = (handle.clone(), hex_dir.clone(), data_dir.clone());
             std::thread::spawn(move || {
                 let mut conn = match db::open(&data_dir) {
@@ -126,7 +131,7 @@ fn main() {
                     let (changed, mut problems) = (report.changed, report.problems.clone());
                     let library = filing::library(conn).map_err(|e| problems.push(e.to_string())).ok();
                     let access = calendar::access();
-                    handle.update(move |s, _| s.imported(library, access, changed, problems));
+                    handle.update(move |s, tx| s.imported(library, access, changed, problems, tx));
                 });
             });
         })

@@ -123,6 +123,8 @@ enum Revert {
     Chat(i64),
     /// Brings declined folder suggestions back.
     Declined(Vec<String>),
+    /// Brings deleted notes without a meeting back.
+    Notes(String),
 }
 
 struct Note {
@@ -179,7 +181,8 @@ impl State {
     /// What commands apply to: the open meeting, otherwise the selection in the list.
     fn targets(&self) -> Vec<String> {
         if let Some(open) = &self.open {
-            vec![open.id.clone()]
+            // Nothing can be filed before there is a meeting.
+            self.meeting(&open.id).map(|m| m.id.clone()).into_iter().collect()
         } else if !self.manage.marked.is_empty() {
             self.listed().filter(|m| self.manage.marked.contains(&m.id)).map(|m| m.id.clone()).collect()
         } else {
@@ -381,6 +384,7 @@ impl State {
             Some(Revert::Filing(undo)) => self.change(move |conn| filing::undo(conn, &undo), |_, (), _| {}),
             Some(Revert::Chat(id)) => self.delete_chat(id, false),
             Some(Revert::Declined(ids)) => self.decline(ids, false),
+            Some(Revert::Notes(id)) => self.hide_notes(id, false),
             None => {}
         }
     }
@@ -397,6 +401,20 @@ impl State {
                 if deleted {
                     let undo = Some(Revert::Chat(id));
                     s.note(Note { text: "Deleted the chat.".into(), undo, instead: None, until: 0.0 }, tx);
+                }
+            },
+        );
+    }
+
+    /// Hides notes without a meeting or brings them back.
+    pub fn hide_notes(&mut self, id: String, hide: bool) {
+        let of = id.clone();
+        self.change(
+            move |conn| crate::live::discard_notes(conn, &of, hide),
+            move |s, (), tx| {
+                if hide {
+                    let undo = Some(Revert::Notes(id));
+                    s.note(Note { text: "Deleted the notes.".into(), undo, instead: None, until: 0.0 }, tx);
                 }
             },
         );
@@ -1254,7 +1272,7 @@ fn note_bar(note: &Note, k: &Kit) -> El {
             tx.instant();
             let before = s.manage.note.take().and_then(|n| match n.undo? {
                 Revert::Filing(undo) => Some(undo),
-                Revert::Chat(_) | Revert::Declined(_) => None,
+                Revert::Chat(_) | Revert::Declined(_) | Revert::Notes(_) => None,
             });
             s.place(ids.clone(), folder, scope, before);
         }));

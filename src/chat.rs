@@ -22,16 +22,19 @@ use crate::detail::line_icon;
 use crate::jobs::spoken;
 use crate::manage::{Pick, Place, small};
 use crate::ui::{BODY, State, clock};
-use crate::{connectors, filing, mcp, summary};
+use crate::{connectors, filing, live, mcp, summary};
 
 /// Key of the field for questions; every view has one at most.
 const FIELD: &str = "ask";
 /// Key of the button with earlier chats.
 pub const HISTORY: &str = "chats";
 /// Links to a place in a meeting: `meety:<id>/<seq>`, without a place `meety:<id>/`, and with one that is no longer
-/// known `meety:<id>/old-<second>`.
+/// known `meety:<id>/old-<second>`. While the meeting is recorded, lines still move: `meety:<id>/at-<second>`.
 const LINK: &str = "meety:";
 const OLD: &str = "old-";
+const AT: &str = "at-";
+/// Offered with one click during a meeting.
+const QUICK: [&str; 3] = ["What did I miss?", "What is still open?", "What should I ask next?"];
 /// How much of the chat so far goes along with a follow-up question.
 const HISTORY_TURNS: i64 = 10;
 const HISTORY_CHARS: usize = 20_000;
@@ -81,6 +84,8 @@ struct Turn {
     id: i64,
     question: String,
     reply: Reply,
+    /// How far the recording was when this was asked.
+    as_of: Option<i64>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -138,12 +143,12 @@ fn scope(r: &rusqlite::Row) -> rusqlite::Result<Scope> {
     })
 }
 
-fn load(conn: &Connection, chat: i64) -> Result<(Scope, Vec<Turn>)> {
+fn load(conn: &Connection, hex_dir: &Path, chat: i64) -> Result<(Scope, Vec<Turn>)> {
     let sql = "SELECT id, scope, meeting_id, folder_id FROM chats WHERE id = ?1";
     let scope = conn.query_row(sql, [chat], scope)?;
-    let mut q =
-        conn.prepare("SELECT id, question, answer, error, versions FROM turns WHERE chat_id = ?1 ORDER BY id")?;
-    let mut links = Links::new(conn, &scope);
+    let mut q = conn
+        .prepare("SELECT id, question, answer, error, versions, as_of_ms FROM turns WHERE chat_id = ?1 ORDER BY id")?;
+    let mut links = Links::new(conn, hex_dir, &scope);
     let turns = q.query_map([chat], |r| {
         let reply = match (r.get::<_, Option<String>>(2)?, r.get(3)?) {
             (Some(answer), _) => {
@@ -153,7 +158,7 @@ fn load(conn: &Connection, chat: i64) -> Result<(Scope, Vec<Turn>)> {
             (None, Some(error)) => Reply::Failed(error),
             (None, None) => Reply::None,
         };
-        Ok(Turn { id: r.get(0)?, question: r.get(1)?, reply })
+        Ok(Turn { id: r.get(0)?, question: r.get(1)?, reply, as_of: r.get(5)? })
     })?;
     let turns = turns.collect::<rusqlite::Result<_>>()?;
     Ok((scope, turns))
@@ -168,7 +173,7 @@ fn read_versions(json: Option<String>) -> Versions {
 }
 
 /// Saves a question before it is asked; one that exists already is asked again.
-fn save_question(conn: &mut Connection, chat: i64, scope: &Scope, turn: i64, question: &str) -> Result<()> {
+fn save_question(conn: &mut Connection, chat: i64, scope: &Scope, turn: &Turn) -> Result<()> {
     let tx = conn.transaction()?;
     let (kind, meeting, folder) = match scope {
         Scope::All => ("all", None, None),
@@ -180,9 +185,9 @@ fn save_question(conn: &mut Connection, chat: i64, scope: &Scope, turn: i64, que
         params![chat, kind, meeting, folder],
     )?;
     tx.execute(
-        "INSERT INTO turns (id, chat_id, question) VALUES (?1, ?2, ?3)
-         ON CONFLICT (id) DO UPDATE SET answer = NULL, error = NULL, versions = NULL",
-        params![turn, chat, question],
+        "INSERT INTO turns (id, chat_id, question, as_of_ms) VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT (id) DO UPDATE SET answer = NULL, error = NULL, versions = NULL, as_of_ms = excluded.as_of_ms",
+        params![turn.id, chat, turn.question, turn.as_of],
     )?;
     tx.commit()?;
     Ok(())
@@ -204,6 +209,7 @@ pub fn purge(conn: &Connection) -> Result<()> {
 /// Turns the AI's references into links, but only those that really exist.
 struct Links<'a> {
     conn: &'a Connection,
+    hex_dir: &'a Path,
     /// In the chat about one meeting, references are times without an ID.
     only: Option<String>,
     known: HashMap<String, Option<Known>>,
@@ -221,9 +227,9 @@ struct Known {
 }
 
 impl<'a> Links<'a> {
-    fn new(conn: &'a Connection, scope: &Scope) -> Self {
+    fn new(conn: &'a Connection, hex_dir: &'a Path, scope: &Scope) -> Self {
         let only = if let Scope::Meeting(id) = scope { Some(id.clone()) } else { None };
-        Links { conn, only, known: HashMap::new(), last: None, read: None }
+        Links { conn, hex_dir, only, known: HashMap::new(), last: None, read: None }
     }
 
     /// `done: false`: the text is still being written, so a reference at the end may be incomplete.
@@ -323,13 +329,20 @@ impl<'a> Links<'a> {
             let named = self.last.as_deref() == Some(id);
             let read = self.read.as_ref().map(|read| read.get(id).copied());
             let Some(known) = self.place(id) else { continue };
-            // Unknown: only a transcript that was never replaced is certain to be the one.
-            let current = read.map_or(known.version == 1, |read| read == Some(known.version));
+            let current = match read {
+                // Unknown: only a transcript that was never replaced is certain to be the one.
+                None => known.version == 1,
+                // Asked during the recording. The final transcript is of the same recording, so if a line starts in
+                // that very second, it is the one.
+                Some(Some(0)) if known.version == 1 => second.is_none_or(|s| known.lines.contains_key(&s)),
+                Some(read) => read == Some(known.version),
+            };
             let (label, seq) = match second {
                 None => (short(&known.title), String::new()),
                 Some(second) => {
                     let (note, seq) = match known.lines.get(&second) {
                         _ if !current => (" · outdated", format!("{OLD}{second}")),
+                        Some(_) if known.version == 0 => ("", format!("{AT}{second}")),
                         Some(seq) => ("", seq.to_string()),
                         None => continue,
                     };
@@ -349,12 +362,19 @@ impl<'a> Links<'a> {
     }
 
     fn place(&mut self, id: &str) -> Option<&Known> {
-        let conn = self.conn;
+        let (conn, hex_dir) = (self.conn, self.hex_dir);
+        let recorded = self.only.as_deref() == Some(id);
         let look = || {
             // Must fit between the angle brackets of a link.
-            let title = db::title(conn, id).ok()?.filter(|_| !id.contains(['<', '>', '\\', '\n']))?;
+            if id.contains(['<', '>', '\\', '\n']) {
+                return None;
+            }
+            let (title, transcript) = match db::title(conn, id).ok()? {
+                Some(title) => (title, db::transcript(conn, id).ok()?),
+                None if recorded => (String::new(), live::transcript(hex_dir, id)),
+                None => return None,
+            };
             let mut lines = HashMap::new();
-            let transcript = db::transcript(conn, id).ok()?;
             for l in transcript.lines {
                 lines.entry(l.start_ms.max(0) / 1000).or_insert(l.seq);
             }
@@ -386,7 +406,7 @@ fn short(title: &str) -> String {
 /// Answers a saved question and saves the answer. `show` gets the text so far and what is going on.
 fn answer(
     conn: &Connection,
-    dir: &Path,
+    (dir, hex_dir): (&Path, &Path),
     (chat, turn): (i64, i64),
     ask: &Ask,
     cancel: &AtomicBool,
@@ -395,8 +415,12 @@ fn answer(
     let sql = "SELECT id, scope, meeting_id, folder_id FROM chats WHERE id = ?1";
     let scope = conn.query_row(sql, [chat], scope)?;
     // Before anything is read: if a transcript is replaced from here on, its references count as outdated.
-    let versions = db::transcript_versions(conn)?;
-    let (prompt, input) = input(conn, chat, turn, &scope)?;
+    let mut versions = db::transcript_versions(conn)?;
+    if let Scope::Meeting(id) = &scope {
+        // Still being recorded.
+        versions.entry(id.clone()).or_insert(0);
+    }
+    let (prompt, input) = input(conn, hex_dir, chat, turn, &scope)?;
     let own = db::setting(conn, prompt.key())?;
     let services = connectors::chosen(db::setting(conn, connectors::KEY)?.as_deref());
     // The chat about one meeting has its transcript in the input, so it needs no server for meetings.
@@ -418,7 +442,7 @@ fn answer(
         effort: "low",
         mcp: (!allowed.is_empty()).then_some(mcp),
     };
-    let mut links = Links::new(conn, &scope);
+    let mut links = Links::new(conn, hex_dir, &scope);
     links.read = Some(versions.clone());
     let (mut so_far, mut shown, mut asked) = (String::new(), Instant::now(), Vec::new());
     let result = ask(&request, cancel, &mut |event| match event {
@@ -478,12 +502,12 @@ fn tools(dir: &Path, scope: &Scope) -> Result<(serde_json::Value, Vec<String>)> 
 }
 
 /// Everything the AI gets to see besides the rules.
-fn input(conn: &Connection, chat: i64, turn: i64, scope: &Scope) -> Result<(Prompt, String)> {
+fn input(conn: &Connection, hex_dir: &Path, chat: i64, turn: i64, scope: &Scope) -> Result<(Prompt, String)> {
     let clean = |s: &str| s.replace(['\n', '\r', '<'], " ");
-    let (today, question): (String, String) = conn.query_row(
-        "SELECT strftime('%Y-%m-%d %H:%M', 'now', 'localtime'), question FROM turns WHERE id = ?1",
+    let (today, question, as_of): (String, String, Option<i64>) = conn.query_row(
+        "SELECT strftime('%Y-%m-%d %H:%M', 'now', 'localtime'), question, as_of_ms FROM turns WHERE id = ?1",
         [turn],
-        |r| Ok((r.get(0)?, r.get(1)?)),
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
     )?;
     let weekday = "SELECT CAST(strftime('%w', 'now', 'localtime') AS INTEGER)";
     let weekday = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"]
@@ -491,13 +515,35 @@ fn input(conn: &Connection, chat: i64, turn: i64, scope: &Scope) -> Result<(Prom
     let mut input = format!("Now: {weekday}, {today}\n");
     let prompt = match scope {
         Scope::Meeting(id) => {
-            let meeting =
-                db::meetings(conn)?.into_iter().find(|m| m.id == *id).ok_or("This meeting no longer exists.")?;
-            input += &format!("Meeting: {}, {}, {}\n", clean(&meeting.title), meeting.day, meeting.time);
-            input += &ai::block("transcript", &shortened(&spoken(&db::transcript(conn, id)?.lines)));
-            let summary = summary::markdown(db::summary(conn, id)?.html.as_deref().unwrap_or_default());
+            let meeting = db::meetings(conn)?.into_iter().find(|m| m.id == *id);
+            let notes = live::notes(conn, id)?;
+            let (transcript, summary) = match &meeting {
+                Some(m) => {
+                    input += &format!("Meeting: {}, {}, {}\n", clean(&m.title), m.day, m.time);
+                    (db::transcript(conn, id)?, db::summary(conn, id)?.html.unwrap_or_default())
+                }
+                None => {
+                    if let Some(title) = notes.as_ref().and_then(|n| n.title.as_ref()) {
+                        input += &format!("Meeting: {}\n", clean(title));
+                    }
+                    if let Some(at) = as_of {
+                        input += &format!(
+                            "The meeting is still going on, {} so far. The transcript is provisional and lags a few \
+                             seconds behind; there is no summary yet.\n",
+                            clock(at)
+                        );
+                    }
+                    (live::transcript(hex_dir, id), String::new())
+                }
+            };
+            input += &ai::block("transcript", &shortened(&spoken(&transcript.lines)));
+            let summary = summary::markdown(&summary);
             if !summary.trim().is_empty() {
                 input += &ai::block("summary", &summary);
+            }
+            let notes = summary::markdown(&notes.map(|n| n.html).unwrap_or_default());
+            if !notes.trim().is_empty() {
+                input += &ai::block("notes", &notes);
             }
             Prompt::MeetingChat
         }
@@ -514,7 +560,7 @@ fn input(conn: &Connection, chat: i64, turn: i64, scope: &Scope) -> Result<(Prom
         "SELECT question, answer, versions FROM turns WHERE chat_id = ?1 AND id < ?2 AND answer IS NOT NULL
          ORDER BY id DESC LIMIT ?3",
     )?;
-    let mut links = Links::new(conn, scope);
+    let mut links = Links::new(conn, hex_dir, scope);
     let earlier = q.query_map([chat, turn, HISTORY_TURNS], |r| {
         links.read = read_versions(r.get(2)?);
         let answer = links.without_outdated(&connectors::without_asked(&r.get::<_, String>(1)?));
@@ -579,11 +625,20 @@ impl State {
         self.chat.runs.get(&self.talk()?.last()?.id)
     }
 
-    /// Asks what is in the field, in the open chat or in a new one.
+    /// Asks what is in the field.
     fn ask(&mut self, tx: &mut Tx) {
         let question = self.draft().text.trim().to_owned();
-        if question.is_empty() || self.waiting().is_some() || self.back.is_none() {
-            return;
+        if self.ask_for(question, tx) {
+            *self.draft() = TextEdit::new("");
+        }
+    }
+
+    /// Asks in the open chat or in a new one. `false`: not possible right now.
+    fn ask_for(&mut self, question: String, tx: &mut Tx) -> bool {
+        // Before Hex has given the recording an id, there is nothing to ask about.
+        let draft = self.open.as_ref().is_some_and(|o| live::is_draft(&o.id));
+        if question.is_empty() || self.waiting().is_some() || self.back.is_none() || draft {
+            return false;
         }
         // Counts up even if the clock is set back.
         let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_micros() as i64);
@@ -598,13 +653,12 @@ impl State {
             let scope = self.open.as_ref().map_or(place, |o| Scope::Meeting(o.id.clone()));
             self.show_talk(Talk { id, scope, turns: Vec::new(), offset: Rc::default() }, tx);
         }
-        *self.draft() = TextEdit::new("");
-        let Some(talk) = self.talk_mut() else { return };
-        talk.turns.push(Turn { id, question: question.clone(), reply: Reply::None });
-        let (chat, scope) = (talk.id, talk.scope.clone());
+        let Some(talk) = self.talk_mut() else { return false };
+        talk.turns.push(Turn { id, question, reply: Reply::None, as_of: None });
         tx.scroll_to_bottom_instant(talk.key());
         tx.focus_when_shown(FIELD, false);
-        self.send(chat, scope, id, question);
+        self.send();
+        true
     }
 
     fn talk_mut(&mut self) -> Option<&mut Talk> {
@@ -627,22 +681,31 @@ impl State {
     }
 
     fn ask_again(&mut self) {
-        let Some(talk) = self.talk_mut() else { return };
-        let (chat, scope) = (talk.id, talk.scope.clone());
-        let Some(turn) = talk.turns.last_mut() else { return };
-        turn.reply = Reply::None;
-        let (id, question) = (turn.id, turn.question.clone());
-        self.send(chat, scope, id, question);
+        if let Some(turn) = self.talk_mut().and_then(|t| t.turns.last_mut()) {
+            turn.reply = Reply::None;
+            self.send();
+        }
     }
 
-    /// Every question has a thread and a connection of its own, so neither summaries nor other chats wait.
-    fn send(&mut self, chat: i64, scope: Scope, turn: i64, question: String) {
+    /// Sends the last question of the open chat. Every one has a thread and a connection of its own, so neither
+    /// summaries nor other chats wait.
+    fn send(&mut self) {
+        // The notes go along, also what was written a moment ago.
+        self.save();
+        let as_of = self.open.as_ref().and_then(|o| self.record.elapsed(&o.id));
+        let Some(talk) = self.talk_mut() else { return };
+        let (chat, scope) = (talk.id, talk.scope.clone());
+        let Some(last) = talk.turns.last_mut() else { return };
+        last.as_of = as_of;
+        let asked = Turn { id: last.id, question: last.question.clone(), reply: Reply::None, as_of };
+        let turn = asked.id;
         let Some(back) = &self.back else { return };
+        let hex_dir = back.hex.dir.clone();
         let run = Run { cancel: Arc::default(), text: None, status: "Thinking…" };
         let (app, ask, dir, cancel) = (back.app.clone(), back.ask.clone(), back.dir.clone(), run.cancel.clone());
         self.chat.runs.insert(turn, run);
         back.store.run(move |conn| {
-            let saved = save_question(conn, chat, &scope, turn, &question).and_then(|()| list(conn));
+            let saved = save_question(conn, chat, &scope, &asked).and_then(|()| list(conn));
             let chats = match saved {
                 Ok(chats) => chats,
                 Err(e) => {
@@ -660,7 +723,7 @@ impl State {
                     });
                 };
                 let reply = db::open(&dir)
-                    .and_then(|conn| answer(&conn, &dir, (chat, turn), &*ask, &cancel, show))
+                    .and_then(|conn| answer(&conn, (&dir, &hex_dir), (chat, turn), &*ask, &cancel, show))
                     .unwrap_or_else(|e| Reply::Failed(e.to_string()));
                 app.update(move |s: &mut State, _: &mut Tx| s.answered(turn, reply));
             });
@@ -680,9 +743,9 @@ impl State {
         let Some(back) = &self.back else { return };
         let talks = self.chat.talk.iter().chain(self.open.iter().filter_map(|o| o.talk.as_ref()));
         for id in talks.map(|t| t.id) {
-            let app = back.app.clone();
+            let (app, hex_dir) = (back.app.clone(), back.hex.dir.clone());
             back.store.run(move |conn| {
-                let Ok((_, loaded)) = load(conn, id) else { return };
+                let Ok((_, loaded)) = load(conn, &hex_dir, id) else { return };
                 app.update(move |s: &mut State, _: &mut Tx| {
                     // Only finished answers: one may have arrived or been asked for again in the meantime.
                     for new in loaded.into_iter().filter(|t| matches!(t.reply, Reply::Answer(_))) {
@@ -715,9 +778,9 @@ impl State {
 
     pub fn open_chat(&mut self, id: i64, tx: &mut Tx) {
         let Some(back) = &self.back else { return };
-        let app = back.app.clone();
+        let (app, hex_dir) = (back.app.clone(), back.hex.dir.clone());
         back.store.run(move |conn| {
-            let loaded = load(conn, id);
+            let loaded = load(conn, &hex_dir, id);
             app.update(move |s: &mut State, tx: &mut Tx| match loaded {
                 Ok((scope, turns)) => {
                     let talk = Talk { id, scope, turns, offset: Rc::default() };
@@ -760,7 +823,9 @@ impl State {
     fn open_reference(&mut self, url: &str, tx: &mut Tx) {
         let Some((id, seq)) = url.strip_prefix(LINK).and_then(|u| u.rsplit_once('/')) else { return };
         tx.instant();
-        let (id, seq) = (id.to_owned(), seq.parse().ok());
+        let second = seq.strip_prefix(AT).and_then(|s| s.parse().ok());
+        let line = second.and_then(|s| self.open.as_ref()?.line_at(s));
+        let (id, seq) = (id.to_owned(), line.or(seq.parse().ok()));
         if let Some(open) = self.open.as_mut().filter(|o| o.talk_shown) {
             // The transcript takes the place of the chat for the time being.
             open.to_talk = Some(self.transcript_open);
@@ -792,8 +857,14 @@ impl State {
 }
 
 /// Keys that work everywhere, also while writing in a text.
-pub fn on_key(_: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
+pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if ev.is_command('j') {
+        // Back to the chat the transcript took the place of.
+        if let Some(open) = s.open.as_mut().filter(|o| o.talk.is_some() && !o.talk_shown) {
+            tx.instant();
+            (open.talk_shown, open.to_talk) = (true, None);
+            s.restore_talk(tx);
+        }
         tx.focus_when_shown(FIELD, false);
         return true;
     }
@@ -866,6 +937,24 @@ pub fn field(s: &State, hint: &str, k: &Kit) -> El {
     line.child(send)
 }
 
+/// During a meeting: questions one has no time to type.
+pub fn quick(s: &State, k: &Kit) -> Option<El> {
+    let open = s.open.as_ref().filter(|o| s.record.elapsed(&o.id).is_some())?;
+    if !open.draft.text.trim().is_empty() || s.waiting().is_some() {
+        return None;
+    }
+    let ask = |question: &'static str| {
+        Button::new(question)
+            .variant(ButtonVariant::Neutral)
+            .control_size(ControlSize::Small)
+            .on_press(move |s: &mut State, tx: &mut Tx| _ = s.ask_for(question.into(), tx))
+            .build(k)
+            .radius(12.0)
+            .key(question)
+    };
+    Some(row().key("quick").w_full().flex_wrap().gap(6.0).pb(8.0).children(QUICK.map(ask)))
+}
+
 /// The field at the bottom of a page or column; it has its own space and covers nothing.
 pub fn docked(field: El, margin: f32) -> El {
     col().key("dock").w_full().items_center().child(el().w_full().max_w(760.0).px(margin).pt(6.0).pb(16.0).child(field))
@@ -926,7 +1015,7 @@ fn foot(s: &State, talk: &Talk, margin: f32, k: &Kit) -> El {
         let note = text("The folder of this chat was deleted. You can still read it.");
         return docked(note.font(k.ty.ui).color(k.c.text_muted).wrap(), margin);
     }
-    docked(field(s, "Ask a follow-up question…", k), margin)
+    docked(col().w_full().children(quick(s, k)).child(field(s, "Ask a follow-up question…", k)), margin)
 }
 
 fn thread(s: &State, talk: &Talk, margin: f32, k: &Rc<Kit>) -> El {
@@ -977,7 +1066,17 @@ fn reply(s: &State, turn: &Turn, last: bool, k: &Rc<Kit>) -> El {
     }
     let offer = |line: El| line.children(last.then(|| again("Try again")));
     match &turn.reply {
-        Reply::Answer(text) => markdown(text, false, k),
+        Reply::Answer(text) => {
+            let as_of = turn.as_of.map(|at| {
+                let label = rune::text(format!("as of {}", clock(at)));
+                label
+                    .font(crate::ui::TIME)
+                    .color(k.c.text_faint)
+                    .key("as-of")
+                    .help("How far the meeting was when you asked")
+            });
+            col().w_full().gap(4.0).child(markdown(text, false, k)).children(as_of)
+        }
         Reply::Failed(e) if e == ai::CANCELLED => offer(quiet("Stopped.")),
         Reply::None => offer(quiet("Meety quit before the answer was finished.")),
         Reply::Failed(e) => offer(
@@ -1027,6 +1126,13 @@ mod tests {
         (dir, conn, folder)
     }
 
+    /// No Hex.
+    const NOWHERE: &str = "/nonexistent";
+
+    fn new_turn(id: i64, question: &str) -> Turn {
+        Turn { id, question: question.into(), reply: Reply::None, as_of: None }
+    }
+
     #[test]
     fn services_only_join_when_turned_on_and_leave_the_folder_closed() {
         let (dir, mut conn, folder) = setup("chat-services");
@@ -1041,9 +1147,12 @@ mod tests {
             Ok("Yes (Missive, 2026-03-04) [Missive].".into())
         };
         let run = |conn: &mut Connection, turn, scope: &Scope| {
-            save_question(conn, turn / 10, scope, turn, "Any mail?").unwrap();
+            save_question(conn, turn / 10, scope, &new_turn(turn, "Any mail?")).unwrap();
             let mut states = Vec::new();
-            let reply = answer(conn, &dir, (turn / 10, turn), &ask, &AtomicBool::new(false), |_, s| states.push(s));
+            let reply =
+                answer(conn, (&dir, NOWHERE.as_ref()), (turn / 10, turn), &ask, &AtomicBool::new(false), |_, s| {
+                    states.push(s)
+                });
             let Reply::Answer(text) = reply.unwrap() else { panic!() };
             let (text_seen, mcp) = seen.lock().unwrap().clone();
             (text.to_string(), states, text_seen, mcp)
@@ -1082,7 +1191,7 @@ mod tests {
         let (at, seen) = (format!("{:02}:{:02}", ms / 60_000, ms / 1000 % 60), clock(ms));
         let title = r"Beds \[new\] and \*plans\* for t…";
 
-        let mut all = Links::new(&conn, &Scope::All);
+        let mut all = Links::new(&conn, NOWHERE.as_ref(), &Scope::All);
         let mut check = |text: String, want: String| assert_eq!(all.resolve(&text, true), want, "{text}");
         let link = format!("[{title} · {seen}](<meety:m1/0>)");
         check(format!("Yes [m1@{at}]."), format!("Yes. {link}"));
@@ -1100,7 +1209,7 @@ mod tests {
         check("[x]: http://a.example".into(), "[x]\\: http://a.example".into());
         check("<http://a.example>".into(), "\\<http://a.example>".into());
 
-        let mut one = Links::new(&conn, &Scope::Meeting("m1".into()));
+        let mut one = Links::new(&conn, NOWHERE.as_ref(), &Scope::Meeting("m1".into()));
         assert_eq!(
             one.resolve(&format!("Yes [{at}] [58:00] [m2]."), true),
             format!("Yes [{seen}](<meety:m1/0>) [m2].")
@@ -1124,7 +1233,7 @@ mod tests {
         let mut meeting = db::tests::meeting("v", 1);
         meeting.segments = vec![seg(5_000, "The offer is 40,000 euros.")];
         db::save(&mut conn, &meeting).unwrap();
-        let shown = |conn: &Connection, turn: usize| match &load(conn, 1).unwrap().1[turn].reply {
+        let shown = |conn: &Connection, turn: usize| match &load(conn, NOWHERE.as_ref(), 1).unwrap().1[turn].reply {
             Reply::Answer(a) => a.to_string(),
             r => format!("{r:?}"),
         };
@@ -1133,8 +1242,8 @@ mod tests {
             Ok("Is [00:05].".into())
         };
         let run = |conn: &mut Connection, turn, question: &str| {
-            save_question(conn, 1, &Scope::Meeting("v".into()), turn, question).unwrap();
-            answer(conn, &dir, (1, turn), &ask, &AtomicBool::new(false), |_, _| {}).unwrap()
+            save_question(conn, 1, &Scope::Meeting("v".into()), &new_turn(turn, question)).unwrap();
+            answer(conn, (&dir, NOWHERE.as_ref()), (1, turn), &ask, &AtomicBool::new(false), |_, _| {}).unwrap()
         };
         run(&mut conn, 1, "How much?");
         // As from before versions were recorded.
@@ -1151,8 +1260,8 @@ mod tests {
             assert_eq!(shown(&conn, turn), "Is. [0:05 · outdated](<meety:v/old-5>)");
         }
         // The AI does not get to see the old times again, but a new answer may use the new ones.
-        save_question(&mut conn, 1, &Scope::Meeting("v".into()), 3, "Also this?").unwrap();
-        let (_, input) = input(&conn, 1, 3, &Scope::Meeting("v".into())).unwrap();
+        save_question(&mut conn, 1, &Scope::Meeting("v".into()), &new_turn(3, "Also this?")).unwrap();
+        let (_, input) = input(&conn, NOWHERE.as_ref(), 1, 3, &Scope::Meeting("v".into())).unwrap();
         assert!(input.contains("Answer: Is.\n") && !input.contains("Is [00:05]"), "{input}");
         assert_eq!(run(&mut conn, 3, "Also this?"), Reply::Answer("Is. [0:05](<meety:v/0>)".into()));
 
@@ -1164,8 +1273,8 @@ mod tests {
             db::save(conn, meeting).unwrap();
             Ok("Is [00:09].".into())
         };
-        save_question(&mut conn, 1, &Scope::Meeting("v".into()), 4, "Now?").unwrap();
-        let reply = answer(&conn, &dir, (1, 4), &ask, &AtomicBool::new(false), |_, _| {}).unwrap();
+        save_question(&mut conn, 1, &Scope::Meeting("v".into()), &new_turn(4, "Now?")).unwrap();
+        let reply = answer(&conn, (&dir, NOWHERE.as_ref()), (1, 4), &ask, &AtomicBool::new(false), |_, _| {}).unwrap();
         assert_eq!(reply, Reply::Answer("Is. [0:09 · outdated](<meety:v/old-9>)".into()));
     }
 
@@ -1185,9 +1294,11 @@ mod tests {
             Ok(serde_json::to_string(&*asked.lock().unwrap()).unwrap())
         };
         let mut run = |chat, turn, scope: &Scope, question| {
-            save_question(&mut conn, chat, scope, turn, question).unwrap();
+            save_question(&mut conn, chat, scope, &new_turn(turn, question)).unwrap();
             let mut seen = Vec::new();
-            let reply = answer(&conn, &dir, (chat, turn), &ask, &AtomicBool::new(false), |t, s| seen.push((t, s)));
+            let reply = answer(&conn, (&dir, NOWHERE.as_ref()), (chat, turn), &ask, &AtomicBool::new(false), |t, s| {
+                seen.push((t, s))
+            });
             assert_eq!(seen, [(None, "Reading summaries…")]);
             assert!(matches!(reply.unwrap(), Reply::Answer(_)));
             let sql = "SELECT answer FROM turns WHERE id = ?1";
@@ -1214,13 +1325,15 @@ mod tests {
     fn a_deleted_folder_never_widens_its_chat() {
         let (dir, mut conn, folder) = setup("chat-ordner");
         let garden = Scope::Folder(Some(folder));
-        save_question(&mut conn, 1, &garden, 1, "Beds?").unwrap();
+        save_question(&mut conn, 1, &garden, &new_turn(1, "Beds?")).unwrap();
         let undo = filing::delete_folder(&mut conn, folder).unwrap();
         let ask = |_: &ai::Request, _: &AtomicBool, _: &mut dyn FnMut(ai::Event)| panic!("must not ask");
-        let run = |conn: &Connection| answer(conn, &dir, (1, 1), &ask, &AtomicBool::new(false), |_, _| {});
+        let run = |conn: &Connection| {
+            answer(conn, (&dir, NOWHERE.as_ref()), (1, 1), &ask, &AtomicBool::new(false), |_, _| {})
+        };
         assert!(run(&conn).unwrap_err().to_string().contains("no longer exists"));
         filing::undo(&mut conn, &undo).unwrap();
-        assert_eq!(load(&conn, 1).unwrap().0, garden, "undo brings the folder back to its chat");
+        assert_eq!(load(&conn, NOWHERE.as_ref(), 1).unwrap().0, garden, "undo brings the folder back to its chat");
         filing::delete_folder(&mut conn, folder).unwrap();
         assert_ne!(filing::create_folder(&conn, "Other").unwrap(), folder, "never the same id again");
         assert!(run(&conn).is_err());
@@ -1229,16 +1342,16 @@ mod tests {
     #[test]
     fn chats_can_be_reopened_deleted_and_brought_back() {
         let (_, mut conn, _) = setup("chat-liste");
-        save_question(&mut conn, 1, &Scope::All, 1, "First?").unwrap();
-        save_question(&mut conn, 2, &Scope::Meeting("m2".into()), 2, "Second?").unwrap();
-        save_question(&mut conn, 1, &Scope::All, 3, "Third?").unwrap();
+        save_question(&mut conn, 1, &Scope::All, &new_turn(1, "First?")).unwrap();
+        save_question(&mut conn, 2, &Scope::Meeting("m2".into()), &new_turn(2, "Second?")).unwrap();
+        save_question(&mut conn, 1, &Scope::All, &new_turn(3, "Third?")).unwrap();
         conn.execute("UPDATE turns SET error = 'No network' WHERE id = 3", []).unwrap();
         let ids = |conn: &Connection| list(conn).unwrap().iter().map(|c| c.id).collect::<Vec<_>>();
         assert_eq!(ids(&conn), [1, 2]);
-        let (scope, turns) = load(&conn, 1).unwrap();
+        let (scope, turns) = load(&conn, NOWHERE.as_ref(), 1).unwrap();
         assert_eq!((scope, turns.len(), &turns[1].reply), (Scope::All, 2, &Reply::Failed("No network".into())));
-        save_question(&mut conn, 1, &Scope::All, 3, "Third?").unwrap();
-        assert_eq!(load(&conn, 1).unwrap().1[1].reply, Reply::None, "asked again");
+        save_question(&mut conn, 1, &Scope::All, &new_turn(3, "Third?")).unwrap();
+        assert_eq!(load(&conn, NOWHERE.as_ref(), 1).unwrap().1[1].reply, Reply::None, "asked again");
         set_deleted(&conn, 1, true).unwrap();
         assert_eq!(ids(&conn), [2]);
         set_deleted(&conn, 1, false).unwrap();
@@ -1246,7 +1359,7 @@ mod tests {
         assert_eq!(ids(&conn), [1, 2]);
         set_deleted(&conn, 1, true).unwrap();
         purge(&conn).unwrap();
-        assert!(load(&conn, 1).is_err());
+        assert!(load(&conn, NOWHERE.as_ref(), 1).is_err());
     }
 
     #[test]
@@ -1313,7 +1426,7 @@ mod tests {
         let mut meeting = db::tests::meeting("m1", 1_767_260_000_000);
         meeting.segments[0].text = "Something else.".into();
         db::save(&mut db::open(&dir).unwrap(), &meeting).unwrap();
-        rt.update(|s, _| s.imported(None, crate::calendar::Access::Denied, true, vec![]));
+        rt.update(|s, tx| s.imported(None, crate::calendar::Access::Denied, true, vec![], tx));
         wait(&mut rt, |s| matches!(reply(s), Reply::Answer(a) if a.contains("outdated")));
         // Within the meeting: the transcript opens, but at no particular line.
         rt.update(|s, tx| s.open_reference("meety:m1/old-0", tx));

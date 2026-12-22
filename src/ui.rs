@@ -26,7 +26,9 @@ use crate::db::{self, Meeting, Transcript};
 use crate::detail::{self, Live, Open, page_key, transcript_key};
 use crate::filing::{self, Library};
 use crate::jobs::Store;
+use crate::live;
 use crate::manage::{self, Manage, Place};
+use crate::record::{self, Recorder};
 use crate::settings::{self, Settings};
 use crate::unsaved::{self, Unsaved};
 
@@ -56,6 +58,7 @@ pub struct Back {
     pub wanted: Sender<String>,
     /// Folder of the database; every chat opens a connection of its own.
     pub dir: PathBuf,
+    pub hex: live::Hex,
     pub ask: Arc<chat::Ask>,
 }
 
@@ -74,6 +77,7 @@ pub struct State {
     query: TextEdit,
     pub open: Option<Open>,
     pub live: Option<Live>,
+    pub record: Recorder,
     /// Meetings the user wants summarized again and the AI has not finished yet.
     pub asked: HashSet<String>,
     /// The transcript is shown; applies to all meetings.
@@ -96,6 +100,8 @@ pub struct State {
 enum HomeRow {
     Day(String),
     Meeting(usize),
+    /// Notes without a meeting, by their place in `Recorder::loose`.
+    Loose(usize),
 }
 
 impl State {
@@ -120,6 +126,7 @@ impl State {
             query: TextEdit::new(""),
             open: None,
             live: None,
+            record: Recorder::default(),
             asked: HashSet::new(),
             transcript_open: false,
             cursor: None,
@@ -179,6 +186,14 @@ impl State {
         let words: Vec<&str> = query.split_whitespace().collect();
         self.home.clear();
         let mut day = None;
+        let everywhere = self.manage.place == Place::All && self.manage.tag.is_none();
+        let loose = self.record.loose.iter().enumerate().filter(|(_, l)| {
+            let title = fold(&record::loose_title(l));
+            let fits = if words.is_empty() { everywhere } else { words.iter().all(|w| title.contains(w)) };
+            // The current recording is in the toolbar.
+            fits && !self.record.is_open(&l.id)
+        });
+        let mut loose = loose.peekable();
         for (i, m) in self.meetings.iter().enumerate() {
             let title = fold(&format!("{} {}", m.title, m.planned.as_deref().unwrap_or_default()));
             let fits = if words.is_empty() {
@@ -193,16 +208,34 @@ impl State {
             if !fits {
                 continue;
             }
-            if day != Some(&m.day) {
-                self.home.push(HomeRow::Day(m.day.clone()));
-                day = Some(&m.day);
+            let newer = std::iter::from_fn(|| loose.next_if(|(_, l)| l.at_ms > m.started_at_ms));
+            let newer = newer.map(|(i, l)| (&l.day, HomeRow::Loose(i)));
+            for (of, row) in newer.collect::<Vec<_>>().into_iter().chain([(&m.day, HomeRow::Meeting(i))]) {
+                if day != Some(of) {
+                    self.home.push(HomeRow::Day(of.clone()));
+                    day = Some(of);
+                }
+                self.home.push(row);
             }
-            self.home.push(HomeRow::Meeting(i));
+        }
+        for (i, l) in loose {
+            if day != Some(&l.day) {
+                self.home.push(HomeRow::Day(l.day.clone()));
+                day = Some(&l.day);
+            }
+            self.home.push(HomeRow::Loose(i));
         }
     }
 
     /// Result of an import pass; also refreshes the open meeting.
-    pub fn imported(&mut self, library: Option<Library>, access: Access, changed: bool, problems: Vec<String>) {
+    pub fn imported(
+        &mut self,
+        library: Option<Library>,
+        access: Access,
+        changed: bool,
+        problems: Vec<String>,
+        tx: &mut Tx,
+    ) {
         if let Some(library) = library {
             self.set_library(library);
         }
@@ -210,21 +243,34 @@ impl State {
         self.scanned = true;
         self.problems = problems;
         if changed {
-            self.load_transcript();
+            self.load_transcript(tx);
             self.reload();
             self.load_choices();
             self.reload_talks();
         }
     }
 
-    pub fn load_transcript(&mut self) {
-        if let (Some(open), Some(reader)) = (&self.open, &self.reader) {
-            let reader = reader.clone();
-            self.transcripts.request(open.id.clone(), move |id| {
-                let lines = db::transcript(&reader.lock().unwrap(), &id).map_err(|e| e.to_string());
-                (id, lines)
-            });
+    pub fn load_transcript(&mut self, tx: &mut Tx) {
+        let (Some(open), Some(reader)) = (&self.open, &self.reader) else { return };
+        let id = open.id.clone();
+        let recorded = !self.meetings.iter().any(|m| m.id == id);
+        if recorded && let Some(transcript) = self.record.transcript(&id) {
+            return self.transcript_loaded(&id, Ok(transcript), tx);
         }
+        let (reader, hex_dir) = (reader.clone(), self.back.as_ref().map(|b| b.hex.dir.clone()));
+        self.transcripts.request(id, move |id| {
+            let lines = match hex_dir.filter(|_| recorded) {
+                // What there is of a recording that never became a meeting.
+                Some(dir) => Ok(live::transcript(&dir, &id)),
+                None => db::transcript(&reader.lock().unwrap(), &id).map_err(|e| e.to_string()),
+            };
+            (id, lines)
+        });
+    }
+
+    pub fn set_loose(&mut self, loose: Vec<live::Loose>) {
+        self.record.loose = loose;
+        self.filter();
     }
 
     pub fn go_home(&mut self, tx: &mut Tx) {
@@ -254,7 +300,7 @@ impl State {
     pub fn listed(&self) -> impl Iterator<Item = &Meeting> {
         self.home.iter().filter_map(|row| match row {
             HomeRow::Meeting(i) => Some(&self.meetings[*i]),
-            HomeRow::Day(_) => None,
+            HomeRow::Day(_) | HomeRow::Loose(_) => None,
         })
     }
 
@@ -312,7 +358,7 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     }
     s.settings_tick(now);
     s.retry(now);
-    s.tick(now) | s.note_faded(now) | changed
+    s.tick(now) | s.note_faded(now) | s.record_tick(tx) | changed
 }
 
 fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
@@ -329,12 +375,13 @@ fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     } else if s.settings.is_some() {
         return settings::on_key(s, ev, tx);
     } else if manage::on_key(s, ev, tx)
+        || record::on_key(s, ev, tx)
         || chat::on_key(s, ev, tx)
         || s.open.is_some() && detail::on_key(s, ev, tx)
         || manage::on_free_key(s, ev, tx)
     {
     } else if let Some(open) = &s.open {
-        let key = if s.transcript_open { transcript_key(&open.id) } else { page_key(&open.id) };
+        let key = if s.transcript_open { transcript_key(&open.page) } else { page_key(&open.page) };
         match ev.key {
             Key::Escape => s.back(tx),
             _ if ev.is_command('[') => s.back(tx),
@@ -396,14 +443,20 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         home(s, k, cx.window_width() - sidebar_width)
     };
     let mut toolbar = Toolbar::new();
+    let trailing = |rest: Option<El>| {
+        row().gap(6.0).center_y().children([record::toolbar(s, k), rest].into_iter().flatten()).key("trailing")
+    };
     if s.settings.is_some() {
+        toolbar = toolbar.trailing(trailing(None));
     } else if s.open.is_some() {
         if let Some(title) = detail::toolbar_title(s) {
             toolbar = toolbar.title(title);
         }
-        toolbar = toolbar.trailing(detail::toolbar(s, k));
+        toolbar = toolbar.trailing(trailing(Some(detail::toolbar(s, k))));
     } else if let Some(talk) = &s.chat.talk {
-        toolbar = toolbar.title(chat::place_name(s, talk)).trailing(chat::actions(k));
+        toolbar = toolbar.title(chat::place_name(s, talk)).trailing(trailing(Some(chat::actions(k))));
+    } else {
+        toolbar = toolbar.trailing(trailing(None));
     }
     if s.settings.is_some() || s.open.is_some() || s.chat.talk.is_some() {
         toolbar = toolbar.leading(
@@ -545,9 +598,9 @@ fn problems(s: &State, k: &Kit) -> Option<El> {
 
 /// `width`: width of the content card.
 fn home(s: &State, k: &Rc<Kit>, width: f32) -> El {
-    if s.meetings.is_empty() && s.problems.is_empty() {
+    if s.meetings.is_empty() && s.home.is_empty() && s.problems.is_empty() {
         return if s.scanned {
-            message(k, "No meetings yet", "Recordings show up here on their own once Hex has transcribed them.")
+            message(k, "No meetings yet", "Record one with ⌘N. What you record in Hex shows up here on its own.")
         } else {
             message(k, "Importing meetings", "This only takes a moment.")
         };
@@ -563,6 +616,7 @@ fn home(s: &State, k: &Rc<Kit>, width: f32) -> El {
         |s, i| match &s.home[i] {
             HomeRow::Day(day) => Cow::Owned(format!("day/{day}")),
             HomeRow::Meeting(m) => Cow::Borrowed(&s.meetings[*m].id),
+            HomeRow::Loose(i) => Cow::Owned(format!("notes/{}", s.record.loose[*i].id)),
         },
         move |s, i| match &s.home[i] {
             HomeRow::Day(day) => {
@@ -576,6 +630,7 @@ fn home(s: &State, k: &Rc<Kit>, width: f32) -> El {
                     .then(|| manage::folder_of(s, m, chosen, if width < 640.0 { 96.0 } else { 160.0 }, &kit));
                 meeting_row(m, chosen, folder, &kit)
             }
+            HomeRow::Loose(i) => record::loose_row(&s.record.loose[*i], &kit),
         },
     );
     let title = match s.manage.place {
@@ -615,19 +670,33 @@ pub fn pressable(line: El, chosen: bool, k: &Kit) -> El {
 fn meeting_row(m: &Meeting, chosen: bool, folder: Option<El>, k: &Kit) -> El {
     let id = m.id.clone();
     let facts = [m.duration_ms.map(duration), m.app.clone()].into_iter().flatten().collect::<Vec<_>>().join(" · ");
+    let line = list_row(&glyphs::FILE_TEXT, m.title.clone(), facts, folder, &m.time, chosen, k)
+        .on_press(move |s: &mut State, tx: &mut Tx| s.row_pressed(id.clone(), tx));
+    col().w_full().child(manage::row_actions(line, m))
+}
+
+pub fn list_row(
+    glyph: &'static rune::Icon,
+    title: String,
+    facts: String,
+    folder: Option<El>,
+    time: &str,
+    chosen: bool,
+    k: &Kit,
+) -> El {
     let tile = row()
         .size(36.0, 36.0)
         .radius(10.0)
         .center()
         .fill(if chosen { k.c.bg_base } else { k.c.layer_02 })
-        .child(icon(&glyphs::FILE_TEXT, 16.0).color(k.c.icon_muted));
+        .child(icon(glyph, 16.0).color(k.c.icon_muted));
     let names = col()
         .grow(1.0)
         .min_w(0.0)
         .gap(1.0)
-        .child(text(m.title.clone()).font(TextStyle::new(14.0, 500.0).lh(20.0)).color(k.c.text_base).truncate())
+        .child(text(title).font(TextStyle::new(14.0, 500.0).lh(20.0)).color(k.c.text_base).truncate())
         .children((!facts.is_empty()).then(|| text(facts).font(k.ty.ui).color(k.c.text_muted).truncate()));
-    let line = pressable(row(), chosen, k)
+    pressable(row(), chosen, k)
         .hover_group()
         .py(9.0)
         .gap(12.0)
@@ -635,9 +704,7 @@ fn meeting_row(m: &Meeting, chosen: bool, folder: Option<El>, k: &Kit) -> El {
         .child(tile)
         .child(names)
         .children(folder)
-        .child(text(m.time.clone()).font(k.ty.ui).color(k.c.text_muted))
-        .on_press(move |s: &mut State, tx: &mut Tx| s.row_pressed(id.clone(), tx));
-    col().w_full().child(manage::row_actions(line, m))
+        .child(text(time.to_owned()).font(k.ty.ui).color(k.c.text_muted))
 }
 
 /// For the title search: case and umlauts do not matter.
@@ -738,7 +805,8 @@ pub mod tests {
             }
             if r.input.contains("wait") { Err(ai::CANCELLED.into()) } else { Ok("Yes [m1@00:00] [00:00].".into()) }
         };
-        let back = Some(Back { app: handle, store, wanted, dir: dir.clone(), ask: Arc::new(ask) });
+        let hex = live::Hex { dir: dir.join("hex"), cli: Some(dir.join("hex-cli")) };
+        let back = Some(Back { app: handle, store, wanted, dir: dir.clone(), hex, ask: Arc::new(ask) });
         let app = app.init(move || State::new(Ok(Arc::new(Mutex::new(conn))), back, None));
         let mut rt = app.headless_runtime((1080.0, 720.0), Env { system_dark: false, scale: 1.0 });
         rt.frame(0.0);
