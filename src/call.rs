@@ -62,6 +62,10 @@ struct Waiting {
     what: What,
     /// When the user said so.
     since: i64,
+    /// The recording that has to end first. Any other one means that the user has decided otherwise.
+    after: Option<String>,
+    /// It took too long, so it no longer starts by itself. This stays until the user has seen it.
+    missed: bool,
 }
 
 enum What {
@@ -296,9 +300,18 @@ impl State {
     }
 
     fn wait_for_hex(&mut self, what: What, tx: &mut Tx) {
-        self.calls.waiting = Some(Waiting { what, since: now() });
+        let after = self.record.current.as_ref().map(|r| r.id.clone());
+        self.calls.waiting = Some(Waiting { what, since: now(), after, missed: false });
         self.record_waiting(tx);
         self.refresh_hud();
+        // Hex may never say anything again.
+        if let (Some(_), Some(back)) = (&self.calls.waiting, &self.back) {
+            let app = back.app.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(PATIENCE as u64 + 1000));
+                app.update(|s: &mut State, tx| s.record_waiting(tx));
+            });
+        }
     }
 
     /// Hex is not done with the last recording and refuses another one until then, so this one is put down to be next.
@@ -309,16 +322,19 @@ impl State {
         }
         if let Some(event) = event {
             // Clicking again changes nothing, another event takes the place.
-            if !self.waits_for(event) {
+            if !self.waits_for(event) || !self.is_next(None) {
                 self.open_event(event, tx);
                 self.record_soon(event, tx);
             }
             return true;
         }
         match self.calls.waiting.as_ref().map(|w| &w.what) {
-            Some(What::Notes(id, _)) => self.open_recording(id.clone(), tx),
-            Some(What::Event(event)) => self.open_event(&event.clone(), tx),
-            None => {
+            Some(What::Notes(id, _)) => {
+                self.open_recording(id.clone(), tx);
+                self.record_missed(tx);
+            }
+            Some(What::Event(event)) if self.is_next(None) => self.open_event(&event.clone(), tx),
+            _ => {
                 let draft = live::draft_id();
                 self.open_recording(draft.clone(), tx);
                 self.wait_for_hex(What::Notes(draft, folder), tx);
@@ -333,7 +349,7 @@ impl State {
 
     /// A recording is put down to be next: for this page, or for any if `None`.
     pub fn is_next(&self, page: Option<&Open>) -> bool {
-        let Some(waiting) = &self.calls.waiting else { return false };
+        let Some(waiting) = self.calls.waiting.as_ref().filter(|w| !w.missed) else { return false };
         page.is_none_or(|open| match &waiting.what {
             What::Notes(id, _) => open.id == *id,
             What::Event(event) => {
@@ -365,18 +381,35 @@ impl State {
         self.refresh_hud();
     }
 
+    /// Once more, for a recording that has not started by itself.
+    pub fn record_missed(&mut self, tx: &mut Tx) {
+        if let Some(waiting) = self.calls.waiting.take_if(|w| w.missed) {
+            self.wait_for_hex(waiting.what, tx);
+        }
+    }
+
     /// Hex takes a new recording only once it is done with the last one.
     pub fn record_waiting(&mut self, tx: &mut Tx) {
-        if self.recording().is_some_and(|_| !self.record.stopping) {
+        let other =
+            |w: &Waiting| self.recording().is_some_and(|r| !self.record.stopping && w.after.as_ref() != Some(&r.id));
+        if self.calls.waiting.as_ref().is_some_and(other) {
             self.calls.waiting = None;
         }
-        let Some(waiting) = self.calls.waiting.take_if(|_| self.record.idle()) else { return };
-        let over = matches!(&waiting.what, What::Event(event) if now() >= event.end_ms);
+        let recording = self.recording().is_some();
+        let (idle, starting) = (self.record.idle(), self.record.starting.is_some());
+        let Some(waiting) = self.calls.waiting.as_mut().filter(|w| !w.missed && !starting) else { return };
+        // If it was over already when the user said so, it goes on longer than planned.
+        let over = matches!(&waiting.what, What::Event(e) if (waiting.since..=now()).contains(&e.end_ms));
         if over || now() - waiting.since > PATIENCE {
             // Nobody counts on it anymore, and a recording must never come as a surprise.
-            self.record.hud.failed("Hex took too long with the last recording, so this one has not started.");
-            return;
+            waiting.missed = true;
+            if recording {
+                self.calls.waiting = None;
+                self.record.hud.failed("The next recording has not started, as this one is still going on.");
+            }
+            return self.refresh_hud();
         }
+        let Some(waiting) = self.calls.waiting.take_if(|_| idle) else { return };
         match &waiting.what {
             What::Event(event) => self.record_event(event, tx),
             What::Notes(id, folder) => self.start(id.clone(), *folder, None),
@@ -387,11 +420,21 @@ impl State {
 
     /// It did not work, so the capsule offers it again.
     pub fn call_failed(&mut self) {
-        let Some(waiting) = self.calls.waiting.take() else { return };
-        if let What::Event(event) = waiting.what {
+        self.offer_again();
+        self.calls.waiting = None;
+        self.refresh_hud();
+    }
+
+    /// Hex may still be stopping the last one, so what is to follow stays. If it is not, the reminder is back.
+    pub fn stop_failed(&mut self) {
+        self.offer_again();
+        self.refresh_hud();
+    }
+
+    fn offer_again(&mut self) {
+        if let Some(Waiting { what: What::Event(event), .. }) = &self.calls.waiting {
             self.calls.answered.retain(|(id, start)| !event.is(id) || *start != event.start_ms);
         }
-        self.refresh_hud();
     }
 
     /// What Hex records right now, no longer while it transcribes.
@@ -408,13 +451,14 @@ impl State {
     }
 
     pub fn call_prompt(&self) -> Option<Prompt> {
-        let recording = self.recording();
-        if self.calls.waiting.is_some() && recording.is_none() {
-            return Some(Prompt::Waiting { starting: self.record.starting.is_some() });
+        let (recording, starting) = (self.recording(), self.record.starting.is_some());
+        let waiting = self.calls.waiting.as_ref().filter(|_| recording.is_none());
+        if waiting.is_some_and(|w| !w.missed) {
+            return Some(Prompt::Waiting { starting });
         }
         let open = |e: &&Event| !self.calls.answered.iter().any(|(id, start)| e.is(id) && *start == e.start_ms);
         let Some(event) = self.calls.due.iter().filter(open).find(|e| !self.records(e)) else {
-            return self.ready_prompt();
+            return waiting.filter(|_| !starting).map(|_| Prompt::Missed).or_else(|| self.ready_prompt());
         };
         let trouble = self.calls.trouble.filter(|_| recording.is_none());
         Some(Prompt::Call { event: event.clone(), recording: recording.is_some(), trouble })
@@ -682,7 +726,58 @@ mod tests {
         rt.update(|s, tx| s.record(tx));
         rt.state.calls.waiting.as_mut().unwrap().since -= PATIENCE + 1;
         recorded(&mut rt, "7-2", "Beet", Status::Finished);
-        assert!(rt.state.call_prompt().is_none() && rt.state.record.starting.is_none());
+        assert!(matches!(rt.state.call_prompt(), Some(Prompt::Missed)) && rt.state.record.starting.is_none());
+        assert!(!rt.state.is_next(rt.state.open.as_ref()));
+        rt.update(|s, tx| s.record_missed(tx));
+        assert!(rt.state.record.starting.is_some(), "only if the user still wants it");
+    }
+
+    #[test]
+    fn keeps_the_promise_although_stopping_seems_to_fail() {
+        let (mut rt, _dir, _ai) = opened("langsam", "Beet");
+        let hex = fake("langsam-hex");
+        answer(&hex, 1, r#"{"status":"error","code":"timeout","message":"Hex did not answer in time"}"#);
+        rt.state.back.as_mut().unwrap().hex = hex.clone();
+        let next = event("a", -4);
+        recorded(&mut rt, "7-1", "Etwas anderes", Status::Recording);
+        rt.update(|s, _| s.remind(vec![next.clone()], None));
+        rt.update(|s, tx| s.switch_to(&next, tx));
+        wait(&mut rt, |s| !s.record.stopping);
+        assert!(matches!(rt.state.call_prompt(), Some(Prompt::Call { recording: true, .. })), "it can be tried again");
+        answer(&hex, 0, r#"{"version":6,"status":"done","changed":true,"id":"7-2"}"#);
+        rt.update(|s, _| s.remind(vec![], None));
+        recorded(&mut rt, "7-1", "Etwas anderes", Status::Recording);
+        recorded(&mut rt, "7-1", "Etwas anderes", Status::Transcribing);
+        assert!(matches!(rt.state.call_prompt(), Some(Prompt::Waiting { .. })));
+        recorded(&mut rt, "7-1", "Etwas anderes", Status::Finished);
+        wait(&mut rt, |s| s.record.is_current("7-2"));
+        assert!(rt.state.calls.waiting.is_none());
+    }
+
+    #[test]
+    fn says_so_if_hex_never_gets_done() {
+        let (mut rt, _dir, _ai) = opened("nie", "Beet");
+        recorded(&mut rt, "7-1", "Etwas anderes", Status::Transcribing);
+        rt.update(|s, tx| s.record(tx));
+        let page = rt.state.open.as_ref().unwrap().id.clone();
+        rt.state.calls.waiting.as_mut().unwrap().since -= PATIENCE + 1;
+        rt.update(|s, tx| s.record_waiting(tx));
+        assert!(matches!(rt.state.call_prompt(), Some(Prompt::Missed)), "without any news from Hex");
+        rt.update(|s, tx| s.record(tx));
+        assert!(matches!(rt.state.call_prompt(), Some(Prompt::Waiting { .. })), "the user still wants it");
+        assert_eq!(rt.state.open.as_ref().unwrap().id, page);
+
+        let mut over = event("a", -40);
+        rt.update(|s, tx| s.record_event(&over, tx));
+        assert!(rt.state.is_next(None), "it goes on longer than planned");
+        rt.state.calls.waiting.as_mut().unwrap().since -= 20 * MINUTE;
+        rt.update(|s, tx| s.record_waiting(tx));
+        assert!(matches!(rt.state.call_prompt(), Some(Prompt::Missed)));
+        over.id = "b".into();
+        rt.update(|s, _| s.remind(vec![over], None));
+        assert!(matches!(rt.state.call_prompt(), Some(Prompt::Call { .. })), "the next call goes first");
+        recorded(&mut rt, "7-9", "Von Hand", Status::Recording);
+        assert!(rt.state.calls.waiting.is_none(), "recorded after all");
     }
 
     #[test]

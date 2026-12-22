@@ -109,6 +109,8 @@ pub enum Prompt {
     Call { event: Event, recording: bool, trouble: Option<Trouble> },
     /// The user wants an event recorded, and Hex has to finish something first or is `starting` it.
     Waiting { starting: bool },
+    /// Hex took too long for that, so nothing is being recorded, and nothing starts by itself anymore.
+    Missed,
     /// The call seems to be over, and the recording ends at this time.
     Ending { at: i64 },
     /// Nothing to decide: the notes of the last recording are there, for some seconds.
@@ -126,6 +128,7 @@ impl Prompt {
             Prompt::Ready { steps: 0 } => ("Notes ready".into(), String::new()),
             Prompt::Ready { steps: 1 } => ("Notes ready".into(), "1 next step".into()),
             Prompt::Ready { steps } => ("Notes ready".into(), format!("{steps} next steps")),
+            Prompt::Missed => ("Not recording".into(), "Hex took too long with the last one".into()),
             Prompt::Waiting { .. } => ("Not recording yet".into(), "Starts when Hex is done with the last one".into()),
             Prompt::Call { event, recording: true, .. } => {
                 let next = format!("Next call {}", call::when(event.start_ms, now()));
@@ -756,6 +759,7 @@ fn view(h: &Hud, _: &mut Cx<Hud>) -> El {
                 Some(Prompt::Call { event, .. }) => call::when(event.start_ms, now()),
                 Some(Prompt::Waiting { starting: true }) => "Starting…".into(),
                 Some(Prompt::Ready { .. }) => "Notes ready".into(),
+                Some(Prompt::Missed) => "Not recording".into(),
                 _ => "Waiting for Hex".into(),
             };
             let glyph = if ready.is_some() { &glyphs::CHECK } else { &glyphs::CALENDAR };
@@ -801,7 +805,7 @@ fn view(h: &Hud, _: &mut Cx<Hud>) -> El {
     // Without a link there is a row for that.
     let leads = match &question {
         Some(Prompt::Call { event, recording: false, .. }) => calendar::join_link(event).is_some(),
-        Some(Prompt::Waiting { .. }) => false,
+        Some(Prompt::Waiting { .. } | Prompt::Missed) => false,
         _ => true,
     };
     // What follows from the call, and with the pointer what a click does.
@@ -910,6 +914,13 @@ fn questions(h: &Hud, prompt: Option<&Prompt>) -> Option<(&'static str, Vec<El>)
             let drop = row("drop", &glyphs::CLOSE, "Don’t record", false)
                 .on_press(|h: &mut Hud, tx: &mut Tx| h.answer(tx, |s, _| s.drop_waiting()));
             Some(("waiting", vec![title, drop]))
+        }
+        Prompt::Missed => {
+            let record = row("record", &RECORD, "Record now", true)
+                .on_press(|h: &mut Hud, tx: &mut Tx| h.answer(tx, |s, tx| s.record_missed(tx)));
+            let drop = row("drop", &glyphs::CLOSE, "Don’t record", false)
+                .on_press(|h: &mut Hud, tx: &mut Tx| h.answer(tx, |s, _| s.drop_waiting()));
+            Some(("missed", vec![title, record, drop]))
         }
         Prompt::Call { event, recording, trouble } => {
             let link = calendar::join_link(event);

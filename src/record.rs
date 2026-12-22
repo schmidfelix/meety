@@ -252,8 +252,7 @@ impl State {
             app.update(move |s: &mut State, tx: &mut Tx| {
                 if let (Err(e), true) = (result, s.record.is_current(&id)) {
                     s.record.stopping = false;
-                    s.call_failed();
-                    s.refresh_hud();
+                    s.stop_failed();
                     s.record.hud.failed(&e);
                     s.failed(e, tx);
                 }
