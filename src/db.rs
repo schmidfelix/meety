@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, Transaction, TransactionBehavior, params};
 
-use crate::{summary, trash};
+use crate::{spelling, summary, trash};
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
@@ -258,6 +258,15 @@ const MIGRATIONS: &[&str] = &[
         calls    INTEGER NOT NULL,
         -- JSON, empty list: nothing worth knowing. NULL: no usable answer yet.
         points   TEXT
+    ) WITHOUT ROWID;
+",
+    "
+    -- Misheard names in one meeting. segments keeps what Hex wrote; see spelling.rs.
+    CREATE TABLE corrections (
+        meeting_id TEXT NOT NULL REFERENCES meetings(id) ON DELETE CASCADE,
+        heard      TEXT NOT NULL,
+        correct    TEXT NOT NULL,
+        PRIMARY KEY (meeting_id, heard)
     ) WITHOUT ROWID;
 ",
 ];
@@ -534,16 +543,12 @@ fn save_details(tx: &Transaction, m: &NewMeeting) -> Result<()> {
     }
     tx.execute("DELETE FROM speakers WHERE meeting_id = ?1", [&m.id])?;
     tx.execute("DELETE FROM segments WHERE meeting_id = ?1", [&m.id])?;
-    // ponytail: scans the whole index because meeting_id is not indexed there. Only happens on
-    // import; from a few hundred thousand lines, a mapping table rowid -> meeting.
-    tx.execute("DELETE FROM search WHERE meeting_id = ?1 AND kind = 'segment'", [&m.id])?;
     index_title(tx, &m.id)?;
 
     let mut speaker = tx.prepare("INSERT OR REPLACE INTO speakers (meeting_id, key, name) VALUES (?1, ?2, ?3)")?;
     for (key, name) in &m.speakers {
         speaker.execute([&m.id, key, name])?;
     }
-    let mut index = tx.prepare("INSERT INTO search (text, meeting_id, kind, seq) VALUES (?1, ?2, ?3, ?4)")?;
     let mut segment = tx.prepare(
         "INSERT INTO segments (meeting_id, seq, source, speaker, start_ms, end_ms, text)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
@@ -551,7 +556,18 @@ fn save_details(tx: &Transaction, m: &NewMeeting) -> Result<()> {
     for (seq, s) in m.segments.iter().enumerate() {
         let seq = seq as i64;
         segment.execute(params![m.id, seq, s.source, s.speaker, s.start_ms, s.end_ms, s.text])?;
-        index.execute(params![s.text, m.id, "segment", seq])?;
+    }
+    index_transcript(tx, &m.id)
+}
+
+/// Makes the transcript searchable as it is shown, with misheard names corrected.
+// ponytail: scans the whole index because meeting_id is not indexed there. Only happens on import and after a
+// correction; from a few hundred thousand lines, a mapping table rowid -> meeting.
+pub fn index_transcript(tx: &Transaction, id: &str) -> Result<()> {
+    tx.execute("DELETE FROM search WHERE meeting_id = ?1 AND kind = 'segment'", [id])?;
+    let mut index = tx.prepare("INSERT INTO search (text, meeting_id, kind, seq) VALUES (?1, ?2, 'segment', ?3)")?;
+    for line in transcript_in(tx, id)?.lines {
+        index.execute(params![line.text, id, line.seq])?;
     }
     Ok(())
 }
@@ -718,9 +734,13 @@ pub fn meetings(conn: &Connection) -> Result<Vec<Meeting>> {
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
+/// The transcript with the user's names for the speakers and corrected spellings.
 pub fn transcript(conn: &Connection, id: &str) -> Result<Transcript> {
     // Version and lines from the same state, even if the import comes in between.
-    let conn = conn.unchecked_transaction()?;
+    transcript_in(&conn.unchecked_transaction()?, id)
+}
+
+pub fn transcript_in(conn: &Transaction, id: &str) -> Result<Transcript> {
     let version = conn.query_row("SELECT transcript_version FROM meetings WHERE id = ?1", [id], |r| r.get(0))?;
     let mut q = conn.prepare(
         "WITH g AS (SELECT *, CASE source WHEN 'system' THEN coalesce(speaker, 'system') ELSE source END AS key
@@ -735,7 +755,12 @@ pub fn transcript(conn: &Connection, id: &str) -> Result<Transcript> {
         let speaker = name.unwrap_or_else(|| if key == ME { "Me" } else { "Others" }.into());
         Ok(Segment { seq: r.get(0)?, key, speaker, start_ms: r.get(3)?, text: r.get(4)? })
     })?;
-    Ok(Transcript { version, lines: rows.collect::<rusqlite::Result<_>>()? })
+    let mut lines: Vec<Segment> = rows.collect::<rusqlite::Result<_>>()?;
+    let corrections = spelling::corrections(conn, id)?;
+    if !corrections.is_empty() {
+        lines.iter_mut().for_each(|l| l.text = spelling::corrected(&l.text, &corrections));
+    }
+    Ok(Transcript { version, lines })
 }
 
 /// Sets the name of a speaker for this meeting; empty restores the one from Hex.

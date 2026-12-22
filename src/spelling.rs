@@ -1,12 +1,12 @@
 //! Names the speech recognition gets wrong: teaches them to Hex through its vocabulary, which also applies to meetings
-//! from the next piece of audio on.
+//! from the next piece of audio on, and corrects them in existing meetings without touching what Hex wrote.
 
 use std::ops::Range;
 
-use rusqlite::Connection;
+use rusqlite::{Connection, TransactionBehavior};
 use serde_json::Value;
 
-use crate::db::Result;
+use crate::db::{self, Result};
 use crate::live::{Hex, clean};
 
 /// Hex's own limit for terms and spellings.
@@ -113,6 +113,57 @@ pub fn warning(conn: &Connection, heard: &str, correct: &str) -> Result<Option<S
     })
 }
 
+/// Misheard and correct, for one meeting.
+pub type Corrections = Vec<(String, String)>;
+
+/// Shows `heard` as `correct` in this meeting from now on: in the transcript, in search, for the AI and thus in the
+/// next summary. Returns the number of lines with it; if there is none, nothing is stored. To undo it, pass what
+/// `corrections` said before to `set_corrections`.
+pub fn correct(conn: &mut Connection, id: &str, heard: &str, correct: &str) -> Result<usize> {
+    let (heard, correct) = check(heard, correct)?;
+    let lines = db::transcript(conn, id)?.lines;
+    let count = lines.iter().filter(|l| !find(&l.text, &[&heard]).is_empty()).count();
+    if count > 0 {
+        let mut all = corrections(conn, id)?;
+        // The user sees earlier corrections, so `heard` may be the result of one.
+        all.iter_mut().filter(|(_, c)| same(c, &heard)).for_each(|(_, c)| c.clone_from(&correct));
+        all.retain(|(h, _)| !same(h, &heard));
+        all.push((heard, correct));
+        set_corrections(conn, id, &all)?;
+    }
+    Ok(count)
+}
+
+pub fn corrections(conn: &Connection, id: &str) -> Result<Corrections> {
+    let mut q = conn.prepare("SELECT heard, correct FROM corrections WHERE meeting_id = ?1 ORDER BY heard")?;
+    Ok(q.query_map([id], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?)
+}
+
+/// Replaces all corrections of a meeting; without any, it shows again what Hex wrote.
+pub fn set_corrections(conn: &mut Connection, id: &str, all: &Corrections) -> Result<()> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    tx.execute("DELETE FROM corrections WHERE meeting_id = ?1", [id])?;
+    for (heard, correct) in all {
+        tx.execute("INSERT INTO corrections VALUES (?1, ?2, ?3)", [id, heard, correct])?;
+    }
+    db::index_transcript(&tx, id)?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// `text` with every misheard name replaced.
+pub fn corrected(text: &str, all: &Corrections) -> String {
+    // Correct names are looked for as well: with "Next" for "Next.js", an existing "Next.js" stays whole.
+    let names: Vec<&str> = all.iter().map(|(h, _)| h.as_str()).chain(all.iter().map(|(_, c)| c.as_str())).collect();
+    let (mut out, mut at) = (String::new(), 0);
+    for (range, i) in find(text, &names) {
+        out += &text[at..range.start];
+        out += &all[i % all.len()].1;
+        at = range.end;
+    }
+    out + &text[at..]
+}
+
 fn same(a: &str, b: &str) -> bool {
     a.to_lowercase() == b.to_lowercase()
 }
@@ -190,6 +241,38 @@ mod tests {
         assert!(hex.teach("Ana", "Anna").unwrap_err().contains("not running"));
         answer(&hex, 0, "{\"status\":\"done\"}");
         assert!(hex.teach("Ana", "Anna").is_err(), "no list, no change");
+    }
+
+    #[test]
+    fn corrections_show_everywhere_and_the_original_stays() {
+        let mut conn = db::open(&crate::hex::tests::temp_dir("korrektur")).unwrap();
+        let mut m = db::tests::meeting("m1", 1);
+        let original = "Frau Quarzig, QUARZIG und Quarzigs. Next, next.js";
+        m.segments[0].text = original.into();
+        db::save(&mut conn, &m).unwrap();
+        let shown = |c: &Connection| db::transcript(c, "m1").unwrap().lines[0].text.clone();
+        let hits = db::tests::hits;
+        assert_eq!(correct(&mut conn, "m1", "fehlt", "Anna").unwrap(), 0);
+        assert!(corrections(&conn, "m1").unwrap().is_empty());
+        assert_eq!(correct(&mut conn, "m1", "quarzig", "Kwarcik").unwrap(), 1);
+        assert_eq!(correct(&mut conn, "m1", "next", "Next.js").unwrap(), 1);
+        let first = "Frau Kwarcik, Kwarcik und Quarzigs. Next.js, Next.js";
+        assert_eq!(shown(&conn), first);
+        assert_eq!((hits(&conn, "Kwarcik"), hits(&conn, "Quarzig,")), (1, 0));
+        // Corrected once more, from what is shown now, and undone.
+        let before = corrections(&conn, "m1").unwrap();
+        assert_eq!(correct(&mut conn, "m1", "Kwarcik", "Kwarczik").unwrap(), 1);
+        assert_eq!(shown(&conn), first.replace("Kwarcik", "Kwarczik"));
+        set_corrections(&mut conn, "m1", &before).unwrap();
+        assert_eq!(shown(&conn), first);
+
+        // Survives a new import, and references stay valid.
+        db::save(&mut conn, &m).unwrap();
+        assert_eq!((shown(&conn).as_str(), hits(&conn, "Kwarcik")), (first, 1));
+        assert_eq!(db::transcript(&conn, "m1").unwrap().version, 1);
+        set_corrections(&mut conn, "m1", &vec![]).unwrap();
+        assert_eq!(shown(&conn), original);
+        assert_eq!((hits(&conn, "Kwarcik"), hits(&conn, "Quarzig,")), (0, 1));
     }
 
     #[test]
