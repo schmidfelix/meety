@@ -418,9 +418,10 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         s.regenerate(false, tx);
     } else if ev.is_command('e') {
         // Belege der Zeile, in der der Cursor steht.
-        tx.read_reveal_caret(DOC, |s: &mut State, rect, tx| {
-            if let (Some(rect), Some(byte)) = (rect, s.open.as_ref().map(|o| o.doc.range().1)) {
-                s.show_sources(byte, rect, tx);
+        let Some(byte) = s.open.as_ref().map(|o| o.doc.range().1) else { return true };
+        tx.text_line(DOC, byte, move |s: &mut State, line, tx| {
+            if let Some(line) = line {
+                s.show_sources(byte, line.rect, tx);
             }
         });
     } else {

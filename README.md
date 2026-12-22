@@ -2,6 +2,8 @@
 
 Macht aus den Meeting-Transkripten von Hex eine durchsuchbare Mac-App. Gebaut in Rust mit [Rune](https://github.com/anomalyco/rune). Neue Aufnahmen erscheinen von selbst, sobald Hex sie fertig transkribiert hat. Meety liest den Hex-Ordner nur und schreibt nie hinein.
 
+Jedes neue Meeting fasst Meety über die angemeldete `claude`-CLI zusammen. Dabei geht das Transkript an Anthropic. Zusammenfassung, Titel und Sprechernamen lassen sich in der App ändern; jeder Stichpunkt trägt seine Belege aus dem Transkript.
+
 ## Bauen, starten, testen
 
 Nötig ist nur Nix, alles Weitere bringt `flake.nix` mit. Der erste Bau dauert einige Minuten.
@@ -20,6 +22,7 @@ nix develop -c ./bundle.sh          # target/bundle/Meety.app, lokal signiert
 | `MEETY_DATA_DIR` | Ordner von `meety.db` | `~/Library/Application Support/Meety` |
 | `MEETY_HEX_DIR` | Meetings von Hex | `~/Library/Application Support/hex/meetings` |
 | `MEETY_APPEARANCE` | `hell` oder `dunkel` erzwingen | wie das System |
+| `MEETY_TEST_ANTWORT` | nur Debug: Datei statt KI-Antwort; beginnt sie mit `FEHLER`, schlägt der Aufruf fehl | echte KI |
 
 ## Im Hintergrund prüfen
 
@@ -30,7 +33,7 @@ MEETY_DATA_DIR=/tmp/meety-test target/debug/meety --snap start.png --theme dark
 MEETY_DATA_DIR=/tmp/meety-test target/debug/meety --snap suche.png --script eingaben.json --realtime --at 1.8
 ```
 
-`eingaben.json` ist eine Liste wie `[{"t":0.6,"type":"key","name":"k","cmd":true},{"t":0.8,"type":"type","text":"plan"}]`. `--realtime` ist nötig, sobald Import oder Hintergrundabfragen mitspielen. Für Messungen mit `--release --features rune/tooling` bauen. Natives Glas ist so nicht zu sehen, dort steht eine deckende Ersatzfarbe.
+`eingaben.json` ist eine Liste wie `[{"t":0.6,"type":"key","name":"k","cmd":true},{"t":0.8,"type":"type","text":"plan"}]`. `--realtime` ist nötig, sobald Import oder Hintergrundabfragen mitspielen. Ohne `MEETY_TEST_ANTWORT` ruft jeder Lauf mit `--realtime` für offene Meetings wirklich die KI auf. Für Messungen mit `--release --features rune/tooling` bauen. Natives Glas ist so nicht zu sehen, dort steht eine deckende Ersatzfarbe.
 
 Echte Meeting-Inhalte gehören nicht ins Repo, auch nicht als Bildschirmfoto oder Testdaten.
 
@@ -38,5 +41,9 @@ Echte Meeting-Inhalte gehören nicht ins Repo, auch nicht als Bildschirmfoto ode
 
 - `src/db.rs`: SQLite, Migrationen, Volltextindex
 - `src/hex.rs`: Import aus dem Hex-Ordner
-- `src/ui.rs`: Zustand, Ansichten, Tasten
+- `src/ai.rs`, `prompts/`: Aufruf der `claude`-CLI und Zerlegen ihrer Antwort
+- `src/summary.rs`: Zusammenfassung als Editortext, Belege und Kästchen
+- `src/jobs.rs`: Schreiber und Zusammenfassen im Hintergrund
+- `src/ui.rs`: Zustand, Liste, Suche, Tasten
+- `src/detail.rs`: Seite eines Meetings
 - `DESIGN.md`: Regeln für die Gestaltung

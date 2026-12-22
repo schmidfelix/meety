@@ -45,6 +45,7 @@ fn hash(s: &str) -> u32 {
 /// Transkriptzeile.
 pub fn document(lines: &[ai::Line], version: i64, seqs: &[i64]) -> TextEdit {
     let (mut text, mut marks, mut blocks) = (String::new(), Vec::new(), Vec::new());
+    let mut people: Vec<&str> = Vec::new();
     let pill = |text: &mut String, marks: &mut Vec<MarkRange>, id: String| {
         let start = text.len();
         text.push_str(LABEL);
@@ -64,6 +65,14 @@ pub fn document(lines: &[ai::Line], version: i64, seqs: &[i64]) -> TextEdit {
         } else {
             (Block::Paragraph, body, None)
         };
+        // Die KI hält die Grenze nicht immer ein. Das Wichtigste steht oben, also entfällt der Rest.
+        if todo.is_some() {
+            let person = body.split_once(':').map_or("", |(who, _)| who.trim());
+            if people.len() == 8 || people.iter().filter(|p| **p == person).count() == 3 {
+                continue;
+            }
+            people.push(person);
+        }
         if !blocks.is_empty() {
             text.push('\n');
         }
@@ -217,6 +226,16 @@ mod tests {
         for bad in ["", "q", "q1", "q1:zz:1", "q1:ff:", "q1:ff:1,x", "todo"] {
             assert_eq!(Source::parse(bad), None, "{bad}");
         }
+    }
+
+    #[test]
+    fn todo_lists_stay_short() {
+        let md: String =
+            (0..5).flat_map(|i| ["Ich", "Anna", "Ben"].map(|p| format!("- [ ] {p}: Aufgabe {i}\n"))).collect();
+        let e = document(&ai::lines(&md, "", 0, true), 1, &[]);
+        assert_eq!(e.pills().count(), 8);
+        assert_eq!(e.text.matches("Ich:").count(), 3);
+        assert!(e.text.contains("Ich: Aufgabe 0") && !e.text.contains("Aufgabe 3"));
     }
 
     #[test]
