@@ -1054,8 +1054,7 @@ pub fn setting(s: &State, k: &Rc<Kit>) -> El {
     let on = !s.record.hud.off;
     let muted = |s: String| text(s).font(k.ty.ui).color(k.c.text_muted).wrap();
     let about = "A small timer above all windows while Hex records, with a button to stop. It takes the place of \
-                 Hex’s own indicator, which Meety turns off once and puts back when you turn this off. While Meety \
-                 is not running, neither shows.";
+                 Hex’s own indicator, which Meety puts back when you turn this off.";
     let state = text(if on { "On" } else { "Off" }).font(BODY).color(k.c.text_base);
     let problem =
         s.record.hud.problem.as_ref().map(|e| {
@@ -1079,7 +1078,7 @@ pub fn setting(s: &State, k: &Rc<Kit>) -> El {
     let ends = on.then(|| {
         let ends = !s.record.hud.by_hand;
         let what = text("Stop when the call is over").font(BODY).color(k.c.text_base);
-        let how = "Once the call app is done and nobody speaks, the capsule says so for a minute, and one click keeps \
+        let how = "Once the call app is done and nobody speaks, the overlay says so for a minute, and one click keeps \
                    recording. Where Hex stops by itself, Meety leaves it to Hex.";
         let words = col().child(what).child(muted(how.into()));
         line(words, button(ends, "auto-stop", "stopping when the call is over", State::set_auto_stop))

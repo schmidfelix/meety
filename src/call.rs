@@ -477,7 +477,7 @@ pub fn setting(s: &State, k: &Rc<Kit>) -> El {
     let calls = &s.calls;
     let minutes = calls.minutes.unwrap_or(DEFAULT_LEAD);
     let muted = |s: String| text(s).font(k.ty.ui).color(k.c.text_muted).wrap();
-    let about = "Shortly before an event with guests or a link, the capsule offers to open the call in your browser and \
+    let about = "Shortly before an event with guests or a link, the overlay offers to open the call in your browser and \
                  to record it. Nothing starts without a click, and during a recording it never names the event.";
     let chips = LEADS.map(|lead| {
         let on = lead == minutes;

@@ -148,7 +148,7 @@ pub fn offer(s: &State, k: &Kit) -> Option<El> {
     let words = "Meety only reminds you of calls while it is running. Open it at login?";
     let words = text(words).font(k.ty.ui).color(k.c.text_muted).wrap().grow(1.0).min_w(0.0);
     let yes = button("Open at login", "login-yes", ButtonVariant::Outline);
-    let no = button("Not now", "login-no", ButtonVariant::Ghost);
+    let no = button("Not now", "login-no", ButtonVariant::Ghost).mr(-10.0);
     let line = row().w_full().gap(8.0).pt(10.0).center_y().child(words).key("offer-login");
     Some(
         line.child(yes.on_press(|s: &mut State, _: &mut Tx| s.open_at_login(true)))

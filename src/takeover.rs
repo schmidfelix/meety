@@ -36,7 +36,7 @@ pub const INDICATOR: Change = Change {
     note: "hex_indicator_before",
     to: false,
     what: "Recording indicator",
-    why: "Turned off, as the capsule shows the same.",
+    why: "Turned off, as the overlay shows the same.",
 };
 pub const REMINDER: Change = Change {
     key: live::REMINDER,
