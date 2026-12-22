@@ -95,6 +95,12 @@ pub fn restore(conn: &mut Connection, batch: i64) -> Result<Vec<String>> {
              (SELECT json_extract(row, '$.event_id') FROM trash WHERE batch = ?1 AND tbl = 'briefings')",
         [batch],
     )?;
+    // Notes whose recording Hex finished after all may have been written anew. Both stay.
+    tx.execute(
+        "UPDATE trash SET row = json_set(row, '$.id', 'draft-' || batch || '-' || rowid)
+         WHERE batch = ?1 AND tbl = 'notes' AND json_extract(row, '$.id') IN (SELECT id FROM notes)",
+        [batch],
+    )?;
     for (table, _) in TABLES {
         bring_back(&tx, table, batch)?;
     }
@@ -323,6 +329,36 @@ mod tests {
             let bytes = std::fs::read(dir.join(name)).unwrap_or_default();
             bytes.windows(6).any(|w| w == "ǂǂǂ".as_bytes())
         })
+    }
+
+    #[test]
+    fn undo_works_whatever_was_written_meanwhile() {
+        let mut c = db::open(&crate::hex::tests::temp_dir("trash-ids")).unwrap();
+        let finish = |c: &mut Connection, id: &str, text: &str| {
+            db::begin_summary(c, id, 1).unwrap();
+            db::finish_summary(c, id, &format!("<p>{id} {text}</p>"), None, "", false).unwrap();
+        };
+        for id in ["m1", "m2", "m3"] {
+            db::save(&mut c, &meeting(id, 1)).unwrap();
+            finish(&mut c, id, "eins");
+        }
+        finish(&mut c, "m1", "zwei");
+        finish(&mut c, "m2", "zwei");
+        let before = dump(&c);
+        delete(&mut c, &["m2".into()], 1).unwrap();
+        finish(&mut c, "m3", "zwei");
+        restore(&mut c, 1).unwrap();
+        c.execute("DELETE FROM versions WHERE meeting_id = 'm3'", []).unwrap();
+        let m2 = |rows: &[String]| rows.iter().filter(|r| r.contains("m2")).cloned().collect::<Vec<_>>();
+        assert_eq!(m2(&dump(&c)), m2(&before));
+
+        live::save_notes(&c, "r1", "<p>alt</p>").unwrap();
+        delete(&mut c, &["r1".into()], 2).unwrap();
+        live::save_notes(&c, "r1", "<p>neu</p>").unwrap();
+        restore(&mut c, 2).unwrap();
+        let mut all: Vec<_> = live::loose_notes(&c).unwrap().into_iter().map(|l| l.html).collect();
+        all.sort();
+        assert_eq!(all, ["<p>alt</p>", "<p>neu</p>"]);
     }
 
     #[test]

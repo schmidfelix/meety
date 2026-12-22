@@ -70,6 +70,8 @@ pub struct Manage {
     pub picker: Option<Picker>,
     pub menu: Option<(MenuFor, f32, f32)>,
     pub note: Option<Note>,
+    /// Deletions whose notice was closed or made way for another one. They keep their time for undo.
+    earlier: Vec<Note>,
     /// Folder that dragged meetings are hovering over.
     drop_on: Option<i64>,
     /// `None`: not known yet.
@@ -134,8 +136,8 @@ pub enum Revert {
     Declined(Vec<String>),
     /// Puts a saved question back in its place.
     Question(usize, Question),
-    /// Brings deleted meetings and notes back. Which ones, all under the same number.
-    Deleted(i64, Vec<String>),
+    /// Brings deleted meetings and notes back, all under this number.
+    Deleted(i64),
     /// Tasks ticked or unticked, one after the other. Taken back one by one.
     Ticks(Vec<Tick>),
     /// The corrections of a meeting before, and what Hex has learned.
@@ -173,6 +175,16 @@ pub struct Note {
     pub instead: Option<(&'static str, Vec<String>, Option<i64>, Scope)>,
     pub next: Option<(Next, String)>,
     pub until: f64,
+}
+
+impl Note {
+    /// What goes for good once the time for undo is up.
+    fn batch(&self) -> Option<i64> {
+        match self.undo {
+            Some(Revert::Deleted(batch) | Revert::Passage { batch, .. }) => Some(batch),
+            _ => None,
+        }
+    }
 }
 
 /// Meetings being dragged.
@@ -309,30 +321,36 @@ impl State {
     }
 
     pub fn note(&mut self, mut note: Note, tx: &mut Tx) {
-        note.until = tx.clock() + NOTE_SECONDS;
-        tx.wake_at(note.until);
+        note.until = note.until.max(tx.clock() + NOTE_SECONDS);
         tx.instant();
         tx.announce(note.text.clone(), LiveRegion::Polite);
-        match self.manage.note.take() {
-            // Something else to say must not make deleting final.
-            Some(Note { text, undo: undo @ Some(Revert::Deleted(..) | Revert::Passage { .. }), .. })
-                if note.undo.is_none() =>
-            {
-                (note.text, note.undo) = (format!("{text} {}", note.text), undo);
+        // Something else to say must not make deleting final.
+        match self.manage.note.take().filter(|n| n.batch().is_some()) {
+            Some(old) if note.undo.is_none() => {
+                note.text = format!("{} {}", old.text, note.text);
+                (note.undo, note.until) = (old.undo, note.until.max(old.until));
             }
-            old => self.expire(old),
+            old => self.manage.earlier.extend(old),
         }
+        tx.wake_at(note.until);
         self.manage.note = Some(note);
     }
 
-    /// The notice is gone and with it the way back: what it deleted now goes for good.
-    fn expire(&self, note: Option<Note>) {
-        if let (Some(Revert::Deleted(batch, _) | Revert::Passage { batch, .. }), Some(back)) =
-            (note.and_then(|n| n.undo), &self.back)
-        {
+    /// Closing the notice does not shorten the time for undo.
+    fn close_note(&mut self, tx: &mut Tx) {
+        tx.instant();
+        if let Some(mut note) = self.manage.note.take().filter(|n| n.batch().is_some()) {
+            note.until = note.until.min(tx.clock() + NOTE_SECONDS);
+            tx.wake_at(note.until);
+            self.manage.earlier.push(note);
+        }
+    }
+
+    /// The way back is gone: what this notice was about now goes for good.
+    fn expire(&self, note: &Note) {
+        if let (Some(batch), Some(back)) = (note.batch(), &self.back) {
             back.store.run(move |conn| {
                 if let Err(e) = trash::purge(conn, Some(batch)) {
-                    // The next start tries again.
                     eprintln!("Cannot remove what was deleted: {e}");
                 }
             });
@@ -453,14 +471,31 @@ impl State {
         self.note(Note { text, undo: Some(Revert::Filing(undo)), instead, next: None, until: 0.0 }, tx);
     }
 
+    /// There is something to take back, even if its notice made way for another one.
+    fn undoable(&self) -> bool {
+        self.manage.note.as_ref().is_some_and(|n| n.undo.is_some()) || !self.manage.earlier.is_empty()
+    }
+
+    /// Takes back the last change. The one before is next.
     pub fn undo(&mut self, tx: &mut Tx) {
-        match self.manage.note.take().and_then(|n| n.undo) {
+        let note = self.manage.note.take_if(|n| n.undo.is_some()).or_else(|| self.manage.earlier.pop());
+        self.manage.note = self.manage.note.take().or_else(|| self.manage.earlier.pop());
+        match note.and_then(|n| n.undo) {
             Some(Revert::Filing(undo)) => self.change(move |conn| filing::undo(conn, &undo), |_, (), _| {}),
             Some(Revert::Chat(id)) => self.delete_chat(id, false),
             Some(Revert::Declined(ids)) => self.decline(ids, false),
             Some(Revert::Question(i, question)) => self.restore_question(i, question),
-            Some(Revert::Deleted(batch, _)) => self.undelete(batch),
-            Some(Revert::Passage { batch, .. }) => self.change(
+            Some(Revert::Deleted(batch)) => self.take_back(
+                Revert::Deleted(batch),
+                move |conn| Ok((trash::restore(conn, batch)?, chat::list(conn)?)),
+                |s, (ids, chats), _| {
+                    s.manage.deleted.retain(|id| !ids.contains(id));
+                    s.chat.list = chats;
+                    s.reload_talks();
+                },
+            ),
+            Some(Revert::Passage { batch, id }) => self.take_back(
+                Revert::Passage { batch, id },
                 move |conn| trash::restore_lines(conn, batch),
                 |s, _, tx| {
                     s.load_transcript(tx);
@@ -496,6 +531,26 @@ impl State {
             }
             None => {}
         }
+    }
+
+    /// Like `change`. If it fails, the offer to undo comes back and stays until it is closed.
+    fn take_back<T: Send + 'static>(
+        &mut self,
+        undo: Revert,
+        work: impl FnOnce(&mut rusqlite::Connection) -> db::Result<T> + Send + 'static,
+        then: impl FnOnce(&mut State, T, &mut Tx) + Send + 'static,
+    ) {
+        self.change(
+            move |conn| Ok(work(conn).map_err(|e| e.to_string())),
+            move |s, result, tx| match result {
+                Ok(value) => then(s, value, tx),
+                Err(e) => {
+                    let text = format!("Cannot undo: {e}");
+                    let note = Note { text, undo: Some(undo), instead: None, next: None, until: f64::INFINITY };
+                    s.note(note, tx);
+                }
+            },
+        );
     }
 
     /// Hides a chat or brings it back; it is only gone for good after the next start.
@@ -558,20 +613,15 @@ impl State {
         if ids.is_empty() {
             return;
         }
-        // One right after the other: undo brings back all of them, instead of the notice of the second making the
-        // first one final.
-        let (batch, all) = match self.manage.note.take_if(|n| matches!(n.undo, Some(Revert::Deleted(..)))) {
-            Some(Note { undo: Some(Revert::Deleted(batch, before)), .. }) => (batch, [before, ids.clone()].concat()),
-            _ => (live::micros(), ids.clone()),
-        };
-        let text = match (self.meeting(&ids[0]), all.len()) {
+        let batch = live::micros();
+        let text = match (self.meeting(&ids[0]), ids.len()) {
             (Some(m), 1) => format!("Deleted “{}”.", m.title),
             (None, 1) => "Deleted the notes.".into(),
             (_, n) => format!("Deleted {n} meetings."),
         };
-        let text = match all.iter().filter(|id| back.hex.dir.join(id).is_dir()).count() {
+        let text = match ids.iter().filter(|id| back.hex.dir.join(id).is_dir()).count() {
             0 => text,
-            1 if all.len() == 1 => text + " Still in Hex until it expires there.",
+            1 if ids.len() == 1 => text + " Still in Hex until it expires there.",
             _ => text + " Still in Hex until they expire there.",
         };
         tx.instant();
@@ -600,10 +650,8 @@ impl State {
                     Ok(chats) => chats,
                     Err(e) => {
                         s.manage.deleted.retain(|id| !ids.contains(id));
-                        if let Some(Note { undo: Some(Revert::Deleted(_, all)), .. }) = &mut s.manage.note {
-                            all.retain(|id| !ids.contains(id));
-                        }
-                        s.manage.note.take_if(|n| matches!(&n.undo, Some(Revert::Deleted(_, all)) if all.is_empty()));
+                        s.manage.earlier.retain(|n| n.batch() != Some(batch));
+                        s.manage.note.take_if(|n| n.batch() == Some(batch));
                         return s.failed(format!("Cannot delete: {e}"), tx);
                     }
                 };
@@ -613,25 +661,18 @@ impl State {
                 s.reload_talks();
             },
         );
-        self.note(Note { text, undo: Some(Revert::Deleted(batch, all)), instead: None, next: None, until: 0.0 }, tx);
-    }
-
-    fn undelete(&mut self, batch: i64) {
-        self.change(
-            move |conn| Ok((trash::restore(conn, batch)?, chat::list(conn)?)),
-            |s, (ids, chats), _| {
-                s.manage.deleted.retain(|id| !ids.contains(id));
-                s.chat.list = chats;
-                s.reload_talks();
-            },
-        );
+        self.note(Note { text, undo: Some(Revert::Deleted(batch)), instead: None, next: None, until: 0.0 }, tx);
     }
 
     /// Runs every frame. `true`: the notice has expired.
     pub fn note_faded(&mut self, now: f64) -> bool {
         let old = self.manage.note.take_if(|n| now >= n.until);
         let faded = old.is_some();
-        self.expire(old);
+        let earlier: Vec<Note> = self.manage.earlier.extract_if(.., |n| now >= n.until).collect();
+        old.iter().chain(&earlier).for_each(|n| self.expire(n));
+        if faded {
+            self.manage.note = self.manage.earlier.pop();
+        }
         faded
     }
 
@@ -993,7 +1034,7 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
 
 /// Keys that only work while no text field needs them.
 pub fn on_free_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
-    if ev.is_command('z') && s.manage.note.as_ref().is_some_and(|n| n.undo.is_some()) {
+    if ev.is_command('z') && s.undoable() {
         tx.instant();
         s.undo(tx);
     } else if ev.key == Key::Escape && s.open.as_ref().is_some_and(|o| o.selected.is_some()) {
@@ -1578,8 +1619,7 @@ fn note_bar(note: &Note, k: &Kit) -> El {
             s.open(id.clone(), None, tx);
             match next {
                 Next::Again => {
-                    let old = s.manage.note.take();
-                    s.expire(old);
+                    s.manage.note = None;
                     s.regenerate(false, tx);
                 }
                 Next::CleanUp => s.show(Overlay::Leftovers { own: false, at }, tx),
@@ -1592,11 +1632,7 @@ fn note_bar(note: &Note, k: &Kit) -> El {
             s.undo(tx);
         }));
     }
-    bar.child(small(&glyphs::CLOSE, "Close", "notice-close", k).on_press(|s: &mut State, tx: &mut Tx| {
-        tx.instant();
-        let old = s.manage.note.take();
-        s.expire(old);
-    }))
+    bar.child(small(&glyphs::CLOSE, "Close", "notice-close", k).on_press(|s: &mut State, tx: &mut Tx| s.close_note(tx)))
 }
 
 fn selection_bar(count: usize, k: &Kit) -> El {
@@ -1942,9 +1978,13 @@ mod tests {
         rt.frame(1.0 / 60.0);
         rt.update(|s, tx| s.delete(vec!["m1".into()], tx));
         rt.update(|s, tx| s.delete(vec!["m2".into()], tx));
-        assert_eq!(note(&rt.state), "Deleted 2 meetings. Still in Hex until they expire there.");
+        assert!(note(&rt.state).starts_with("Deleted “") && shown(&rt.state).is_empty());
+        press(&mut rt, Key::Command('z'), true);
+        wait(&mut rt, |s| shown(s) == ["m2"]);
+        assert!(note(&rt.state).ends_with(" Still in Hex until it expires there."), "the first one is next");
         press(&mut rt, Key::Command('z'), true);
         wait(&mut rt, |s| shown(s) == ["m1", "m2"]);
+        assert!(rt.state.manage.note.is_none());
         press(&mut rt, Key::Command('a'), true);
         press(&mut rt, Key::Backspace, true);
         wait(&mut rt, |_| count(&dir, "trash") > 0);
@@ -1964,5 +2004,54 @@ mod tests {
             }
         }
         assert_eq!((count(&dir, "trash"), count(&dir, "deleted"), count(&dir, "search")), (0, 2, 0));
+    }
+
+    #[test]
+    fn only_time_makes_deleting_final() {
+        let (mut rt, dir, _say) = opened("frist", "Text");
+        let conn = db::open(&dir).unwrap();
+        let batches =
+            || -> i64 { conn.query_row("SELECT count(DISTINCT batch) FROM trash", [], |r| r.get(0)).unwrap() };
+        let run = |rt: &mut Runtime<State>, seconds: f64| {
+            (0..(seconds * 60.0) as usize).for_each(|_| _ = rt.frame(1.0 / 60.0));
+            rt.state.back.as_ref().unwrap().store.flush();
+        };
+        let other = || Note {
+            text: "Deleted the chat.".into(),
+            undo: Some(Revert::Chat(1)),
+            instead: None,
+            next: None,
+            until: 0.0,
+        };
+        rt.update(|s, tx| s.delete(vec!["m1".into()], tx));
+        run(&mut rt, 3.0);
+        rt.update(|s, tx| s.delete(vec!["m2".into()], tx));
+        rt.update(|s, tx| s.close_note(tx));
+        rt.update(|s, tx| s.note(other(), tx));
+        run(&mut rt, 4.0);
+        assert_eq!(batches(), 2, "neither closing nor another notice ends it");
+        run(&mut rt, 2.0);
+        assert_eq!(batches(), 1, "each has its own time");
+        rt.update(|s, tx| s.undo(tx));
+        assert!(rt.state.manage.note.is_some(), "the other one is next");
+        rt.update(|s, tx| s.undo(tx));
+        wait(&mut rt, |s| s.meetings.len() == 1);
+        assert_eq!((batches(), &*rt.state.meetings[0].id), (0, "m2"));
+        assert!(!rt.state.undoable());
+
+        // Undo that fails can be tried again, however long it takes.
+        rt.update(|s, tx| s.delete(vec!["m2".into()], tx));
+        rt.state.back.as_ref().unwrap().store.flush();
+        conn.execute_batch("CREATE TRIGGER full BEFORE INSERT ON meetings BEGIN SELECT RAISE(ABORT, 'full'); END;")
+            .unwrap();
+        rt.update(|s, tx| s.undo(tx));
+        wait(&mut rt, |s| s.manage.note.as_ref().is_some_and(|n| n.text.contains("Cannot undo")));
+        rt.update(|s, tx| s.note(other(), tx));
+        run(&mut rt, 30.0);
+        assert!(rt.state.manage.note.as_ref().is_some_and(|n| n.text.contains("Cannot undo")));
+        conn.execute_batch("DROP TRIGGER full").unwrap();
+        rt.update(|s, tx| s.undo(tx));
+        wait(&mut rt, |s| s.meetings.len() == 1);
+        assert_eq!(batches(), 0);
     }
 }

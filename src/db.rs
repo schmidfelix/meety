@@ -988,10 +988,12 @@ fn add_version(tx: &Transaction, meeting: &str, html: &str, (by_user, stale): (b
         Next::First => "min(id) - 1",
         Next::Last => "max(id) + 1",
     };
+    // Those in the trash may come back and need their ids.
     tx.execute(
         &format!(
             "INSERT INTO versions (id, meeting_id, html, by_user, stale)
-             SELECT coalesce({id}, 0), ?1, ?2, ?3, ?4 FROM versions"
+             SELECT coalesce({id}, 0), ?1, ?2, ?3, ?4 FROM
+                 (SELECT id FROM versions UNION ALL SELECT json_extract(row, '$.id') FROM trash WHERE tbl = 'versions')"
         ),
         params![meeting, html, by_user, stale],
     )?;
