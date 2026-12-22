@@ -136,18 +136,20 @@ fn generate(
     let about = ai::about(db::setting(conn, ai::ABOUT)?.as_deref());
     let mut system = vec![(ai::Prompt::Summary, own.as_deref())];
     let mut input = prompt(&meeting, &transcript.lines);
+    let current = summary::load(&db::summary(conn, id)?.html.unwrap_or_default());
+    let done: Vec<_> =
+        summary::tasks(&current, &Default::default()).into_iter().filter(|t| t.done).map(|t| t.text).collect();
     let numbered = ai::numbered(&notes);
     if !numbered.is_empty() {
         system.push((ai::Prompt::Notes, own_notes.as_deref()));
         input += &ai::block("notes", numbered.trim_end());
     }
-    let request = ai::Request {
-        system: &(about + &context + &ai::system(&system)),
-        input: &input,
-        model: "sonnet",
-        effort: "low",
-        mcp: None,
-    };
+    let mut system = about + &context + &ai::system(&system);
+    if !done.is_empty() {
+        system += include_str!("../prompts/done.rules.md");
+        input += &ai::block("done", &done.join("\n"));
+    }
+    let request = ai::Request { system: &system, input: &input, model: "sonnet", effort: "low", mcp: None };
     let answer = ask(&request, &run.cancel, &mut |event| {
         let ai::Event::Delta(delta) = event else { return };
         so_far += &delta;
@@ -310,6 +312,56 @@ mod tests {
         assert!(!marked(&conn, "m1").contains(&"* Preis".into()));
         let after = live::notes(&conn, "m1").unwrap().unwrap();
         assert_eq!((after.html.as_str(), after.original.as_deref()), ("<p>Neu</p>", Some(notes)));
+    }
+
+    #[test]
+    fn ticks_survive_a_new_version() {
+        let mut conn = db::open(&crate::hex::tests::temp_dir("jobs-done")).unwrap();
+        db::save(&mut conn, &db::tests::meeting("m1", 1)).unwrap();
+        let answer = RefCell::new("- [ ] Me: send the offer by Friday ⟦1⟧\n- [ ] Anna: pictures ⟦1⟧".to_owned());
+        let asked = RefCell::new((String::new(), String::new()));
+        let during = RefCell::new(None::<Box<dyn FnOnce()>>);
+        let ask = |r: &ai::Request, _: &AtomicBool, _: &mut dyn FnMut(ai::Event)| {
+            asked.replace((r.system.to_owned(), r.input.to_owned()));
+            if let Some(f) = during.take() {
+                f();
+            }
+            Ok(answer.borrow().clone())
+        };
+        let list = |conn: &Connection| {
+            let html = db::summary(conn, "m1").unwrap().html.unwrap();
+            summary::tasks(&summary::load(&html), &Default::default())
+        };
+        let done = |conn: &Connection| list(conn).into_iter().map(|t| t.done).collect::<Vec<_>>();
+        generate(&mut conn, "m1", &ask, &|_, _| {}).unwrap();
+        assert!(!asked.borrow().0.contains("already done") && !asked.borrow().1.contains("<done>"));
+        let (offer, pictures) = (list(&conn)[0].key, list(&conn)[1].key);
+        db::tick(&mut conn, "m1", offer, true).unwrap();
+        assert!(!db::summary(&conn, "m1").unwrap().edited, "a tick is no text to protect");
+
+        // Another one is ticked while the AI writes, and it words the first one differently.
+        answer.replace("- [ ] Anna: pictures ⟦1⟧\n- [ ] Me: send offer by Friday ⟦1⟧\n- [ ] Me: call Ben ⟦1⟧".into());
+        let path = conn.path().unwrap().to_owned();
+        during.replace(Some(Box::new(move || {
+            let mut other = db::open(std::path::Path::new(&path).parent().unwrap()).unwrap();
+            db::tick(&mut other, "m1", pictures, true).unwrap();
+        })));
+        generate(&mut conn, "m1", &ask, &|_, _| {}).unwrap();
+        assert!(asked.borrow().0.contains("already done"));
+        assert!(asked.borrow().1.ends_with("<done>\nMe: send the offer by Friday\n</done>\n"), "{}", asked.borrow().1);
+        assert_eq!(done(&conn), [true, true, false]);
+        // What was ticked last holds in the other version, too.
+        db::tick(&mut conn, "m1", pictures, false).unwrap();
+        db::swap_summary(&mut conn, "m1").unwrap();
+        assert_eq!(done(&conn), [true, false]);
+        db::tick(&mut conn, "m1", offer, false).unwrap();
+
+        // Text of the user is protected as before, and a tick does not lift that.
+        let html = db::summary(&conn, "m1").unwrap().html.unwrap().replace("pictures", "photos");
+        db::save_summary(&mut conn, "m1", &html).unwrap();
+        db::tick(&mut conn, "m1", offer, true).unwrap();
+        assert!(db::summary(&conn, "m1").unwrap().edited);
+        assert!(db::tick(&mut conn, "m1", pictures, true).is_err(), "its line reads differently now");
     }
 
     #[test]

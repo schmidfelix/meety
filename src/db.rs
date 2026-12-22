@@ -849,8 +849,10 @@ pub fn finish_summary(
     if keep {
         add_version(&tx, id, html, false, Next::First)?;
     } else {
-        add_version(&tx, id, &current.unwrap_or_default(), edited, Next::First)?;
-        tx.execute("UPDATE summaries SET html = ?2, edited = 0 WHERE meeting_id = ?1", [id, html])?;
+        let current = current.unwrap_or_default();
+        let html = summary::carry_ticks(&current, html.to_owned());
+        add_version(&tx, id, &current, edited, Next::First)?;
+        tx.execute("UPDATE summaries SET html = ?2, edited = 0 WHERE meeting_id = ?1", [id, &html])?;
     }
     tx.execute("UPDATE summaries SET keywords = ?2, attempts = 0, error = NULL WHERE meeting_id = ?1", [id, keywords])?;
     tx.execute("UPDATE meetings SET ai_title = coalesce(nullif(?2, ''), ai_title) WHERE id = ?1", params![id, title])?;
@@ -885,13 +887,35 @@ fn add_version(tx: &Transaction, meeting: &str, html: &str, by_user: bool, next:
     Ok(())
 }
 
+/// Meetings with tasks in their summary, as HTML.
+pub fn with_tasks(conn: &Connection) -> Result<Vec<(String, String)>> {
+    let sql = "SELECT meeting_id, html FROM summaries
+               WHERE html LIKE '%data-pill=\"todo\"%' OR html LIKE '%data-pill=\"done\"%'";
+    Ok(conn.prepare(sql)?.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?)
+}
+
+/// Ticks a task in the summary as it is now, or takes the tick off. The AI may still replace the summary, and an
+/// answer it is writing takes the tick over.
+pub fn tick(conn: &mut Connection, id: &str, key: summary::TaskKey, done: bool) -> Result<()> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let sql = "SELECT coalesce(html, '') FROM summaries WHERE meeting_id = ?1";
+    let html: Option<String> = tx.query_row(sql, [id], |r| r.get(0)).optional()?;
+    let html = html.and_then(|html| summary::tick_html(&html, key, done));
+    let html = html.ok_or("This to-do has changed in the meantime.")?;
+    tx.execute("UPDATE summaries SET html = ?2 WHERE meeting_id = ?1", [id, &html])?;
+    Ok(tx.commit()?)
+}
+
 /// Saves the text edited by the user.
 pub fn save_summary(conn: &mut Connection, id: &str, html: &str) -> Result<()> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let sql = "SELECT coalesce(html, '') FROM summaries WHERE meeting_id = ?1";
+    let old: Option<String> = tx.query_row(sql, [id], |r| r.get(0)).optional()?;
+    let text = old.is_none_or(|old| !summary::only_ticks_differ(&old, html));
     tx.execute(
         "INSERT INTO summaries (meeting_id, html, edited, touched) VALUES (?1, ?2, 1, 1)
-         ON CONFLICT (meeting_id) DO UPDATE SET html = ?2, edited = 1, touched = 1",
-        [id, html],
+         ON CONFLICT (meeting_id) DO UPDATE SET html = ?2, edited = edited OR ?3, touched = touched OR ?3",
+        params![id, html, text],
     )?;
     index_summary(&tx, id)?;
     tx.commit()?;
@@ -909,7 +933,9 @@ pub fn swap_summary(conn: &mut Connection, id: &str) -> Result<()> {
     let Some((version, html, by_user)): Option<(i64, String, bool)> = next else { return Ok(()) };
     let (current, edited): (Option<String>, bool) =
         tx.query_row("SELECT html, edited FROM summaries WHERE meeting_id = ?1", [id], |r| Ok((r.get(0)?, r.get(1)?)))?;
-    add_version(&tx, id, &current.unwrap_or_default(), edited, Next::Last)?;
+    let current = current.unwrap_or_default();
+    let html = summary::carry_ticks(&current, html);
+    add_version(&tx, id, &current, edited, Next::Last)?;
     tx.execute("DELETE FROM versions WHERE id = ?1", [version])?;
     tx.execute(
         "UPDATE summaries SET html = ?2, edited = ?3, touched = 1 WHERE meeting_id = ?1",

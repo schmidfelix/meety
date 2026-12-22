@@ -116,7 +116,7 @@ pub fn document(lines: &[ai::Line], version: i64, seqs: &[i64]) -> (TextEdit, Ha
 fn owner(task: &str) -> String {
     let who = task.split_once(':').map_or("", |(who, _)| who).trim_matches(['*', '_', ' ']).to_lowercase();
     match who.as_str() {
-        "i" | "ich" => "me".into(),
+        "i" | "ich" | "yo" | "je" | "moi" | "io" | "eu" | "ik" | "jag" | "jeg" => "me".into(),
         _ if who.chars().count() > 40 => String::new(),
         _ => who,
     }
@@ -265,6 +265,122 @@ pub fn toggle_todo(edit: &mut TextEdit, byte: usize) {
     }
 }
 
+/// Finds a task again by its wording, and by its place among those worded alike.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct TaskKey {
+    hash: u32,
+    nth: usize,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Task {
+    pub key: TaskKey,
+    /// The line without symbols.
+    pub text: String,
+    /// For the user: the AI says so, or it is the user's own line and names nobody.
+    pub mine: bool,
+    pub done: bool,
+    /// Position in the text.
+    pub range: Range<usize>,
+}
+
+pub fn tasks(edit: &TextEdit, ai: &HashSet<u32>) -> Vec<Task> {
+    let mut list: Vec<Task> = Vec::new();
+    for (pill, id) in edit.pills().filter(|(_, id)| [TODO, DONE].contains(id)) {
+        let range = paragraph(edit, pill.start);
+        let text = edit.text[range.clone()].replace(LABEL, "").trim().to_owned();
+        if text.is_empty() || list.last().is_some_and(|t| t.range == range) {
+            continue;
+        }
+        let hash = hash(&text);
+        let nth = list.iter().filter(|t| t.key.hash == hash).count();
+        let mine = owner(&text) == "me" || !ai.contains(&hash) && !text.contains(": ");
+        list.push(Task { key: TaskKey { hash, nth }, mine, done: id == DONE, range, text });
+    }
+    list
+}
+
+pub fn task(edit: &TextEdit, key: TaskKey) -> Option<Task> {
+    tasks(edit, &HashSet::new()).into_iter().find(|t| t.key == key)
+}
+
+/// Ticks a task or takes the tick off. `false`: there is no such task (anymore).
+pub fn tick(edit: &mut TextEdit, key: TaskKey, done: bool) -> bool {
+    let Some(task) = task(edit, key) else { return false };
+    if task.done != done {
+        toggle_todo(edit, task.range.start);
+    }
+    true
+}
+
+/// The same for stored HTML; nothing else in it changes.
+pub fn tick_html(html: &str, key: TaskKey, done: bool) -> Option<String> {
+    let mut edit = load(html);
+    tick(&mut edit, key, done).then(|| to_html(&edit, &ai_lines(html)))
+}
+
+/// Whether two versions differ in nothing but ticks. Those are no text of the user that needs protection.
+pub fn only_ticks_differ(a: &str, b: &str) -> bool {
+    let open = |html: &str| html.replace(&format!("{SPAN}{DONE}\""), &format!("{SPAN}{TODO}\""));
+    open(a) == open(b)
+}
+
+/// Takes the ticks of `old` over to the tasks of another version, which may word them differently. When in doubt a
+/// task stays as it is: seeing one twice is better than missing one.
+pub fn carry_ticks(old: &str, new: String) -> String {
+    let (from, mut to) = (load(old), load(&new));
+    let (before, after) = (tasks(&from, &HashSet::new()), tasks(&to, &HashSet::new()));
+    let mut pairs = Vec::new();
+    for (i, a) in before.iter().enumerate() {
+        for (j, b) in after.iter().enumerate() {
+            let likeness = if a.key == b.key { 2.0 } else { likeness((&from, a), (&to, b)) };
+            pairs.push((likeness, i, j));
+        }
+    }
+    pairs.retain(|(likeness, ..)| *likeness > 0.0);
+    pairs.sort_by(|a, b| b.0.total_cmp(&a.0));
+    let (mut used, mut changed) = ((HashSet::new(), HashSet::new()), false);
+    for (_, i, j) in pairs {
+        if used.0.contains(&i) || used.1.contains(&j) {
+            continue;
+        }
+        used.0.insert(i);
+        used.1.insert(j);
+        if before[i].done != after[j].done {
+            // Ticking changes no positions, both symbols are equally long.
+            toggle_todo(&mut to, after[j].range.start);
+            changed = true;
+        }
+    }
+    if changed { to_html(&to, &ai_lines(&new)) } else { new }
+}
+
+/// How sure it is that two tasks with different wordings are the same; 0: not sure enough.
+// ponytail: compares words, so it misses synonyms and inflected forms. Those are left to the AI, which gets the
+// finished tasks along with the request to repeat them word for word.
+fn likeness((from, a): (&TextEdit, &Task), (to, b): (&TextEdit, &Task)) -> f32 {
+    let words = |t: &Task| -> HashSet<String> {
+        let text = t.text.split_once(": ").map_or(&*t.text, |(_, task)| task).to_lowercase();
+        text.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_owned).collect()
+    };
+    let sources = |edit: &TextEdit, t: &Task| -> HashSet<(i64, i64)> {
+        let of_line = sources_at(edit, t.range.start);
+        let parsed = of_line.iter().filter_map(|(_, id)| Source::parse(id));
+        parsed.flat_map(|s| s.seqs.into_iter().map(move |seq| (s.version, seq))).collect()
+    };
+    let numbers = |words: &HashSet<String>| -> HashSet<String> {
+        words.iter().filter(|w| w.contains(|c: char| c.is_ascii_digit())).cloned().collect()
+    };
+    let (x, y) = (words(a), words(b));
+    // Another number is another task.
+    if owner(&a.text) != owner(&b.text) || numbers(&x) != numbers(&y) {
+        return 0.0;
+    }
+    let shared = x.intersection(&y).count() as f32 / x.len().max(y.len()).max(1) as f32;
+    let same_place = !sources(from, a).is_disjoint(&sources(to, b));
+    if shared >= if same_place { 0.6 } else { 0.8 } { shared } else { 0.0 }
+}
+
 /// Runs before every key in the editor and keeps references at the end of their line. `true`: handled.
 pub fn before_key(edit: &mut TextEdit, ai: &mut HashSet<u32>, ev: &KeyEvent) -> bool {
     let (a, b) = edit.range();
@@ -365,6 +481,65 @@ mod tests {
         for bad in ["", "q", "q1", "q1:zz:1", "q1:ff:", "q1:ff:1,x", "todo"] {
             assert_eq!(Source::parse(bad), None, "{bad}");
         }
+    }
+
+    fn html(md: &str) -> String {
+        let (edit, ai) = document(&ai::lines(md, "", 9, true), 1, &[0, 1, 2, 3, 4, 5, 6, 7, 8]);
+        to_html(&edit, &ai)
+    }
+
+    #[test]
+    fn ticking_finds_its_task_and_changes_nothing_else() {
+        let old = html("- Beds ⟦1⟧\n- [ ] Ich: Saatgut ⟦2⟧\n- [ ] Anna: Erde\n- [ ] Ich: Saatgut ⟦3⟧");
+        let list = tasks(&load(&old), &ai_lines(&old));
+        assert_eq!(
+            list.iter().map(|t| (&*t.text, t.mine)).collect::<Vec<_>>(),
+            [("Ich: Saatgut", true), ("Anna: Erde", false), ("Ich: Saatgut", true)]
+        );
+        let new = tick_html(&old, list[2].key, true).unwrap();
+        let done = |html: &str| tasks(&load(html), &HashSet::new()).iter().map(|t| t.done).collect::<Vec<_>>();
+        assert_eq!(done(&new), [false, false, true], "the second of two alike");
+        assert!(old != new && only_ticks_differ(&old, &new));
+        assert_eq!(tick_html(&new, list[2].key, false).unwrap(), old);
+        let gone = TaskKey { hash: 1, nth: 0 };
+        assert_eq!(tick_html(&old, gone, true), None);
+        assert!(!only_ticks_differ(&old, &html("- Beds ⟦1⟧\n- [ ] Ich: Saatgut ⟦2⟧")));
+        // Lines the user writes, with a time that is not an owner.
+        let own = r#"<p><span data-pill="todo">⁠</span>Call at 10:30</p><p><span data-pill="todo">⁠</span>Ben: call</p>"#;
+        let mine: Vec<_> = tasks(&load(own), &HashSet::new()).iter().map(|t| t.mine).collect();
+        assert_eq!(mine, [true, false]);
+    }
+
+    #[test]
+    fn ticks_move_to_the_next_version() {
+        let ticked = |old: &str, new: &str| -> Vec<String> {
+            let new = carry_ticks(&html(old), html(new));
+            tasks(&load(&new), &HashSet::new()).into_iter().filter(|t| t.done).map(|t| t.text).collect()
+        };
+        let old = "- [x] Ich: Angebot bis Freitag schicken ⟦2⟧\n- [ ] Anna: Bilder liefern ⟦4⟧";
+        // Word for word, wherever it is.
+        let same = "- [ ] Anna: Bilder liefern ⟦4⟧\n- [ ] Ich: Angebot bis Freitag schicken ⟦7⟧";
+        assert_eq!(ticked(old, same), ["Ich: Angebot bis Freitag schicken"]);
+        // Worded differently, on the same evidence.
+        let other = "- [ ] Me: Das Angebot bis Freitag schicken ⟦2,3⟧";
+        assert_eq!(ticked(old, other), ["Me: Das Angebot bis Freitag schicken"]);
+        for doubtful in [
+            // Another person, another task, another number, half of it, other evidence.
+            "- [ ] Anna: Angebot bis Freitag schicken ⟦2⟧",
+            "- [ ] Ich: Bilder liefern ⟦2⟧",
+            "- [ ] Ich: 2 Angebot bis Freitag schicken ⟦2⟧",
+            "- [ ] Ich: Angebot bis Freitag schicken und den Testzugang für alle anlegen ⟦2⟧",
+            "- [ ] Ich: Das neue Angebot Freitag schicken ⟦8⟧",
+        ] {
+            assert!(ticked(old, doubtful).is_empty(), "{doubtful}");
+        }
+        // One tick never becomes two.
+        let twice = "- [ ] Ich: Angebot Freitag schicken ⟦2⟧\n- [ ] Ich: Angebot bis Freitag schicken ⟦2⟧";
+        assert_eq!(ticked(old, twice), ["Ich: Angebot bis Freitag schicken"]);
+        // The latest state counts, also for a tick taken off.
+        assert!(ticked("- [ ] Ich: Saatgut ⟦1⟧", "- [x] Ich: Saatgut ⟦1⟧").is_empty());
+        let new = html("- Text\n- [ ] Ich: x");
+        assert_eq!(carry_ticks("", new.clone()), new);
     }
 
     #[test]
