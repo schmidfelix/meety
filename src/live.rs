@@ -7,7 +7,7 @@ use std::io::{Read, Seek, SeekFrom};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::Deserialize;
@@ -24,6 +24,10 @@ const QUIET: Duration = Duration::from_secs(30);
 
 /// The CLI gives up by itself after 15 seconds. This is for when it does not.
 const PATIENCE: Duration = Duration::from_secs(if cfg!(test) { 3 } else { 20 });
+
+/// The manifest says that a recording is complete a moment before Hex takes the next one. Not for the transcription
+/// itself, which `State::record_waiting` waits for: about 40 seconds after an hour, measured on an M6.
+const SEAM: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 10 });
 
 /// Settings of Hex.
 pub const INDICATOR: &str = "meetings.show_recording_indicator";
@@ -168,12 +172,18 @@ impl Hex {
     }
 
     /// Starts a recording and returns its id. `None`: Hex is still at it, the id then comes from `watch`.
-    /// Blocks for up to 15 seconds.
+    /// Blocks for up to 15 seconds, and `SEAM` more if Hex is just finishing the last one.
     pub fn start(&self, title: Option<&str>) -> std::result::Result<Option<String>, String> {
         let title = title.map(clean).filter(|t| !t.is_empty()).map(|t| format!("--title={t}"));
         let mut args = vec!["meetings", "record", "--json"];
         args.extend(title.as_deref());
-        let reply = self.call(&args).map_err(|e| e.message)?;
+        let since = Instant::now();
+        let reply = loop {
+            match self.call(&args) {
+                Err(e) if e.code == "busy" && since.elapsed() < SEAM => std::thread::sleep(SEAM / 20),
+                reply => break reply.map_err(|e| e.message)?,
+            }
+        };
         if reply["changed"] == false {
             return Err("Hex is already recording a meeting.".into());
         }
@@ -911,6 +921,24 @@ pub mod tests {
         assert!(refused(0, "nonsense").contains("no clear answer"));
         let missing = Hex { cli: Cli::Instead(None), ..hex.clone() };
         assert!(missing.start(None).unwrap_err().contains("not found"));
+    }
+
+    #[test]
+    fn the_next_recording_begins_as_soon_as_hex_is_free() {
+        let hex = fake("naht");
+        answer(&hex, 1, r#"{"status":"error","code":"busy","message":"still transcribing"}"#);
+        let root = hex.dir.parent().unwrap().to_owned();
+        let free = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            for (file, text) in [("code", "0"), ("reply", r#"{"status":"done","changed":true,"id":"7-2"}"#)] {
+                fs::write(root.join("new"), text).unwrap();
+                fs::rename(root.join("new"), root.join(file)).unwrap();
+            }
+        });
+        // In between, the old reply with the new code is still a refusal.
+        assert_eq!(hex.start(None), Ok(Some("7-2".into())));
+        free.join().unwrap();
+        assert!(asked(&hex).lines().count() > 1);
     }
 
     /// One pass; events as "id status" or "id from: texts".
