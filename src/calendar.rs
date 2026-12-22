@@ -2,6 +2,8 @@
 //! `events` blocks and therefore does not belong on the UI thread.
 #![allow(unsafe_code)] // objc2 marks every EventKit call as unsafe.
 
+use std::collections::{HashMap, HashSet};
+
 use block2::RcBlock;
 use objc2::msg_send;
 use objc2::rc::{Retained, autoreleasepool};
@@ -59,6 +61,21 @@ pub struct Event {
     pub attendees: Vec<Attendee>,
     pub link: Option<String>,
     pub calendar: String,
+    /// Identifier and series of the same event in other calendars, see [`distinct`]. A stored assignment
+    /// may point to any of them.
+    #[cfg_attr(debug_assertions, serde(default))]
+    pub copies: Vec<(String, Option<String>)>,
+}
+
+impl Event {
+    pub fn is(&self, id: &str) -> bool {
+        self.id == id || self.copies.iter().any(|(copy, _)| copy == id)
+    }
+
+    /// Series identifiers of this event and its copies.
+    pub fn all_series(&self) -> impl Iterator<Item = &String> {
+        self.series.iter().chain(self.copies.iter().filter_map(|(_, series)| series.as_ref()))
+    }
 }
 
 /// What matching needs to know about a Hex recording.
@@ -134,7 +151,8 @@ fn answered(granted: bool, status: Access) -> Access {
     }
 }
 
-/// All events touching the period, sorted by start. Without access an error, never a dialog.
+/// All events touching the period, sorted by start, each only once even if it is in several calendars.
+/// Without access an error, never a dialog.
 // ponytail: opens the calendar anew on every call and so always sees the current state. To ask often,
 // keep an EKEventStore and listen for EKEventStoreChangedNotification.
 pub fn events(from_ms: i64, to_ms: i64) -> Result<Vec<Event>> {
@@ -148,16 +166,15 @@ pub fn events(from_ms: i64, to_ms: i64) -> Result<Vec<Event>> {
     if let Some(path) = invented() {
         let mut events: Vec<Event> = serde_json::from_slice(&std::fs::read(path)?)?;
         events.retain(|e| e.end_ms > from_ms && e.start_ms < to_ms);
-        return Ok(events);
+        return Ok(distinct(events));
     }
     let date = |ms: i64| NSDate::dateWithTimeIntervalSince1970(ms as f64 / 1000.0);
-    let mut events: Vec<Event> = autoreleasepool(|_| unsafe {
+    let events: Vec<Event> = autoreleasepool(|_| unsafe {
         let store = EKEventStore::new();
         let range = store.predicateForEventsWithStartDate_endDate_calendars(&date(from_ms), &date(to_ms), None);
         store.eventsMatchingPredicate(&range).iter().filter_map(|e| convert(&e)).collect()
     });
-    events.sort_by_key(|e| e.start_ms);
-    Ok(events)
+    Ok(distinct(events))
 }
 
 /// `None` only for events without a time. Fields that are `null_unspecified` in Apple's headers or can be
@@ -200,6 +217,7 @@ unsafe fn convert(e: &EKEvent) -> Option<Event> {
             attendees,
             link: [text(url), text(e.location()), text(e.notes())].iter().find_map(|t| meeting_link(t)),
             calendar: text(calendar.and_then(|c| msg_send![&c, title])),
+            copies: Vec::new(),
         })
     }
 }
@@ -280,7 +298,7 @@ fn meeting_link(text: &str) -> Option<String> {
 }
 
 /// Matches a recording to its event. When in doubt `Open`, because a wrong match is worse than none.
-/// `events` should cover one day before and after the recording.
+/// `events` should cover one day before and after the recording and contain no duplicates.
 pub fn assign<'a>(rec: &Recording, events: &'a [Event]) -> Assignment<'a> {
     /// A recording may start this much earlier than planned.
     const EARLY: i64 = 15 * MINUTE;
@@ -316,13 +334,18 @@ pub fn assign<'a>(rec: &Recording, events: &'a [Event]) -> Assignment<'a> {
         let is_block = event.link.is_none() && event.attendees.iter().all(|a| a.is_me);
         Some(Rated {
             event,
-            strong: !other_service && !not_mine && (!is_block || telling && rec_title == title),
+            strong: !other_service
+                && !not_mine
+                && !is_placeholder(event)
+                && (!is_block || telling && rec_title == title),
             titled,
             in_time: rec.start_ms >= event.start_ms - EARLY && 2 * shared >= length.min(planned),
             fit: shared as f64 / (length + planned - shared) as f64,
         })
     };
-    let mut rated: Vec<_> = distinct(events).into_iter().filter_map(rate).collect();
+    let possible =
+        |e: &&Event| !e.all_day && !e.canceled && e.end_ms > e.start_ms && my_reply(e) != Some(Reply::Declined);
+    let mut rated: Vec<_> = events.iter().filter(possible).filter_map(rate).collect();
     rated.sort_by(|a, b| {
         (b.strong, b.strong && b.titled).cmp(&(a.strong, a.strong && a.titled)).then(b.fit.total_cmp(&a.fit))
     });
@@ -340,39 +363,126 @@ pub fn assign<'a>(rec: &Recording, events: &'a [Event]) -> Assignment<'a> {
     Assignment::Open(rated.into_iter().map(|r| r.event).collect())
 }
 
-/// Events worth considering at all, each only once even if it is in several calendars.
-// ponytail: quadratic, meant for the events of a few days.
-fn distinct(events: &[Event]) -> Vec<&Event> {
-    // Fullest version first: my reply counts more than the copy in a colleague's calendar.
-    let mut sorted: Vec<&Event> = events.iter().filter(|e| !e.all_day && e.end_ms > e.start_ms).collect();
-    sorted.sort_by(|a, b| {
-        let key = |e: &Event| (my_reply(e), e.attendees.len(), e.link.is_some());
-        key(b).partial_cmp(&key(a)).unwrap().then_with(|| (&a.calendar, &a.id).cmp(&(&b.calendar, &b.id)))
+/// Merges the copies of an event from several calendars into its fullest version and drops placeholders
+/// such as "Busy" next to a named event. The result does not depend on the order of `events`.
+fn distinct(mut events: Vec<Event>) -> Vec<Event> {
+    let canceled: HashSet<String> = events.iter().filter(|e| e.canceled).map(|e| e.id.clone()).collect();
+    for e in &mut events {
+        e.canceled = canceled.contains(&e.id);
+    }
+    // A guest list in one calendar can contain my address of another one.
+    let my_emails: HashSet<String> =
+        events.iter().flat_map(|e| &e.attendees).filter(|a| a.is_me).filter_map(|a| a.email.clone()).collect();
+
+    // Fullest version first. My reply counts more than the copy in a colleague's calendar.
+    events.sort_by(|a, b| {
+        let full = |e: &Event| (my_reply(e), e.attendees.len(), e.link.is_some(), e.series.is_some());
+        let rest =
+            |e: &Event| (e.id.clone(), e.start_ms, e.end_ms, e.calendar.clone(), e.title.clone(), e.link.clone());
+        full(b).partial_cmp(&full(a)).unwrap().then_with(|| rest(a).cmp(&rest(b)))
     });
-    let canceled = |id: &str| events.iter().any(|e| e.canceled && e.id == id);
-    let mut by_id: Vec<&Event> = Vec::new();
-    for e in sorted {
-        if !canceled(&e.id) && by_id.iter().all(|o| o.id != e.id) {
-            by_id.push(e);
+    let (placeholders, named): (Vec<_>, Vec<_>) = events.into_iter().partition(is_placeholder);
+    let mut result: Vec<Event> = Vec::new();
+    let mut by_id: HashMap<String, usize> = HashMap::new();
+    let mut by_time: HashMap<(i64, i64), Vec<usize>> = HashMap::new();
+    for e in named.into_iter().chain(placeholders) {
+        let time = by_time.entry((e.start_ms, e.end_ms)).or_default();
+        let mut same = by_id.get(&e.id).copied();
+        same = same.or_else(|| time.iter().copied().find(|i| is_copy(&result[*i], &e, &my_emails)));
+        if same.is_none() && is_placeholder(&e) {
+            let mut events = time.iter().copied().filter(|i| !result[*i].canceled && !is_placeholder(&result[*i]));
+            if let Some(first) = events.next() {
+                // With several events at this time, nobody knows which one the placeholder stands for.
+                if events.next().is_none() {
+                    // Without its series: a "Busy" series can cover events of different series.
+                    result[first].copies.push((e.id, None));
+                }
+                continue;
+            }
+        }
+        match same {
+            Some(i) => {
+                by_id.insert(e.id.clone(), i);
+                merge(&mut result[i], e, &my_emails);
+            }
+            None => {
+                by_id.insert(e.id.clone(), result.len());
+                time.push(result.len());
+                result.push(e);
+            }
         }
     }
-    // Events copied by hand have an identifier of their own.
-    let mut result: Vec<&Event> = Vec::new();
-    for e in by_id.into_iter().filter(|e| my_reply(e) != Some(Reply::Declined)) {
-        if !result.iter().any(|o| is_copy(o, e)) {
-            result.push(e);
-        }
-    }
+    result.sort_by(|a, b| (a.start_ms, a.end_ms, &a.id).cmp(&(b.start_ms, b.end_ms, &b.id)));
     result
 }
 
-fn is_copy(a: &Event, b: &Event) -> bool {
-    let includes = |a: &Event, b: &Event| {
-        b.attendees.iter().filter(|p| !p.is_me).all(|p| a.attendees.iter().any(|q| q.email == p.email))
+/// Same title at the same time, unless guests or links clearly say otherwise.
+fn is_copy(a: &Event, b: &Event, my_emails: &HashSet<String>) -> bool {
+    let guests = |e| guests(e, my_emails).collect::<Vec<_>>();
+    let (of_a, of_b) = (guests(a), guests(b));
+    let other_guests =
+        !of_a.is_empty() && !of_b.is_empty() && !of_a.iter().any(|p| of_b.iter().any(|q| same_person(p, q)));
+    let address = |e: &Event| {
+        let link = e.link.as_deref()?.split(['?', '#']).next()?;
+        Some(link.trim_end_matches('/').to_lowercase())
     };
-    (a.start_ms, a.end_ms) == (b.start_ms, b.end_ms)
-        && words(&a.title) == words(&b.title)
-        && (includes(a, b) || includes(b, a))
+    let other_link = address(a).zip(address(b)).is_some_and(|(a, b)| a != b);
+    let title = |e: &Event| Some(words(&e.title)).filter(|t| !t.is_empty()).unwrap_or_else(|| e.title.clone());
+    (a.start_ms, a.end_ms, a.canceled) == (b.start_ms, b.end_ms, b.canceled)
+        && title(a) == title(b)
+        && !other_guests
+        && !other_link
+}
+
+fn merge(into: &mut Event, copy: Event, my_emails: &HashSet<String>) {
+    let new: Vec<Attendee> =
+        guests(&copy, my_emails).filter(|p| !into.attendees.iter().any(|q| same_person(p, q))).cloned().collect();
+    into.attendees.extend(new);
+    if !into.is(&copy.id) {
+        into.copies.push((copy.id, copy.series.clone()));
+    }
+    into.series = into.series.take().or(copy.series);
+    into.link = into.link.take().or(copy.link);
+}
+
+fn guests<'a>(e: &'a Event, my_emails: &HashSet<String>) -> impl Iterator<Item = &'a Attendee> {
+    e.attendees.iter().filter(|a| !a.is_me && !a.email.as_ref().is_some_and(|m| my_emails.contains(m)))
+}
+
+fn same_person(a: &Attendee, b: &Attendee) -> bool {
+    if a.email.is_some() && b.email.is_some() { a.email == b.email } else { a.name.is_some() && a.name == b.name }
+}
+
+/// Blocks time in one calendar for an event in another, without saying which.
+fn is_placeholder(e: &Event) -> bool {
+    const TITLES: &[&str] = &[
+        "busy",
+        "beschäftigt",
+        "gebucht",
+        "booked",
+        "belegt",
+        "reserviert",
+        "reserved",
+        "blocked",
+        "blockiert",
+        "geblockt",
+        "blocker",
+        "unavailable",
+        "nicht verfügbar",
+        "private",
+        "privat",
+        "private event",
+        "private appointment",
+        "privater termin",
+        "no title",
+        "untitled",
+        "kein titel",
+        "ohne titel",
+    ];
+    let title = e.title.trim();
+    (title.is_empty() || TITLES.contains(&words(title).as_str()))
+        && e.link.is_none()
+        && e.attendees.iter().all(|a| a.is_me)
 }
 
 fn my_reply(e: &Event) -> Option<Reply> {
@@ -425,6 +535,7 @@ mod tests {
             ],
             link: None,
             calendar: "Arbeit".into(),
+            copies: vec![],
         }
     }
 
@@ -439,7 +550,7 @@ mod tests {
 
     /// A sure match as `=a`, otherwise the suggestions as `a b`.
     fn result(rec: &Recording, events: &[Event]) -> String {
-        match assign(rec, events) {
+        match assign(rec, &distinct(events.to_vec())) {
             Assignment::Sure(e) => format!("={}", e.id),
             Assignment::Open(list) => list.iter().map(|e| e.id.as_str()).collect::<Vec<_>>().join(" "),
         }
@@ -529,6 +640,85 @@ mod tests {
         let mut other = Event { id: "b".into(), ..mine.clone() };
         other.attendees[1].email = Some("andere@example.org".into());
         assert_eq!(result(&rec(0, 60), &[mine, other]), "a b", "same title, other guests");
+    }
+
+    /// Merges in both orders and shows title, identifiers and series of what is left.
+    fn merged(events: &[Event]) -> Vec<Event> {
+        let result = distinct(events.to_vec());
+        let reversed = distinct(events.iter().rev().cloned().collect());
+        assert_eq!(format!("{result:?}"), format!("{reversed:?}"), "independent of the order");
+        result
+    }
+
+    #[test]
+    fn copies_merge_into_the_fullest_event() {
+        let series = |s: &str| Some(s.to_owned());
+        let rich = Event { title: "Group Weekly".into(), ..event("a", 0, 60) };
+        let bare = Event {
+            title: "group  weekly ".into(),
+            series: series("s2"),
+            link: Some("https://meet.google.com/abc".into()),
+            ..block("b", 0, 60)
+        };
+        let list = merged(&[rich.clone(), bare.clone()]);
+        assert_eq!(list.len(), 1);
+        let e = &list[0];
+        assert_eq!((e.id.as_str(), e.attendees.len(), e.series.as_deref()), ("a", 2, Some("s2")));
+        assert!(e.link.is_some() && e.is("a") && e.is("b") && !e.is("c"));
+        let both = merged(&[Event { series: series("s1"), ..rich.clone() }, bare.clone()]);
+        assert_eq!(both[0].all_series().collect::<Vec<_>>(), ["s1", "s2"]);
+
+        let zoom = Event { link: Some("https://zoom.us/j/1".into()), ..rich.clone() };
+        assert_eq!(merged(&[zoom, bare.clone()]).len(), 2, "different meeting links");
+        let same = Event { link: Some("https://meet.google.com/ABC/?authuser=1".into()), ..rich.clone() };
+        assert_eq!(merged(&[same, bare.clone()]).len(), 1);
+        assert_eq!(merged(&[rich.clone(), Event { end_ms: 61 * MINUTE, ..bare }]).len(), 2, "different time");
+        let emoji = |id: &str, title: &str| Event { title: title.into(), ..block(id, 0, 60) };
+        assert_eq!(merged(&[emoji("a", "🎉"), emoji("b", "🚀")]).len(), 2);
+    }
+
+    #[test]
+    fn duplicates_no_longer_prevent_a_sure_match() {
+        let a = event("a", 0, 60);
+        // The copy names me with the address of another calendar.
+        let mut own = Event { id: "b".into(), ..a.clone() };
+        own.attendees = vec![
+            person("ich@privat.example", true, Reply::Accepted),
+            person("ich@example.org", false, Reply::Accepted),
+        ];
+        assert_eq!(result(&rec(0, 60), &[a.clone(), own]), "=a");
+        // Each copy knows a guest the other does not.
+        let with = |id: &str, email: &str| {
+            let mut e = Event { id: id.into(), ..a.clone() };
+            e.attendees.push(person(email, false, Reply::Pending));
+            e
+        };
+        assert_eq!(result(&rec(0, 60), &[with("a", "x@example.org"), with("b", "y@example.org")]), "=a");
+        // Only the copy knows the link.
+        let only_me = Event { attendees: a.attendees[..1].to_vec(), ..a.clone() };
+        let link = Event { id: "b".into(), link: Some("https://meet.google.com/x".into()), ..block("a", 0, 60) };
+        assert_eq!(result(&rec(0, 60), &[only_me, link]), "=a");
+    }
+
+    #[test]
+    fn placeholders_give_way_to_named_events() {
+        let busy = |id: &str, title: &str| Event { title: title.into(), series: Some("b".into()), ..block(id, 0, 60) };
+        let real = block("a", 0, 60);
+        for title in ["Busy", "beschäftigt", " ", "Reserviert"] {
+            let list = merged(&[busy("p", title), real.clone()]);
+            assert_eq!(list.len(), 1, "{title}");
+            assert!(list[0].id == "a" && list[0].is("p") && list[0].series.is_none(), "{title}");
+        }
+        assert_eq!(merged(&[busy("p", "Busy"), busy("q", "Busy")]).len(), 1);
+        let alone = [busy("p", "Busy")];
+        assert_eq!(result(&rec(0, 60), &alone), "p");
+        assert_eq!(result(&Recording { title: "nicht verfügbar", ..rec(0, 60) }, &[busy("p", "Nicht verfügbar")]), "p");
+        let canceled = Event { canceled: true, ..real.clone() };
+        assert_eq!(merged(&[busy("p", "Busy"), canceled]).len(), 2, "a canceled event replaces nothing");
+        let list = merged(&[busy("p", "Busy"), real, block("c", 0, 60)]);
+        assert!(list.len() == 2 && list.iter().all(|e| !e.is("p")), "belongs to neither for sure");
+        let meeting = Event { title: "Busy".into(), ..event("g", 0, 60) };
+        assert_eq!(result(&rec(0, 60), &[meeting]), "=g", "guests make it a real event");
     }
 
     #[test]

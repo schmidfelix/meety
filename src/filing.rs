@@ -1,6 +1,7 @@
 //! Filing: folders, tags and the assignment to events and series.
 //! Every function blocks and therefore does not belong on the UI thread.
 
+use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
@@ -200,6 +201,10 @@ pub fn tag(conn: &mut Connection, ids: &[String], name: &str, on: bool) -> Resul
 /// Records which event a meeting belongs to. Only the user changes a choice of the user.
 pub fn link(conn: &mut Connection, id: &str, event: Option<&Event>, by_user: bool) -> Result<()> {
     let tx = begin(conn)?;
+    let series = match event {
+        Some(e) => known_series(&tx, e.all_series())?.or(e.series.clone()),
+        None => None,
+    };
     let title = event.map(|e| clean(&e.title)).filter(|t| !t.is_empty());
     let attendees = event.map(|e| {
         let here = e.attendees.iter().filter(|a| !a.is_me && a.reply != Reply::Declined);
@@ -209,10 +214,95 @@ pub fn link(conn: &mut Connection, id: &str, event: Option<&Event>, by_user: boo
     tx.execute(
         "UPDATE meetings SET event_id = ?2, event_title = ?3, attendees = ?4, series = ?5, event_by_user = ?6
          WHERE id = ?1 AND (?6 OR NOT event_by_user)",
-        params![id, event.map(|e| &e.id), title, attendees, event.and_then(|e| e.series.as_ref()), by_user],
+        params![id, event.map(|e| &e.id), title, attendees, series, by_user],
     )?;
     db::index_title(&tx, id)?;
     finish(tx)
+}
+
+/// The one of these series that meetings or a folder already use, so that copies of an event in several
+/// calendars stay one series. A folder counts most, then the number of meetings.
+fn known_series<'a>(conn: &Connection, series: impl Iterator<Item = &'a String>) -> Result<Option<String>> {
+    let mut best: Option<((bool, i64), &String)> = None;
+    for id in series {
+        let used: (bool, i64) = conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM series WHERE id = ?1), (SELECT count(*) FROM meetings WHERE series = ?1)",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        if used != (false, 0) && best.is_none_or(|(b, old)| (used, old) > (b, id)) {
+            best = Some((used, id));
+        }
+    }
+    Ok(best.map(|(_, id)| id.clone()))
+}
+
+/// Joins series that turn out to be copies of each other in several calendars. The folder a meeting is
+/// in never changes silently: if the joined series has another one, the meeting becomes an exception.
+fn join_series(conn: &mut Connection, events: &[Event]) -> Result<bool> {
+    // Series that share an event, across all events.
+    let mut groups: Vec<BTreeSet<&String>> = Vec::new();
+    for e in events.iter().filter(|e| !e.copies.is_empty()) {
+        let mut group: BTreeSet<&String> = e.all_series().collect();
+        groups.retain(|g| {
+            let apart = g.is_disjoint(&group);
+            if !apart {
+                group.extend(g);
+            }
+            apart
+        });
+        groups.push(group);
+    }
+
+    let tx = begin(conn)?;
+    let mut changed = false;
+    let stored: Vec<(String, String, Option<String>)> = tx
+        .prepare("SELECT id, event_id, series FROM meetings WHERE event_id IS NOT NULL")?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    for group in groups.iter().filter(|g| !g.is_empty()) {
+        let Some(target) = known_series(&tx, group.iter().copied())? else { continue };
+        for (id, _, series) in &stored {
+            if series.as_ref().is_some_and(|s| *s != target && group.contains(s)) {
+                move_to_series(&tx, id, &target)?;
+                changed = true;
+            }
+        }
+        for old in group.iter().filter(|s| ***s != target) {
+            changed |= tx.execute("DELETE FROM series WHERE id = ?1", [old])? > 0;
+        }
+    }
+    // Assigned to a copy that says less, such as "Busy" without the series.
+    for e in events.iter().filter(|e| !e.copies.is_empty()) {
+        let Some(own) = &e.series else { continue };
+        let group = groups.iter().find(|g| g.contains(own));
+        for (id, _, series) in stored.iter().filter(|(_, event, _)| e.is(event)) {
+            if series.as_ref().is_some_and(|s| s == own || group.is_some_and(|g| g.contains(s))) {
+                continue;
+            }
+            let target = match group {
+                Some(g) => known_series(&tx, g.iter().copied())?,
+                None => None,
+            };
+            move_to_series(&tx, id, target.as_ref().unwrap_or(own))?;
+            changed = true;
+        }
+    }
+    if changed {
+        finish(tx)?;
+    }
+    Ok(changed)
+}
+
+fn move_to_series(conn: &Connection, meeting: &str, series: &str) -> Result<()> {
+    conn.execute(
+        "UPDATE meetings SET folder_id = old.folder_id, folder_by_user = 1 FROM series AS old
+         WHERE meetings.id = ?1 AND NOT folder_by_user AND old.id = meetings.series
+           AND old.folder_id IS NOT (SELECT folder_id FROM series WHERE id = ?2)",
+        [meeting, series],
+    )?;
+    conn.execute("UPDATE meetings SET series = ?2 WHERE id = ?1", [meeting, series])?;
+    Ok(())
 }
 
 struct Candidate {
@@ -242,17 +332,22 @@ fn unlinked(conn: &Connection, only: Option<&str>) -> Result<Vec<Candidate>> {
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
-/// Assigns what is certain. `true`: something changed.
+/// Assigns what is certain and joins duplicate series. `true`: something changed.
 // ponytail: an assigned event is not updated if its title or guests change in the calendar later. That
 // would take a comparison by `event_id`.
 fn link_sure(conn: &mut Connection, events: impl Fn(i64, i64) -> Result<Vec<Event>>) -> Result<bool> {
     /// EventKit returns at most four years at once; older recordings stay without an event.
     const SPAN: i64 = 4 * 364 * DAY;
     let open = unlinked(conn, None)?;
-    let Some(last) = open.iter().map(|m| m.start_ms).max() else { return Ok(false) };
-    let first = open.iter().map(|m| m.start_ms).min().unwrap_or(last).max(last - SPAN);
-    let events = events(first - DAY, last + DAY)?;
-    let mut changed = false;
+    let (first, last): (Option<i64>, Option<i64>) = conn.query_row(
+        "SELECT min(started_at_ms), max(started_at_ms) FROM meetings WHERE event_id IS NOT NULL OR NOT event_by_user",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    let (Some(first), Some(last)) = (first, last) else { return Ok(false) };
+    let events = events(first.max(last - SPAN) - DAY, last + DAY)?;
+    // Before assigning, so that a new meeting does not pick up the folder of a series about to be joined.
+    let mut changed = join_series(conn, &events)?;
     for m in open {
         let near = |e: &&Event| e.end_ms > m.start_ms - DAY && e.start_ms < m.start_ms + DAY;
         let near: Vec<Event> = events.iter().filter(near).cloned().collect();
@@ -261,7 +356,7 @@ fn link_sure(conn: &mut Connection, events: impl Fn(i64, i64) -> Result<Vec<Even
             changed = true;
         }
     }
-    Ok(changed)
+    Ok(join_series(conn, &events)? || changed)
 }
 
 /// An event that can be assigned to a meeting.
@@ -275,7 +370,9 @@ pub struct Choice {
 /// Events around a meeting: first those that fit, best first, then the closest in time.
 pub fn choices(conn: &Connection, id: &str) -> Result<Vec<Choice>> {
     let m = unlinked(conn, Some(id))?.pop().ok_or("This meeting no longer exists.")?;
-    let events = calendar::events(m.start_ms - DAY, m.start_ms + DAY)?;
+    let mut events = calendar::events(m.start_ms - DAY, m.start_ms + DAY)?;
+    let chosen: Option<String> = conn.query_row("SELECT event_id FROM meetings WHERE id = ?1", [id], |r| r.get(0))?;
+    mark_chosen(&mut events, chosen);
     let fitting = match calendar::assign(&m.recording(), &events) {
         Assignment::Sure(e) => vec![e],
         Assignment::Open(list) => list,
@@ -283,7 +380,6 @@ pub fn choices(conn: &Connection, id: &str) -> Result<Vec<Choice>> {
     let mut others: Vec<&Event> = events.iter().filter(|e| !e.all_day && !e.canceled).collect();
     others.retain(|e| !fitting.iter().any(|f| f.id == e.id));
     others.sort_by_key(|e| e.start_ms.abs_diff(m.start_ms));
-    others.dedup_by(|a, b| a.id == b.id);
     let list = fitting.into_iter().map(|e| (e, true)).chain(others.into_iter().map(|e| (e, false)));
     let when = |e: &Event| -> Result<String> {
         let sql = "SELECT strftime('%H:%M', ?1 / 1000, 'unixepoch', 'localtime')
@@ -292,6 +388,17 @@ pub fn choices(conn: &Connection, id: &str) -> Result<Vec<Choice>> {
         Ok(if e.all_day { "all day".into() } else { time })
     };
     list.take(8).map(|(e, likely)| Ok(Choice { when: when(e)?, event: e.clone(), likely })).collect()
+}
+
+/// Lets an event answer to the identifier of its copy if that is the one stored with the meeting.
+fn mark_chosen(events: &mut [Event], chosen: Option<String>) {
+    let Some(chosen) = chosen else { return };
+    if let Some(e) = events.iter_mut().find(|e| e.is(&chosen)) {
+        let copy = e.copies.iter_mut().find(|(id, _)| *id == chosen);
+        if let Some((id, _)) = copy {
+            std::mem::swap(id, &mut e.id);
+        }
+    }
 }
 
 /// Keeps assignments up to date; runs in the import after every pass.
@@ -358,6 +465,7 @@ mod tests {
             ],
             link: None,
             calendar: "Verein".into(),
+            copies: vec![],
         }
     }
 
@@ -463,6 +571,45 @@ mod tests {
         link(&mut conn, "m1", Some(&Event { title: "Andere Runde".into(), ..event(9, None) }), true).unwrap();
         db::save(&mut conn, &recording(1)).unwrap();
         assert_eq!(get(&conn, "m1").planned.as_deref(), Some("Andere Runde"));
+    }
+
+    #[test]
+    fn copies_in_two_calendars_stay_one_series() {
+        let mut conn = setup("copies", 5);
+        let (a, b) = (create_folder(&conn, "A").unwrap(), create_folder(&conn, "B").unwrap());
+        let copy = |day, series| Event { id: format!("copy{day}"), ..event(day, Some(series)) };
+        // Before copies were merged: m1 and m3 went to one calendar, m2 to the other, m4 to "Busy".
+        for (id, event) in [
+            ("m1", event(1, Some("s"))),
+            ("m2", copy(2, "t")),
+            ("m3", event(3, Some("s"))),
+            ("m4", Event { id: "busy".into(), title: "Busy".into(), ..event(4, Some("busy")) }),
+        ] {
+            link(&mut conn, id, Some(&event), true).unwrap();
+        }
+        place(&mut conn, &ids(&["m1"]), Some(a), Scope::Series).unwrap();
+        place(&mut conn, &ids(&["m2"]), Some(b), Scope::Series).unwrap();
+        assert_eq!(map(&conn), "ABA--");
+
+        let both = |day| Event { copies: vec![(format!("copy{day}"), Some("t".into()))], ..event(day, Some("s")) };
+        let busy = Event { copies: vec![("busy".into(), None)], ..event(4, Some("s")) };
+        // On day 5, only the other calendar has the event.
+        let events = |_, _| Ok(vec![both(1), both(2), both(3), busy.clone(), copy(5, "t")]);
+        assert!(link_sure(&mut conn, events).unwrap());
+        let series: Vec<_> = (1..=5).map(|i| get(&conn, &format!("m{i}")).series.unwrap()).collect();
+        assert_eq!(series, ["s"; 5]);
+        assert_eq!(map(&conn), "ABAAA", "m2 stays in its folder");
+        assert!(get(&conn, "m2").event_by_user && get(&conn, "m2").event.as_deref() == Some("copy2"));
+        assert!(!link_sure(&mut conn, events).unwrap(), "settles after one pass");
+
+        // The other copy being the fullest one today does not start a second series.
+        let turned = Event { copies: vec![("e2".into(), Some("s".into()))], ..copy(2, "t") };
+        link(&mut conn, "m2", Some(&turned), true).unwrap();
+        assert_eq!(get(&conn, "m2").series.as_deref(), Some("s"));
+
+        let mut events = [both(1), both(2)];
+        mark_chosen(&mut events, Some("copy2".into()));
+        assert_eq!((events[0].id.as_str(), events[1].id.as_str(), events[1].is("e2")), ("e1", "copy2", true));
     }
 
     #[test]

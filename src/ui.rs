@@ -717,6 +717,7 @@ mod tests {
             attendees: vec![],
             link: None,
             calendar: String::new(),
+            copies: vec![],
         };
         for id in ["m1", "m2"] {
             filing::link(&mut conn, id, Some(&event), false).unwrap();
