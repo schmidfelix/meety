@@ -158,17 +158,20 @@ impl State {
             change.map_or(Ok(()), |c| c.write(conn, &own))?;
             live::adopt_draft(conn, &from, &to).map(|_| ())
         });
-        if let Some(change) = self.unsaved.changes.remove(&Place::Title(notes.to_owned())) {
-            self.keep(Place::Title(recording.to_owned()), change.value);
+        self.move_change(&Place::Title(notes.to_owned()), Place::Title(recording.to_owned()));
+    }
+
+    /// The notes and the title written for `from` now belong to `to`, unless something was written there since.
+    pub fn move_unsaved(&mut self, from: &str, to: &str) {
+        for place in [Place::Title, Place::Notes] {
+            self.move_change(&place(from.to_owned()), place(to.to_owned()));
         }
     }
 
-    /// The notes and the title written for `from` now belong to `to`.
-    pub fn move_unsaved(&mut self, from: &str, to: &str) {
-        for place in [Place::Title, Place::Notes] {
-            if let Some(change) = self.unsaved.changes.remove(&place(from.to_owned())) {
-                self.keep(place(to.to_owned()), change.value);
-            }
+    fn move_change(&mut self, from: &Place, to: Place) {
+        let since = self.unsaved.changes.get(&to).map_or(0, |c| c.number);
+        if let Some(change) = self.unsaved.changes.remove(from).filter(|c| c.number > since) {
+            self.keep(to, change.value);
         }
     }
 
@@ -329,6 +332,22 @@ mod tests {
         conn.execute_batch("DROP TRIGGER full").unwrap();
         rt.update(|s, _| s.quit());
         assert!(db::summary(&conn, "m1").unwrap().html.unwrap().contains("MINE"));
+    }
+
+    #[test]
+    fn a_move_never_replaces_what_was_written_later() {
+        let (mut rt, dir, _say) = opened("unsaved-move", "Text");
+        let conn = db::open(&dir).unwrap();
+        let fail = "CREATE TRIGGER full BEFORE INSERT ON notes BEGIN SELECT RAISE(ABORT, 'disk full'); END;";
+        conn.execute_batch(fail).unwrap();
+        let notes = |id: &str| Place::Notes(id.into());
+        rt.update(|s, _| {
+            s.keep(notes("old"), Some("<p>First</p>".into()));
+            s.keep(notes("new"), Some("<p>First and more</p>".into()));
+            s.move_unsaved("old", "new");
+        });
+        assert_eq!(rt.state.unsaved.value(&notes("new")), Some(&Some("<p>First and more</p>".into())));
+        assert_eq!(rt.state.unsaved.value(&notes("old")), None);
     }
 
     #[test]
