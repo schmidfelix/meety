@@ -377,7 +377,7 @@ impl State {
                 note.text = format!("{} {}", old.text, note.text);
                 (note.undo, note.until) = (old.undo, note.until.max(old.until));
             }
-            old => self.manage.earlier.extend(old),
+            old => self.manage.earlier.extend(old.filter(|n| n.undo.is_some())),
         }
         tx.wake_at(note.until);
         self.manage.note = Some(note);
@@ -409,14 +409,16 @@ impl State {
     pub fn quiet_note(&mut self, text: String, undo: Revert, tx: &mut Tx) {
         tx.announce(text.clone(), LiveRegion::Polite);
         let until = tx.clock() + NOTE_SECONDS;
-        self.manage.earlier.extend(self.manage.note.take());
+        self.manage.earlier.extend(self.manage.note.take_if(|n| n.undo.is_some()));
         self.manage.earlier.push(Note { text, undo: Some(undo), instead: None, next: None, until });
         tx.wake_at(until);
     }
 
     /// The step was taken back at its place on the page.
     pub fn forget_step(&mut self, step: i64) {
-        self.manage.earlier.retain(|n| !matches!(n.undo, Some(Revert::Step { id, .. }) if id == step));
+        let about = |n: &Note| matches!(n.undo, Some(Revert::Step { id, .. }) if id == step);
+        self.manage.earlier.retain(|n| !about(n));
+        self.manage.note.take_if(|n| about(n));
     }
 
     /// Closing the notice does not shorten the time for undo.
@@ -560,10 +562,18 @@ impl State {
         self.manage.note.as_ref().is_some_and(|n| n.undo.is_some()) || !self.manage.earlier.is_empty()
     }
 
+    /// Only what would else go for good says so once more. Any other notice was seen already, or the page says it, and
+    /// would look like news. ⌘Z still reaches it.
+    fn next_note(&mut self) {
+        if self.manage.note.is_none() {
+            self.manage.note = self.manage.earlier.pop_if(|n| n.batch().is_some());
+        }
+    }
+
     /// Takes back the last change. The one before is next.
     pub fn undo(&mut self, tx: &mut Tx) {
         let note = self.manage.note.take_if(|n| n.undo.is_some()).or_else(|| self.manage.earlier.pop());
-        self.manage.note = self.manage.note.take().or_else(|| self.manage.earlier.pop());
+        self.next_note();
         match note.and_then(|n| n.undo) {
             Some(Revert::Filing(undo)) => self.change(move |conn| filing::undo(conn, &undo), |_, (), _| {}),
             Some(Revert::Chat(id)) => self.delete_chat(id, false),
@@ -768,7 +778,7 @@ impl State {
         let earlier: Vec<Note> = self.manage.earlier.extract_if(.., |n| now >= n.until).collect();
         old.iter().chain(&earlier).for_each(|n| self.expire(n));
         if faded {
-            self.manage.note = self.manage.earlier.pop();
+            self.next_note();
         }
         faded
     }

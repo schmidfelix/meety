@@ -1381,6 +1381,17 @@ pub mod tests {
         wait(&mut rt, |s| cards(s).len() == 2 && s.manage.note.is_some());
         press(&mut rt, Key::Command('z'), true);
         wait(&mut rt, |s| cards(s).len() == 3);
+
+        // What was added before does not speak up again once something else is taken back, but can be taken back next.
+        click(&mut rt, "step-1-add");
+        wait(&mut rt, |s| cards(s).len() == 2 && !s.open.as_ref().unwrap().steps.done.is_empty());
+        click(&mut rt, "step-2-dismiss");
+        wait(&mut rt, |s| cards(s).len() == 1 && s.manage.note.is_some());
+        press(&mut rt, Key::Command('z'), true);
+        wait(&mut rt, |s| cards(s).len() == 2);
+        assert!(rt.state.manage.note.is_none(), "the page says it");
+        press(&mut rt, Key::Command('z'), true);
+        wait(&mut rt, |s| cards(s).len() == 3 && s.open.as_ref().unwrap().steps.done.is_empty());
     }
 
     #[test]
