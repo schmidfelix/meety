@@ -812,6 +812,16 @@ mod tests {
         link(&mut conn, "m1", Some(&Event { title: "Andere Runde".into(), ..event(9, None) }), true).unwrap();
         db::save(&mut conn, &recording(1)).unwrap();
         assert_eq!(get(&conn, "m1").planned.as_deref(), Some("Andere Runde"));
+
+        // Started from one of the two events that are at the same time.
+        crate::live::begin(&conn, "m2", None, Some("x")).unwrap();
+        crate::live::begin(&conn, "m3", None, Some("gone")).unwrap();
+        assert!(link_sure(&mut conn, events).unwrap());
+        assert_eq!((get(&conn, "m2").event.as_deref(), get(&conn, "m2").event_by_user), (Some("x"), true));
+        assert_eq!(get(&conn, "m3").event, None);
+        link(&mut conn, "m2", None, true).unwrap();
+        assert!(!link_sure(&mut conn, events).unwrap());
+        assert_eq!(get(&conn, "m2").event, None, "a later choice stays");
     }
 
     #[test]

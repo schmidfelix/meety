@@ -970,7 +970,7 @@ impl State {
         self.delete_chat(id, true);
     }
 
-    fn open_reference(&mut self, url: &str, tx: &mut Tx) {
+    pub fn open_reference(&mut self, url: &str, tx: &mut Tx) {
         let Some((id, seq)) = url.strip_prefix(LINK).and_then(|u| u.rsplit_once('/')) else { return };
         tx.instant();
         let second = seq.strip_prefix(AT).and_then(|s| s.parse().ok());

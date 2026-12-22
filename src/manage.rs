@@ -274,7 +274,10 @@ impl State {
         back.store.run(move |conn| {
             let result = work(conn).map_err(|e| e.to_string());
             app.update(move |s: &mut State, tx: &mut Tx| match result {
-                Ok(value) => then(s, value, tx),
+                Ok(value) => {
+                    then(s, value, tx);
+                    s.refresh_today();
+                }
                 Err(e) => s.failed(e, tx),
             });
         });
@@ -376,7 +379,7 @@ impl State {
     }
 
     /// The home page with all meetings is showing.
-    fn at_all(&self) -> bool {
+    pub fn at_all(&self) -> bool {
         self.open.is_none()
             && self.settings.is_none()
             && self.full_talk().is_none()

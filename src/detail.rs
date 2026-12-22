@@ -90,7 +90,7 @@ pub struct Open {
     /// Key and name of the speakers in the order they first speak.
     pub people: Vec<(String, String)>,
 
-    title: TextEdit,
+    pub title: TextEdit,
     /// The summary or the user's notes, see `notes`.
     pub doc: TextEdit,
     /// `doc` holds the notes.

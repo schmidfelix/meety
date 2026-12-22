@@ -32,6 +32,7 @@ use crate::manage::{self, Manage, Place};
 use crate::questions::{self, Question};
 use crate::record::{self, Recorder};
 use crate::settings::{self, Settings};
+use crate::today::{self, Today};
 use crate::unsaved::{self, Unsaved};
 
 /// Shared read connection; the import writes through its own.
@@ -59,6 +60,8 @@ pub struct Back {
     pub store: Store,
     /// Meetings the user wants summarized now.
     pub wanted: Sender<String>,
+    /// Briefings are to be looked at again.
+    pub today: Sender<()>,
     /// Folder of the database; every chat opens a connection of its own.
     pub dir: PathBuf,
     pub hex: live::Hex,
@@ -91,6 +94,7 @@ pub struct State {
     /// Chosen meeting, by its position in the list.
     pub cursor: Option<usize>,
     pub manage: Manage,
+    pub today: Today,
     pub chat: chat::Chats,
     /// Covers everything else while open.
     pub settings: Option<Settings>,
@@ -141,6 +145,7 @@ impl State {
             transcript_open: false,
             cursor: None,
             manage: Manage::default(),
+            today: Today::default(),
             chat: chat::Chats::default(),
             settings: None,
             list_offset: Rc::default(),
@@ -202,6 +207,7 @@ impl State {
     pub fn take_off(&mut self, ids: &[String]) {
         let cursor = self.cursor;
         self.meetings.retain(|m| !ids.contains(&m.id));
+        self.forget_points(ids);
         self.record.loose.retain(|l| !ids.contains(&l.id));
         self.filter();
         self.cursor = cursor.and_then(|at| Some(at.min(self.listed().count().checked_sub(1)?)));
@@ -280,6 +286,7 @@ impl State {
             self.reload();
             self.load_choices();
             self.reload_talks();
+            self.refresh_today();
         }
     }
 
@@ -711,6 +718,7 @@ fn home(s: &State, k: &Rc<Kit>, (width, height): (f32, f32), glass: bool) -> El 
     let content = col()
         .child(manage::home_head(s, text(title.clone()).font(TITLE).color(k.c.text_base).truncate().role("heading"), k))
         .children([unsaved::notice(s, k), problems(s, k)].into_iter().flatten().map(|p| p.mt(16.0)))
+        .children(today::block(s, width, height, k))
         .child(list)
         .children(s.home.is_empty().then(|| {
             text("Nothing here yet. Drag meetings onto the folder, or select them and press ⌘O.")
@@ -896,7 +904,8 @@ pub mod tests {
             if r.input.contains("wait") { Err(ai::CANCELLED.into()) } else { Ok("Yes [m1@00:00] [00:00].".into()) }
         };
         let hex = live::Hex { dir: dir.join("hex"), cli: Some(dir.join("hex-cli")) };
-        let back = Some(Back { app: handle, store, wanted, dir: dir.clone(), hex, ask: Arc::new(ask) });
+        let back =
+            Some(Back { app: handle, store, wanted, dir: dir.clone(), hex, today: channel().0, ask: Arc::new(ask) });
         let app = app.init(move || State::new(Ok(Arc::new(Mutex::new(conn))), back, None));
         let mut rt = app.headless_runtime((1080.0, 720.0), Env { system_dark: false, scale: 1.0 });
         rt.frame(0.0);

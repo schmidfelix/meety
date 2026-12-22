@@ -1,7 +1,6 @@
 #![deny(unsafe_code)] // calendar.rs is the only exception
 
 mod ai;
-#[allow(dead_code)] // Until the home page shows them.
 mod briefing;
 mod calendar;
 mod chat;
@@ -23,6 +22,7 @@ mod settings;
 mod spelling;
 mod suggest;
 mod summary;
+mod today;
 mod trash;
 mod ui;
 mod unsaved;
@@ -80,7 +80,8 @@ fn main() {
         handle.set_color_scheme(if dark { ColorScheme::Dark } else { ColorScheme::Light });
     }
     let (wanted, requests) = channel();
-    let mut requests = Some(requests);
+    let (today, changed) = channel();
+    let mut channels = Some((requests, changed));
     let store = db::open(&data_dir).ok().map(Store::start);
     if let Some(store) = &store {
         // Deleted right before the last quit; there is no undo anymore.
@@ -94,6 +95,7 @@ fn main() {
         app: handle.clone(),
         store,
         wanted,
+        today,
         dir: data_dir.clone(),
         hex: live::Hex::new(&hex_dir),
         ask: Arc::new(jobs::ask_claude),
@@ -120,7 +122,7 @@ fn main() {
             if !can_import {
                 return;
             }
-            let Some(requests) = requests.take() else { return };
+            let Some((requests, changed)) = channels.take() else { return };
             let (app, dir) = (handle.clone(), data_dir.clone());
             std::thread::spawn(move || match db::open(&dir) {
                 Ok(mut conn) => jobs::summarize(&mut conn, &requests, jobs::ask_claude, |id, progress| {
@@ -133,6 +135,13 @@ fn main() {
             std::thread::spawn(move || match db::open(&dir) {
                 Ok(mut conn) => suggest::watch(&mut conn, &jobs::ask_claude, || app.update(|s, _| s.reload())),
                 Err(e) => eprintln!("Cannot suggest folders: {e}"),
+            });
+            let (app, dir) = (handle.clone(), data_dir.clone());
+            std::thread::spawn(move || match db::open(&dir) {
+                Ok(mut conn) => briefing::watch(&mut conn, &jobs::ask_claude, &changed, |list| {
+                    app.update(move |s: &mut ui::State, _| s.set_today(list));
+                }),
+                Err(e) => eprintln!("Cannot prepare for events: {e}"),
             });
             let (app, recorder) = (handle.clone(), live::Hex::new(&hex_dir));
             std::thread::spawn(move || {

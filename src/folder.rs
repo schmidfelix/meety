@@ -417,7 +417,7 @@ mod tests {
         assert!(get("m2").0.contains("Beds"));
         assert_eq!(get("m3"), Default::default());
         // A recording that has no meeting yet.
-        crate::live::begin(&conn, "live", Some(ids[1])).unwrap();
+        crate::live::begin(&conn, "live", Some(ids[1]), None).unwrap();
         assert!(get("live").0.contains("Beds"));
         assert_eq!(get("unknown"), Default::default());
     }

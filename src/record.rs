@@ -4,15 +4,20 @@
 use std::collections::HashMap;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use rune::{El, KeyEvent, MenuItem, TextEdit, Tx, WakeKey, col, el, row, text};
+use rune::{El, Icon, KeyEvent, MenuItem, TextEdit, Tx, WakeKey, col, el, row, text};
 use rune_kit::{Button, ButtonVariant, Callout, ControlSize, Kit, Spinner};
 
 use crate::db::{Segment, Transcript};
-use crate::detail::{DOC, NOTES, Open};
+use crate::detail::{DOC, NOTES, Open, line_icon};
 use crate::live::{self, Event, Loose, Recording, Status};
 use crate::manage::{self, MenuFor};
 use crate::ui::{BODY, State, TIME, clock, list_row};
 use crate::unsaved::Place;
+
+pub static RECORD: Icon = line_icon(
+    "record",
+    r#"<circle cx="8" cy="8" r="5.5" stroke="currentColor"/><circle cx="8" cy="8" r="2.5" fill="currentColor"/>"#,
+);
 
 const CLOCK: WakeKey = WakeKey::new(1);
 
@@ -45,6 +50,11 @@ pub fn now() -> i64 {
 impl Recorder {
     fn is_current(&self, id: &str) -> bool {
         self.current.as_ref().is_some_and(|r| r.id == id)
+    }
+
+    /// A recording can be started.
+    pub fn idle(&self) -> bool {
+        self.current.is_none() && self.starting.is_none()
     }
 
     /// How long this recording has been going on; `None` if it is not being recorded.
@@ -86,10 +96,25 @@ impl State {
         };
         let draft = live::draft_id();
         self.open_recording(draft.clone(), tx);
-        self.start(draft, folder);
+        self.start(draft, folder, None);
     }
 
-    fn start(&mut self, draft: String, folder: Option<i64>) {
+    /// Records right from an event: it has its title, and it gets assigned to it even if it starts at another time.
+    pub fn record_event(&mut self, event: &str, title: &str, tx: &mut Tx) {
+        if !self.record.idle() {
+            return self.record(tx);
+        }
+        let draft = live::draft_id();
+        self.open_recording(draft.clone(), tx);
+        if let Some(open) = &mut self.open {
+            open.title = TextEdit::new(title);
+        }
+        self.start(draft, None, Some(event.to_owned()));
+    }
+
+    /// The title on the page goes along to Hex.
+    fn start(&mut self, draft: String, folder: Option<i64>, event: Option<String>) {
+        let title = self.open.as_ref().filter(|o| o.id == draft).map(Open::title);
         let Some(back) = &self.back else { return };
         let (hex, app) = (back.hex.clone(), back.app.clone());
         let id = draft.clone();
@@ -97,12 +122,12 @@ impl State {
         self.record.starting = Some(draft.clone());
         back.store.run(move |conn| {
             // Only costs the folder and the way back after a crash.
-            if let Err(e) = live::begin(conn, &id, folder) {
+            if let Err(e) = live::begin(conn, &id, folder, event.as_deref()) {
                 eprintln!("Cannot prepare notes: {e}");
             }
         });
         std::thread::spawn(move || {
-            let result = hex.start(None);
+            let result = hex.start(title.as_deref());
             app.update(move |s: &mut State, tx: &mut Tx| {
                 // Hex reported the recording in the meantime, and the draft belongs to it already.
                 if s.record.starting.as_ref() != Some(&draft) {
@@ -388,7 +413,7 @@ pub fn status(s: &State, open: &Open, k: &Kit) -> Option<El> {
         let id = open.id.clone();
         button("Try again", "record-again").on_press(move |s: &mut State, _: &mut Tx| {
             s.save();
-            s.start(id.clone(), None);
+            s.start(id.clone(), None, None);
         })
     });
     let delete = (!open.is_blank())
@@ -640,7 +665,7 @@ mod tests {
         let conn = db::open(&dir).unwrap();
         let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as i64;
         let draft = live::draft_id();
-        live::begin(&conn, &draft, None).unwrap();
+        live::begin(&conn, &draft, None, None).unwrap();
         live::save_notes(&conn, &draft, "<p>vor dem Absturz</p>").unwrap();
         let r =
             Recording { id: "r1".into(), title: Some("Beet".into()), started_at_ms: now, status: Status::Recording };

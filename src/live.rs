@@ -446,12 +446,12 @@ pub fn adopt_draft(conn: &Connection, draft: &str, id: &str) -> Result<bool> {
     Ok(conn.execute("UPDATE OR IGNORE notes SET id = ?2 WHERE id = ?1", [draft, id])? > 0)
 }
 
-/// Prepares the notes for a recording about to start, or tried again; it is to land in `folder`.
-pub fn begin(conn: &Connection, draft: &str, folder: Option<i64>) -> Result<()> {
+/// Prepares the notes for a recording about to start, or tried again; it is to land in `folder` and belong to `event`.
+pub fn begin(conn: &Connection, draft: &str, folder: Option<i64>, event: Option<&str>) -> Result<()> {
     conn.execute(
-        "INSERT INTO notes (id, folder_id) VALUES (?1, ?2) ON CONFLICT (id) DO UPDATE
+        "INSERT INTO notes (id, folder_id, event_id) VALUES (?1, ?2, ?3) ON CONFLICT (id) DO UPDATE
          SET created_at_ms = CAST(unixepoch('subsec') * 1000 AS INTEGER)",
-        params![draft, folder],
+        params![draft, folder, event],
     )?;
     Ok(())
 }

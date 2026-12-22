@@ -3,6 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::AtomicBool;
+use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rusqlite::{Connection, OptionalExtension, params};
@@ -35,6 +36,8 @@ pub struct Upcoming {
     pub event: Event,
     /// "14:00–14:30", local time.
     pub when: String,
+    /// It has begun.
+    pub running: bool,
     /// The earlier meetings it rests on, newest first. Empty: nothing is known, so there is nothing to show.
     pub meetings: Vec<String>,
     /// By the AI, the most important first. Empty as long as they are not there or if nothing is worth knowing.
@@ -86,10 +89,13 @@ struct History {
     sources: Vec<Source>,
 }
 
-/// Runs as long as the app. `show` gets the list at the beginning and whenever it has changed.
-pub fn watch(conn: &mut Connection, ask: &Ask, show: impl Fn(Vec<Upcoming>)) {
+/// Runs as long as the app. `show` gets the list at the beginning and whenever it has changed, or may have (`changed`).
+pub fn watch(conn: &mut Connection, ask: &Ask, changed: &Receiver<()>, show: impl Fn(Vec<Upcoming>)) {
     let (mut writer, mut shown) = (Writer::new(), None);
+    let mut next = Instant::now();
     loop {
+        // While meetings change, the AI has to wait for its regular turn.
+        let its_turn = Instant::now() >= next;
         let mut round = || {
             let events = today(conn, now())?;
             let list: Vec<_> = gather(conn, &events, now())?.into_iter().map(|(u, _)| u).collect();
@@ -97,14 +103,23 @@ pub fn watch(conn: &mut Connection, ask: &Ask, show: impl Fn(Vec<Upcoming>)) {
                 show(list.clone());
                 shown = Some(list);
             }
-            writer.round(conn, ask, &events, now())
+            if its_turn { writer.round(conn, ask, &events, now()) } else { Ok(false) }
         };
         let again = round().unwrap_or_else(|e| {
             eprintln!("Briefings: {e}");
             false
         });
-        if !again {
-            std::thread::sleep(POLL);
+        if its_turn && !again {
+            next = Instant::now() + POLL;
+        }
+        match changed.recv_timeout(next.saturating_duration_since(Instant::now())) {
+            Ok(()) => {
+                while changed.try_recv().is_ok() {}
+                // The interface may have hidden what is still true.
+                shown = None;
+            }
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => return,
         }
     }
 }
@@ -114,10 +129,6 @@ pub fn now() -> i64 {
 }
 
 /// The rest of today, earliest first. Empty without access to the calendar.
-pub fn upcoming(conn: &Connection, now: i64) -> Result<Vec<Upcoming>> {
-    Ok(gather(conn, &today(conn, now)?, now)?.into_iter().map(|(u, _)| u).collect())
-}
-
 fn today(conn: &Connection, now: i64) -> Result<Vec<Event>> {
     if calendar::access() != Access::Granted {
         return Ok(Vec::new());
@@ -140,7 +151,12 @@ fn gather(conn: &Connection, events: &[Event], now: i64) -> Result<Vec<(Upcoming
     let past = Past::load(conn)?;
     let mut all = Vec::new();
     for event in events {
-        let history = history(conn, &past.of(conn, event)?, event)?;
+        let found = past.of(conn, event)?;
+        // Out of the calendar of somebody else, and nothing to do with any meeting.
+        if calendar::my_reply(event).is_none() && found.is_empty() {
+            continue;
+        }
+        let history = history(conn, &found, event)?;
         let stored: Option<(String, i64, Option<String>)> = conn
             .query_row("SELECT state, calls, points FROM briefings WHERE event_id = ?1", [&event.id], |r| {
                 Ok((r.get(0)?, r.get(1)?, r.get(2)?))
@@ -161,6 +177,7 @@ fn gather(conn: &Connection, events: &[Event], now: i64) -> Result<Vec<(Upcoming
         let upcoming = Upcoming {
             event: event.clone(),
             when: conn.query_row(when, [event.start_ms, event.end_ms], |r| r.get(0))?,
+            running: event.start_ms <= now,
             meetings: history.meetings.clone(),
             pending: soon && !history.meetings.is_empty() && points.is_none() && calls < MAX_CALLS,
             points: points.unwrap_or_default(),
@@ -607,8 +624,12 @@ mod tests {
         assert_eq!(todos, expected, "Anna is done, Ben is not there");
         assert!(u.pending && u.points.is_empty());
         // Nothing known, nothing to ask.
-        let u = only(&conn, &event("other", None, "New", &[]));
+        let new = event("other", None, "New", &[]);
+        let u = only(&conn, &new);
         assert!(!u.pending && u.meetings.is_empty());
+        // Out of a shared calendar: only with earlier meetings.
+        let shared = |e: &Event| gather(&conn, &[Event { attendees: vec![], ..e.clone() }], NOW).unwrap().len();
+        assert_eq!((shared(&new), shared(&weekly)), (0, 1));
     }
 
     #[test]
