@@ -7,8 +7,8 @@ use std::rc::Rc;
 use std::sync::atomic::Ordering;
 
 use rune::{
-    Block, Color, El, Icon, InlineImage, KeyEvent, LineLayout, Mark, Pixels, RichStyle, Span, TextEdit, TextHighlight,
-    Tx, col, el, row, text, text_input,
+    Block, Color, El, Icon, InlineImage, KeyEvent, LineLayout, Mark, Pixels, RichStyle, Span, TextEdit, Tx, col, el,
+    row, text, text_input,
 };
 use rune_kit::{
     Button, ButtonVariant, Callout, ControlSize, IconButton, IconButtonVariant, Kit, Placement, Popover, Spinner,
@@ -21,11 +21,11 @@ use crate::copy;
 use crate::db::{self, Meeting, Segment, Transcript};
 use crate::filing::{self, Choice};
 use crate::jobs::{Progress, Run};
-use crate::manage;
+use crate::manage::{self, Tick};
 use crate::summary::{self, Source, TaskKey};
 use crate::ui::{Answer, BODY, QUICK, State, TIME, TITLE, clock, fold, pressable, rows, scroller};
 use crate::unsaved::{self, Place};
-use crate::{live, record, todos};
+use crate::{live, record};
 
 /// How long a transcript line stays highlighted after jumping to it.
 const MARK_SECONDS: f64 = 2.5;
@@ -84,8 +84,6 @@ pub struct Open {
     pub slides: bool,
     /// Highlighted line and when its highlight fades again.
     pub marked: Option<(i64, f64)>,
-    /// Task to jump to, highlighted until this time. `true`: the jump is still to come.
-    task: Option<(TaskKey, f64, bool)>,
     /// The heading is scrolled out of view; the title then shows in the toolbar.
     title_hidden: bool,
     pub transcript: Option<Answer<Transcript>>,
@@ -165,7 +163,6 @@ impl Open {
             target,
             slides: false,
             marked: None,
-            task: None,
             title_hidden: false,
             transcript: None,
             people: Vec::new(),
@@ -269,35 +266,6 @@ impl State {
         }
     }
 
-    /// Opens a meeting right at one of its tasks.
-    pub fn open_task(&mut self, id: String, task: TaskKey, tx: &mut Tx) {
-        self.open(id, None, tx);
-        if let Some(open) = &mut self.open {
-            // Even if a recording has notes, too.
-            open.wanted = Some(false);
-            open.task = Some((task, tx.clock() + MARK_SECONDS, true));
-        }
-    }
-
-    /// Runs every frame until the text is laid out; only then it is known where the task is.
-    pub fn reveal_task(&mut self, tx: &mut Tx) {
-        let Some(open) = &self.open else { return };
-        let Some((key, ..)) = open.task.filter(|(.., pending)| *pending) else { return };
-        let Some(task) = summary::task(&open.doc, key).filter(|_| !open.notes) else { return };
-        tx.wake_at(tx.clock());
-        tx.text_line(DOC, task.range.start, move |s: &mut State, line, tx| {
-            let (Some(open), Some(line)) = (&mut s.open, line) else { return };
-            let until = tx.clock() + MARK_SECONDS;
-            open.task = Some((key, until, false));
-            tx.wake_at(until);
-            // Only if it is not in the upper half anyway.
-            let below = line.rect[1] - s.height.get() * 0.5;
-            if below > 0.0 {
-                tx.scroll_to_y(page_key(&open.page), below);
-            }
-        });
-    }
-
     /// Ticks a task or takes the tick off, whether its meeting is open or not. That is no change to the text, so the
     /// summary does not count as edited.
     pub fn tick_task(&mut self, id: &str, key: TaskKey, done: bool, tx: &mut Tx) {
@@ -336,10 +304,8 @@ impl State {
         let Some(back) = &self.back else { return };
         let open = self.open.as_ref().map(|o| (o.id.clone(), o.edits));
         let app = back.app.clone();
-        let tasks = self.manage.place == manage::Place::Todos;
         back.store.run(move |conn| {
             let library = filing::library(conn).ok();
-            let tasks = tasks.then(|| todos::read(conn));
             let loose = live::loose_notes(conn).ok();
             let loaded = open.map(|(id, edits)| {
                 // Without a meeting there is no summary to speak of.
@@ -352,11 +318,6 @@ impl State {
             app.update(move |s, tx| {
                 if let Some(loose) = loose {
                     s.set_loose(loose);
-                }
-                match tasks {
-                    Some(Ok(tasks)) => s.set_todos(tasks),
-                    Some(Err(e)) => s.failed(format!("Your to-dos can’t be loaded: {e}"), tx),
-                    None => {}
                 }
                 if let Some(library) = library {
                     s.set_library(library);
@@ -488,7 +449,6 @@ impl State {
         if faded {
             open.marked = None;
         }
-        let faded = open.task.take_if(|(_, until, _)| now >= *until).is_some() || faded;
         if open.save_at.is_some_and(|at| now >= at) {
             self.save();
         }
@@ -1039,8 +999,13 @@ fn editor(open: &Open, width: f32, k: &Kit) -> El {
                 }
                 let Some(open) = &mut s.open else { return };
                 if let Some(task) = summary::task_at(&open.doc, byte).filter(|_| !open.notes) {
-                    let id = open.id.clone();
-                    return s.tick_task(&id, task.key, !task.done, tx);
+                    let (id, writing) = (open.id.clone(), open.doc.focused);
+                    s.tick_task(&id, task.key, !task.done, tx);
+                    // While writing, the text has an undo of its own.
+                    if !writing {
+                        s.ticked(Tick { id, task: task.key, done: !task.done, text: task.text }, tx);
+                    }
+                    return;
                 }
                 summary::toggle_todo(&mut open.doc, byte);
                 s.doc_edited(tx);
@@ -1156,9 +1121,6 @@ fn doc_input(doc: &TextEdit, open: &Open, read_only: bool, k: &Kit) -> El {
                 _ => String::new(),
             })
         });
-    if let Some(task) = open.task.and_then(|(key, ..)| summary::task(doc, key)) {
-        input = input.text_highlight(TextHighlight::new(task.range, k.c.bg_accent.alpha(0.2)));
-    }
     // Space above every heading.
     for p in paragraphs.iter().filter(|p| p.index > 0 && matches!(p.block, Block::Heading(_))) {
         input = input.line_widget(p.range.start - 1, 14.0, el());
@@ -1401,4 +1363,60 @@ pub fn speaker_color(i: usize, key: &str, k: &Kit) -> Color {
     const HUES: [f32; 5] = [250.0, 40.0, 320.0, 190.0, 85.0];
     let (lightness, chroma) = if k.dark { (0.78, 0.09) } else { (0.5, 0.11) };
     rune::oklch(lightness, chroma, HUES[i % HUES.len()])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ui::tests::{opened, wait, write};
+
+    const TWO: &str = "<h3>To-dos</h3>\
+        <p><span data-pill=\"todo\">\u{2060}</span>Me: write the offer</p>\
+        <p><span data-pill=\"todo\">\u{2060}</span>Anna: pictures</p>";
+
+    #[test]
+    fn a_tick_can_be_taken_back_and_is_no_edit() {
+        let (mut rt, dir, _say) = opened("ticks", "Text");
+        let conn = db::open(&dir).unwrap();
+        conn.execute("UPDATE summaries SET html = ?1 || '<!--ki:-->' WHERE meeting_id = 'm1'", [TWO]).unwrap();
+        rt.update(|s, _| s.reload());
+        wait(&mut rt, |s| s.open.as_ref().is_some_and(|o| o.doc.text.contains("pictures")));
+        let html = || db::summary(&conn, "m1").unwrap().html.unwrap();
+        let done = || summary::tasks(&summary::load(&html())).iter().map(|t| t.done).collect::<Vec<_>>();
+        let keys: Vec<_> = summary::tasks(&summary::load(TWO)).into_iter().map(|t| (t.key, t.text)).collect();
+        for (task, text) in keys.clone() {
+            rt.update(move |s, tx| {
+                s.tick_task("m1", task, true, tx);
+                s.ticked(Tick { id: "m1".into(), task, done: true, text }, tx);
+            });
+        }
+        wait(&mut rt, |_| done() == [true, true]);
+        assert!(!db::summary(&conn, "m1").unwrap().edited);
+        // One by one, also after leaving the page.
+        rt.update(|s, tx| s.undo(tx));
+        wait(&mut rt, |_| done() == [true, false]);
+        rt.update(|s, tx| {
+            s.back(tx);
+            s.undo(tx);
+        });
+        wait(&mut rt, |_| done() == [false, false]);
+        assert_eq!(html(), format!("{TWO}<!--ki:-->"), "as before, letter by letter");
+
+        // Along with text that is not saved yet, or can’t be.
+        rt.update(|s, tx| s.open("m1".into(), None, tx));
+        wait(&mut rt, |s| s.open.as_ref().is_some_and(|o| o.doc.text.contains("pictures")));
+        conn.execute_batch("CREATE TRIGGER full BEFORE UPDATE ON summaries BEGIN SELECT raise(ABORT, 'full'); END")
+            .unwrap();
+        rt.update(|s, _| s.open.as_mut().unwrap().doc.set_caret(0));
+        write(&mut rt, "New ");
+        let key = keys[0].0;
+        rt.update(move |s, tx| s.tick_task("m1", key, true, tx));
+        rt.update(|s, tx| s.back(tx));
+        wait(&mut rt, |s| s.unsaved.value(&Place::Summary("m1".into())).is_some());
+        rt.update(move |s, tx| s.tick_task("m1", keys[1].0, true, tx));
+        conn.execute_batch("DROP TRIGGER full").unwrap();
+        wait(&mut rt, |s| s.unsaved.value(&Place::Summary("m1".into())).is_none());
+        assert!(html().contains("New ") && done() == [true, true]);
+        assert!(db::summary(&conn, "m1").unwrap().edited);
+    }
 }

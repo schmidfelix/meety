@@ -23,7 +23,6 @@ mod settings;
 mod spelling;
 mod suggest;
 mod summary;
-mod todos;
 mod trash;
 mod ui;
 mod unsaved;

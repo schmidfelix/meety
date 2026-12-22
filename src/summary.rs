@@ -113,7 +113,7 @@ pub fn document(lines: &[ai::Line], version: i64, seqs: &[i64]) -> (TextEdit, Ha
 
 /// Who a to-do like "Anna: call the bank" belongs to, however the AI spells it; "" if it does not say.
 /// Mixed languages must not double the limit for the user.
-fn owner(task: &str) -> String {
+pub fn owner(task: &str) -> String {
     let who = task.split_once(':').map_or("", |(who, _)| who).trim_matches(['*', '_', ' ']).to_lowercase();
     match who.as_str() {
         "i" | "ich" | "yo" | "je" | "moi" | "io" | "eu" | "ik" | "jag" | "jeg" => "me".into(),
@@ -307,14 +307,12 @@ pub struct Task {
     pub key: TaskKey,
     /// The line without symbols.
     pub text: String,
-    /// For the user: the AI says so, or it is the user's own line and names nobody.
-    pub mine: bool,
     pub done: bool,
     /// Position in the text.
     pub range: Range<usize>,
 }
 
-pub fn tasks(edit: &TextEdit, ai: &HashSet<u32>) -> Vec<Task> {
+pub fn tasks(edit: &TextEdit) -> Vec<Task> {
     let mut list: Vec<Task> = Vec::new();
     for (pill, id) in edit.pills().filter(|(_, id)| [TODO, DONE].contains(id)) {
         let range = paragraph(edit, pill.start);
@@ -324,14 +322,13 @@ pub fn tasks(edit: &TextEdit, ai: &HashSet<u32>) -> Vec<Task> {
         }
         let hash = hash(&text);
         let nth = list.iter().filter(|t| t.key.hash == hash).count();
-        let mine = owner(&text) == "me" || !ai.contains(&hash) && !text.contains(": ");
-        list.push(Task { key: TaskKey { hash, nth }, mine, done: id == DONE, range, text });
+        list.push(Task { key: TaskKey { hash, nth }, done: id == DONE, range, text });
     }
     list
 }
 
 pub fn task(edit: &TextEdit, key: TaskKey) -> Option<Task> {
-    tasks(edit, &HashSet::new()).into_iter().find(|t| t.key == key)
+    tasks(edit).into_iter().find(|t| t.key == key)
 }
 
 /// Ticks a task or takes the tick off. `false`: there is no such task (anymore).
@@ -345,7 +342,7 @@ pub fn tick(edit: &mut TextEdit, key: TaskKey, done: bool) -> bool {
 
 /// The task whose line contains `byte`.
 pub fn task_at(edit: &TextEdit, byte: usize) -> Option<Task> {
-    tasks(edit, &HashSet::new()).into_iter().find(|t| t.range.start <= byte && byte <= t.range.end)
+    tasks(edit).into_iter().find(|t| t.range.start <= byte && byte <= t.range.end)
 }
 
 /// The same for stored HTML; nothing else in it changes.
@@ -364,7 +361,7 @@ pub fn only_ticks_differ(a: &str, b: &str) -> bool {
 /// task stays as it is: seeing one twice is better than missing one.
 pub fn carry_ticks(old: &str, new: String) -> String {
     let (from, mut to) = (load(old), load(&new));
-    let (before, after) = (tasks(&from, &HashSet::new()), tasks(&to, &HashSet::new()));
+    let (before, after) = (tasks(&from), tasks(&to));
     let mut pairs = Vec::new();
     for (i, a) in before.iter().enumerate() {
         for (j, b) in after.iter().enumerate() {
@@ -526,31 +523,23 @@ mod tests {
     #[test]
     fn ticking_finds_its_task_and_changes_nothing_else() {
         let old = html("- Beds ⟦1⟧\n- [ ] Ich: Saatgut ⟦2⟧\n- [ ] Anna: Erde\n- [ ] Ich: Saatgut ⟦3⟧");
-        let list = tasks(&load(&old), &ai_lines(&old));
-        assert_eq!(
-            list.iter().map(|t| (&*t.text, t.mine)).collect::<Vec<_>>(),
-            [("Ich: Saatgut", true), ("Anna: Erde", false), ("Ich: Saatgut", true)]
-        );
+        let list = tasks(&load(&old));
+        assert_eq!(list.iter().map(|t| &*t.text).collect::<Vec<_>>(), ["Ich: Saatgut", "Anna: Erde", "Ich: Saatgut"]);
         let new = tick_html(&old, list[2].key, true).unwrap();
-        let done = |html: &str| tasks(&load(html), &HashSet::new()).iter().map(|t| t.done).collect::<Vec<_>>();
+        let done = |html: &str| tasks(&load(html)).iter().map(|t| t.done).collect::<Vec<_>>();
         assert_eq!(done(&new), [false, false, true], "the second of two alike");
         assert!(old != new && only_ticks_differ(&old, &new));
         assert_eq!(tick_html(&new, list[2].key, false).unwrap(), old);
         let gone = TaskKey { hash: 1, nth: 0 };
         assert_eq!(tick_html(&old, gone, true), None);
         assert!(!only_ticks_differ(&old, &html("- Beds ⟦1⟧\n- [ ] Ich: Saatgut ⟦2⟧")));
-        // Lines the user writes, with a time that is not an owner.
-        let line = |text| format!("<p>{SPAN}{TODO}\">{LABEL}</span>{text}</p>");
-        let own = line("Call at 10:30") + &line("Ben: call");
-        let mine: Vec<_> = tasks(&load(&own), &HashSet::new()).iter().map(|t| t.mine).collect();
-        assert_eq!(mine, [true, false]);
     }
 
     #[test]
     fn ticks_move_to_the_next_version() {
         let ticked = |old: &str, new: &str| -> Vec<String> {
             let new = carry_ticks(&html(old), html(new));
-            tasks(&load(&new), &HashSet::new()).into_iter().filter(|t| t.done).map(|t| t.text).collect()
+            tasks(&load(&new)).into_iter().filter(|t| t.done).map(|t| t.text).collect()
         };
         let old = "- [x] Ich: Angebot bis Freitag schicken ⟦2⟧\n- [ ] Anna: Bilder liefern ⟦4⟧";
         // Word for word, wherever it is.

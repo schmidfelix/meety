@@ -52,8 +52,6 @@ pub enum Place {
     #[default]
     All,
     Folder(i64),
-    /// The tasks of all meetings.
-    Todos,
 }
 
 #[derive(Default)]
@@ -126,8 +124,6 @@ pub enum Anchor {
 pub enum MenuFor {
     Meetings(Vec<String>),
     Folder(i64),
-    /// Whose tasks to show.
-    Todos,
 }
 
 enum Revert {
@@ -265,7 +261,6 @@ impl State {
         self.manage.place = place;
         self.manage.tag = None;
         self.go_home(tx);
-        self.enter_todos();
     }
 
     /// Runs a change on the writer; `then` runs afterwards on the UI thread.
@@ -923,9 +918,6 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         s.pick(Pick::Folder, s.targets(), None, tx);
     } else if ev.is_command('t') && ev.mods.shift {
         s.pick(Pick::Tags, s.targets(), None, tx);
-    } else if ev.is_command('l') && ev.mods.shift {
-        tx.instant();
-        s.go(Place::Todos, tx);
     } else if ev.is_command('n') && ev.mods.shift {
         s.start_rename(None, tx);
     } else if ev.mods.cmd && ev.mods.alt && ev.key == Key::Left && s.open.is_some() {
@@ -997,7 +989,7 @@ pub fn sidebar(s: &State, mut bar: Sidebar, k: &Rc<Kit>) -> Sidebar {
         None if s.searching() => None,
         None => match m.place {
             Place::Folder(id) => Some(id),
-            Place::All | Place::Todos => None,
+            Place::All => None,
         },
     };
     let editing = |row: SidebarRow| {
@@ -1569,14 +1561,6 @@ fn menu(s: &State, target: &MenuFor, x: f32, y: f32, k: &Kit, glass: bool, layer
         menu = menu.backdrop_blur(28.0).surface_fill(k.c.layer_01.alpha(if k.dark { 0.72 } else { 0.78 }));
     }
     match target {
-        MenuFor::Todos => {
-            for (id, label) in s.todo_folders() {
-                let on = s.todos.folder == id;
-                menu = menu.item(
-                    MenuItem::new(label).checked(on).on_select_tx(move |s: &mut State, tx: &mut Tx| s.todos_of(id, tx)),
-                );
-            }
-        }
         MenuFor::Folder(id) => {
             let id = *id;
             menu = menu

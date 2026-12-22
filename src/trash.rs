@@ -519,16 +519,13 @@ mod tests {
                      INSERT INTO briefings VALUES ('e', 9, '[\"m1\"]', '', 1, 'ǂ')";
         conn.execute_batch(chats).unwrap();
         assert_eq!(leftovers(&conn, "m1").unwrap(), None);
-        let tasks = |conn: &Connection| crate::todos::read(conn).unwrap().0["m1"].len();
-        assert_eq!(tasks(&conn), 2);
 
         remove_lines(&mut conn, "m1", 1, &[1, 2], 7).unwrap();
         let old = Leftovers { summary: Some(false), own_versions: 1, chats: 1, ..Default::default() };
         assert_eq!(leftovers(&conn, "m1").unwrap(), Some(old));
-        assert_eq!(tasks(&conn), 1, "not among the to-dos anymore");
         assert!(!dump(&conn).iter().any(|r| r.starts_with("briefings: ")));
         restore_lines(&mut conn, 7).unwrap();
-        assert_eq!((leftovers(&conn, "m1").unwrap(), tasks(&conn)), (None, 2));
+        assert_eq!(leftovers(&conn, "m1").unwrap(), None);
 
         remove_lines(&mut conn, "m1", 1, &[1, 2], 8).unwrap();
         purge(&mut conn, None).unwrap();

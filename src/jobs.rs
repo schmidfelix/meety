@@ -141,7 +141,7 @@ fn generate(
     let current = summary::load(&db::summary(conn, id)?.html.unwrap_or_default());
     let rest = db::rest(conn, id)?;
     let gone = |t: &summary::Task| rest.as_ref().is_some_and(|r| summary::rests_on_removed(&current, t.range.start, r));
-    let done = summary::tasks(&current, &Default::default()).into_iter().filter(|t| t.done && !gone(t));
+    let done = summary::tasks(&current).into_iter().filter(|t| t.done && !gone(t));
     let done: Vec<_> = done.map(|t| t.text).collect();
     let numbered = ai::numbered(&notes);
     if !numbered.is_empty() {
@@ -342,7 +342,7 @@ mod tests {
         };
         let list = |conn: &Connection| {
             let html = db::summary(conn, "m1").unwrap().html.unwrap();
-            summary::tasks(&summary::load(&html), &Default::default())
+            summary::tasks(&summary::load(&html))
         };
         let done = |conn: &Connection| list(conn).into_iter().map(|t| t.done).collect::<Vec<_>>();
         generate(&mut conn, "m1", &ask, &|_, _| {}).unwrap();

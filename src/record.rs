@@ -82,7 +82,7 @@ impl State {
         }
         let folder = match self.manage.place {
             manage::Place::Folder(id) => Some(id),
-            manage::Place::All | manage::Place::Todos => None,
+            manage::Place::All => None,
         };
         let draft = live::draft_id();
         self.open_recording(draft.clone(), tx);

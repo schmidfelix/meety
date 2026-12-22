@@ -10,7 +10,7 @@ Meety summarizes every new meeting through the signed-in `claude` CLI, which sen
 
 Ask questions about one meeting, a folder or all meetings, for example "What is still open from the last call with Nordwind, and how high was the offer?". Answers name the meetings and times they rest on, and a click opens them there. The chat floats above the page; ⇧⌘J makes it large and small again, Esc hides it, ⌘J brings it back. "/" in the empty field offers saved questions such as "Follow-up email"; they are answered in the language of the meeting. For meetings without a folder, the AI suggests one; nothing moves until you accept.
 
-To-dos (⇧⌘L) collects the tasks from all summaries, your own first and the newest on top; those older than two weeks are folded in. A tick there is the tick in the summary, and it stays when the summary is written again.
+Tasks in a summary can be ticked, and a tick stays when the summary is written again.
 
 If you turn it on, the chat also looks things up in Missive, Gmail, Google Calendar, Google Drive, Notion and Asana, as far as they are connected to your Claude account: "What did the client write after the call?" It can only read there.
 
@@ -156,7 +156,6 @@ Real meeting content does not belong in the repository, not even as a screenshot
 - `src/mcp.rs`: MCP server `meety mcp`, search for the AI
 - `src/filing.rs`: folders, tags, assignment to events and series
 - `src/folder.rs`: emoji and color of a folder, its context for the AI and its template
-- `src/todos.rs`: page with the tasks of all meetings
 - `src/suggest.rs`: folder suggestions by the AI. `live_suggestions` checks them with the real AI, only on request
 - `src/briefing.rs`: what to know before an event, from its earlier meetings. `live_briefing` checks it with the real AI, only on request
 - `src/trash.rs`: deleting meetings and passages of a transcript, undo, and erasing them for good

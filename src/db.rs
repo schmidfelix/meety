@@ -998,13 +998,6 @@ fn add_version(tx: &Transaction, meeting: &str, html: &str, (by_user, stale): (b
     Ok(())
 }
 
-/// Meetings with tasks in their summary, as HTML.
-pub fn with_tasks(conn: &Connection) -> Result<Vec<(String, String)>> {
-    let sql = "SELECT meeting_id, html FROM summaries
-               WHERE html LIKE '%data-pill=\"todo\"%' OR html LIKE '%data-pill=\"done\"%'";
-    Ok(conn.prepare(sql)?.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?)
-}
-
 /// Ticks a task in the summary as it is now, or takes the tick off. The AI may still replace the summary, and an
 /// answer it is writing takes the tick over.
 pub fn tick(conn: &mut Connection, id: &str, key: summary::TaskKey, done: bool) -> Result<()> {
@@ -1037,9 +1030,11 @@ pub fn save_summary(conn: &mut Connection, id: &str, html: &str) -> Result<()> {
 pub fn swap_summary(conn: &mut Connection, id: &str) -> Result<()> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let next = tx
-        .query_row("SELECT id, html, by_user, stale FROM versions WHERE meeting_id = ?1 ORDER BY id LIMIT 1", [id], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
-        })
+        .query_row(
+            "SELECT id, html, by_user, stale FROM versions WHERE meeting_id = ?1 ORDER BY id LIMIT 1",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
         .optional()?;
     let Some((version, html, by_user, old)): Option<(i64, String, bool, bool)> = next else { return Ok(()) };
     let sql = "SELECT html, edited, stale FROM summaries WHERE meeting_id = ?1";
