@@ -600,6 +600,7 @@ mod tests {
         assert_eq!(left(&conn), "n");
         crate::trash::remove_lines(&mut conn, "n", 1, &[1], 3).unwrap();
         crate::trash::purge(&mut conn, None).unwrap();
+        crate::trash::tidy(&conn).unwrap();
         for file in ["meety.db", "meety.db-wal"] {
             let file = std::fs::read(dir.join(file)).unwrap_or_default();
             assert!(!file.windows(7).any(|w| w == b"Kwarzik"));

@@ -277,6 +277,9 @@ impl State {
     /// `current`: even if the current summary is not new.
     pub fn clean(&mut self, id: String, own: bool, current: bool) {
         self.change(move |conn| trash::clean(conn, &id, own, current), |_, _, _| {});
+        if let Some(back) = &self.back {
+            back.store.tidy();
+        }
     }
 
     fn keep_leftovers(&mut self, tx: &mut Tx) {

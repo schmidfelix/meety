@@ -250,9 +250,6 @@ pub fn clean(conn: &mut Connection, id: &str, own: bool, current: bool) -> Resul
     keep_leftovers(&tx, id)?;
     untidy(&tx)?;
     tx.commit()?;
-    if let Err(e) = tidy(conn) {
-        eprintln!("Cannot erase the old summaries yet: {e}");
-    }
     Ok(true)
 }
 
@@ -261,7 +258,8 @@ pub fn clean(conn: &mut Connection, id: &str, own: bool, current: bool) -> Resul
 const FILE: &str = "file";
 const TIDY: &str = "tidy";
 
-/// To be called in the transaction that lets text go for good; `tidy` follows, if need be after the next start.
+/// To be called in the transaction that lets text go for good; `tidy` follows in the `Store`, if need be after the
+/// next start.
 pub fn untidy(conn: &Connection) -> Result<()> {
     conn.execute("INSERT OR REPLACE INTO settings VALUES (?1, hex(randomblob(8)))", [FILE])?;
     Ok(())
@@ -274,8 +272,9 @@ pub fn replaced(conn: &Connection, id: &str) -> Result<()> {
 }
 
 /// Erases what is gone from the file and its log. After an error, it is still to do; the `Store` calls this once a
-/// minute.
-// ponytail: writes the whole file anew, which other changes wait for. Too slow with hundreds of MB, then less often.
+/// minute, on a connection of its own.
+// ponytail: writes the whole file anew, which other changes wait for. That is more than their time limit from about
+// 1 GB, then less often.
 pub fn tidy(conn: &Connection) -> Result<()> {
     let mark = db::setting(conn, FILE)?;
     if mark.as_deref() == Some(TIDY) {
@@ -294,7 +293,7 @@ pub fn tidy(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-/// Removes what was deleted for good, `None`: all of it, so that it can’t be read from the file anymore either.
+/// Removes what was deleted for good, `None`: all of it. Only after `tidy` can it not be read from the file either.
 /// Answers in other chats stay, and so do older backups.
 pub fn purge(conn: &mut Connection, batch: Option<i64>) -> Result<()> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -313,8 +312,7 @@ pub fn purge(conn: &mut Connection, batch: Option<i64>) -> Result<()> {
     if gone + stale > 0 {
         untidy(&tx)?;
     }
-    tx.commit()?;
-    tidy(conn)
+    Ok(tx.commit()?)
 }
 
 #[cfg(test)]
@@ -323,6 +321,12 @@ mod tests {
     use crate::db::tests::meeting;
     use crate::{chat, filing, live};
     use std::path::Path;
+
+    /// Followed by `tidy`, as in the `Store`.
+    fn purge(conn: &mut Connection, batch: Option<i64>) -> Result<()> {
+        super::purge(conn, batch)?;
+        tidy(conn)
+    }
 
     /// In no other text, so that it can be looked for in the files.
     const RARE: &str = "ǂǂǂ Wühlmaus ǂǂǂ";
@@ -695,6 +699,7 @@ mod tests {
         conn.execute("UPDATE versions SET stale = 1", []).unwrap();
         assert!(clean(&mut conn, "m1", true, false).unwrap());
         assert_eq!(left(&conn), 0);
+        tidy(&conn).unwrap();
         assert!(!in_files(&dir));
 
         // Too little is left for a new one, so the old one just goes.
@@ -702,6 +707,7 @@ mod tests {
         conn.execute("UPDATE summaries SET stale = 1", []).unwrap();
         assert!(clean(&mut conn, "m1", false, true).unwrap());
         assert_eq!((left(&conn), db::summary(&conn, "m1").unwrap().html), (0, None));
+        tidy(&conn).unwrap();
         assert!(!in_files(&dir));
     }
 

@@ -115,6 +115,7 @@ fn main() {
                 eprintln!("Cannot remove deleted meetings: {e}");
             }
         });
+        store.tidy();
     }
     let back = store.map(|store| ui::Back {
         app: handle.clone(),

@@ -2,6 +2,7 @@
 //! one after another.
 
 use std::collections::VecDeque;
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
@@ -17,7 +18,8 @@ use crate::{ai, filing, folder, language, live, moment, summary, trash};
 /// How long quitting waits for the writer: two attempts at a database that is locked for its full time limit.
 pub const PATIENCE: Duration = Duration::from_secs(12);
 
-/// How often the `Store` catches up on erasing text that is gone. Rarely, as that writes the whole file anew.
+/// How often the `Store` catches up on erasing text that is gone, if nobody asks. Rarely, as that writes the whole
+/// file anew.
 const TIDY: Duration = Duration::from_secs(60);
 
 type Job = Box<dyn FnOnce(&mut Connection) + Send>;
@@ -25,31 +27,37 @@ type Job = Box<dyn FnOnce(&mut Connection) + Send>;
 /// Runs jobs from the interface in order on a connection of its own. Loading runs here as well, so
 /// it never reads a state from before the last save.
 #[derive(Clone)]
-pub struct Store(Sender<Job>);
+pub struct Store {
+    jobs: Sender<Job>,
+    tidy: Sender<()>,
+}
 
 impl Store {
     pub fn start(mut conn: Connection) -> Self {
-        let (tx, rx) = channel::<Job>();
+        let ((jobs, rx), (tidy, asked)) = (channel::<Job>(), channel());
+        let dir = conn.path().and_then(|p| Path::new(p).parent()).map(Path::to_owned);
         std::thread::spawn(move || {
-            let mut tidy_at = Instant::now() + TIDY;
-            loop {
-                match rx.recv_timeout(tidy_at.saturating_duration_since(Instant::now())) {
-                    Ok(job) => job(&mut conn),
-                    Err(RecvTimeoutError::Disconnected) => return,
-                    Err(RecvTimeoutError::Timeout) => {
-                        if let Err(e) = trash::tidy(&conn) {
-                            eprintln!("Cannot erase what was deleted yet: {e}");
-                        }
-                        tidy_at = Instant::now() + TIDY;
-                    }
-                }
+            while let Ok(job) = rx.recv() {
+                job(&mut conn);
             }
         });
-        Store(tx)
+        // Apart from the jobs, as loading does not have to wait for it. Changes do, which `busy_timeout` sees to.
+        // Quitting does not either: SQLite drops what is half done, and it is caught up on after the next start.
+        std::thread::spawn(move || match dir.ok_or("no file".into()).and_then(|dir| db::open(&dir)) {
+            Ok(conn) => erase(&conn, &asked),
+            Err(e) => eprintln!("Cannot erase what is deleted: {e}"),
+        });
+        Store { jobs, tidy }
     }
 
     pub fn run(&self, job: impl FnOnce(&mut Connection) + Send + 'static) {
-        let _ = self.0.send(Box::new(job));
+        let _ = self.jobs.send(Box::new(job));
+    }
+
+    /// Erases from the file what the jobs up to now have deleted for good.
+    pub fn tidy(&self) {
+        let tidy = self.tidy.clone();
+        self.run(move |_| _ = tidy.send(()));
     }
 
     #[cfg(test)]
@@ -59,6 +67,15 @@ impl Store {
             let _ = tx.send(());
         });
         let _ = rx.recv_timeout(PATIENCE);
+    }
+}
+
+fn erase(conn: &Connection, asked: &Receiver<()>) {
+    while asked.recv_timeout(TIDY) != Err(RecvTimeoutError::Disconnected) {
+        asked.try_iter().for_each(drop);
+        if let Err(e) = trash::tidy(conn) {
+            eprintln!("Cannot erase what was deleted yet: {e}");
+        }
     }
 }
 
@@ -671,6 +688,40 @@ mod tests {
                 assert_eq!(conn.query_row(&sql, [], |r| r.get::<_, i64>(0)).unwrap(), 0, "{table}");
             }
         }
+    }
+
+    /// Erasing takes long, here because of a reader. Jobs do not wait for that, and nothing they write is lost.
+    #[test]
+    fn jobs_run_while_deleted_text_is_erased() {
+        let dir = crate::hex::tests::temp_dir("erase-aside");
+        let mut conn = db::open(&dir).unwrap();
+        for i in 1..=2 {
+            db::save(&mut conn, &db::tests::meeting(&format!("m{i}"), i)).unwrap();
+        }
+        trash::delete(&mut conn, &["m1".into()], 1).unwrap();
+        let store = Store::start(db::open(&dir).unwrap());
+        let reader = db::open_read_only(&dir).unwrap();
+        reader.execute_batch("BEGIN; SELECT count(*) FROM segments;").unwrap();
+        store.run(|conn| trash::purge(conn, None).unwrap());
+        store.tidy();
+        store.flush();
+        let file = |c: &Connection| db::setting(c, "file").unwrap().unwrap();
+        let start = Instant::now();
+        store.run(|conn| _ = db::meetings(conn).unwrap());
+        store.flush();
+        assert!(start.elapsed() < Duration::from_secs(2), "loading does not wait");
+        assert_ne!(file(&conn), "tidy");
+        store.run(|conn| crate::live::save_notes(conn, "m2", "<p>Kept</p>").unwrap());
+        reader.execute_batch("COMMIT").unwrap();
+        store.flush();
+        assert_eq!(crate::live::notes(&conn, "m2").unwrap().unwrap().html, "<p>Kept</p>");
+        for _ in 0..500 {
+            if file(&conn) == "tidy" {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        panic!("erased as soon as nobody is reading anymore");
     }
 
     #[test]

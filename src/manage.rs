@@ -411,6 +411,7 @@ impl State {
                     eprintln!("Cannot remove what was deleted: {e}");
                 }
             });
+            back.store.tidy();
         }
     }
 
