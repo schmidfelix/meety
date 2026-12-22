@@ -8,13 +8,20 @@
   const LOUD = 0.01; // of 1; background noise is below
   const calls = new Set();
   const last = new Map();
-  window.RTCPeerConnection = new Proxy(Native, {
+  let wanted = true;
+  // Meety's switch is off: puts things back as they were. Until the page is loaded again, there is nothing to hear.
+  document.addEventListener("meety-stop", () => {
+    wanted = false;
+    calls.clear();
+    if (window.RTCPeerConnection === Wrapped) window.RTCPeerConnection = Native;
+  });
+  const Wrapped = (window.RTCPeerConnection = new Proxy(Native, {
     construct(target, args, self) {
       const call = Reflect.construct(target, args, self);
-      calls.add(call);
+      if (wanted) calls.add(call);
       return call;
     },
-  });
+  }));
   document.addEventListener("meety-ask", () => {
     const now = new Map();
     let lines = 0;

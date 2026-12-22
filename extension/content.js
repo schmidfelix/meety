@@ -10,6 +10,8 @@ const AHEAD = 0.2;
 const REPORT = 2000;
 
 let port = null;
+let answered = false; // Meety has answered since the page was loaded, so its switch was on
+let later = 0; // not to ask before
 let on = false;
 let heard = []; // voices at the last look
 let lines = 0;
@@ -159,9 +161,15 @@ function connect() {
   port.onDisconnect.addListener(() => {
     port = null;
     set(false);
+    // While the switch in Meety is off, the extension keeps out of the way as far as it can.
+    if (!answered) document.dispatchEvent(new CustomEvent("meety-stop"));
+    later = Date.now() + (answered ? 15_000 : 300_000);
   });
   port.onMessage.addListener((m) => {
-    if (typeof m.on === "boolean") return set(m.on);
+    if (typeof m.on === "boolean") {
+      answered = true;
+      return set(m.on);
+    }
     // One beat. A tab in the background gets one timer a second, but messages arrive in time.
     const now = Date.now();
     if (beat) beats.push(now - beat);
@@ -216,7 +224,7 @@ setInterval(() => {
     port = null;
     return set(false);
   }
-  if (on && Date.now() - beat < 3000) return;
+  if ((on && Date.now() - beat < 3000) || Date.now() < later) return;
   document.dispatchEvent(new CustomEvent("meety-ask"));
   report();
 }, 1000);

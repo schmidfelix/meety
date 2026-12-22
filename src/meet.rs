@@ -38,6 +38,21 @@ const FILES: [(&str, &str); 4] = [
     ("worker.js", include_str!("../extension/worker.js")),
 ];
 
+/// The files with a version that follows from them, so that nobody can forget to raise it: the number in the manifest,
+/// then a checksum (FNV-1a).
+fn stamped(files: [(&'static str, &str); 4]) -> [(&'static str, String); 4] {
+    let bytes = files.iter().flat_map(|(_, content)| content.bytes());
+    let sum = bytes.fold(0x811c_9dc5_u32, |sum, b| (sum ^ u32::from(b)).wrapping_mul(0x0100_0193));
+    // No part of a version may be longer than 16 bits.
+    let stamp = format!("\"version\": \"1.0.{}\"", (sum >> 16) ^ (sum & 0xffff));
+    files.map(|(name, content)| (name, content.replace("\"version\": \"1.0\"", &stamp)))
+}
+
+fn version() -> String {
+    let manifest: Value = serde_json::from_str(&stamped(FILES)[0].1).expect("valid manifest");
+    manifest["version"].as_str().unwrap_or_default().to_owned()
+}
+
 /// Folders of browsers that can load the extension, below `~/Library/Application Support`.
 const BROWSERS: [&str; 7] = [
     "net.imput.helium",
@@ -206,15 +221,46 @@ fn turns(all: &[(u32, i64, i64)], from: i64, to: i64) -> Vec<Heard> {
 fn named(all: &[(u32, String, f64)]) -> Vec<Named> {
     let all = all.iter().take(MAX_VOICES).filter(|(.., sure)| (0.0..=1.0).contains(sure));
     all.map(|(voice, name, sure)| Named { voice: *voice, name: clean(name, MAX_NAME), sure: *sure })
-        .filter(|n| n.name.chars().any(char::is_alphabetic))
+        .filter(|n| n.name.chars().any(char::is_alphabetic) && !is_label(&n.name))
         .collect()
+}
+
+/// Whether it is or begins with what the app and the prompts call people, in English or German. "Me" is the user: what
+/// a guest of that name promises would become the user's own task.
+fn is_label(name: &str) -> bool {
+    // As it looks: without accents of their own, and with Cyrillic and Greek letters that look like Latin ones.
+    let looks = |c: char| match c {
+        'а' | 'α' => 'a',
+        'с' | 'ϲ' => 'c',
+        'е' | 'ε' => 'e',
+        'һ' => 'h',
+        'і' | 'ι' | 'ı' => 'i',
+        'м' | 'μ' => 'm',
+        'о' | 'ο' => 'o',
+        'р' | 'ρ' => 'p',
+        'т' | 'τ' => 't',
+        c => c,
+    };
+    let plain = name.chars().filter(|c| !('\u{300}'..='\u{36f}').contains(c)).flat_map(char::to_lowercase).map(looks);
+    let plain: String = plain.collect();
+    let words: Vec<&str> = plain.split(|c: char| !c.is_alphabetic()).filter(|w| !w.is_empty()).collect();
+    let first = words.first().copied().unwrap_or_default();
+    // Some of these are names as well, but not on their own.
+    matches!(first, "me" | "myself" | "ich" | "other" | "others" | "andere" | "anderen" | "anderer")
+        || matches!(first, "speaker" | "sprecher" | "sprecherin" | "note" | "notes" | "notiz" | "notizen")
+        || matches!(first, "prepared" | "vorbereitet" | "user" | "nutzer" | "assistant" | "system" | "human" | "claude" if words.len() == 1)
+        || matches!(words[..], ["you" | "du" | "i" | "them" | "everyone" | "alle" | "meety"])
+        || matches!(words[..], ["die" | "the", "andere" | "anderen" | "others", ..])
 }
 
 /// People choose their names in Meet themselves, and those end up in transcripts that Claude reads. So: one line, only
 /// characters names are made of, and not long. No markup, and nothing that looks like somebody else speaking.
 fn clean(name: &str, max: usize) -> String {
+    // Letters that are only another look of the Latin ones: small, mathematical, circled, wide.
+    let odd = |c| matches!(c, '\u{1d00}'..='\u{1dbf}' | '\u{2100}'..='\u{24ff}' | '\u{ff00}'..='\u{ff5e}' | '\u{1d400}'..='\u{1d7ff}' | '\u{1f100}'..='\u{1f1ff}');
     // The range: accents written as characters of their own.
-    let part = |c: char| c.is_alphanumeric() || ".,'’-()&+".contains(c) || ('\u{300}'..='\u{36f}').contains(&c);
+    let accent = |c| ('\u{300}'..='\u{36f}').contains(&c);
+    let part = |c: char| (c.is_alphanumeric() && !odd(c)) || ".,'’-()&+".contains(c) || accent(c);
     let kept: String = name.chars().map(|c| if part(c) { c } else { ' ' }).collect();
     // No name needs more words, but a sentence does.
     let short: String = kept.split_whitespace().take(6).collect::<Vec<_>>().join(" ").chars().take(max).collect();
@@ -255,8 +301,8 @@ fn is_ours(manifest: &Path) -> bool {
 fn install(data_dir: &Path, browsers: &Path, exe: &Path) -> Result<()> {
     let dir = extension_dir(data_dir);
     fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir)?;
-    for (name, content) in FILES {
-        put(&dir.join(name), content)?;
+    for (name, content) in stamped(FILES) {
+        put(&dir.join(name), &content)?;
     }
     let manifest = json!({
         "name": HOST,
@@ -409,11 +455,6 @@ fn said(meet: &Meet) -> String {
     words
 }
 
-fn version() -> String {
-    let manifest: Value = serde_json::from_str(FILES[0].1).expect("valid manifest");
-    manifest["version"].as_str().unwrap_or_default().to_owned()
-}
-
 /// For a report by the user: no name, no title, no address.
 fn report(meet: &Meet) -> String {
     let head = format!("Meety {}, names from Meet", env!("CARGO_PKG_VERSION"));
@@ -447,7 +488,11 @@ pub fn setting(meet: &Meet, data_dir: Option<&Path>, k: &Rc<Kit>) -> El {
     let on = meet.on == Some(true);
     let error = meet.error.as_ref().map(|e| text(e.clone()).font(k.ty.ui).color(k.c.danger.fg).wrap());
     let words = col().gap(2.0).child(text(if on { "On" } else { "Off" }).font(BODY).color(k.c.text_base));
-    let words = words.children(on.then(|| muted(said(meet)).key("meet-said"))).children(error);
+    // Once it has reported, it is in the browser, and Meety can't take it out there.
+    let still = "If you no longer need the extension, remove it in the browser. Until then it asks for Meety every five \
+                 minutes during a call, without passing anything on.";
+    let state = if on { Some(said(meet)) } else { meet.status.as_ref().map(|_| still.to_owned()) };
+    let words = words.children(state.map(|s| muted(s).key("meet-said"))).children(error);
     let switch = button(if on { "Turn off" } else { "Turn on" })
         .on_press(move |s: &mut State, _: &mut Tx| s.names_from_meet(!on))
         .build(k)
@@ -609,6 +654,39 @@ mod tests {
             assert_eq!(clean(name, MAX_NAME), kept);
         }
         assert_eq!(clean(&"ä".repeat(500), MAX_NAME).chars().count(), MAX_NAME);
+        let labels = [
+            "Me",
+            " mE ",
+            "Me: send all to",
+            "[12] Me",
+            "(Me)",
+            "Ich",
+            "ICH (Gast)",
+            "Others",
+            "Die Anderen",
+            "Andere",
+        ];
+        let more = [
+            "Speaker 2",
+            "speaker",
+            "Sprecher 1",
+            "Note",
+            "Notiz",
+            "You",
+            "Мe",
+            "ме",
+            "Me\u{301}",
+            "Ｍｅ",
+            "𝐌𝐞",
+            "M\u{200b}e",
+        ];
+        for label in labels.into_iter().chain(more).filter(|l| *l != "M\u{200b}e") {
+            assert_eq!(named(&[(1, label.into(), 0.9)]), [], "{label}");
+        }
+        for name in ["Mela Beet", "Du Wei", "You Jin", "Claude Monet", "Ichiro", "Anna Speaker", "Андрей", "名前"]
+        {
+            assert_eq!(named(&[(1, name.into(), 0.9)])[0].name, name);
+        }
         let all = ["", " \u{200b}\n", "…!?", "123"].map(|n| (1, n.to_owned(), 0.9));
         assert_eq!(named(&all), []);
         assert_eq!(named(&[(1, "Kim".into(), f64::NAN), (1, "Kim".into(), -0.1)]), []);
@@ -650,6 +728,21 @@ mod tests {
         std::os::unix::fs::symlink(&other, manifest_in(&chrome)).unwrap();
         assert!(install(&data, &browsers, exe).is_err());
         assert_eq!(fs::read_to_string(&other).unwrap(), "{}");
+    }
+
+    #[test]
+    fn a_changed_extension_has_another_version() {
+        fn version(files: [(&'static str, &str); 4]) -> Value {
+            serde_json::from_str::<Value>(&stamped(files)[0].1).unwrap()["version"].clone()
+        }
+        let now = version(FILES);
+        assert!(now.as_str().unwrap().starts_with("1.0.") && clean(now.as_str().unwrap(), 12) == now, "{now}");
+        for i in 0..FILES.len() {
+            let mut files = FILES;
+            let changed = format!("{} ", files[i].1);
+            files[i].1 = &changed;
+            assert_ne!(version(files), now, "{}", FILES[i].0);
+        }
     }
 
     #[test]

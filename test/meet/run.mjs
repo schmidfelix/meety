@@ -90,7 +90,8 @@ try {
   const hidden = await evaluate("document.visibilityState");
   await sleep(60);
   const last = status();
-  check(`keeps its pace in the background (${hidden})`, last.counts.beat > 0 && last.counts.beat < 300, `${last.counts.beat} ms, ${front} ms in front`);
+  // Timers of the page itself would come once a second by now.
+  check(`keeps its pace in the background (${hidden})`, last.counts.beat > 0 && last.counts.beat < 500, `${last.counts.beat} ms, ${front} ms in front`);
   const to = Date.now() - 3000;
 
   say("complete", from);
@@ -109,6 +110,11 @@ try {
   db.exec("DELETE FROM settings WHERE key LIKE 'names_from_meet%'");
   await sleep(8);
   check("the switch ends it at once", status() === null);
+  const hooked = () => evaluate("!RTCPeerConnection.toString().includes('RTCPeerConnection')");
+  const before = await hooked();
+  await ask("Page.reload");
+  await sleep(12);
+  check("keeps out of a call that begins with the switch off", before && !(await hooked()) && !(await visible()) && status() === null);
 } finally {
   clearInterval(writing);
   browser.kill();
