@@ -17,7 +17,7 @@ use rune_kit::shell::{
 use rune_kit::{Callout, ControlSize, IconButton, IconButtonVariant, Kit, PaletteSeed, Radius, TextInput, glyphs};
 use rusqlite::Connection;
 
-use crate::db::{self, Meeting, Segment};
+use crate::db::{self, Meeting, Segment, Transcript};
 
 /// Gemeinsame Leseverbindung; der Import schreibt über seine eigene.
 pub type Reader = Arc<Mutex<Connection>>;
@@ -54,7 +54,7 @@ pub struct State {
     cursor: Option<usize>,
     /// Scrollstand der Liste, für den Rückweg aus einem Meeting.
     list_offset: Rc<Cell<f32>>,
-    transcripts: Latest<(String, Answer<Vec<Segment>>)>,
+    transcripts: Latest<(String, Answer<Transcript>)>,
     sidebar: PaneState,
     /// Erzwungene Darstellung; `None` folgt dem System.
     force_dark: Option<bool>,
@@ -75,7 +75,7 @@ struct Open {
     marked: Option<(i64, f64)>,
     /// Die Überschrift ist weggescrollt; dann steht der Titel in der Werkzeugleiste.
     title_hidden: bool,
-    lines: Option<Answer<Vec<Segment>>>,
+    lines: Option<Answer<Transcript>>,
     /// Sprecher in der Reihenfolge ihres ersten Beitrags.
     people: Vec<String>,
 }
@@ -241,7 +241,7 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         && let Some(open) = s.open.as_mut().filter(|o| o.id == id)
     {
         open.people.clear();
-        for line in lines.iter().flatten() {
+        for line in lines.iter().flat_map(|t| &t.lines) {
             if !open.people.contains(&line.speaker) {
                 open.people.push(line.speaker.clone());
             }
@@ -566,10 +566,10 @@ fn detail(s: &State, open: &Open, k: &Rc<Kit>) -> El {
         Some(Err(e)) => {
             Callout::danger().title("Das Transkript lässt sich nicht laden").description(e.clone()).build(k)
         }
-        Some(Ok(lines)) if lines.is_empty() => {
+        Some(Ok(t)) if t.lines.is_empty() => {
             text("Hex hat in diesem Meeting nichts Gesprochenes erkannt.").font(BODY).color(k.c.text_muted)
         }
-        Some(Ok(lines)) => {
+        Some(Ok(Transcript { lines, .. })) => {
             let kit = k.clone();
             rows(
                 lines.len(),
@@ -611,7 +611,7 @@ fn detail(s: &State, open: &Open, k: &Rc<Kit>) -> El {
 /// Transkriptzeile `i` und ob mit ihr ein neuer Sprecherwechsel beginnt.
 fn line(s: &State, i: usize) -> Option<(&Open, &Segment, bool)> {
     let open = s.open.as_ref()?;
-    let lines = open.lines.as_ref()?.as_ref().ok()?;
+    let lines = &open.lines.as_ref()?.as_ref().ok()?.lines;
     let l = lines.get(i)?;
     Some((open, l, i == 0 || lines[i - 1].speaker != l.speaker))
 }
@@ -711,6 +711,7 @@ mod tests {
         let meeting = db::NewMeeting {
             id: "m1".into(),
             title: "Gartenrunde".into(),
+            default_title: false,
             app: None,
             started_at_ms: 1_767_260_000_000,
             ended_at_ms: None,
@@ -756,6 +757,7 @@ mod tests {
             let meeting = db::NewMeeting {
                 id: format!("m{i}"),
                 title: format!("Runde {i}"),
+                default_title: false,
                 app: None,
                 started_at_ms: 1_767_260_000_000 - i * 60_000,
                 ended_at_ms: None,

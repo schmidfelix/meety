@@ -1,13 +1,15 @@
 //! Datenschicht: SQLite-Datei mit Meetings, Transkriptzeilen und Volltextindex.
 //! Alle Funktionen blockieren und gehören deshalb nicht auf den UI-Thread.
 
-use std::collections::{HashMap, HashSet};
-use std::ops::Range;
+use std::cmp::Reverse;
+use std::collections::HashMap;
 use std::os::unix::fs::DirBuilderExt;
 use std::path::Path;
 use std::time::Duration;
 
-use rusqlite::{Connection, Row, Transaction, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
+
+use crate::summary;
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
@@ -54,12 +56,54 @@ const MIGRATIONS: &[&str] = &[
     -- Version dazu; weicht sie später ab, kann die Zeile woanders stehen.
     ALTER TABLE meetings ADD COLUMN transcript_version INTEGER NOT NULL DEFAULT 1;
 ",
+    "
+    -- Was der Nutzer oder die KI hinzufügt, steht getrennt von den Importdaten; kein Import fasst es an.
+    -- default_title: Hex kannte nur App und Uhrzeit, der Titel darf dem der KI weichen.
+    ALTER TABLE meetings ADD COLUMN default_title INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE meetings ADD COLUMN ai_title TEXT;
+    ALTER TABLE meetings ADD COLUMN user_title TEXT;
+    -- Einmal neu einlesen, damit default_title stimmt.
+    UPDATE meetings SET source_stamp = '';
+
+    -- key: Kennung aus Hex, oder 'system' für nicht getrennte Stimmen.
+    CREATE TABLE speaker_names (
+        meeting_id TEXT NOT NULL REFERENCES meetings(id) ON DELETE CASCADE,
+        key        TEXT NOT NULL,
+        name       TEXT NOT NULL,
+        PRIMARY KEY (meeting_id, key)
+    ) WITHOUT ROWID;
+
+    CREATE TABLE summaries (
+        meeting_id    TEXT PRIMARY KEY REFERENCES meetings(id) ON DELETE CASCADE,
+        html          TEXT,
+        edited        INTEGER NOT NULL DEFAULT 0,
+        previous_html TEXT,
+        -- Suchbegriffe der KI, nur für den Index.
+        keywords      TEXT NOT NULL DEFAULT '',
+        -- Transkriptversion des letzten Versuchs, begonnene und nicht beendete Versuche, letzter Fehler.
+        tried_version INTEGER,
+        attempts      INTEGER NOT NULL DEFAULT 0,
+        error         TEXT
+    );
+
+    -- Trigramme finden Wortteile: „Nachlass“ auch in „Preisnachlass“.
+    -- kind: 'title', 'segment' (mit seq), 'summary' oder 'keywords'.
+    CREATE VIRTUAL TABLE search_new USING fts5(
+        text, meeting_id UNINDEXED, kind UNINDEXED, seq UNINDEXED,
+        tokenize = 'trigram remove_diacritics 1'
+    );
+    INSERT INTO search_new SELECT text, meeting_id, kind, seq FROM search;
+    DROP TABLE search;
+    ALTER TABLE search_new RENAME TO search;
+",
 ];
 
 /// Ein Meeting, wie es aus der Quelle kommt.
 pub struct NewMeeting {
     pub id: String,
     pub title: String,
+    /// Der Titel ist nur ein Platzhalter aus App und Uhrzeit.
+    pub default_title: bool,
     pub app: Option<String>,
     pub started_at_ms: i64,
     pub ended_at_ms: Option<i64>,
@@ -90,10 +134,23 @@ pub struct Meeting {
     pub duration_ms: Option<i64>,
 }
 
+/// Sprecherkennung des eigenen Mikrofons.
+pub const ME: &str = "microphone";
+/// Sprecherkennung für Stimmen, die Hex nicht trennen konnte.
+pub const OTHERS: &str = "system";
+
+pub struct Transcript {
+    /// Zusammen mit `Segment::seq` eine überprüfbare Fundstelle.
+    pub version: i64,
+    pub lines: Vec<Segment>,
+}
+
 #[derive(Clone, Debug)]
 pub struct Segment {
     /// Zeilennummer ab 0; gilt, solange `transcript_version` des Meetings gleich bleibt.
     pub seq: i64,
+    /// Kennung aus Hex, `ME` oder `OTHERS`.
+    pub key: String,
     pub speaker: String,
     pub start_ms: i64,
     pub text: String,
@@ -114,8 +171,6 @@ pub struct Snippet {
     pub seq: i64,
     pub start_ms: i64,
     pub text: String,
-    /// Bytebereiche der Treffer in `text`.
-    pub marks: Vec<Range<usize>>,
 }
 
 /// Öffnet (und erstellt) `meety.db` im Datenordner und bringt das Schema auf Stand.
@@ -153,12 +208,13 @@ pub fn save(conn: &mut Connection, m: &NewMeeting) -> Result<()> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     // Upsert statt REPLACE: REPLACE würde per CASCADE auch alles löschen, was am Meeting hängt.
     tx.execute(
-        "INSERT INTO meetings (id, title, app, started_at_ms, ended_at_ms, duration_ms, source_stamp)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-         ON CONFLICT (id) DO UPDATE SET title = excluded.title, app = excluded.app,
+        "INSERT INTO meetings (id, title, default_title, app, started_at_ms, ended_at_ms, duration_ms, source_stamp)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+         ON CONFLICT (id) DO UPDATE SET title = excluded.title, default_title = excluded.default_title,
+             app = excluded.app,
              started_at_ms = excluded.started_at_ms, ended_at_ms = excluded.ended_at_ms,
              duration_ms = excluded.duration_ms, source_stamp = excluded.source_stamp",
-        params![m.id, m.title, m.app, m.started_at_ms, m.ended_at_ms, m.duration_ms, m.source_stamp],
+        params![m.id, m.title, m.default_title, m.app, m.started_at_ms, m.ended_at_ms, m.duration_ms, m.source_stamp],
     )?;
     save_details(&tx, m)?;
     tx.commit()?;
@@ -173,14 +229,14 @@ fn save_details(tx: &Transaction, m: &NewMeeting) -> Result<()> {
     tx.execute("DELETE FROM segments WHERE meeting_id = ?1", [&m.id])?;
     // ponytail: durchsucht den ganzen Index, weil meeting_id dort nicht indiziert ist. Fällt nur
     // beim Import an; ab einigen hunderttausend Zeilen eine Zuordnungstabelle rowid -> Meeting.
-    tx.execute("DELETE FROM search WHERE meeting_id = ?1 AND kind IN ('title', 'segment')", [&m.id])?;
+    tx.execute("DELETE FROM search WHERE meeting_id = ?1 AND kind = 'segment'", [&m.id])?;
+    index_title(tx, &m.id)?;
 
     let mut speaker = tx.prepare("INSERT OR REPLACE INTO speakers (meeting_id, key, name) VALUES (?1, ?2, ?3)")?;
     for (key, name) in &m.speakers {
         speaker.execute([&m.id, key, name])?;
     }
     let mut index = tx.prepare("INSERT INTO search (text, meeting_id, kind, seq) VALUES (?1, ?2, ?3, ?4)")?;
-    index.execute(params![m.title, m.id, "title", None::<i64>])?;
     let mut segment = tx.prepare(
         "INSERT INTO segments (meeting_id, seq, source, speaker, start_ms, end_ms, text)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
@@ -203,28 +259,37 @@ fn transcript_differs(tx: &Transaction, m: &NewMeeting) -> Result<bool> {
     Ok(!old.is_empty() && !new.eq(old))
 }
 
-/// Aktuelle Version des Transkripts, zusammen mit `Segment::seq` eine überprüfbare Fundstelle.
-#[cfg_attr(not(test), expect(dead_code, reason = "Belege der Zusammenfassung, Etappe 2"))]
-pub fn transcript_version(conn: &Connection, id: &str) -> Result<i64> {
-    Ok(conn.query_row("SELECT transcript_version FROM meetings WHERE id = ?1", [id], |r| r.get(0))?)
+/// Der angezeigte Titel: der eigene, sonst statt eines Platzhalters der von der KI, sonst der aus Hex.
+const TITLE: &str = "coalesce(user_title, CASE WHEN default_title THEN ai_title END, title)";
+
+fn index_title(tx: &Transaction, id: &str) -> Result<()> {
+    let title = tx.query_row(&format!("SELECT {TITLE} FROM meetings WHERE id = ?1"), [id], |r| r.get(0))?;
+    index_text(tx, id, "title", title)
 }
 
-const MEETING_COLUMNS: &str = "id, title, app, duration_ms,
+/// Ersetzt den Indextext einer Art, die es je Meeting einmal gibt.
+fn index_text(tx: &Transaction, id: &str, kind: &str, text: String) -> Result<()> {
+    tx.execute("DELETE FROM search WHERE meeting_id = ?1 AND kind = ?2", [id, kind])?;
+    tx.execute("INSERT INTO search (text, meeting_id, kind) VALUES (?1, ?2, ?3)", [&text, id, kind])?;
+    Ok(())
+}
+
+const MEETING_COLUMNS: &str = "app, duration_ms,
     date(started_at_ms / 1000, 'unixepoch', 'localtime') AS day,
     strftime('%H:%M', started_at_ms / 1000, 'unixepoch', 'localtime'),
     CAST(strftime('%w', started_at_ms / 1000, 'unixepoch', 'localtime') AS INTEGER),
     date('now', 'localtime'), date('now', 'localtime', '-1 day')";
 
 fn meeting(r: &Row) -> rusqlite::Result<Meeting> {
-    let title: String = r.get(1)?;
-    let (day, weekday): (String, usize) = (r.get(4)?, r.get(6)?);
+    let title: String = r.get(8)?;
+    let (day, weekday): (String, usize) = (r.get(2)?, r.get(4)?);
     Ok(Meeting {
-        id: r.get(0)?,
+        id: r.get(7)?,
         title: if title.is_empty() { "Ohne Titel".into() } else { title },
-        app: r.get(2)?,
-        duration_ms: r.get(3)?,
-        day: day_label(&day, weekday, &r.get::<_, String>(7)?, &r.get::<_, String>(8)?),
-        time: r.get(5)?,
+        app: r.get(0)?,
+        duration_ms: r.get(1)?,
+        day: day_label(&day, weekday, &r.get::<_, String>(5)?, &r.get::<_, String>(6)?),
+        time: r.get(3)?,
     })
 }
 
@@ -259,111 +324,257 @@ fn day_label(day: &str, weekday: usize, today: &str, yesterday: &str) -> String 
 
 /// Alle Meetings, neueste zuerst.
 pub fn meetings(conn: &Connection) -> Result<Vec<Meeting>> {
-    let mut q = conn.prepare(&format!("SELECT {MEETING_COLUMNS} FROM meetings ORDER BY started_at_ms DESC, id"))?;
+    let mut q =
+        conn.prepare(&format!("SELECT {MEETING_COLUMNS}, id, {TITLE} FROM meetings ORDER BY started_at_ms DESC, id"))?;
     let rows = q.query_map([], meeting)?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
-pub fn transcript(conn: &Connection, id: &str) -> Result<Vec<Segment>> {
+pub fn transcript(conn: &Connection, id: &str) -> Result<Transcript> {
+    // Version und Zeilen aus demselben Stand, auch wenn der Import dazwischenkommt.
+    let conn = conn.unchecked_transaction()?;
+    let version = conn.query_row("SELECT transcript_version FROM meetings WHERE id = ?1", [id], |r| r.get(0))?;
     let mut q = conn.prepare(
-        "SELECT g.seq, g.source, p.name, g.start_ms, g.text FROM segments g
-         LEFT JOIN speakers p ON p.meeting_id = g.meeting_id AND p.key = g.speaker
-         WHERE g.meeting_id = ?1 ORDER BY g.seq",
+        "WITH g AS (SELECT *, CASE source WHEN 'system' THEN coalesce(speaker, 'system') ELSE source END AS key
+                    FROM segments WHERE meeting_id = ?1)
+         SELECT g.seq, g.key, coalesce(n.name, p.name), g.start_ms, g.text FROM g
+         LEFT JOIN speakers p ON p.meeting_id = ?1 AND p.key = g.key
+         LEFT JOIN speaker_names n ON n.meeting_id = ?1 AND n.key = g.key
+         ORDER BY g.seq",
     )?;
     let rows = q.query_map([id], |r| {
-        let is_me = r.get::<_, String>(1)? == "microphone";
-        let name: Option<String> = r.get(2)?;
-        Ok(Segment {
-            seq: r.get(0)?,
-            // `system` ohne Zuordnung: Hex konnte die anderen Stimmen nicht trennen.
-            speaker: if is_me { "Ich".into() } else { name.unwrap_or_else(|| "Andere".into()) },
-            start_ms: r.get(3)?,
-            text: r.get(4)?,
-        })
+        let (key, name): (String, Option<String>) = (r.get(1)?, r.get(2)?);
+        let speaker = name.unwrap_or_else(|| if key == ME { "Ich" } else { "Andere" }.into());
+        Ok(Segment { seq: r.get(0)?, key, speaker, start_ms: r.get(3)?, text: r.get(4)? })
     })?;
-    Ok(rows.collect::<rusqlite::Result<_>>()?)
+    Ok(Transcript { version, lines: rows.collect::<rusqlite::Result<_>>()? })
+}
+
+/// Setzt den Namen eines Sprechers für dieses Meeting; leer gilt wieder der aus Hex.
+// ponytail: hängt an der Kennung aus Hex. Trennt Hex die Stimmen neu, kann der Name bei jemand anderem landen.
+pub fn rename_speaker(conn: &Connection, id: &str, key: &str, name: &str) -> Result<()> {
+    if name.trim().is_empty() {
+        conn.execute("DELETE FROM speaker_names WHERE meeting_id = ?1 AND key = ?2", [id, key])?;
+    } else {
+        conn.execute("INSERT OR REPLACE INTO speaker_names VALUES (?1, ?2, ?3)", [id, key, name.trim()])?;
+    }
+    Ok(())
+}
+
+/// Setzt den eigenen Titel; leer gilt wieder der automatische.
+pub fn rename_meeting(conn: &mut Connection, id: &str, title: &str) -> Result<()> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    tx.execute("UPDATE meetings SET user_title = nullif(?2, '') WHERE id = ?1", [id, title.trim()])?;
+    index_title(&tx, id)?;
+    tx.commit()?;
+    Ok(())
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Summary {
+    pub html: Option<String>,
+    /// Vom Nutzer geändert; dann ersetzt die KI sie nur auf Wunsch.
+    pub edited: bool,
+    /// Es gibt eine andere Fassung zum Zurückholen.
+    pub has_previous: bool,
+    pub error: Option<String>,
+    /// Das Transkript enthält genug für eine Zusammenfassung.
+    pub worthwhile: bool,
+    /// Die KI kommt von selbst noch dran.
+    pub pending: bool,
+}
+
+/// Darunter (etwa 20 Sekunden Gespräch) gibt es nichts zusammenzufassen.
+const MIN_CHARS: i64 = 250;
+/// Abgebrochene Anläufe, etwa durch Beenden der App, werden so oft von selbst wiederholt.
+const MAX_ATTEMPTS: i64 = 3;
+
+fn worthwhile() -> String {
+    format!("(SELECT total(length(text)) FROM segments WHERE meeting_id = m.id) >= {MIN_CHARS}")
+}
+
+/// Je Transkriptversion ein Versuch. Nach einem Fehler ist Schluss, bis der Nutzer es selbst anstößt.
+fn pending() -> String {
+    format!(
+        "(coalesce(s.edited, 0) = 0 AND (s.tried_version IS NULL OR s.tried_version < m.transcript_version
+          OR (s.error IS NULL AND s.attempts > 0 AND s.attempts < {MAX_ATTEMPTS})) AND {})",
+        worthwhile()
+    )
+}
+
+pub fn summary(conn: &Connection, id: &str) -> Result<Summary> {
+    let sql = format!(
+        "SELECT s.html, coalesce(s.edited, 0), s.previous_html IS NOT NULL, s.error, {}, {}
+         FROM meetings m LEFT JOIN summaries s ON s.meeting_id = m.id WHERE m.id = ?1",
+        worthwhile(),
+        pending()
+    );
+    Ok(conn.query_row(&sql, [id], |r| {
+        Ok(Summary {
+            html: r.get(0)?,
+            edited: r.get(1)?,
+            has_previous: r.get(2)?,
+            error: r.get(3)?,
+            worthwhile: r.get(4)?,
+            pending: r.get(5)?,
+        })
+    })?)
+}
+
+/// Das neueste Meeting, das die KI noch zusammenfassen soll.
+pub fn next_pending(conn: &Connection) -> Result<Option<String>> {
+    let sql = format!(
+        "SELECT m.id FROM meetings m LEFT JOIN summaries s ON s.meeting_id = m.id
+         WHERE {} ORDER BY m.started_at_ms DESC, m.id LIMIT 1",
+        pending()
+    );
+    Ok(conn.query_row(&sql, [], |r| r.get(0)).optional()?)
+}
+
+/// Hält einen Versuch fest, bevor er beginnt: So kostet auch ein Absturz höchstens `MAX_ATTEMPTS` Aufrufe.
+pub fn begin_summary(conn: &Connection, id: &str, version: i64) -> Result<()> {
+    conn.execute(
+        "INSERT INTO summaries (meeting_id, tried_version, attempts) VALUES (?1, ?2, 1)
+         ON CONFLICT (meeting_id) DO UPDATE SET error = NULL, tried_version = ?2,
+             attempts = CASE WHEN tried_version IS ?2 AND error IS NULL THEN attempts + 1 ELSE 1 END",
+        params![id, version],
+    )?;
+    Ok(())
+}
+
+pub fn fail_summary(conn: &Connection, id: &str, error: &str) -> Result<()> {
+    conn.execute("UPDATE summaries SET error = ?2 WHERE meeting_id = ?1", [id, error])?;
+    Ok(())
+}
+
+/// Übernimmt eine fertige KI-Fassung. Bei `keep_current` bleibt der Text des Nutzers stehen und die neue
+/// Fassung wird die andere; sonst umgekehrt. Verloren geht keine.
+pub fn finish_summary(
+    conn: &mut Connection,
+    id: &str,
+    html: &str,
+    title: Option<&str>,
+    keywords: &str,
+    keep_current: bool,
+) -> Result<()> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    tx.execute(
+        if keep_current {
+            "UPDATE summaries SET previous_html = ?2, keywords = ?3, attempts = 0, error = NULL WHERE meeting_id = ?1"
+        } else {
+            "UPDATE summaries SET previous_html = coalesce(nullif(html, ''), previous_html), html = ?2, edited = 0,
+                 keywords = ?3, attempts = 0, error = NULL WHERE meeting_id = ?1"
+        },
+        [id, html, keywords],
+    )?;
+    tx.execute("UPDATE meetings SET ai_title = coalesce(nullif(?2, ''), ai_title) WHERE id = ?1", params![id, title])?;
+    index_title(&tx, id)?;
+    index_text(&tx, id, "keywords", keywords.into())?;
+    index_summary(&tx, id)?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// Speichert den vom Nutzer bearbeiteten Text.
+pub fn save_summary(conn: &mut Connection, id: &str, html: &str) -> Result<()> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    tx.execute(
+        "INSERT INTO summaries (meeting_id, html, edited) VALUES (?1, ?2, 1)
+         ON CONFLICT (meeting_id) DO UPDATE SET html = ?2, edited = 1",
+        [id, html],
+    )?;
+    index_summary(&tx, id)?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// Tauscht die aktuelle gegen die andere Fassung; nochmals aufgerufen, wieder zurück.
+pub fn swap_summary(conn: &mut Connection, id: &str) -> Result<()> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    tx.execute(
+        "UPDATE summaries SET html = previous_html, previous_html = html, edited = 1
+         WHERE meeting_id = ?1 AND previous_html IS NOT NULL",
+        [id],
+    )?;
+    index_summary(&tx, id)?;
+    tx.commit()?;
+    Ok(())
+}
+
+fn index_summary(tx: &Transaction, id: &str) -> Result<()> {
+    let html: Option<String> = tx.query_row("SELECT html FROM summaries WHERE meeting_id = ?1", [id], |r| r.get(0))?;
+    index_text(tx, id, "summary", summary::plain(&html.unwrap_or_default()))
 }
 
 const SNIPPETS_PER_MEETING: usize = 3;
 
-/// Meetings, in denen jedes Suchwort (als Wortanfang) im Titel oder Transkript vorkommt, neueste
-/// zuerst. Die Wörter dürfen in verschiedenen Zeilen stehen.
+/// Meetings, in denen jedes Suchwort (auch als Wortteil) in Titel, Zusammenfassung, Suchbegriffen oder
+/// Transkript vorkommt, neueste zuerst. Die Wörter dürfen in verschiedenen Zeilen stehen.
 /// Werkzeug für die KI-Fragen; die Oberfläche sucht nur in Titeln.
 #[cfg_attr(not(test), expect(dead_code, reason = "KI-Fragen, Etappe 4"))]
 pub fn search(conn: &Connection, input: &str) -> Result<Vec<Hit>> {
-    // In Anführungszeichen ist jede Eingabe ein Literal, auch `AND`, `*` oder `"`.
-    let terms: Vec<String> = input
-        .split(|c: char| !c.is_alphanumeric() && !is_combining(c))
-        .filter(|t| !t.is_empty())
-        .map(|t| format!("\"{t}\"*"))
-        .collect();
+    let terms: Vec<&str> =
+        input.split(|c: char| !c.is_alphanumeric() && !is_combining(c)).filter(|t| !t.is_empty()).collect();
     if terms.is_empty() {
         return Ok(Vec::new());
     }
-    let any = terms.join(" OR ");
 
-    // Je Suchwort die Trefferzeilen aller Meetings, beste zuerst. Reine Titeltreffer ergeben leere Listen.
-    let mut ranked = conn
-        .prepare("SELECT meeting_id, rowid, kind = 'segment' FROM search WHERE search MATCH ?1 ORDER BY rank, rowid")?;
-    let mut rows_for = |query: &str| -> Result<HashMap<String, Vec<i64>>> {
-        let mut found: HashMap<String, Vec<i64>> = HashMap::new();
-        for row in ranked.query_map([query], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))? {
-            let (id, rowid, in_transcript): (String, i64, bool) = row?;
-            let rows = found.entry(id).or_default();
-            if in_transcript {
-                rows.push(rowid);
-            }
-        }
-        Ok(found)
-    };
-    let by_term = terms.iter().map(|t| rows_for(t)).collect::<Result<Vec<_>>>()?;
-    let by_all = rows_for(&terms.join(" AND "))?;
-    let by_any = rows_for(&any)?;
-
-    let mut excerpt = conn.prepare(
-        "SELECT snippet(search, 0, char(1), char(2), '…', 24), g.seq, g.start_ms
-         FROM search JOIN segments g ON g.meeting_id = search.meeting_id AND g.seq = search.seq
-         WHERE search MATCH ?1 AND search.rowid = ?2",
-    )?;
+    // Je Suchwort die Trefferzeilen aller Meetings, beste zuerst. Treffer außerhalb des Transkripts
+    // ergeben leere Listen.
+    let by_term = terms.iter().map(|t| find(conn, t)).collect::<Result<Vec<_>>>()?;
+    let mut segment = conn.prepare("SELECT start_ms, text FROM segments WHERE meeting_id = ?1 AND seq = ?2")?;
     let mut hits = Vec::new();
     for meeting in meetings(conn)?.into_iter().filter(|m| by_term.iter().all(|t| t.contains_key(&m.id))) {
-        let rows = |found: &HashMap<String, Vec<i64>>| found.get(&meeting.id).cloned().unwrap_or_default();
-        // Zeilen mit allen Wörtern, dann je Wort die beste, dann der Rest.
-        let mut best = rows(&by_all);
-        best.extend(by_term.iter().filter_map(|t| rows(t).first().copied()));
-        let any_rows = rows(&by_any);
-        best.extend(&any_rows);
-        let mut seen = HashSet::new();
-        best.retain(|rowid| seen.insert(*rowid));
-
+        // Zeilen mit den meisten Wörtern zuerst, dann nach dem besten Rang.
+        let mut found: HashMap<i64, (usize, usize)> = HashMap::new();
+        for rows in by_term.iter().map(|t| &t[&meeting.id]) {
+            for (rank, seq) in rows.iter().enumerate() {
+                let row = found.entry(*seq).or_insert((0, rank));
+                *row = (row.0 + 1, row.1.min(rank));
+            }
+        }
+        let count = found.len();
+        let mut best: Vec<_> = found.into_iter().map(|(seq, (words, rank))| (Reverse(words), rank, seq)).collect();
+        best.sort_unstable();
         let mut snippets = Vec::new();
-        for rowid in best.iter().take(SNIPPETS_PER_MEETING) {
-            snippets.push(excerpt.query_row(params![any, rowid], |r| {
-                let (text, marks) = split_marks(&r.get::<_, String>(0)?);
-                Ok(Snippet { seq: r.get(1)?, start_ms: r.get(2)?, text, marks })
-            })?);
+        for (_, _, seq) in best.into_iter().take(SNIPPETS_PER_MEETING) {
+            let row = segment
+                .query_row(params![meeting.id, seq], |r| Ok(Snippet { seq, start_ms: r.get(0)?, text: r.get(1)? }))?;
+            snippets.push(row);
         }
         snippets.sort_by_key(|s| s.seq);
-        hits.push(Hit { meeting, count: any_rows.len(), snippets });
+        hits.push(Hit { meeting, count, snippets });
     }
     Ok(hits)
+}
+
+/// Fundstellen eines Worts je Meeting: Transkriptzeilen, beste zuerst.
+fn find(conn: &Connection, term: &str) -> Result<HashMap<String, Vec<i64>>> {
+    // Trigramme brauchen drei Zeichen. Kürzere („KI“, „20“) zählen nur als ganzes Wort, sonst träfe
+    // „KI“ jede Kiste.
+    // ponytail: dafür läuft der ganze Index durch; ab einigen hunderttausend Zeilen ein zweiter Wortindex.
+    let short = term.chars().filter(|c| !is_combining(*c)).count() < 3;
+    let (sql, arg) = if short {
+        ("SELECT meeting_id, seq, text FROM search WHERE text LIKE ?1 ORDER BY rowid", format!("%{term}%"))
+    } else {
+        // In Anführungszeichen ist jede Eingabe ein Literal, auch `AND`.
+        ("SELECT meeting_id, seq, '' FROM search WHERE search MATCH ?1 ORDER BY rank, rowid", format!("\"{term}\""))
+    };
+    let mut q = conn.prepare(sql)?;
+    let mut found: HashMap<String, Vec<i64>> = HashMap::new();
+    for row in q.query_map([arg], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))? {
+        let (id, seq, text): (String, Option<i64>, String) = row?;
+        let is_word = |w: &str| w.to_lowercase() == term.to_lowercase();
+        if !short || text.split(|c: char| !c.is_alphanumeric()).any(is_word) {
+            found.entry(id).or_default().extend(seq);
+        }
+    }
+    Ok(found)
 }
 
 /// Zerlegte Umlaute (`u` + U+0308) aus kopiertem Text sollen das Wort nicht trennen.
 fn is_combining(c: char) -> bool {
     ('\u{300}'..='\u{36f}').contains(&c)
-}
-
-fn split_marks(marked: &str) -> (String, Vec<Range<usize>>) {
-    let (mut text, mut marks, mut start) = (String::with_capacity(marked.len()), Vec::new(), 0);
-    for c in marked.chars() {
-        match c {
-            '\u{1}' => start = text.len(),
-            '\u{2}' => marks.push(start..text.len()),
-            _ => text.push(c),
-        }
-    }
-    (text, marks)
 }
 
 #[cfg(test)]
@@ -384,5 +595,140 @@ mod tests {
         let dir = crate::hex::tests::temp_dir("neuer");
         open(&dir).unwrap().pragma_update(None, "user_version", 999).unwrap();
         assert!(open(&dir).is_err());
+    }
+
+    fn setup(name: &str) -> Connection {
+        let mut conn = open(&crate::hex::tests::temp_dir(name)).unwrap();
+        save(&mut conn, &meeting("m1", 1)).unwrap();
+        conn
+    }
+
+    fn meeting(id: &str, started_at_ms: i64) -> NewMeeting {
+        NewMeeting {
+            id: id.into(),
+            title: "Meeting — 10:01".into(),
+            default_title: true,
+            app: None,
+            started_at_ms,
+            ended_at_ms: None,
+            duration_ms: None,
+            source_stamp: String::new(),
+            speakers: vec![],
+            segments: vec![NewSegment {
+                source: "system",
+                speaker: None,
+                start_ms: 0,
+                end_ms: 1,
+                text: "Der Preisnachlass für die KI-Beratung steht. ".repeat(9),
+            }],
+        }
+    }
+
+    #[test]
+    fn migration_keeps_existing_data() {
+        let dir = crate::hex::tests::temp_dir("migration");
+        let old = Connection::open(dir.join("meety.db")).unwrap();
+        old.execute_batch(MIGRATIONS[0]).unwrap();
+        old.execute_batch(MIGRATIONS[1]).unwrap();
+        old.execute_batch(
+            "INSERT INTO meetings (id, title, started_at_ms, source_stamp) VALUES ('m1', 'Gartenrunde', 1, 'x');
+             INSERT INTO segments VALUES ('m1', 0, 'microphone', NULL, 5, 6, 'Kürbisse säen');
+             INSERT INTO search VALUES ('Gartenrunde', 'm1', 'title', NULL), ('Kürbisse säen', 'm1', 'segment', 0);
+             PRAGMA user_version = 2;",
+        )
+        .unwrap();
+        drop(old);
+        let conn = open(&dir).unwrap();
+        assert_eq!(search(&conn, "tenrun").unwrap().len(), 1);
+        assert_eq!(search(&conn, "kurbis").unwrap()[0].snippets[0].start_ms, 5);
+    }
+
+    #[test]
+    fn titles_from_the_user_beat_hex_and_hex_beats_the_ai() {
+        let mut conn = setup("titel");
+        let title = |c: &Connection| meetings(c).unwrap()[0].title.clone();
+        let finish = |c: &mut Connection, title: Option<&str>| {
+            begin_summary(c, "m1", 1).unwrap();
+            finish_summary(c, "m1", "<p>x</p>", title, "", false).unwrap();
+        };
+        finish(&mut conn, Some("Beratung"));
+        assert_eq!(title(&conn), "Beratung", "ersetzt den Platzhalter");
+        assert_eq!(search(&conn, "Beratung").unwrap().len(), 1);
+        finish(&mut conn, None);
+        assert_eq!(title(&conn), "Beratung", "ohne neuen Titel bleibt der alte");
+        save(&mut conn, &meeting("m1", 1)).unwrap();
+        assert_eq!(title(&conn), "Beratung", "ein Import ändert daran nichts");
+        rename_meeting(&mut conn, "m1", " Eigener Titel ").unwrap();
+        finish(&mut conn, Some("Anders"));
+        save(&mut conn, &meeting("m1", 1)).unwrap();
+        assert_eq!(title(&conn), "Eigener Titel");
+        assert_eq!(search(&conn, "Eigener").unwrap().len(), 1);
+        rename_meeting(&mut conn, "m1", "").unwrap();
+        assert_eq!(title(&conn), "Anders");
+        // Ein richtiger Titel, etwa aus dem Kalender, geht dem der KI vor.
+        save(&mut conn, &NewMeeting { title: "Jour fixe".into(), default_title: false, ..meeting("m1", 1) }).unwrap();
+        assert_eq!(title(&conn), "Jour fixe");
+    }
+
+    #[test]
+    fn no_text_is_ever_lost_to_the_ai() {
+        let mut conn = setup("fassungen");
+        let html = |c: &Connection| summary(c, "m1").unwrap().html.unwrap();
+        begin_summary(&conn, "m1", 1).unwrap();
+        finish_summary(&mut conn, "m1", "<p>KI eins</p>", None, "Rabatt", false).unwrap();
+        assert!(!summary(&conn, "m1").unwrap().has_previous);
+        assert_eq!(search(&conn, "Rabatt").unwrap().len(), 1, "Suchbegriffe finden das Meeting");
+
+        save_summary(&mut conn, "m1", "<p>Meine Fassung</p>").unwrap();
+        assert!(summary(&conn, "m1").unwrap().edited);
+        assert_eq!(search(&conn, "Meine Fassung").unwrap().len(), 1);
+        assert!(search(&conn, "eins").unwrap().is_empty(), "der alte Text ist aus dem Index");
+
+        // Auf Wunsch neu erzeugt: die eigene Fassung wird die andere.
+        finish_summary(&mut conn, "m1", "<p>KI zwei</p>", None, "", false).unwrap();
+        assert_eq!(html(&conn), "<p>KI zwei</p>");
+        assert!(!summary(&conn, "m1").unwrap().edited);
+        swap_summary(&mut conn, "m1").unwrap();
+        assert_eq!(html(&conn), "<p>Meine Fassung</p>");
+        // Währenddessen bearbeitet: der Text des Nutzers bleibt vorn.
+        finish_summary(&mut conn, "m1", "<p>KI drei</p>", None, "", true).unwrap();
+        assert_eq!(html(&conn), "<p>Meine Fassung</p>");
+        swap_summary(&mut conn, "m1").unwrap();
+        assert_eq!(html(&conn), "<p>KI drei</p>");
+        // Import und Umbenennen lassen alles stehen.
+        save(&mut conn, &meeting("m1", 1)).unwrap();
+        assert_eq!(html(&conn), "<p>KI drei</p>");
+    }
+
+    #[test]
+    fn failures_and_interruptions_never_loop() {
+        let mut conn = setup("schleife");
+        save(&mut conn, &meeting("m2", 2)).unwrap();
+        save(&mut conn, &NewMeeting { segments: vec![], ..meeting("leer", 9) }).unwrap();
+        let next = |c: &Connection| next_pending(c).unwrap();
+        assert_eq!(next(&conn).as_deref(), Some("m2"), "neueste zuerst, leere nie");
+        begin_summary(&conn, "m2", 1).unwrap();
+        fail_summary(&conn, "m2", "Kein Netz").unwrap();
+        assert_eq!(next(&conn).as_deref(), Some("m1"), "nach einem Fehler kein zweiter Versuch");
+        for _ in 0..MAX_ATTEMPTS {
+            assert_eq!(next(&conn).as_deref(), Some("m1"));
+            begin_summary(&conn, "m1", 1).unwrap(); // und die App stürzt ab
+        }
+        assert_eq!(next(&conn), None);
+
+        // Ein geändertes Transkript zählt neu, aber nicht über eine bearbeitete Fassung hinweg.
+        let changed = |id: &str| {
+            let mut m = meeting(id, 1);
+            m.segments[0].text += "Neu.";
+            m
+        };
+        save(&mut conn, &changed("m1")).unwrap();
+        assert_eq!(next(&conn).as_deref(), Some("m1"));
+        begin_summary(&conn, "m1", 2).unwrap();
+        finish_summary(&mut conn, "m1", "<p>Fertig</p>", None, "", false).unwrap();
+        assert_eq!(next(&conn), None);
+        save_summary(&mut conn, "m2", "<p>Von Hand</p>").unwrap();
+        save(&mut conn, &changed("m2")).unwrap();
+        assert_eq!(next(&conn), None);
     }
 }

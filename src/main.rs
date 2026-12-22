@@ -4,6 +4,7 @@
 mod ai;
 mod db;
 mod hex;
+mod summary;
 mod ui;
 
 use std::env;
