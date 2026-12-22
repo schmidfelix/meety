@@ -245,6 +245,9 @@ pub fn purge(conn: &Connection) -> Result<()> {
 
 // References
 
+/// A meeting and a second in it. `None`: of no meeting in particular, and the meeting as a whole.
+type Reference = (Option<String>, Option<i64>);
+
 /// Turns the AI's references into links, but only those that really exist.
 struct Links<'a> {
     conn: &'a Connection,
@@ -276,6 +279,7 @@ impl<'a> Links<'a> {
         // The transcripts are foreign text. Only links made below may be links: others could be smuggled in
         // to carry content out. ponytail: the backslashes would show inside code, which meetings hardly have.
         let text = text.replace("](", "]\\(").replace("]:", "]\\:").replace('<', "\\<");
+        let text = in_brackets(&text, done);
         let (mut out, mut rest) = (String::new(), text.as_str());
         self.last = None;
         // Where the last mark ended.
@@ -292,12 +296,22 @@ impl<'a> Links<'a> {
                     rest = &body[end + 1..];
                     let follows = end_of_mark > 0 && out[end_of_mark..].trim().is_empty();
                     self.last = self.last.take().filter(|_| !new_section(&out[end_of_mark..]));
-                    match self.marks(inside) {
+                    let marks = self.marks(inside);
+                    // In code, the link would show as it is written.
+                    if marks.is_some() && out.ends_with('`') && rest.starts_with('`') {
+                        out.pop();
+                        rest = &rest[1..];
+                    }
+                    match marks {
                         // Invented, or says "deleted" once more: gone without a trace, including the space in front.
                         Some(marks)
                             if marks.is_empty()
                                 || follows && marks == [DELETED] && out.trim_end().ends_with(DELETED) =>
                         {
+                            if out.ends_with('(') && rest.starts_with(')') {
+                                out.pop();
+                                rest = &rest[1..];
+                            }
                             out.truncate(out.trim_end_matches(' ').len())
                         }
                         Some(marks) => {
@@ -347,32 +361,67 @@ impl<'a> Links<'a> {
         out + rest
     }
 
+    /// What the inside of a pair of brackets refers to, each a meeting and a second, and what else it says. The form is
+    /// `[ID@12:34]`, but the AI does not always keep to it. `None` if it is ordinary text.
+    fn references(&mut self, inside: &str) -> Option<(Vec<Reference>, String)> {
+        // Ranges count from their beginning.
+        let time = |t: &str| mcp::seconds(t.split(['-', '–']).next().unwrap_or_default()).ok();
+        let inside = inside.replace(" @", "@").replace("@ ", "@");
+        let parts: Vec<&str> = inside.split([',', ';', ' ', '`']).filter(|p| !p.is_empty()).collect();
+        let mut id = self.only.clone();
+        let (mut refs, mut words, mut named) = (Vec::new(), Vec::new(), false);
+        for (i, part) in parts.iter().enumerate() {
+            let (meeting, at) = part.rsplit_once('@').map_or((*part, None), |(m, t)| (m, Some(t)));
+            let followed = at.is_none() && parts.len() == 2 && i == 0 && time(parts[1]).is_some();
+            if at.is_none() && part.contains(':') && time(part).is_some() {
+                // The end of a range.
+                if i == 0 || !["-", "–"].contains(&parts[i - 1]) {
+                    refs.push((id.clone(), time(part)));
+                }
+            } else if at.is_some_and(|t| time(t).is_some())
+                || looks_like_id(meeting) && at.is_none_or(looks_like_time)
+                || self.only.is_none() && at.is_none() && self.place(meeting).is_some()
+                || followed && is_short_id(meeting)
+            {
+                named = true;
+                // Otherwise from before the recording, when the chat was about its event.
+                if self.only.is_none() || self.place(meeting).is_some() {
+                    id = Some(meeting.to_owned());
+                }
+                match at.map(time) {
+                    // The time comes next.
+                    None if parts.get(i + 1).is_some_and(|next| time(next).is_some()) => {}
+                    None if self.only.is_some() && self.place(meeting).is_none() => {}
+                    None => refs.push((id.clone(), None)),
+                    Some(Some(second)) => refs.push((id.clone(), Some(second))),
+                    Some(None) => {}
+                }
+            } else {
+                words.push(*part);
+            }
+        }
+        if !named && (!words.is_empty() || refs.is_empty()) {
+            return None;
+        }
+        // The mark has the title already.
+        let titles: Vec<String> =
+            refs.iter().filter_map(|(id, _)| Some(self.place(id.as_deref()?)?.title.clone())).collect();
+        words.retain(|w| {
+            !["and", "und", "at", "um", "in", "&", "-", "–", "·"].contains(w) && !titles.iter().any(|t| t.contains(*w))
+        });
+        Some((refs, words.join(" ")))
+    }
+
     /// The links for the inside of a pair of brackets; `None` if it is no reference but ordinary text.
     fn marks(&mut self, inside: &str) -> Option<Vec<String>> {
-        let mut id = self.only.clone();
+        let (refs, words) = self.references(inside)?;
         let (mut marks, mut seen) = (Vec::new(), Vec::new());
-        for part in inside.split([',', ';']).map(str::trim) {
-            // Ranges count from their beginning.
-            let time = |t: &str| mcp::seconds(t.split(['-', '–']).next().unwrap_or_default()).ok();
-            let second = match part.rsplit_once('@') {
-                Some((meeting, t)) => {
-                    let second = time(t)?;
-                    // From before the recording, when the chat was about its event.
-                    if self.only.is_none() || self.place(meeting.trim()).is_some() {
-                        id = Some(meeting.trim().to_owned());
-                    }
-                    Some(second)
-                }
-                None if part.contains(':') => Some(time(part)?),
-                None if looks_like_id(part) && (self.only.is_none() || self.place(part).is_some())
-                    || self.only.is_none() && self.place(part).is_some() =>
-                {
-                    id = Some(part.to_owned());
-                    None
-                }
-                None => return None,
-            };
+        if !words.is_empty() {
+            marks.push(format!("({words})"));
+        }
+        for (id, second) in &refs {
             let Some(id) = id.as_deref() else { continue };
+            let second = *second;
             let whole = self.only.as_deref() != Some(id);
             let named = self.last.as_deref() == Some(id);
             let read = self.read.as_ref().map(|read| read.get(id).copied());
@@ -437,6 +486,49 @@ impl<'a> Links<'a> {
     }
 }
 
+/// Puts brackets around the references that lack them, or one of the two. `done: false`: the last word may go on.
+fn in_brackets(text: &str, done: bool) -> String {
+    let ends = |c: char| c.is_whitespace() || "[](),;`*|\"".contains(c);
+    let (mut out, mut rest, mut open) = (String::new(), text, false);
+    while !rest.is_empty() {
+        let len = rest.find(ends).unwrap_or(rest.len());
+        let (word, after) = rest.split_at(len);
+        let bare = word.trim_end_matches(['.', ':', '!', '?']);
+        let id = bare.split_once('@').map_or(bare, |(id, _)| id);
+        let at = &bare[id.len()..];
+        let is_reference = looks_like_id(id) && if at.is_empty() { open } else { looks_like_time(&at[1..]) };
+        if !open && !done && after.is_empty() && (is_reference || looks_like_start(id)) {
+            return out;
+        }
+        // Up to the end of the line or the next bracket.
+        let closes = |after: &str| after.find([']', '[', '\n']).map(|i| after[i..].starts_with(']'));
+        if is_reference && (!open || closes(after).map_or(done, |closes| !closes)) {
+            if open && let Some(at) = out.rfind('[') {
+                out.remove(at);
+            }
+            out += &format!("[{bare}]{}", &word[bare.len()..]);
+            open = false;
+        } else {
+            out += word;
+        }
+        let Some(c) = after.chars().next() else { break };
+        open = c == '[' || open && c != ']' && c != '\n';
+        out.push(c);
+        rest = &after[c.len_utf8()..];
+    }
+    out
+}
+
+/// Perhaps the beginning of an id from Hex. These begin with the time, but not as a date.
+fn looks_like_start(s: &str) -> bool {
+    s.len() >= 4 && s.chars().all(|c| c.is_ascii_digit() || c == '-') && s.as_bytes().get(4) != Some(&b'-')
+}
+
+/// Behind an id, even if it is none. What follows in an email address does not.
+fn looks_like_time(s: &str) -> bool {
+    s.chars().all(|c| c.is_ascii_digit() || ":-–".contains(c))
+}
+
 /// Whether a heading or a new paragraph begins in this text. The items of a list belong to what introduces them.
 fn new_section(text: &str) -> bool {
     let mut blank = false;
@@ -453,6 +545,13 @@ fn new_section(text: &str) -> bool {
 fn looks_like_id(s: &str) -> bool {
     s.len() >= 16
         && s.contains(|c: char| c.is_ascii_digit())
+        && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+}
+
+/// Not one of Hex, but no word or date either.
+fn is_short_id(s: &str) -> bool {
+    s.contains(|c: char| c.is_ascii_digit())
+        && s.contains(|c: char| c.is_ascii_alphabetic())
         && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
 }
 
@@ -1750,6 +1849,72 @@ mod tests {
         for end in ["[", "[0", "[00:0"] {
             assert_eq!(one.resolve(&format!("Yes {end}"), false), "Yes ");
         }
+    }
+
+    /// The form is `[ID@12:34]`, but the AI may write it in another way. What it cites stays out of sight as an id.
+    #[test]
+    fn nobody_ever_sees_a_reference_as_it_is_written() {
+        let (_, mut conn, _) = setup("chat-raw");
+        let (id, gone) = ("1766412345678-99999", "1766000000000-12345");
+        let mut meeting = db::tests::meeting(id, 1_767_230_000_000);
+        (meeting.title, meeting.default_title) = ("Weekly".into(), false);
+        db::save(&mut conn, &meeting).unwrap();
+        let ms = db::transcript(&conn, id).unwrap().lines[0].start_ms;
+        let (at, link) = (clock(ms), format!("[Weekly · {}](<meety:{id}/0>)", clock(ms)));
+        let mut all = Links::new(&conn, NOWHERE.as_ref(), &Scope::All);
+        for (text, want) in [
+            ("Yes [ID AT].", "Yes. LINK"),
+            ("Yes [ID, AT].", "Yes. LINK"),
+            ("Yes [ID @ AT].", "Yes. LINK"),
+            ("Yes [ID@AT - 58:00].", "Yes. LINK"),
+            ("Yes [ID@AT and ID@AT].", "Yes. LINK"),
+            ("Yes [Weekly, ID@AT].", "Yes. LINK"),
+            ("Yes [ID@AT, roughly].", "Yes. (roughly) LINK"),
+            ("Yes [GONE@AT, ID@AT].", "Yes. LINK"),
+            ("Yes [ID@AT; GONE AT].", "Yes. LINK"),
+            ("Yes (ID@AT).", "Yes (LINK)."),
+            ("Yes ID@AT.", "Yes. LINK"),
+            ("Yes `[ID@AT]`.", "Yes. LINK"),
+            ("Yes `ID@AT`.", "Yes. LINK"),
+            ("Yes [ID@AT", "Yes LINK"),
+            ("Yes [ID@AT\nNo", "Yes LINK\nNo"),
+            // Invented.
+            ("Yes [GONE AT].", "Yes."),
+            ("Yes [o9 AT].", "Yes."),
+            ("Yes [GONE@99].", "Yes."),
+            ("Yes (GONE@AT).", "Yes."),
+            ("Yes GONE@AT.", "Yes."),
+            ("Yes [GONE@AT", "Yes"),
+            // Not meant as one.
+            ("On [2026-12-22 10:30] or [Room 3 10:30]", "On [2026-12-22 10:30] or [Room 3 10:30]"),
+            ("[Note: 10:30] and [see below]", "[Note: 10:30] and [see below]"),
+            ("someone.with.numbers12345@a.example", "someone.with.numbers12345@a.example"),
+            ("[someonewithnumbers12345@a.example]", "[someonewithnumbers12345@a.example]"),
+            ("Order 1766412345678-99999 is late", "Order 1766412345678-99999 is late"),
+        ] {
+            let put = |s: &str| s.replace("GONE", gone).replace("ID", id).replace("AT", &at);
+            assert_eq!(bare(&all.resolve(&put(text), true)), put(&want.replace("LINK", &link)), "{text}");
+        }
+
+        // Whatever has arrived so far, there is no id and no half of one, and what was shown stays.
+        for scope in [Scope::All, Scope::Meeting(id.into())] {
+            let mut links = Links::new(&conn, NOWHERE.as_ref(), &scope);
+            let text = format!("A [{id}@{at}]. B [{gone}@{at}, {id} {at}] C {id}@{at}, D ({gone}@{at}) E.");
+            for end in 0..=text.len() {
+                let shown = bare(&links.resolve(&text[..end], false));
+                let seen = shown.replace(&format!("(<meety:{id}/0>)"), "");
+                assert!(!seen.contains("1766") && !seen.contains('@'), "{shown}");
+            }
+        }
+        let mut one = Links::new(&conn, NOWHERE.as_ref(), &Scope::Meeting(id.into()));
+        let mut shown = |text: String| bare(&one.resolve(&text, true));
+        let own = format!("Yes [{at}](<meety:{id}/0>)");
+        for text in [format!("[{id} {at}]"), format!("[{gone} {at}]"), format!("{id}@{at}"), format!("[{at}–58:00]")]
+        {
+            assert_eq!(shown(format!("Yes {text}")), own, "{text}");
+        }
+        assert_eq!(shown(format!("Yes [{gone}] [{gone}@58:59]")), "Yes");
+        assert_eq!(shown(format!("Yes [about {at}]")), format!("Yes [about {at}]"));
     }
 
     #[test]
