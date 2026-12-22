@@ -162,12 +162,13 @@ impl State {
 
     /// Something to start from: the template that applies so far.
     fn general_template(&mut self) {
-        let Some(back) = &self.back else { return };
-        let app = back.app.clone();
+        let (Some(Editing { id, .. }), Some(back)) = (&self.manage.folder, &self.back) else { return };
+        let (asked, app) = (*id, back.app.clone());
         back.store.run(move |conn| {
             let own = db::setting(conn, Prompt::Summary.key()).ok().flatten();
             app.update(move |s: &mut State, _: &mut Tx| {
-                if let Some(Editing { part: Part::Texts(texts), .. }) = &mut s.manage.folder
+                if let Some(Editing { id, part: Part::Texts(texts), .. }) = &mut s.manage.folder
+                    && *id == asked
                     && let template = &mut texts[1]
                     && template.text.trim().is_empty()
                 {
@@ -393,6 +394,25 @@ mod tests {
         assert_eq!(shown.context.as_deref(), Some("Contact: Ms Mayr"));
         wait(&mut rt, |_| stored(&dir) == shown);
         assert_eq!(shown.template.as_deref(), Some(Prompt::Summary.template().trim()));
+    }
+
+    #[test]
+    fn the_general_template_goes_only_to_the_folder_that_asked() {
+        let (mut rt, dir, _say) = opened("folder-template", "Text");
+        let conn = db::open(&dir).unwrap();
+        let [a, b] = ["A", "B"].map(|name| filing::create_folder(&conn, name).unwrap());
+        rt.update(|s, _| s.reload());
+        wait(&mut rt, |s| s.folder(Some(b)).is_some());
+        rt.update(|s, tx| {
+            s.edit_context(a, Anchor::Point(40.0, 40.0), tx);
+            s.general_template();
+            s.edit_context(b, Anchor::Point(40.0, 40.0), tx);
+        });
+        for _ in 0..3 {
+            rt.state.back.as_ref().unwrap().store.flush();
+            rt.frame(1.0 / 60.0);
+        }
+        assert_eq!(rt.state.folder(Some(b)).unwrap().template, None);
     }
 
     #[test]
