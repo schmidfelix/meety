@@ -22,8 +22,8 @@ use crate::manage::{Note, Place};
 use crate::ui::{BODY, State};
 use crate::{ai, calendar, filing};
 
-pub const OFF: &str = "This meeting is never sent to Claude.";
-const EARLIER: &str = "An earlier meeting this is about is never sent to Claude.";
+pub const OFF: &str = "This meeting is not sent to Claude.";
+const EARLIER: &str = "An earlier meeting this is about is not sent to Claude.";
 const CHANGED: &str = "A meeting was excluded from Claude while it was at work, so the answer was dropped. Please try \
     again.";
 
@@ -182,7 +182,7 @@ pub fn set_meeting(conn: &Connection, id: &str, off: bool) -> Result<()> {
     let sql = format!("SELECT name FROM folders WHERE no_ai AND id = (SELECT folder FROM ({}) WHERE id = ?1)", filed());
     let folder: Option<String> = tx.query_row(&sql, [id], |r| r.get(0)).optional()?;
     if let (Some(name), false) = (folder, off) {
-        return Err(format!("Nothing in “{name}” is ever sent to Claude.").into());
+        return Err(format!("Nothing in “{name}” is sent to Claude.").into());
     }
     match off {
         true => tx.execute("INSERT OR REPLACE INTO no_ai VALUES (?1, 0)", [id])?,
@@ -305,7 +305,7 @@ static SIGN: Icon = line_icon(
 
 /// The quiet sign for it.
 pub fn sign(k: &Kit) -> El {
-    icon(&SIGN, 14.0).color(k.c.icon_muted).label("Never sent to Claude").help("Never sent to Claude")
+    icon(&SIGN, 14.0).color(k.c.icon_muted).label("Not sent to Claude").help("Not sent to Claude")
 }
 
 /// In the line below the title.
@@ -331,7 +331,7 @@ pub fn menu_item(s: &State, what: What, at: (f32, f32)) -> MenuItem {
 
 /// In the place of the field for questions.
 pub fn instead_of_chat(s: &State, k: &Kit) -> El {
-    let what = if s.open.is_some() { "Never sent to Claude" } else { "Nothing in this folder is sent to Claude" };
+    let what = if s.open.is_some() { "Not sent to Claude" } else { "Nothing in this folder is sent to Claude" };
     let line = text(format!("{what}, so there are no questions here.")).font(BODY).color(k.c.text_muted).wrap();
     row().key("no-chat").w_full().min_h(36.0).gap(8.0).center_y().child(sign(k)).child(line.shrink().min_w(0.0))
 }

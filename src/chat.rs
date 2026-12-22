@@ -1198,7 +1198,7 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
             (talk.shown, talk.full) = (true, !roomy);
             s.restore_talk(tx);
         } else if s.is_silent() && s.talk().is_none() {
-            s.hint("Never sent to Claude, so there are no questions here.", tx);
+            s.hint("Not sent to Claude, so there are no questions here.", tx);
         }
         if !s.is_silent() {
             tx.focus_when_shown(FIELD, false);

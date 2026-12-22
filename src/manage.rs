@@ -1244,11 +1244,13 @@ pub fn sidebar(s: &State, mut bar: Sidebar, k: &Rc<Kit>) -> Sidebar {
             bar = bar.child(editing(line).build(k).radius(16.0).key(format!("folder-{id}")));
             continue;
         }
-        if let Some(n) = count.get(&id) {
-            line = line.detail(n.to_string());
-        }
+        let count = count.get(&id).map(usize::to_string);
         if f.no_ai {
-            line = line.trailing(gate::sign(k));
+            // In front of the number, so that the numbers stay below each other.
+            let count = count.map(|n| text(n).font(k.ty.small).color(k.c.text_faint));
+            line = line.trailing(row().gap(6.0).center_y().child(gate::sign(k)).children(count));
+        } else if let Some(n) = count {
+            line = line.detail(n);
         }
         let mut line = line
             .on_select(move |s: &mut State, tx: &mut Tx| s.go(Place::Folder(id), tx))

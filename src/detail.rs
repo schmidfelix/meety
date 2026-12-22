@@ -1219,7 +1219,7 @@ fn status(open: &Open, summary: &db::Summary, live: bool, blank: bool, k: &Kit) 
         ),
         None if blank && !summary.worthwhile => Some(line("Too little was said in this meeting to summarize it.")),
         None if blank && open.no_ai => {
-            Some(line("Never sent to Claude, so there is no summary.").child(start("Summarize anyway…")))
+            Some(line("Not sent to Claude, so there is no summary.").child(start("Summarize anyway…")))
         }
         None if blank => Some(line("No summary yet.").child(start("Summarize"))),
         None if summary.is_older() => {
@@ -1541,7 +1541,7 @@ fn overlay_view(s: &State, open: &Open, m: &Meeting, overlay: &Overlay, k: &Rc<K
                 .build(k)
                 .key("confirm");
             let no = Button::new("Cancel").variant(ButtonVariant::Ghost).on_press(close_overlay).build(k);
-            let what = "This meeting is never sent to Claude. For this one summary, Claude would get the transcript, your \
+            let what = "This meeting is not sent to Claude. For this one summary, Claude would get the transcript, your \
                         notes, the title, the people invited and what you wrote about the folder.";
             popover("confirm-anyway", "Send for this summary only")
                 .anchor_key(if open.unsummarized() { "start-summary" } else { AGAIN })
