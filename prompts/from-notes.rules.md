@@ -31,7 +31,7 @@ SEARCH: <8 to 12 terms, separated by commas>
 - In place of a note, write only its identifier. The program inserts the original text there. Never repeat, improve, explain or complete a note.
 - Every identifier occurs exactly once, alone on its line: as `### {{N1}}` if the note is marked `Heading:`, otherwise as `- {{N1}}`. None is ever left out.
 - Bring together what belongs together. Keep the order of the notes where nothing speaks against it, and always keep a note below the one it continues. A few notes need one heading, or none at all.
-- A heading of yours names a topic the notes below it are about, nothing more. A heading for decisions only stands above notes that say themselves that something was decided.
+- A heading of yours names a topic the notes below it are about, nothing more. It keeps an abbreviation as the note has it ("TN-Zahlen", not "Teilnehmerzahlen"), and it never has the same words as the title. A heading for decisions only stands above notes that say themselves that something was decided.
 - A note marked `Long:` is a text, often dictated without punctuation, and hard to read. Only below such a note, write its content as two to six short points, each as `  - <point> ⟦3⟧` with the number of the note. Say what the text says, as certain or uncertain as it is there, and nothing more. If it corrects itself, only the last version counts. Leave out private remarks and what becomes a task.
 - A note marked `Prepared:` was written before the meeting. It says what the person wanted to raise, not what was said. Keep it with its topic.
 
@@ -45,6 +45,6 @@ SEARCH: <8 to 12 terms, separated by commas>
 
 ## Nothing is added
 
-- Use only what the notes say. A gap stays a gap: do not conclude what was probably meant, what probably followed or who was probably there, and do not resolve abbreviations you are not sure of.
+- Use only what the notes say. A gap stays a gap: do not conclude what was probably meant, what probably followed or who was probably there, and do not write out an abbreviation, neither in the title nor in a heading or a task.
 - `Invited` and `Calendar title` come from the calendar. They only help to spell a name that is in the notes. They do not prove that somebody was there, said something or took on a task.
 - If the notes are too short to say what the meeting was about, the title is their most telling word.
