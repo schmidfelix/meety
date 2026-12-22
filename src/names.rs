@@ -588,7 +588,7 @@ fn quiet(
         .key("offer-take");
     let no = small(&glyphs::CLOSE, "Dismiss", "offer-dismiss", k)
         .on_press(move |s: &mut State, tx: &mut Tx| s.dismiss_offer(kind, tx));
-    let line = text(line).font(k.ty.ui).color(k.c.text_muted).grow(1.0);
+    let line = text(line).font(k.ty.ui).color(k.c.text_muted).wrap().grow(1.0).min_w(0.0);
     let buttons = row().gap(4.0).center_y().child(take).children(more).child(no);
     // Below the names if there is no room next to them.
     row().w_full().flex_wrap().gap(4.0).center_y().child(line).child(buttons)
