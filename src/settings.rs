@@ -740,11 +740,10 @@ fn services(settings: &Settings, k: &Kit) -> El {
         Button::new(label).variant(ButtonVariant::Neutral).control_size(ControlSize::Regular).build(k).key(key)
     };
     let line = |name: &str, state: &str, button: Option<El>| {
-        let names = col()
-            .grow(1.0)
-            .min_w(0.0)
-            .child(text(name.to_owned()).font(BODY).color(k.c.text_base))
-            .child(text(state.to_owned()).font(k.ty.ui).color(k.c.text_muted).wrap());
+        let names =
+            col().grow(1.0).min_w(0.0).child(text(name.to_owned()).font(BODY).color(k.c.text_base).wrap()).children(
+                (!state.is_empty()).then(|| text(state.to_owned()).font(k.ty.ui).color(k.c.text_muted).wrap()),
+            );
         row().w_full().px(14.0).py(10.0).gap(12.0).center_y().child(names).children(button)
     };
     let (mut lines, mut hidden) = (Vec::new(), 0);
