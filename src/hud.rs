@@ -1303,16 +1303,17 @@ pub mod tests {
         says(true);
         indicator(&db::open(&dir).unwrap(), &hex).unwrap();
         assert_eq!(asked(&hex), "", "turned on again by the user: stays on");
+        says(false);
         set(Some("off"));
         indicator(&db::open(&dir).unwrap(), &hex).unwrap();
-        assert_eq!(asked(&hex), put(true));
+        assert_eq!(asked(&hex), format!("{get}{}", put(true)));
 
         says(false);
         set(None);
         indicator(&db::open(&dir).unwrap(), &hex).unwrap();
         set(Some("off"));
         indicator(&db::open(&dir).unwrap(), &hex).unwrap();
-        assert_eq!(asked(&hex), get, "it was off before, so it stays off");
+        assert_eq!(asked(&hex), format!("{get}{get}"), "it was off before, so it stays off");
 
         says(false);
         set(None);
@@ -1321,7 +1322,7 @@ pub mod tests {
         assert_eq!(asked(&hex), get, "Hex had turned it off after all");
         set(Some("off"));
         indicator(&db::open(&dir).unwrap(), &hex).unwrap();
-        assert_eq!(asked(&hex), format!("{get}{}", put(true)), "and it was Meety that asked for it");
+        assert_eq!(asked(&hex), format!("{get}{get}{}", put(true)), "and it was Meety that asked for it");
     }
 
     #[test]
@@ -1349,7 +1350,7 @@ pub mod tests {
         rt.state.record.hud.off = true;
         rt.state.record.hud.problem = Some("Hex is not running.".into());
         let hex = fake("overlay-aus-hex");
-        answer(&hex, 0, r#"{"status":"settings","settings":[{"value":true}]}"#);
+        answer(&hex, 0, r#"{"status":"settings","settings":[{"value":false}]}"#);
         rt.state.back.as_mut().unwrap().hex = hex;
         let r = Recording { id: "7-1".into(), title: None, started_at_ms: now(), status: Status::Recording };
         rt.update(|s, tx| s.recorded(Event::Changed(r), tx));

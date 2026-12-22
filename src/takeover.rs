@@ -18,14 +18,17 @@ use crate::ui::{BODY, State, card};
 #[derive(Debug, PartialEq)]
 pub struct Change {
     pub key: &'static str,
-    /// Our setting that remembers it: "on" if Meety changed it, "off" if it was like that already. Without it, Meety
-    /// has not touched it. "trying": it did, and Hex has not confirmed yet. It may have, as an answer can come too late.
+    /// Our setting that remembers it: "on" if Meety changed it, "off" if it was like that already, "user" if the user
+    /// has changed it since, which is final. Without it, Meety has not touched it. "trying": it is changing it or
+    /// putting it back, and Hex has not confirmed yet. It may have, as an answer can come too late.
     pub note: &'static str,
     /// What Meety needs it to be.
     to: bool,
     what: &'static str,
     why: &'static str,
 }
+
+pub const USER: &str = "user";
 
 /// Two indicators or two reminders would be one too many.
 pub const INDICATOR: Change = Change {
@@ -75,15 +78,26 @@ pub fn take_over(conn: &Connection, hex: &Hex, change: &Change, on: bool) -> Res
             let before = if differs || before.is_some() { "on" } else { "off" };
             db::set_setting(conn, note, Some(before)).map_err(text)?;
         }
-        (false, Some(before)) => {
-            if before != "off" {
+        (false, Some(before)) if before != USER => {
+            let is_ours = hex.setting(key)? == to;
+            let after = (!is_ours && before != "trying").then_some(USER);
+            if is_ours && before != "off" {
+                db::set_setting(conn, note, Some("trying")).map_err(text)?;
                 hex.set(key, !to)?;
             }
-            db::set_setting(conn, note, None).map_err(text)?;
+            db::set_setting(conn, note, after).map_err(text)?;
         }
         _ => {}
     }
     Ok(())
+}
+
+/// The user wants it as it was, so Meety does not change it again.
+fn put_back(dir: &Path, hex: &Hex, change: &Change) -> Result<(), String> {
+    let _one = ONE_AT_A_TIME.lock();
+    let conn = db::open(dir).map_err(|e| e.to_string())?;
+    hex.set(change.key, !change.to)?;
+    db::set_setting(&conn, change.note, Some(USER)).map_err(|e| e.to_string())
 }
 
 /// Leaves the microphone out or takes it back in. The first time, Meety turns on what Hex needs for that.
@@ -100,7 +114,7 @@ pub fn mute(dir: &Path, hex: &Hex, id: &str, out: bool) -> Result<(), String> {
 
 /// What is different in Hex right now because of Meety.
 fn changed(conn: &Connection, hex: &Hex) -> Vec<&'static Change> {
-    let ours = |c: &&Change| matches!(db::setting(conn, c.note), Ok(Some(note)) if note != "off");
+    let ours = |c: &&Change| matches!(db::setting(conn, c.note), Ok(Some(note)) if note != "off" && note != USER);
     ALL.into_iter().filter(ours).filter(|c| hex.setting(c.key).is_ok_and(|now| now == c.to)).collect()
 }
 
@@ -133,17 +147,15 @@ impl State {
 
     fn put_back(&mut self, change: &'static Change) {
         self.changed.problem = None;
-        if change == &REMINDER {
-            return self.leave_reminder_to_hex();
-        }
         let Some(back) = &self.back else { return };
-        let (hex, app) = (back.hex.clone(), back.app.clone());
+        let (dir, hex, app) = (back.dir.clone(), back.hex.clone(), back.app.clone());
         std::thread::spawn(move || {
-            let _one = ONE_AT_A_TIME.lock();
-            // The note stays, so Meety does not change it again.
-            let done = hex.set(change.key, !change.to);
+            let done = put_back(&dir, &hex, change);
             app.update(move |s: &mut State, _| match done {
-                Ok(()) => s.changed.list.retain(|c| *c != change),
+                Ok(()) => {
+                    s.changed.list.retain(|c| *c != change);
+                    s.sync_hex();
+                }
                 Err(e) => s.changed.problem = Some(e),
             });
         });
@@ -209,7 +221,7 @@ mod tests {
         assert_eq!(asked(&hex), all);
         assert_eq!(changed(&conn, &hex), [&MUTE]);
 
-        hex.set(key, false).unwrap();
+        put_back(&dir, &hex, &MUTE).unwrap();
         assert_eq!(changed(&conn, &hex), [] as [&Change; 0], "put back");
         assert!(mute(&dir, &hex, "7-1", true).unwrap_err().contains("under Labs"));
         assert_eq!(asked(&hex).matches("true --json").count(), 1, "and it stays like that");
@@ -225,6 +237,37 @@ mod tests {
         assert_eq!(changed(&conn, &hex), [] as [&Change; 0]);
         take_over(&conn, &hex, &MUTE, false).unwrap();
         assert!(!asked(&hex).contains("set "), "so it stays on");
+    }
+
+    #[test]
+    fn what_the_user_changed_in_hex_stays() {
+        // Whether Meety changed it or it was like that before.
+        for before in [false, true] {
+            let hex = labs(&format!("wille-{before}"), before);
+            let conn = db::open(&hex.dir).unwrap();
+            let take = |on| take_over(&conn, &hex, &INDICATOR, on).unwrap();
+            hex.set(INDICATOR.key, before).unwrap();
+            take(true);
+            take(false);
+            assert_eq!(hex.setting(INDICATOR.key), Ok(before), "nobody else touched it");
+            take(true);
+            hex.set(INDICATOR.key, true).unwrap();
+            for on in [false, true, false, true] {
+                take(on);
+                assert_eq!(hex.setting(INDICATOR.key), Ok(true), "for good");
+            }
+        }
+    }
+
+    #[test]
+    fn putting_back_that_was_cut_short_is_not_the_user() {
+        let hex = labs("abgebrochen", true);
+        let conn = db::open(&hex.dir).unwrap();
+        db::set_setting(&conn, INDICATOR.note, Some("trying")).unwrap();
+        take_over(&conn, &hex, &INDICATOR, false).unwrap();
+        assert_eq!(db::setting(&conn, INDICATOR.note).unwrap(), None);
+        take_over(&conn, &hex, &INDICATOR, true).unwrap();
+        assert_eq!(hex.setting(INDICATOR.key), Ok(false));
     }
 
     #[test]
