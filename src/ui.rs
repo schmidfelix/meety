@@ -296,6 +296,7 @@ impl State {
             self.stay_on_top(tx);
         }
         if self.manage.set_access(access) {
+            self.load_places();
             self.load_steps();
         }
         self.scanned = true;
@@ -531,7 +532,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     let main = if let Some(error) = &s.fatal {
         message(k, "Meety can’t open its database", error)
     } else if let Some(settings) = &s.settings {
-        settings::page(s, settings, k)
+        settings::page(s, settings, k, &mut layer)
     } else if let Some(talk) = s.full_talk() {
         chat::moves_in(chat::page(s, talk, k))
     } else if let Some(open) = &s.open {

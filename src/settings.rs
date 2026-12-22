@@ -4,11 +4,13 @@ use std::rc::Rc;
 
 use rune::tok::{Family, TextStyle};
 use rune::{El, Key, KeyEvent, TextEdit, Tx, col, el, icon, row, text};
-use rune_kit::{Button, ButtonVariant, Callout, ControlSize, Kit, TextArea, TextInput, glyphs};
+use rune_kit::{
+    Button, ButtonVariant, Callout, ControlSize, Kit, Select, SelectOption, SelectState, TextArea, TextInput, glyphs,
+};
 
-use crate::actions::WorkHours;
+use crate::actions::{self, WorkHours};
 use crate::ai::{self, Account, Prompt};
-use crate::calendar::Access;
+use crate::calendar::{Access, Target};
 use crate::connectors::{self, Chosen, SERVICES, Status};
 use crate::db;
 use crate::hud;
@@ -48,6 +50,10 @@ pub struct Settings {
     about: Option<(String, TextEdit)>,
     /// Hours of work as saved, and their start and end as being edited. `None`: not read yet.
     hours: Option<(WorkHours, [TextEdit; 2])>,
+    /// Calendars for next steps and lists for reminders. `None`: not read yet.
+    places: Option<[Places; 2]>,
+    /// Whether the list of each is open.
+    choosing: [SelectState; 2],
     pub question: Option<Editing>,
     /// The saved questions have changed since they were last written.
     questions_changed: bool,
@@ -57,7 +63,19 @@ pub struct Settings {
     found: Option<std::result::Result<Vec<Status>, String>>,
 }
 
+/// Where one kind of next step can go.
+struct Places {
+    access: Access,
+    all: Vec<Target>,
+    /// The user's choice, whether it is still there or not.
+    fixed: Option<Target>,
+}
+
 impl Settings {
+    pub fn close_lists(&mut self) {
+        self.choosing.iter_mut().for_each(SelectState::close);
+    }
+
     #[cfg(test)]
     pub fn is_loaded(&self) -> bool {
         self.about.is_some()
@@ -76,6 +94,7 @@ impl State {
         self.dismiss();
         self.check_account();
         self.check_services();
+        self.load_places();
         let Some(back) = &self.back else { return };
         let app = back.app.clone();
         back.store.run(move |conn| {
@@ -125,6 +144,33 @@ impl State {
         // Hours of work may be others now.
         self.load_steps();
         self.restore(tx);
+    }
+
+    /// Reads what there is to choose from. Never asks for access.
+    pub fn load_places(&self) {
+        let (Some(_), Some(back)) = (&self.settings, &self.back) else { return };
+        let (app, planner) = (back.app.clone(), back.planner.clone());
+        back.store.run(move |conn| {
+            let places = [false, true].map(|reminders| {
+                let access = planner.access(reminders);
+                let all = planner.targets(reminders).map(|t| t.0).unwrap_or_default();
+                Places { access, all, fixed: actions::fixed(conn, reminders).unwrap_or_default() }
+            });
+            app.update(move |s: &mut State, _: &mut Tx| {
+                if let Some(settings) = &mut s.settings {
+                    settings.places = Some(places);
+                }
+            });
+        });
+    }
+
+    /// `id`: of a calendar or list, anything else is automatic.
+    fn choose_place(&mut self, reminders: bool, id: &str) {
+        let places = self.settings.as_mut().and_then(|s| s.places.as_mut());
+        let Some(places) = places.map(|p| &mut p[usize::from(reminders)]) else { return };
+        let new = places.all.iter().find(|t| t.id == id).cloned();
+        places.fixed.clone_from(&new);
+        self.change(move |conn| actions::set_fixed(conn, reminders, new.as_ref()), |_, (), _| {});
     }
 
     fn check_account(&mut self) {
@@ -285,6 +331,11 @@ impl State {
 }
 
 pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    let open = s.settings.as_mut().filter(|s| s.choosing.iter().any(SelectState::is_open));
+    if let Some(settings) = open.filter(|_| ev.key == Key::Escape) {
+        settings.close_lists();
+        return true;
+    }
     if ev.key == Key::Escape || ev.is_command('[') {
         s.close_settings(tx);
         return true;
@@ -300,7 +351,7 @@ fn mcp_command() -> String {
     format!("claude mcp add --scope user meety{} -- {} mcp", dir.unwrap_or_default(), quoted(exe))
 }
 
-pub fn page(s: &State, settings: &Settings, k: &Rc<Kit>) -> El {
+pub fn page(s: &State, settings: &Settings, k: &Rc<Kit>, layer: &mut Vec<El>) -> El {
     let heading = |s: &str| text(s.to_owned()).font(k.ty.ui_medium).color(k.c.text_base).role("heading").pt(28.0);
     let note = |s: &str| text(s.to_owned()).font(k.ty.ui).color(k.c.text_muted).wrap();
     let button = |label: &str, key: &str| {
@@ -404,6 +455,12 @@ pub fn page(s: &State, settings: &Settings, k: &Rc<Kit>) -> El {
         .child(
             el().key("hours").w_full().children(settings.hours.as_ref().map(|(saved, edits)| hours(saved, edits, k))),
         )
+        .child(heading("Where next steps go"))
+        .child(note(
+            "On the card you can still choose another one, just for that step. Automatic is the calendar you added \
+             something to last, else the one macOS uses for new events. Reminders go to the list macOS uses.",
+        ))
+        .child(el().key("places").w_full().children(settings.places.as_ref().map(|p| places(p, settings, k, layer))))
         .child(heading("Claude"))
         .child(note("Writes the summaries and answers your questions. Transcripts are sent to Anthropic for that."))
         .child(line(text(claude).font(BODY).color(k.c.text_base).wrap(), again.then_some(check)))
@@ -472,6 +529,62 @@ fn hours(saved: &WorkHours, edits: &[TextEdit; 2], k: &Kit) -> El {
     let line = row().w_full().px(14.0).py(10.0).gap(12.0).flex_wrap().center_y();
     let line = line.child(row().gap(4.0).children(days.collect::<Vec<_>>())).child(times);
     card(k).child(line).children(wrong)
+}
+
+fn places(all: &[Places; 2], settings: &Settings, k: &Kit, layer: &mut Vec<El>) -> El {
+    /// No identifier of macOS is empty.
+    const AUTOMATIC: &str = "";
+    let mut list = card(k);
+    for (i, places) in all.iter().enumerate() {
+        let reminders = i == 1;
+        let (name, key) = [("Calendar for next steps", "place-calendar"), ("List for reminders", "place-list")][i];
+        let there = places.fixed.as_ref().filter(|f| places.all.iter().any(|t| t.id == f.id));
+        let hint: Option<String> = match (places.access, &places.fixed) {
+            (Access::NotAsked, _) if reminders => Some("macOS asks for access once you add a reminder.".into()),
+            (Access::NotAsked, _) => Some("Connect your calendar above to choose one.".into()),
+            (Access::Denied, _) => Some(format!(
+                "Not allowed. Turn it on in System Settings under Privacy & Security, {}.",
+                if reminders { "Reminders" } else { "Calendars" }
+            )),
+            (_, Some(gone)) if there.is_none() => Some(format!(
+                "“{}” is no longer there or can’t be written to, so Meety chooses automatically.",
+                gone.title
+            )),
+            _ => None,
+        };
+        let choice = (places.access == Access::Granted).then(|| {
+            let options = places.all.iter().map(|t| SelectOption::new(t.id.clone(), t.label(&places.all)));
+            let options = std::iter::once(SelectOption::new(AUTOMATIC, "Automatic")).chain(options);
+            Select::options(key, options.collect::<Vec<_>>())
+                .label(name)
+                .current(Some(there.map_or(AUTOMATIC, |t| &t.id)))
+                .open(settings.choosing[i].is_open())
+                .on_toggle_tx(move |s: &mut State, tx: &mut Tx| {
+                    tx.instant();
+                    if let Some(settings) = &mut s.settings {
+                        settings.choosing[i].toggle();
+                    }
+                })
+                .on_close_tx(|s: &mut State, tx: &mut Tx| {
+                    tx.instant();
+                    s.settings.iter_mut().for_each(Settings::close_lists);
+                })
+                .on_choose(move |s: &mut State, id: &str, tx: &mut Tx| {
+                    tx.instant();
+                    s.settings.iter_mut().for_each(Settings::close_lists);
+                    s.choose_place(reminders, id);
+                })
+                .build(k, layer)
+        });
+        if i > 0 {
+            list = list.child(el().w_full().h(1.0).fill(k.c.border_muted));
+        }
+        let name = text(name).font(BODY).color(k.c.text_base);
+        let hint = hint.map(|h| text(h).font(k.ty.ui).color(k.c.text_muted).wrap().key(format!("{key}-hint")));
+        let line = row().w_full().px(14.0).py(10.0).gap(12.0).center_y();
+        list = list.child(line.child(col().grow(1.0).min_w(0.0).gap(2.0).child(name).children(hint)).children(choice));
+    }
+    list
 }
 
 fn services(settings: &Settings, k: &Kit) -> El {
@@ -772,5 +885,52 @@ mod tests {
         assert!(rt.find("work-error").is_some());
         let day = rt.state.settings.as_ref().unwrap().hours.as_ref().unwrap().0.days;
         assert_eq!(day, [true, true, true, true, true, false, false]);
+    }
+    /// Clicks through the interface, with a calendar next to the database.
+    #[test]
+    fn the_calendar_for_next_steps_is_chosen_once_for_all() {
+        let (mut rt, dir, _say) = steps::tests::setup("places");
+        let conn = db::open(&dir).unwrap();
+        let on_cards = |s: &State| -> Vec<Option<String>> { steps::tests::calendars(s) };
+        assert_eq!(on_cards(&rt.state), [Some("Work".to_owned()), Some("Reminders".into()), None]);
+        let choose = |rt: &mut Runtime<State>, key: &str, id: &str| {
+            rt.update(|s, tx| s.open_settings(tx));
+            wait(rt, |s| s.settings.as_ref().is_some_and(|s| s.places.is_some() && s.hours.is_some()));
+            steps::tests::click(rt, &format!("{key}-trigger"));
+            assert!(rt.state.settings.as_ref().unwrap().choosing.iter().any(SelectState::is_open));
+            rt.click(&format!("{key}-option-{id}"));
+            rt.frame(1.0 / 60.0);
+            rt.update(|s, tx| s.close_settings(tx));
+        };
+        // One card has a calendar of its own, a new duration alone is no choice of a calendar.
+        steps::tests::enter(&mut rt, "step-1-minutes", "45");
+        choose(&mut rt, "place-calendar", "Private");
+        choose(&mut rt, "place-list", "Errands");
+        wait(&mut rt, |s| on_cards(s)[..2] == [Some("Private".to_owned()), Some("Errands".into())]);
+        steps::tests::click(&mut rt, "step-1-calendar");
+        rt.click("step-option-0");
+        rt.frame(1.0 / 60.0);
+        assert_eq!(on_cards(&rt.state)[0].as_deref(), Some("Work"));
+        assert_eq!(actions::fixed(&conn, false).unwrap().unwrap().id, "Private", "only on that card");
+        choose(&mut rt, "place-list", "");
+        wait(&mut rt, |s| on_cards(s)[..2] == [Some("Work".to_owned()), Some("Reminders".into())]);
+        assert!(actions::fixed(&conn, true).unwrap().is_none());
+
+        // Escape closes the list and nothing else.
+        rt.update(|s, tx| s.open_settings(tx));
+        wait(&mut rt, |s| s.settings.as_ref().is_some_and(|s| s.places.is_some()));
+        steps::tests::click(&mut rt, "place-calendar-trigger");
+        rt.key(KeyEvent { key: Key::Escape, mods: Default::default() });
+        rt.frame(1.0 / 60.0);
+        assert!(!rt.state.settings.as_ref().unwrap().choosing.iter().any(SelectState::is_open));
+        rt.update(|s, tx| s.close_settings(tx));
+
+        // One that is gone is not used, and the page says so.
+        let gone = Target { id: "gone".into(), title: "Old".into(), account: String::new() };
+        actions::set_fixed(&conn, false, Some(&gone)).unwrap();
+        rt.update(|s, tx| s.open_settings(tx));
+        wait(&mut rt, |s| s.settings.as_ref().is_some_and(|s| s.places.is_some()));
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("place-calendar-hint").is_some() && rt.find("place-list-hint").is_none());
     }
 }

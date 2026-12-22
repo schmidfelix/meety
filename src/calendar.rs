@@ -547,8 +547,8 @@ pub fn words(s: &str) -> String {
     lower.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" ")
 }
 
-/// A calendar that can take a block of time.
-#[derive(Clone, Debug, PartialEq)]
+/// A calendar that can take a block of time, or a list for reminders.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Target {
     pub id: String,
     pub title: String,
@@ -556,19 +556,24 @@ pub struct Target {
     pub account: String,
 }
 
+impl Target {
+    /// The name, with the account if another one has the same.
+    pub fn label(&self, all: &[Target]) -> String {
+        let same = all.iter().any(|t| t.id != self.id && t.title == self.title);
+        if same && !self.account.is_empty() { format!("{} ({})", self.title, self.account) } else { self.title.clone() }
+    }
+}
+
 /// What to add. Never has guests, so nobody gets an invitation.
 #[derive(Debug)]
 pub enum New<'a> {
     /// `calendar`: id of a [`Target`].
-    Block {
-        title: &'a str,
-        start_ms: i64,
-        end_ms: i64,
-        calendar: &'a str,
-    },
+    Block { title: &'a str, start_ms: i64, end_ms: i64, calendar: &'a str },
     Reminder {
         title: &'a str,
         due_ms: i64,
+        /// Id of a [`Target`]. `None`: the one macOS uses.
+        list: Option<&'a str>,
     },
 }
 
@@ -641,15 +646,38 @@ impl Planner {
         }
     }
 
-    /// Calendars that can be written to and the id of the one macOS uses for new events, if it is among them.
-    pub fn targets(&self) -> Result<(Vec<Target>, Option<String>)> {
+    /// Whether calendars, or lists for reminders, can be read. Never shows a dialog.
+    pub fn access(&self, reminders: bool) -> Access {
         match self {
-            Planner::Mac => mac::targets(),
+            Planner::Mac if reminders => reminders_access(),
+            Planner::Mac => access(),
+            #[cfg(debug_assertions)]
+            Planner::Invented(path) => match path.to_str() {
+                Some("not-asked") => Access::NotAsked,
+                Some("denied") => Access::Denied,
+                _ if reminders && !cfg!(test) => reminders_access(),
+                _ => Access::Granted,
+            },
+        }
+    }
+
+    /// Calendars, or lists for reminders, that can be written to and the id of the one macOS uses for new entries, if
+    /// it is among them. Fails without access and never asks for it.
+    pub fn targets(&self, reminders: bool) -> Result<(Vec<Target>, Option<String>)> {
+        match self {
+            Planner::Mac => mac::targets(if reminders { EKEntityType::Reminder } else { EKEntityType::Event }),
+            #[cfg(debug_assertions)]
+            Planner::Invented(_) if self.access(reminders) != Access::Granted => Err("No access.".into()),
             #[cfg(debug_assertions)]
             Planner::Invented(_) => {
                 let target =
                     |id: &str, account: &str| Target { id: id.into(), title: id.into(), account: account.into() };
-                Ok((vec![target("Work", "Google"), target("Private", "iCloud")], Some("Work".into())))
+                Ok(match reminders {
+                    false => (vec![target("Work", "Google"), target("Private", "iCloud")], Some("Work".into())),
+                    true => {
+                        (vec![target("Reminders", "iCloud"), target("Errands", "iCloud")], Some("Reminders".into()))
+                    }
+                })
             }
         }
     }
@@ -797,16 +825,20 @@ mod mac {
         unsafe { c.allowsContentModifications() && !c.isSubscribed() && !c.source().is_some_and(|s| s.isDelegate()) }
     }
 
-    pub fn targets() -> Result<(Vec<Target>, Option<String>)> {
+    pub fn targets(what: EKEntityType) -> Result<(Vec<Target>, Option<String>)> {
         autoreleasepool(|_| unsafe {
-            let store = store(EKEntityType::Event)?;
-            let list = store.calendarsForEntityType(EKEntityType::Event);
+            let store = store(what)?;
+            let list = store.calendarsForEntityType(what);
             let list = list.iter().filter(|c| usable(c)).map(|c| Target {
                 id: c.calendarIdentifier().to_string(),
                 title: c.title().to_string(),
                 account: c.source().map(|s| s.title().to_string()).unwrap_or_default(),
             });
-            let default = store.defaultCalendarForNewEvents().filter(|c| usable(c));
+            let default = match what {
+                EKEntityType::Reminder => store.defaultCalendarForNewReminders(),
+                _ => store.defaultCalendarForNewEvents(),
+            };
+            let default = default.filter(|c| usable(c));
             Ok((list.collect(), default.map(|c| c.calendarIdentifier().to_string())))
         })
     }
@@ -831,8 +863,14 @@ mod mac {
                     store.saveEvent_span_commit_error(&event, EKSpan::ThisEvent, true).map_err(failed)?;
                     Retained::into_super(event)
                 }
-                New::Reminder { title, due_ms } => {
-                    let list = store.defaultCalendarForNewReminders().ok_or("There is no list for reminders yet.")?;
+                New::Reminder { title, due_ms, list } => {
+                    let list = match list {
+                        Some(id) => store
+                            .calendarWithIdentifier(&NSString::from_str(id))
+                            .filter(|c| usable(c))
+                            .ok_or("This list can’t be written to. Please choose another one.")?,
+                        None => store.defaultCalendarForNewReminders().ok_or("There is no list for reminders yet.")?,
+                    };
                     let gregorian = NSCalendar::calendarWithIdentifier(NSCalendarIdentifierGregorian)
                         .ok_or("There is no calendar for the date.")?;
                     let units = NSCalendarUnit::Year
@@ -970,13 +1008,13 @@ mod file {
             New::Block { title, start_ms, end_ms, calendar } => {
                 Item { id, reminder: false, title: title.into(), start_ms, end_ms, calendar: calendar.into() }
             }
-            New::Reminder { title, due_ms } => Item {
+            New::Reminder { title, due_ms, list } => Item {
                 id,
                 reminder: true,
                 title: title.into(),
                 start_ms: due_ms,
                 end_ms: due_ms,
-                calendar: "Reminders".into(),
+                calendar: list.unwrap_or("Reminders").into(),
             },
         };
         let created = Created { id: item.id.clone(), external: None, seen: seen(&item), extras: None };

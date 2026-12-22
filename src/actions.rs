@@ -9,7 +9,7 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::calendar::{Created, Event, New, Planner, Removal};
+use crate::calendar::{Created, Event, New, Planner, Removal, Target};
 use crate::chat::Ask;
 use crate::db::{self, Meeting, Result};
 use crate::ui::fold;
@@ -35,6 +35,9 @@ const WORK: &str = "work-hours";
 const MAX_ALTERNATIVES: usize = 3;
 /// Setting with the calendar last chosen for a block.
 const CALENDAR: &str = "actions-calendar";
+/// Settings with the calendar for blocks and the list for reminders the user wants, as a `Target`. Without one, or if
+/// it is no longer there: the calendar used last, else the one macOS uses.
+const FIXED: [&str; 2] = ["steps-calendar", "steps-list"];
 
 /// When blocks are suggested, in local time.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -107,6 +110,9 @@ pub enum Draft {
         minutes: i64,
         /// Id of one of `Planner::targets`. `None`: the user has to choose.
         calendar: Option<String>,
+        /// The user chose it on the card, so the setting does not change it.
+        #[serde(default)]
+        own_calendar: bool,
         /// Days named in the meeting, `YYYY-MM-DD`.
         from: Option<String>,
         until: Option<String>,
@@ -117,6 +123,11 @@ pub enum Draft {
         /// As for a block.
         #[serde(default)]
         day: Option<String>,
+        /// List to add it to. `None`: not known without access.
+        #[serde(default)]
+        calendar: Option<String>,
+        #[serde(default)]
+        own_calendar: bool,
         from: Option<String>,
         until: Option<String>,
     },
@@ -133,6 +144,20 @@ impl Draft {
             Draft::Block { .. } => "block",
             Draft::Reminder { .. } => "reminder",
             Draft::Mail { .. } => "mail",
+        }
+    }
+
+    /// Takes the calendar or list of `new`, the same draft read again, unless the user chose one that is still `there`.
+    pub fn follow_calendar(&mut self, new: &Draft, there: &[Target]) {
+        if let (
+            Draft::Block { calendar, own_calendar, .. } | Draft::Reminder { calendar, own_calendar, .. },
+            Draft::Block { calendar: new, .. } | Draft::Reminder { calendar: new, .. },
+        ) = (self, new)
+        {
+            *own_calendar &= there.is_empty() || there.iter().any(|t| Some(&t.id) == calendar.as_ref());
+            if !*own_calendar {
+                calendar.clone_from(new);
+            }
         }
     }
 
@@ -433,9 +458,27 @@ fn parse(conn: &Connection, answer: &str, m: &Meeting, lines: &[db::Segment], no
             Some("block") => title.map(|title| {
                 let minutes = e["minutes"].as_f64().unwrap_or(60.0).clamp(15.0, 240.0);
                 let minutes = (minutes / 15.0).ceil() as i64 * 15;
-                Draft::Block { title, start_ms: None, by_hand: false, day: None, minutes, calendar: None, from, until }
+                Draft::Block {
+                    title,
+                    start_ms: None,
+                    by_hand: false,
+                    day: None,
+                    minutes,
+                    calendar: None,
+                    own_calendar: false,
+                    from,
+                    until,
+                }
             }),
-            Some("reminder") => title.map(|title| Draft::Reminder { title, due_ms: None, day: None, from, until }),
+            Some("reminder") => title.map(|title| Draft::Reminder {
+                title,
+                due_ms: None,
+                day: None,
+                calendar: None,
+                own_calendar: false,
+                from,
+                until,
+            }),
             Some("mail") => text(&e["subject"], 150).zip(text(&e["body"], 3000)).map(|(subject, body)| {
                 let mut to: Vec<Recipient> = Vec::new();
                 for name in numbers(&e["to"]).unwrap_or_default().into_iter().filter_map(|i| invited(m).get(i)) {
@@ -830,15 +873,29 @@ fn fill_in(conn: &Connection, planner: &Planner, m: &Meeting, actions: &mut [Act
     }
     let taken = if blocks { busy(planner, now, last) } else { None };
     let has_calendar = taken.is_some();
-    let target_now = if blocks { preselected(conn, planner) } else { None };
+    // Each place is looked up once, and only if something needs it.
+    let mut places: [Option<(Vec<Target>, Option<String>)>; 2] = [None, None];
+    for (i, place) in places.iter_mut().enumerate() {
+        if actions.iter().any(|a| !a.done && a.draft.kind() == ["block", "reminder"][i]) {
+            *place = planner.targets(i == 1).ok();
+        }
+    }
+    let selected = [0, 1].map(|i| places[i].as_ref().and_then(|p| preselected(conn, p, i == 1)));
     let mut times = Times { conn, work: WorkHours::load(conn)?, busy: taken.unwrap_or_default(), now, chosen: None };
     let mut event: Option<Option<Event>> = None;
     for action in actions.iter_mut().filter(|a| !a.done) {
+        let kind = usize::from(action.draft.kind() == "reminder");
+        if let Draft::Block { calendar, own_calendar, .. } | Draft::Reminder { calendar, own_calendar, .. } =
+            &mut action.draft
+            && let Some((targets, _)) = &places[kind]
+        {
+            *own_calendar &= targets.iter().any(|t| Some(&t.id) == calendar.as_ref());
+            if !*own_calendar {
+                calendar.clone_from(&selected[kind]);
+            }
+        }
         match &mut action.draft {
-            Draft::Block { start_ms, by_hand, day, minutes, calendar, from, until, .. } => {
-                if calendar.is_none() {
-                    calendar.clone_from(&target_now);
-                }
+            Draft::Block { start_ms, by_hand, day, minutes, from, until, .. } => {
                 // One from before an undo stays, unless it has passed.
                 if has_calendar && start_ms.is_none_or(|s| s < now) {
                     *start_ms = times.free(from.as_deref(), until.as_deref(), *minutes)?;
@@ -869,11 +926,29 @@ fn fill_in(conn: &Connection, planner: &Planner, m: &Meeting, actions: &mut [Act
     Ok(())
 }
 
-/// The calendar used last, else the one macOS uses for new events. A guess could hit a colleague's.
-fn preselected(conn: &Connection, planner: &Planner) -> Option<String> {
-    let (targets, default) = planner.targets().ok()?;
-    let last = db::setting(conn, CALENDAR).ok()?.filter(|last| targets.iter().any(|t| t.id == *last));
-    last.or(default)
+/// What the user wants for blocks or `reminders`, else the calendar used last, else the one macOS uses for new
+/// entries. A guess could hit a colleague's.
+fn preselected(
+    conn: &Connection,
+    (targets, default): &(Vec<Target>, Option<String>),
+    reminders: bool,
+) -> Option<String> {
+    let there = |id: &String| targets.iter().any(|t| t.id == *id);
+    let last = || db::setting(conn, CALENDAR).ok()?.filter(|_| !reminders);
+    let fixed = fixed(conn, reminders).ok()?.map(|t| t.id);
+    fixed.filter(there).or_else(|| last().filter(there)).or(default.clone())
+}
+
+/// The calendar or list for `reminders` the user wants, whether it is still there or not.
+pub fn fixed(conn: &Connection, reminders: bool) -> Result<Option<Target>> {
+    let saved = db::setting(conn, FIXED[usize::from(reminders)])?;
+    Ok(saved.and_then(|json| serde_json::from_str(&json).ok()))
+}
+
+/// `None`: automatic.
+pub fn set_fixed(conn: &Connection, reminders: bool, target: Option<&Target>) -> Result<()> {
+    let json = target.map(serde_json::to_string).transpose()?;
+    db::set_setting(conn, FIXED[usize::from(reminders)], json.as_deref())
 }
 
 /// Address of a guest by the name the calendar gives, unless two have the same.
@@ -905,6 +980,7 @@ pub fn accept(conn: &Connection, planner: &Planner, id: i64, draft: &Draft, now:
     if title.is_empty() && draft.kind() != "mail" {
         return Err("Please enter a title.".into());
     }
+    let list;
     let (new, link) = match draft {
         Draft::Block { start_ms, minutes, calendar, .. } => {
             let start_ms = start_ms.ok_or("Please choose a time.")?;
@@ -917,12 +993,17 @@ pub fn accept(conn: &Connection, planner: &Planner, id: i64, draft: &Draft, now:
             let calendar = calendar.as_deref().ok_or("Please choose a calendar.")?;
             (Some(New::Block { title: &title, start_ms, end_ms: start_ms + minutes * MINUTE, calendar }), None)
         }
-        Draft::Reminder { due_ms, .. } => {
+        Draft::Reminder { due_ms, calendar, .. } => {
             let due_ms = due_ms.ok_or("Please choose a time.")?;
             if due_ms < now {
                 return Err(PAST.into());
             }
-            (Some(New::Reminder { title: &title, due_ms }), None)
+            // macOS may only just have allowed it, then the card could not say which list.
+            list = match calendar {
+                Some(list) => Some(list.clone()),
+                None => planner.targets(true).ok().and_then(|p| preselected(conn, &p, true)),
+            };
+            (Some(New::Reminder { title: &title, due_ms, list: list.as_deref() }), None)
         }
         Draft::Mail { to, subject, body } => (None, Some(mailto(to, subject, body)?)),
     };
@@ -1133,6 +1214,7 @@ mod tests {
             day: None,
             minutes: 60,
             calendar: Some("Work".into()),
+            own_calendar: false,
             from: None,
             until: Some("2026-05-08".into()),
         };
@@ -1335,6 +1417,60 @@ mod tests {
     }
 
     #[test]
+    fn a_fixed_calendar_counts_for_what_is_not_added_yet() {
+        let mut s = setup("actions-fixed");
+        s.run(&*answer(ANSWER));
+        let places = |s: &Setup| -> Vec<Option<String>> {
+            let place = |d: &Draft| match d {
+                Draft::Block { calendar, .. } | Draft::Reminder { calendar, .. } => calendar.clone(),
+                Draft::Mail { .. } => None,
+            };
+            s.list().actions.iter().map(|a| place(&a.draft)).collect()
+        };
+        let named = |places: [&str; 2]| vec![Some(places[0].to_owned()), None, Some(places[1].to_owned())];
+        assert_eq!(places(&s), named(["Work", "Reminders"]));
+        let target = |id: &str| Target { id: id.into(), title: id.into(), account: String::new() };
+        set_fixed(&s.conn, false, Some(&target("Private"))).unwrap();
+        set_fixed(&s.conn, true, Some(&target("Errands"))).unwrap();
+        assert_eq!(places(&s), named(["Private", "Errands"]));
+
+        // Another one for a single step, taken back: it keeps that one, the setting stays.
+        let first = s.list().actions.remove(0);
+        let mut draft = first.draft.clone();
+        let Draft::Block { calendar, own_calendar, .. } = &mut draft else { panic!() };
+        (*calendar, *own_calendar) = (Some("Work".into()), true);
+        accept(&s.conn, &s.planner, first.id, &draft, s.now).unwrap();
+        undo(&s.conn, &s.planner, first.id).unwrap();
+        assert_eq!(places(&s), named(["Work", "Errands"]));
+        assert_eq!(fixed(&s.conn, false).unwrap(), Some(target("Private")));
+        // Without one of its own it follows the setting after an undo as well.
+        accept(&s.conn, &s.planner, first.id, &first.draft, s.now).unwrap();
+        undo(&s.conn, &s.planner, first.id).unwrap();
+        assert_eq!(places(&s), named(["Private", "Errands"]));
+
+        // Gone: automatic again, which is the one used last, and what the card says is what is added.
+        for reminders in [false, true] {
+            set_fixed(&s.conn, reminders, Some(&target("gone"))).unwrap();
+        }
+        assert_eq!(places(&s), named(["Private", "Reminders"]));
+        // Allowed only at the last moment, so the card could not say which list.
+        set_fixed(&s.conn, true, Some(&target("Errands"))).unwrap();
+        let mut last = s.list().actions.remove(2);
+        let Draft::Reminder { calendar, .. } = &mut last.draft else { panic!() };
+        *calendar = None;
+        accept(&s.conn, &s.planner, last.id, &last.draft, s.now).unwrap();
+        let added = std::fs::read_to_string(s.calendar.with_extension("created.json")).unwrap();
+        assert!(added.contains("Errands"), "{added}");
+
+        let two = [("a", "Google"), ("b", "iCloud")].map(|(id, account)| Target {
+            id: id.into(),
+            title: "Private".into(),
+            account: account.into(),
+        });
+        assert_eq!((two[1].label(&two), two[1].label(&two[1..])), ("Private (iCloud)".into(), "Private".into()));
+    }
+
+    #[test]
     fn a_click_adds_once_and_undo_only_removes_what_is_unchanged() {
         let mut s = setup("actions-accept");
         s.run(&*answer(ANSWER));
@@ -1375,7 +1511,7 @@ mod tests {
         let link = s.accept(mail).unwrap().unwrap();
         assert_eq!(link, "mailto:anna@nordwind.example?subject=Slides&body=Hi%20Anna%2C%0D%0A%0D%0Ahere%20they%20are.");
         // The calendar chosen last is offered first.
-        assert_eq!(preselected(&s.conn, &s.planner).as_deref(), Some("Private"));
+        assert_eq!(preselected(&s.conn, &s.planner.targets(false).unwrap(), false).as_deref(), Some("Private"));
     }
 
     #[test]

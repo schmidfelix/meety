@@ -31,6 +31,8 @@ pub struct Steps {
     cards: Vec<Card>,
     /// Calendars for a block. Empty: no access.
     targets: Vec<Target>,
+    /// The same for a reminder.
+    lists: Vec<Target>,
     /// The next days, `YYYY-MM-DD` and to show. The first one is today.
     days: Vec<(String, String)>,
     state: Option<actions::State>,
@@ -279,15 +281,20 @@ impl Steps {
 
     fn set(&mut self, new: Loaded) {
         let mut old = std::mem::take(&mut self.cards);
-        self.cards = new.cards;
+        let Loaded { cards, targets, lists, days, state } = new;
+        self.cards = cards;
         for card in &mut self.cards {
             if let Some(i) = old.iter().position(|o| o.id == card.id && (o.changed || o.busy)) {
-                *card = old.swap_remove(i);
+                let new = std::mem::replace(card, old.swap_remove(i)).shown.draft;
+                if !card.busy {
+                    let there = if matches!(new, Draft::Reminder { .. }) { &lists } else { &targets };
+                    card.shown.draft.follow_calendar(&new, there);
+                }
             }
         }
-        (self.targets, self.days) = (new.targets, new.days);
-        self.asked &= new.state == actions::State::Waiting;
-        self.state = Some(new.state);
+        (self.targets, self.lists, self.days) = (targets, lists, days);
+        self.asked &= state == actions::State::Waiting;
+        self.state = Some(state);
     }
 
     /// What there is to choose from for this value.
@@ -304,10 +311,8 @@ impl Steps {
                 all.map(|(ms, name)| (name.clone(), Choice::Change(Change::Time(*ms)))).collect()
             }
             Value::Calendar => {
-                let name = |t: &Target| {
-                    if t.account.is_empty() { t.title.clone() } else { format!("{} ({})", t.title, t.account) }
-                };
-                self.targets.iter().map(|t| (name(t), Choice::Calendar(t.id.clone()))).collect()
+                let all = self.places(&card.shown.draft);
+                all.iter().map(|t| (t.label(all), Choice::Calendar(t.id.clone()))).collect()
             }
         }
     }
@@ -338,6 +343,7 @@ impl Steps {
 struct Loaded {
     cards: Vec<Card>,
     targets: Vec<Target>,
+    lists: Vec<Target>,
     days: Vec<(String, String)>,
     state: actions::State,
 }
@@ -352,8 +358,15 @@ fn load(conn: &Connection, planner: &Planner, meeting: &str) -> Result<Loaded> {
         let sources = action.sources.clone();
         cards.push(Card { id: action.id, sources, shown, changed: false, busy: false, error: None });
     }
-    let blocks = open.iter().any(|a| matches!(a.draft, Draft::Block { .. }));
-    let targets = if blocks { planner.targets().map(|t| t.0).unwrap_or_default() } else { vec![] };
+    let places = |reminders: bool| {
+        let any = open.iter().any(|a| match a.draft {
+            Draft::Block { .. } => !reminders,
+            Draft::Reminder { .. } => reminders,
+            Draft::Mail { .. } => false,
+        });
+        if any { planner.targets(reminders).map(|t| t.0).unwrap_or_default() } else { vec![] }
+    };
+    let (targets, lists) = (places(false), places(true));
     let day = |i: i64| -> Result<(String, String)> {
         let sql = "SELECT date('now', 'localtime', ?1 || ' days'),
                        unixepoch(date('now', 'localtime', ?1 || ' days') || ' 12:00', 'utc') * 1000";
@@ -361,7 +374,7 @@ fn load(conn: &Connection, planner: &Planner, meeting: &str) -> Result<Loaded> {
         Ok((day, short_day(&db::day_of(conn, noon)?, true)))
     };
     let days = if open.is_empty() { vec![] } else { (0..7).map(day).collect::<Result<_>>()? };
-    Ok(Loaded { cards, targets, days, state: list.state })
+    Ok(Loaded { cards, targets, lists, days, state: list.state })
 }
 
 impl State {
@@ -438,14 +451,13 @@ impl State {
         let value = if day_first { Value::Day } else { value };
         let hint = day_first.then_some("The day first, then the time.");
         let field = TextEdit::new(if value == Value::Title { title(&card.shown.draft) } else { "" });
-        let current = match &card.shown.draft {
-            Draft::Block { minutes, calendar, .. } => match value {
-                Value::Minutes => MINUTES.iter().position(|m| m == minutes),
-                Value::Calendar => open.steps.targets.iter().position(|t| Some(&t.id) == calendar.as_ref()),
-                Value::Day => open.steps.days.iter().position(|(d, _)| Some(d) == card.shown.date.as_ref()),
-                _ => None,
-            },
-            _ => open.steps.days.iter().position(|(d, _)| Some(d) == card.shown.date.as_ref()),
+        let current = match (value, &card.shown.draft) {
+            (Value::Minutes, Draft::Block { minutes, .. }) => MINUTES.iter().position(|m| m == minutes),
+            (Value::Calendar, draft @ (Draft::Block { calendar, .. } | Draft::Reminder { calendar, .. })) => {
+                open.steps.places(draft).iter().position(|t| Some(&t.id) == calendar.as_ref())
+            }
+            (Value::Day, _) => open.steps.days.iter().position(|(d, _)| Some(d) == card.shown.date.as_ref()),
+            _ => None,
         };
         let editing = Editing { id, value, hint, field, cursor: current.unwrap_or(0), error: None };
         tx.focus_when_shown(FIELD, false);
@@ -485,8 +497,11 @@ impl State {
                 return;
             }
             Choice::Calendar(new) => {
-                if let Draft::Block { calendar, .. } = &mut card.shown.draft {
-                    *calendar = Some(new);
+                if let Draft::Block { calendar, own_calendar, .. } | Draft::Reminder { calendar, own_calendar, .. } =
+                    &mut card.shown.draft
+                {
+                    // Only here, the setting stays.
+                    (*calendar, *own_calendar) = (Some(new), true);
                 }
                 return;
             }
@@ -532,11 +547,13 @@ impl State {
         let Some(card) = self.step_card(id).filter(|c| !c.busy && c.shown.is_complete()) else { return };
         (card.busy, card.error) = (true, None);
         let (draft, day, time) = (card.shown.draft.clone(), card.shown.day.clone(), card.shown.time.clone());
+        let place = self.open.as_ref().and_then(|o| o.steps.calendar(&draft));
         tx.instant();
         // macOS only asks now that there is something to add.
         if matches!(draft, Draft::Reminder { .. }) {
             let granted = move |access: Access| {
-                let (draft, text) = (draft.clone(), format!("Added a reminder for {day}, {time}."));
+                let to = place.as_ref().map(|p| format!(" to {p}")).unwrap_or_default();
+                let (draft, text) = (draft.clone(), format!("Added a reminder{to}: {day}, {time}."));
                 app.update(move |s: &mut State, _: &mut Tx| {
                     if access == Access::Granted {
                         return s.accept_step(id, draft, text, false);
@@ -552,11 +569,7 @@ impl State {
             });
             return;
         }
-        let calendar = match &draft {
-            Draft::Block { calendar, .. } => self.open.as_ref().and_then(|o| o.steps.calendar(calendar.as_deref())),
-            _ => None,
-        };
-        let text = format!("Added to {}: {day}, {time}.", calendar.unwrap_or("the calendar"));
+        let text = format!("Added to {}: {day}, {time}.", place.as_deref().unwrap_or("the calendar"));
         self.accept_step(id, draft, text, false);
     }
 
@@ -699,8 +712,15 @@ impl Shown {
 }
 
 impl Steps {
-    fn calendar(&self, id: Option<&str>) -> Option<&str> {
-        self.targets.iter().find(|t| Some(&*t.id) == id).map(|t| &*t.title)
+    /// Where this can go.
+    fn places(&self, draft: &Draft) -> &[Target] {
+        if matches!(draft, Draft::Reminder { .. }) { &self.lists } else { &self.targets }
+    }
+
+    fn calendar(&self, draft: &Draft) -> Option<String> {
+        let (Draft::Block { calendar, .. } | Draft::Reminder { calendar, .. }) = draft else { return None };
+        let all = self.places(draft);
+        all.iter().find(|t| Some(&t.id) == calendar.as_ref()).map(|t| t.label(all))
     }
 }
 
@@ -749,7 +769,7 @@ fn step(s: &State, steps: &Steps, c: &Card, k: &Kit) -> El {
     let mut hints: Vec<String> = Vec::new();
     let glyph =
         match &shown.draft {
-            Draft::Block { minutes, calendar, .. } => {
+            Draft::Block { minutes, .. } => {
                 if steps.targets.is_empty() && s.manage.access != Some(Access::Granted) {
                     let denied = s.manage.access == Some(Access::Denied);
                     let ask = if denied {
@@ -768,12 +788,12 @@ fn step(s: &State, steps: &Steps, c: &Card, k: &Kit) -> El {
                         .child(value(&length(*minutes), "", Value::Minutes, false, "Change the duration"))
                         .child(connect);
                 } else {
-                    let calendar = steps.calendar(calendar.as_deref()).unwrap_or_default();
+                    let calendar = steps.calendar(&shown.draft).unwrap_or_default();
                     values = values
                         .child(value(&shown.day, "Choose day", Value::Day, shown.moved, "Change the day"))
                         .child(value(&shown.time, "Choose time", Value::Time, shown.moved, "Change the time"))
                         .child(value(&length(*minutes), "", Value::Minutes, false, "Change the duration"))
-                        .child(value(calendar, "Choose calendar", Value::Calendar, false, "Change the calendar"));
+                        .child(value(&calendar, "Choose calendar", Value::Calendar, false, "Change the calendar"));
                     if steps.targets.is_empty() {
                         hints.push("There is no calendar Meety can add something to.".into());
                     } else if shown.date.is_none() {
@@ -790,6 +810,11 @@ fn step(s: &State, steps: &Steps, c: &Card, k: &Kit) -> El {
                 values = values
                     .child(value(&shown.day, "Choose day", Value::Day, false, "Change the day"))
                     .child(value(&shown.time, "Choose time", Value::Time, false, "Change the time"));
+                // Not known before macOS has allowed it, and nothing to choose with only one.
+                if steps.lists.len() > 1 {
+                    let list = steps.calendar(&shown.draft).unwrap_or_default();
+                    values = values.child(value(&list, "Choose list", Value::Calendar, false, "Change the list"));
+                }
                 &BELL
             }
             Draft::Mail { to, .. } => {
@@ -1001,7 +1026,7 @@ pub fn mail_view(s: &State, open: &Open, m: &Mail, k: &Kit, glass: bool, layer: 
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use crate::ui::tests::{opened, wait};
     use rune::{Mods, Runtime};
@@ -1011,7 +1036,7 @@ mod tests {
     type App = (Runtime<State>, PathBuf, Sender<&'static str>);
 
     /// The open meeting with a block of 50 minutes, a reminder and a mail.
-    fn setup(name: &str) -> App {
+    pub fn setup(name: &str) -> App {
         let (mut rt, dir, say) = opened(name, "Text");
         std::fs::write(dir.join("calendar.json"), "[]").unwrap();
         let conn = db::open(&dir).unwrap();
@@ -1034,12 +1059,17 @@ mod tests {
         s.open.as_ref().map_or(&[], |o| &o.steps.cards)
     }
 
+    /// The name of the calendar or list on each card.
+    pub fn calendars(s: &State) -> Vec<Option<String>> {
+        cards(s).iter().map(|c| s.open.as_ref()?.steps.calendar(&c.shown.draft)).collect()
+    }
+
     fn press(rt: &mut Runtime<State>, key: Key, cmd: bool) {
         rt.key(KeyEvent { key, mods: Mods { cmd, ..Default::default() } });
         rt.frame(1.0 / 60.0);
     }
 
-    fn click(rt: &mut Runtime<State>, key: &str) {
+    pub fn click(rt: &mut Runtime<State>, key: &str) {
         rt.update({
             let key = key.to_owned();
             move |_, tx| tx.scroll_into_view(key)
@@ -1114,7 +1144,7 @@ mod tests {
     }
 
     /// As the user does it: a click on the value, then what is typed and Return.
-    fn enter(rt: &mut Runtime<State>, key: &str, typed: &str) {
+    pub fn enter(rt: &mut Runtime<State>, key: &str, typed: &str) {
         click(rt, key);
         press(rt, Key::Text(typed.into()), false);
         press(rt, Key::Enter, false);

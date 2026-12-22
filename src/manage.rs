@@ -225,6 +225,7 @@ impl State {
         let m = &mut self.manage;
         (m.picker, m.menu, m.renaming, m.folder) = (None, None, None, None);
         (m.connecting, m.reviewing) = (false, false);
+        self.settings.iter_mut().for_each(crate::settings::Settings::close_lists);
         if let Some(open) = &mut self.open {
             open.overlay = None;
         }
@@ -1005,6 +1006,7 @@ impl State {
             app.update(move |s: &mut State, _: &mut Tx| {
                 s.manage.asking = false;
                 if s.manage.set_access(access) {
+                    s.load_places();
                     s.load_steps();
                 }
             });
