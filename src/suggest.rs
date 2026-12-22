@@ -371,6 +371,41 @@ mod tests {
     }
 
     #[test]
+    fn taking_out_of_a_folder_is_a_choice_and_undo_brings_suggestions_back() {
+        let mut conn = setup("vorschlag-heraus", 4);
+        let names =
+            r#"[{"meeting":1,"folder":"Nordwind"},{"meeting":2,"folder":"Nordwind"},{"meeting":3,"folder":"A"}]"#;
+        let a = filing::create_folder(&conn, "A").unwrap();
+        suggest(&mut conn, &*answer(names)).unwrap();
+        let all = open(&conn);
+        assert_eq!(all, pairs(&[("m2", "A"), ("m3", "Nordwind"), ("m4", "Nordwind")]));
+
+        // Accepted, then taken out.
+        let folder = filing::accept(&mut conn, &all[2..]).unwrap().2;
+        let undo = filing::place(&mut conn, &["m4".into()], None, Scope::Auto).unwrap().0;
+        assert_eq!(open(&conn), all[..2]);
+        filing::undo(&mut conn, &undo).unwrap();
+        assert_eq!(db::meetings(&conn).unwrap()[0].folder, Some(folder));
+
+        // The folder is deleted: nobody is asked about it again, unless that is undone.
+        let undo = filing::delete_folder(&mut conn, folder).unwrap();
+        assert_eq!(open(&conn), all[..1]);
+        filing::undo(&mut conn, &undo).unwrap();
+        assert_eq!(open(&conn), all[..2]);
+        // The same for a folder that was there before the suggestion.
+        let undo = filing::delete_folder(&mut conn, a).unwrap();
+        assert_eq!(open(&conn), all[1..2]);
+        filing::undo(&mut conn, &undo).unwrap();
+        assert_eq!(open(&conn), all[..2]);
+
+        // Filed by hand before the AI was ever asked, then taken out.
+        filing::place(&mut conn, &["m1".into()], Some(a), Scope::Auto).unwrap();
+        conn.execute("DELETE FROM suggestions WHERE meeting_id = 'm1'", []).unwrap();
+        filing::place(&mut conn, &["m1".into()], None, Scope::Auto).unwrap();
+        assert!(due(&conn).unwrap().is_empty());
+    }
+
+    #[test]
     fn broken_answers_change_nothing() {
         let mut conn = setup("vorschlag-kaputt", 2);
         for broken in ["", "Sorry, I can’t.", "[{\"meeting\": 1", "] and [", "[1, 2"] {

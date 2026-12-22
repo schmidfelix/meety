@@ -27,12 +27,17 @@ pub enum Scope {
     Series,
 }
 
+/// Folder, name of a new one, dismissed.
+type Suggestion = (Option<i64>, Option<String>, bool);
+
 /// The state before a change, for "Undo".
 #[derive(Clone, Debug, Default)]
 pub struct Undo {
     /// Id, folder, chosen by hand.
     meetings: Vec<(String, Option<i64>, bool)>,
     series: Vec<(String, Option<i64>)>,
+    /// As the table has them; `None`: there was none.
+    suggestions: Vec<(String, Option<Suggestion>)>,
     folder: Option<Folder>,
     /// Folders that were created along the way.
     pub created: Vec<i64>,
@@ -138,15 +143,43 @@ pub fn delete_folder(conn: &mut Connection, id: i64) -> Result<Undo> {
     };
     let meetings = column("SELECT id FROM meetings WHERE folder_id = ?1")?;
     let series = column("SELECT id FROM series WHERE folder_id = ?1")?;
+    // The AI would suggest the same folder again, for its meetings as well as for those it was suggested for.
+    let suggested = column(&format!(
+        "SELECT id FROM meetings WHERE {} = ?1
+         UNION SELECT meeting_id FROM suggestions
+             WHERE folder_id = ?1 OR name = (SELECT name FROM folders WHERE id = ?1) COLLATE NOCASE",
+        db::FOLDER
+    ))?;
+    let suggestions = dismiss(&tx, suggested)?;
     tx.execute("UPDATE meetings SET folder_id = NULL, folder_by_user = 0 WHERE folder_id = ?1", [id])?;
     tx.execute("DELETE FROM folders WHERE id = ?1", [id])?;
     finish(tx)?;
     Ok(Undo {
         meetings: meetings.into_iter().map(|m| (m, Some(id), true)).collect(),
         series: series.into_iter().map(|s| (s, Some(id))).collect(),
+        suggestions,
         folder: Some(Folder { id, name }),
         created: Vec::new(),
     })
+}
+
+/// Rejects suggestions for these meetings, also those the AI has not made yet. Returns the state before.
+fn dismiss(tx: &Transaction, meetings: Vec<String>) -> Result<Vec<(String, Option<Suggestion>)>> {
+    let mut before = Vec::new();
+    for id in meetings {
+        let row = tx
+            .query_row("SELECT folder_id, name, dismissed FROM suggestions WHERE meeting_id = ?1", [&id], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
+            .optional()?;
+        tx.execute(
+            "INSERT INTO suggestions (meeting_id, dismissed) VALUES (?1, 1)
+             ON CONFLICT (meeting_id) DO UPDATE SET dismissed = 1",
+            [&id],
+        )?;
+        before.push((id, row));
+    }
+    Ok(before)
 }
 
 /// Puts meetings into a folder or takes them out (`None`).
@@ -183,6 +216,18 @@ pub fn place(conn: &mut Connection, ids: &[String], folder: Option<i64>, scope: 
             params![id, folder.filter(|_| by_user), by_user],
         )?;
     }
+    if folder.is_none() {
+        // Out of a folder is where the user wants them, so no suggestion follows. With the series out, all of it.
+        let whole = |id: &String| -> Result<Vec<String>> {
+            let sql = "SELECT id FROM meetings WHERE id = ?1
+                 OR ?2 AND NOT folder_by_user AND series = (SELECT series FROM meetings WHERE id = ?1)";
+            let mut q = tx.prepare(sql)?;
+            let ids = q.query_map(params![id, scope == Scope::Series], |r| r.get(0))?;
+            Ok(ids.collect::<rusqlite::Result<_>>()?)
+        };
+        let out: BTreeSet<String> = ids.iter().map(whole).collect::<Result<Vec<_>>>()?.into_iter().flatten().collect();
+        undo.suggestions = dismiss(&tx, out.into_iter().collect())?;
+    }
     finish(tx)?;
     Ok((undo, placed))
 }
@@ -209,6 +254,17 @@ pub fn undo(conn: &mut Connection, undo: &Undo) -> Result<()> {
             "UPDATE meetings SET folder_id = ?2, folder_by_user = ?3 WHERE id = ?1",
             params![id, folder, by_user],
         )?;
+    }
+    for (id, before) in &undo.suggestions {
+        match before {
+            Some((folder, name, dismissed)) => tx.execute(
+                // The folder may be gone by now.
+                "INSERT OR REPLACE INTO suggestions (meeting_id, folder_id, name, dismissed)
+                 VALUES (?1, (SELECT id FROM folders WHERE id = ?2), ?3, ?4)",
+                params![id, folder, name, dismissed],
+            )?,
+            None => tx.execute("DELETE FROM suggestions WHERE meeting_id = ?1", [id])?,
+        };
     }
     for id in &undo.created {
         // Unless something else has been filed there since.
@@ -238,6 +294,7 @@ pub fn accept(conn: &mut Connection, list: &[(String, String)]) -> Result<(Undo,
         let (undo, placed) = place(conn, &ids, Some(folder), Scope::Auto)?;
         all.meetings.extend(undo.meetings);
         all.series.extend(undo.series);
+        all.suggestions.extend(undo.suggestions);
         last = (placed, folder);
     }
     Ok((all, last.0, last.1))
