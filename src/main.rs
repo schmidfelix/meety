@@ -30,6 +30,8 @@ mod moment;
 mod names;
 mod passage;
 mod prep;
+#[cfg(test)]
+mod quality;
 mod questions;
 mod record;
 #[cfg_attr(not(test), expect(dead_code, reason = "nothing in the interface calls it yet"))]

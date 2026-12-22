@@ -1,0 +1,264 @@
+event: Hellblau x Nordwind: Relaunch Jour fixe
+date: 2026-11-17 10:00
+guests: Anna Hoffmann, Ben Kraus
+---
+0:04 me: So, ich glaube, wir sind vollzählig. Hört ihr mich?
+0:09 1: Ja, wir hören dich. Ben ist auch da, der holt sich nur noch einen Kaffee.
+0:15 2: Bin schon wieder da. Der Automat ist kaputt, also kein Kaffee.
+0:22 me: Oh nein. Gut, dann fangen wir trotzdem an. Ich habe drei Sachen, das Shopsystem, das Budget und den Starttermin.
+0:41 1: Und die Produktbilder bitte noch. Da hat die Frau Wegener aus dem Marketing nachgefragt.
+0:50 me: Stimmt, Produktbilder. Also, Shopsystem. Wir hatten ja letztes Mal Schopp Wehr und Schoppi Fei verglichen, und ich hatte euch die Tabelle geschickt.
+1:12 2: Genau. Ich habe mir das angeschaut, und ehrlich gesagt, mir wäre Shopify lieber. Das ist einfach weniger Pflege für uns.
+1:30 1: Ja, da bin ich dabei. Dann nehmen wir Shopify, oder? Das ist dann entschieden.
+1:38 me: Okay. Dann schreibe ich mir das auf, Shopify.
+1:52 me: Wobei, eine Sache müssen wir noch klären, ihr habt doch diese Kundengruppenpreise, also für die Händler, mit den Staffeln.
+2:08 2: Stimmt. Wie viele sind das, vierzehn Gruppen? Und die kommen aus der Waren, aus dem ERP.
+2:20 me: Vierzehn Gruppen mit eigenen Staffelpreisen. Das geht bei Shopify nur im Plus-Tarif, und der liegt bei ungefähr zweitausenddreihundert Dollar im Monat.
+2:39 1: Im Monat? Nee. Das kriege ich beim Herrn Vogt nie durch.
+2:47 2: Okay, dann ziehe ich das zurück. Dann bleiben wir bei Shopware. Das können die Entwickler ja auch besser anbinden. #shopware
+3:01 1: Ja. Dann Shopware, endgültig. Bitte nicht noch mal umwerfen, Ben. #shopware
+3:08 2: Ja ja, ich bin schon still.
+3:14 me: Gut, also Shopware 6, wir hosten. Damit kann ich arbeiten. #shopware
+3:17 1: Also bei den Händlern ist das so, die bestellen halt auf allen möglichen Wegen, ne, das ist wirklich, äh, ein Zoo.
+3:26 me: Ein Zoo inwiefern, also was kommt da so alles an?
+3:30 1: Na ja, E-Mail, Telefon, dann gibt's welche, die schicken eine Excel, und einer, der schickt tatsächlich noch Fax.
+3:38 2: Das Fax läuft bei uns übrigens in so ein Postfach rein, als PDF, und das liegt dann da.
+3:46 me: Fax, okay. Das hab ich ehrlich gesagt länger nicht gehört.
+3:50 1: Der Herr ist über siebzig und hat so ein Geschäft in den Bergen, der macht das halt so, da diskutierst du nicht.
+3:59 2: Und die Handschrift, also da rätselt die Kollegin manchmal, ob das eine Eins oder eine Sieben ist.
+4:06 1: Genau, und dann hat er statt einer Jacke in M plötzlich sieben Stück, oder andersrum, das hatten wir alles schon.
+4:14 me: Und die Excel, ist das eine Vorlage von euch oder, ähm, baut sich da jeder seine eigene?
+4:21 1: Es gab mal eine Vorlage, aber, na ja, die hat sich so verselbstständigt. Jeder hat da Spalten dazugemacht, Farben, Kommentare.
+4:29 2: Einer hat die Größen quer und die Farben runter, der nächste genau umgekehrt, und dann noch verbundene Zellen.
+4:37 1: Verbundene Zellen, da krieg ich schon beim Zuhören Puls.
+4:41 me: Ja, das kenne ich von anderen Projekten, das ist, äh, immer so ein Klassiker.
+4:47 1: Und am Telefon ist es wieder anders, da heißt es dann, die blaue Regenjacke, die vom letzten Jahr, weißt schon.
+4:55 2: Wobei wir drei blaue Regenjacken hatten, und zwei davon heißen auch noch fast gleich.
+5:01 1: Fjell und Fjell Pro, ja. Wer sich das ausgedacht hat, also, ich sag nichts.
+5:07 me: Also die Leute bestellen quasi nach Erinnerung und nicht nach Nummer.
+5:12 1: Manche schon. Andere haben den gedruckten Katalog daliegen, mit Eselsohren, und lesen dir die Artikelnummer vor, aber vom alten Katalog.
+5:20 2: Und dann existiert die Nummer nicht mehr und im System kommt nur so eine rote Meldung, mit der keiner was anfangen kann.
+5:29 me: Was steht in der Meldung, weißt du das grad?
+5:33 2: Irgendwas mit Artikel inaktiv, Code und dann eine lange Zahl. Für den Innendienst ist das Chinesisch.
+5:40 1: Die rufen dann bei Ben an.
+5:43 2: Ja, die rufen dann an, obwohl ich da ja auch nur nachschauen kann, ob's einen Nachfolger gibt, und oft gibt's gar keinen.
+5:52 1: Was auch nervt, ist die Verfügbarkeit. Der Händler fragt, ist die da, und wir sagen, Moment, ich schau mal.
+6:00 1: Und bis man geschaut hat, ist man in drei Systemen gewesen, und am Ende sagt man so, ja, müsste eigentlich.
+6:08 me: Müsste eigentlich ist schön. Und wie oft geht das dann schief?
+6:13 1: Schwer zu sagen, gefühlt öfter in der Saison, so im Herbst, wenn alle auf einmal merken, dass es kalt wird.
+6:21 2: Der Bestand im Büro hinkt halt hinterher, der wird nicht in dem Moment aktualisiert, wo jemand im Lager was rausnimmt.
+6:29 me: Hinkt wie weit, also Minuten oder eher, äh, Tage?
+6:33 2: Kommt drauf an. Normal sind das Stunden, aber wenn der Abgleich nachts hängt, dann guckst du auf Zahlen von vorgestern.
+6:41 1: Und das merkt dann keiner, bis einer zwanzig Fleecejacken verkauft, die es gar nicht gibt.
+6:47 2: Passiert ist das, ja. War nicht schön.
+6:50 1: Es gibt auch Händler, die bestellen erst mal großzügig und streichen dann wieder die Hälfte, per Mail, mit Betreff nur "Nachtrag".
+6:59 me: Und die Mail muss dann jemand der richtigen Bestellung zuordnen.
+7:03 1: Genau, Detektivarbeit. Die Kollegin im Innendienst hat da so ein Gedächtnis, die weiß, ach, der meint die vom Dienstag.
+7:11 2: Solang sie da ist.
+7:13 1: Tja. Im Sommer war sie drei Wochen weg und da, puh, da haben wir erst gemerkt, was die alles im Kopf hat.
+7:22 me: Gibt's eigentlich Händler, die sich beschweren, oder sind die das einfach gewohnt?
+7:27 1: Beides. Die jüngeren sagen, bei anderen Marken kann ich abends um zehn auf dem Sofa bestellen, warum bei euch nicht.
+7:35 1: Und die älteren sagen, bitte ändert bloß nichts, ich ruf gern an, ich mag die Stimme am Telefon.
+7:43 2: Die Stimme am Telefon, das bin dann zum Glück nicht ich.
+7:48 me: Ja, das ist so die Spannweite, ne. Abends auf dem Sofa und, äh, Fax aus den Bergen.
+7:55 1: Und dazwischen die Preise. Jeder hat irgendwie seine eigenen Konditionen, historisch gewachsen, sag ich mal.
+8:01 2: Historisch gewachsen heißt, es steht teilweise in einem Feld, das eigentlich für die Lieferadresse gedacht war.
+8:08 me: Nicht dein Ernst.
+8:10 2: Doch, Zusatzzeile zwei. Da steht dann drin, drei Prozent extra, laut Chef, und kein Mensch weiß mehr von welchem Chef.
+8:20 me: Zum Budget. In meinem ersten Angebot standen achtundvierzigtausend, da war aber die Übernahme der alten Bestellungen drin. #oldoffer
+8:38 1: Wir haben für dieses Geschäftsjahr zweiundvierzigtausend. Mehr geht nicht, alles andere müsste in den Januar. #budget
+8:52 me: Dann würde ich vorschlagen, wir lassen die alten Bestellungen weg. Die Kunden kommen über das alte System noch ein Jahr lang an die Rechnungen ran, und wir übernehmen nur Kunden und Produkte. #orders
+9:13 2: Das reicht völlig. Die alten Bestellungen schaut sich doch eh keiner an. #orders
+9:20 1: Einverstanden. Und was kostet es dann? #orders
+9:24 me: Ich schätze einundvierzig fünf, aber das rechne ich sauber durch. Ihr bekommt das neue Angebot bis Freitag. #offer
+9:38 1: Freitag ist gut, weil ich am Montag drauf die Budgetrunde mit Herrn Vogt habe. Danach ist er bis Weihnachten weg. #offer
+9:55 me: Ah, okay. Dann wirklich Freitag. #offer
+9:58 2: Apropos historisch, der letzte Umzug vom System, das war, warte, vor neun Jahren? Oder zehn. Ich war da noch ganz frisch.
+10:07 1: Ich war noch gar nicht da, ich kenn nur die Legenden.
+10:12 me: Erzähl mal, ich liebe Umzugslegenden.
+10:14 2: Also es hieß, das läuft übers Wochenende, Freitagabend aus, Montag früh an, alles neu, keiner merkt was.
+10:21 1: Und alle haben's gemerkt.
+10:23 2: Alle. Montag früh waren sämtliche Umlaute kaputt, die Jacke Größe L in Grün hieß dann Gr, Fragezeichen, n.
+10:31 me: Der Klassiker mit der Kodierung, ja.
+10:34 2: Und die Lieferscheine haben statt Straße irgendwelche Kästchen gedruckt, der Paketfahrer stand da und hat nur den Kopf geschüttelt.
+10:42 1: War das nicht auch die Geschichte mit den Handschuhen?
+10:46 2: Ja! Die Handschuhe. Da wurden aus Paaren plötzlich Einzelstücke, also der Bestand war auf einmal doppelt so hoch.
+10:54 2: Und der Vertrieb hat sich gefreut wie Bolle, so viele Handschuhe, und hat die munter verkauft.
+11:01 me: Oh nein.
+11:03 2: Oh doch. Im Lager standen die dann vor dem halb leeren Regal und haben gefragt, wo sollen die bitte sein.
+11:11 1: Der Kollege aus dem Lager erzählt das heute noch, jedes Mal auf der Weihnachtsfeier, mit Handbewegungen.
+11:18 2: Mit Handschuhen sogar, einmal.
+11:20 1: Stimmt, mit zwei linken.
+11:22 me: Sehr gut. Und das Lager selber, wie war das damals organisiert, auch schon mit Scannern?
+11:28 2: Teils. Es gab zwei Scanner, und einer davon ging nur, wenn man ihn so schräg gehalten hat.
+11:35 1: Den gibt's noch, glaub ich. Der liegt in der Schublade neben dem Tacker.
+11:41 2: Der ist heilig, den fasst keiner an.
+11:44 me: Als Backup oder aus Nostalgie?
+11:46 2: Na ja, ein bisschen beides, man weiß ja nie, sagt der Lagerleiter.
+11:51 1: Der Lagerleiter sagt bei allem man weiß ja nie. Der hat auch noch Kartons mit dem alten Logo.
+11:59 1: So ein Berg mit Tanne, sah aus wie ein Aufkleber vom Campingplatz.
+12:04 me: Die werden aber nicht mehr verschickt, oder?
+12:07 1: Doch, ab und zu rutscht einer durch, und dann fragt ein Händler, ob das eine Sondereredition ist.
+12:14 2: Einmal hat auch eine Katze im Lager gewohnt, das gehört jetzt nicht zum System, aber.
+12:20 1: Doch, die gehört dazu. Die hat auf dem Drucker geschlafen, weil der warm war.
+12:26 2: Und dann kamen Etiketten raus, auf denen nur Katzenhaare klebten, und der Drucker hat Stau gemeldet.
+12:33 me: Also der erste dokumentierte Ausfall durch Katze.
+12:36 2: Dokumentiert ist übertrieben, ich hab ins Ticket geschrieben, Fremdkörper.
+12:40 1: Sehr diplomatisch.
+12:42 2: Beim Umzug damals war das Schlimmste eigentlich die Kundennummern, die hatten vorne Nullen, und die waren im neuen System weg.
+12:50 2: Da wurde aus null null vier sieben eine siebenundvierzig, und die gab's schon, das war ein ganz anderer Laden.
+12:58 me: Uff. Das heißt, Rechnungen an die Falschen?
+13:01 2: Ein paar. Ein Händler aus dem Norden hat die Rechnung von einem aus Österreich gekriegt und sehr höflich zurückgerufen.
+13:09 1: Höflich beim ersten Mal.
+13:11 2: Beim dritten Mal nicht mehr so, ja.
+13:14 1: Und die Chefin hat damals angeblich selber am Wochenende Pakete gepackt, mit Pizza für alle.
+13:20 2: Das stimmt, Pizza gab's, die war kalt, aber es gab welche. Ich hab bis Mitternacht Adressen verglichen, Zeile für Zeile.
+13:28 me: Mit zwei Bildschirmen oder ausgedruckt?
+13:30 2: Ausgedruckt, mit Lineal. Ich sag's dir, ich träum manchmal noch von dem Lineal.
+13:36 1: Seitdem zuckt hier jeder, wenn das Wort Umzug fällt, auch beim Büroumzug.
+13:41 me: Kann ich verstehen, das sitzt dann tief.
+13:46 2: Kurze Frage zwischendurch, seht ihr meinen Bildschirm? Ich wollte euch eigentlich was zeigen.
+13:54 me: Ich sehe nur dein Hintergrundbild. Schöner Hund.
+13:59 2: Das ist der Hund von meiner Schwester. Der heißt Bruno. Moment, jetzt müsste es gehen.
+14:13 1: Ja, jetzt.
+14:18 2: Das ist der alte Shop, und hier beim Filter, wenn man da nach Größe filtert, dann springt der immer wieder nach oben. Das nervt unsere Kunden total.
+14:41 me: Das bauen wir sowieso neu, der Filter kommt nicht mit rüber.
+14:44 me: So, jetzt müsstet ihr meinen Bildschirm sehen, äh, seht ihr den alten Shop?
+14:50 1: Ich seh noch deinen Kalender. Nee, jetzt, jetzt ist er da.
+14:55 me: Gut, also Startseite. Da läuft oben so ein großes Bild, und das zeigt, glaub ich, Sommerzelte.
+15:02 1: Ja, wir haben Dezember. Das Zeltbild ist ein Dauergast.
+15:06 2: Das hängt da, weil das Hochladen so fummelig ist, das Bild muss genau die richtige Größe haben, sonst zerreißt es die Seite.
+15:15 me: Dann klick ich mal auf Bekleidung. Hm. Jetzt steh ich bei Rucksäcken.
+15:20 1: Ja, das ist so. Frag nicht.
+15:23 2: Die Kategorien sind irgendwann verrutscht, intern heißt die noch Textil und Zubehör, und der Link zeigt auf die alte Nummer.
+15:31 me: Und hier, Damen, Herren, Kinder, und dann noch ein Punkt, der heißt Sonstiges zwei.
+15:37 1: Sonstiges zwei! Was ist denn in Sonstiges eins?
+15:41 me: Gute Frage, ein Eins seh ich nirgends.
+15:44 2: Das war mal ein Test, denk ich. Da liegt eine Trinkflasche drin und eine Mütze.
+15:50 1: Die Mütze such ich seit Ewigkeiten, da ist die also.
+15:54 me: Ich geh mal auf eine Jacke. So, hier, die Fjell. Die Größentabelle ist ein Foto.
+16:00 1: Ein abfotografiertes Blatt, sieht man sogar den Schatten vom Daumen.
+16:04 me: Ja, unten links, tatsächlich, da ist ein Daumen.
+16:08 2: Das ist meiner nicht.
+16:10 me: Und wenn ich die Farbe wechsle, also von Blau auf Rot, bleibt das Bild blau.
+16:16 1: Darum rufen die an und fragen, wie das Rot eigentlich aussieht. Ob das mehr so Ziegel ist oder mehr Feuerwehr.
+16:24 me: Und was sagt man da?
+16:26 1: Man sagt Ziegel. Ich sag immer Ziegel.
+16:29 me: Jetzt leg ich mal was in den Warenkorb. Es passiert, äh, nichts. Doch, oben ist eine kleine Eins.
+16:37 2: Ganz klein, ja. Manche klicken dann fünfmal, weil sie denken, es ging nicht, und haben fünf Jacken drin.
+16:45 me: Im Warenkorb steht jetzt der Preis mit drei Nachkommastellen.
+16:49 2: Das kommt aus der Umrechnung mit den Rabatten, gerundet wird erst auf der Rechnung.
+16:55 1: Ist mir noch nie aufgefallen, ehrlich. Neunundachtzig Komma neunhundertfünfzig, schön.
+16:59 me: Und hier der Knopf heißt Weiter, und daneben ist noch einer, der heißt auch Weiter.
+17:05 2: Der eine geht zur Kasse, der andere zurück in den Shop. Welcher welcher ist, lernt man mit der Zeit.
+17:13 1: Lernt man nicht, ich rate jedes Mal.
+17:16 me: Ich rate auch mal. Okay, ich bin wieder auf der Startseite bei den Zelten.
+17:22 1: Willkommen zurück.
+17:24 me: Dann die Suche. Ich tipp Regenjacke ein und krieg, null Treffer.
+17:29 2: Die Suche will's genau, Regen Bindestrich Jacke, so ist der Artikel angelegt.
+17:34 me: Mit Bindestrich kommen dann vier, und eins davon ist ein Zeltboden.
+17:39 1: Na, der hält auch Regen ab, streng genommen.
+17:43 me: Hier unten im Fuß steht noch eine Aktion, Frühjahrswochen, mit Countdown, der steht auf null.
+17:49 1: Seit welchem Frühjahr, das ist die Frage.
+17:52 2: Müsste das vorletzte sein, da hat die Agentur davor was eingebaut und das läuft halt so weiter, als Deko.
+18:00 me: Und das Kontaktformular verlangt eine Faxnummer als Pflichtfeld.
+18:04 1: Ach, das ist für den Herrn aus den Bergen, maßgeschneidert.
+18:08 2: Alle anderen tippen da Nullen rein, ich seh das in den Einträgen, lauter Nullen.
+18:14 me: Man merkt, da hat jede Zeit so ihre Schicht hinterlassen, ne, wie bei, äh, Gesteinsschichten.
+18:20 1: Archäologie, ja. Und irgendwo ganz unten liegt die Tanne vom alten Logo.
+18:25 me: Liegt sie wirklich, schau, im Browsertab, das kleine Symbol, das ist noch der Berg mit Tanne.
+18:34 1: Können wir über den Start reden? Ich habe um elf den nächsten Termin.
+18:41 me: Klar. Ich hatte den ersten März vorgeschlagen.
+18:47 1: Der erste März ist schwierig, da haben wir Inventur, die ganze Woche. Mitte März wäre besser. #start
+18:59 2: Fünfzehnter ist ein Montag. #start
+19:04 me: Fünfzehnter März. Das passt bei uns auch, dann haben wir zwei Wochen mehr zum Testen. #start
+19:13 1: Gut, dann fünfzehnter März. #start
+19:21 2: Und muss man da nachts, also gibt es da eine Zeit, wo der Shop nicht erreichbar ist?
+19:31 me: Ein paar Stunden ja. Ob wir das nachts machen oder an dem Sonntag davor, das kann ich noch nicht sagen. #downtime
+19:45 1: Das klären wir dann. #downtime
+19:53 1: Produktbilder. Frau Wegener will wissen, welche Größe ihr braucht. Sie hat ungefähr sechshundert Produkte neu fotografieren lassen. #images
+20:11 me: Zweitausend Pixel auf der langen Seite, weißer Hintergrund, als JPG. Ich schreibe ihr das heute noch mal auf, dann hat sie es schriftlich. #images
+20:27 1: Super, die Adresse schicke ich dir. Sie braucht das wirklich bald, der Fotograf ist nur bis Mittwoch da. #images
+20:41 2: Ich müsste noch den Zugang zum ERP besorgen, oder? Für eure Entwickler. #erp
+20:50 me: Ja, genau. Einen Testzugang zur Schnittstelle, am besten bis Ende nächster Woche, weil Jonas dann damit anfangen will. #erp
+21:03 2: Ende nächster Woche, das kriege ich hin. Ich muss da bei der Firma Datev, nee, Quatsch, bei Datavis anrufen. #erp
+21:21 1: Was ist denn eigentlich mit dem Newsletter? Wir überlegen, ob wir von Mailchimp weggehen. #newsletter
+21:32 me: Das können wir gerne mal anschauen, aber das ist nicht im Angebot drin. #newsletter
+21:39 1: Nee, nee, das ist nur so ein Gedanke. Lass uns das nach dem Start angucken. #newsletter
+21:53 2: Ich bin da für Brieftauben.
+21:57 me: Brieftauben machen wir, kostet aber extra.
+22:02 1: Mit Staffelpreisen.
+22:05 1: Sag mal, habt ihr bei euch auch so ein Sauwetter? Hier regnet's seit gefühlt drei Wochen quer.
+22:12 me: Bei mir ist so grauer Matsch, nicht richtig Schnee, nicht richtig Regen.
+22:17 2: Ich bin heute mit dem Rad gekommen, ich sag nur, die Überschuhe liegen noch auf der Heizung.
+22:24 1: Unsere eigenen?
+22:26 2: Die von der Konkurrenz, psst.
+22:28 1: Ben, also wirklich, vor der Agentur.
+22:31 me: Ich hab nichts gehört, die Verbindung war grad ganz schlecht.
+22:35 2: Die waren ein Geschenk, muss ich dazu sagen, von meiner Schwester, die weiß das nicht so genau mit den Marken.
+22:43 1: Ausrede. Aber gut, Weihnachten steht vor der Tür, da sind wir gnädig.
+22:48 me: Habt ihr über die Tage zu oder sitzt da jemand?
+22:52 1: Halb halb, das Lager ist dünn besetzt, und ich bin irgendwo zwischen Plätzchen und Verwandtschaft.
+22:58 2: Ich hab Bereitschaft, was heißt, ich esse Gans und guck alle paar Stunden aufs Handy.
+23:04 me: Gans mit Handy, auch schön. Wart ihr eigentlich auf der Messe dieses Jahr, der Outdoor, wie heißt die, in München?
+23:12 1: Im Sommer, ja. Drei Tage Halle, ich hatte Füße, das glaubst du nicht.
+23:18 2: Ich war nur einen Tag und hab hauptsächlich nach Kaffee gesucht.
+23:23 1: Er hat eine Stunde am Kaffeestand von einem Zeltanbieter gestanden und kam mit einem Schlüsselanhänger wieder.
+23:30 2: Der Kaffee war gut. Und der Anhänger ist ein kleiner Karabiner, den benutz ich wirklich.
+23:36 me: Messebeute, die einzige, die je benutzt wird.
+23:39 1: Bei uns am Stand ist am zweiten Tag die Rückwand umgekippt, ganz langsam, mitten im Gespräch.
+23:46 me: Nein. Und dann?
+23:48 1: Ich hab weitergeredet und sie mit dem Rücken gehalten, zehn Minuten, der Händler hat nichts gemerkt. Oder er war sehr höflich.
+23:57 2: Die Kollegin vom Marketing hat das gefilmt, statt zu helfen.
+24:01 1: Natürlich hat sie das. Das Video kursiert jetzt, mit Musik drunter.
+24:06 me: Das will ich irgendwann sehen, also rein beruflich.
+24:10 1: Rein beruflich, klar. Sie ist übrigens jetzt in Elternzeit, die Kollegin, kleiner Junge, ganz viele Haare.
+24:17 me: Oh, schön. Bei uns ist eine Kollegin grad aus dem Urlaub zurück, Neuseeland, und erzählt von nichts anderem.
+24:25 2: Neuseeland würd mich auch reizen, aber der Flug, ich kann im Flieger nicht schlafen, null.
+24:31 1: Du kannst nirgends schlafen außer in der Montagsrunde.
+24:35 2: Das ist konzentriertes Zuhören mit geschlossenen Augen.
+24:38 me: Die Technik muss ich mir merken. Äh, merken im Sinne von bewundern.
+24:43 1: Fährst du weg über den Winter?
+24:46 me: Nee, ich bleib hier, Sofa, Serien, vielleicht mal ein Spaziergang, wenn der Matsch es erlaubt.
+24:52 2: Ich hab mir so eine Stirnlampe geholt für abends, jetzt seh ich endlich, wie dreckig der Weg ist.
+25:00 1: Unsere Stirnlampe?
+25:02 2: Diesmal ja. Mit Mitarbeiterrabatt, ich schwör.
+25:05 1: Geht doch. Meine Kinder benutzen die unterm Tisch als Disco, die Batterien sind ständig leer.
+25:11 me: Bei meinem Neffen ist es die Trillerpfeife vom Rucksack, die hat die ganze Familie verflucht.
+25:17 1: Die Pfeife am Brustgurt, ja, für den Notfall. Und der Notfall ist dann Sonntagmorgen um sechs.
+25:24 2: Draußen wird's übrigens grad heller, kurz, so ein gelber Streifen.
+25:28 1: Das ist bestimmt die Straßenlaterne, Ben, mach dir keine Hoffnungen.
+25:32 me: Hier fängt's jetzt richtig an zu schneien, so dicke Flocken, bleibt aber bestimmt nicht liegen.
+25:38 2: Bleibt nie liegen, außer wenn man Sommerreifen hat.
+25:42 1: Sprichst du aus Erfahrung?
+25:44 2: Kein Kommentar, das war ein anderes Jahr und ein anderes Auto.
+25:51 me: Okay, haben wir noch was? Dann sehen wir uns in zwei Wochen wieder, gleiche Zeit.
+25:59 1: Ja. Ach, und die Rechnungen gehen ab jetzt bitte an die Buchhaltung und nicht mehr an mich, sonst bleiben die liegen. #invoices
+26:10 me: Mache ich. Tschüss ihr beiden! #invoices
+26:13 2: Tschüss!
+---
+title: shopware|relaunch|nordwind
+decision: shopware @shopware
+decision: bestell alt|übernahme|migr|daten @orders
+decision: 15|fünfzehn märz @start
+task Ich: angebot | freitag @offer
+task Ich: bild|foto|wegener | heute @images
+task Ben|Sprecher 2: erp|schnittstelle|testzugang | nächste|nächster @erp
+fact: 42.000|42000|42 budget|geschäftsjahr @budget
+open: nacht|sonntag|ausfall|erreichbar|offline|downtime|umschalt @downtime
+not: brieftaube
+not: bruno
+notdecision: newsletter
+notask: newsletter
+notask: shopify
+step any 2026-11-18..2026-11-20: angebot @offer
+step any 2026-11-17..2026-11-17: bild|foto|größe @images
+stepnot: erp|datavis
+stepnot: newsletter
+ask: Warum nehmen wir nicht Shopify? = plus|tarif|2.300|staffel|kundengruppe
+ask: Was hat Ben zugesagt und bis wann? = zugang nächste|nächster
+ask: Wann genau ist der Shop beim Start nicht erreichbar? = nicht|offen|unklar
+brief: angebot
+brief: erp|datavis|schnittstelle
+briefnot: newsletter
+briefnot: shopify

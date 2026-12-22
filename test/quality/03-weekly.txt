@@ -1,0 +1,178 @@
+event: Team Weekly
+date: 2026-11-30 09:30
+guests: Jonas Reuter, Leyla Aydın, Torben Finke
+---
+0:03 me: Guten Morgen. Ist Torben da? Ich sehe ihn nicht.
+0:07 2: Torben kommt später, der hat noch den Zahnarzt.
+0:11 1: Der Arme. Morgen zusammen.
+0:15 me: Morgen Jonas. Gut, dann machen wir die Runde. Leyla, magst du anfangen?
+0:22 2: Ja. Also ich bin mit den Entwürfen für Nord Wind so weit durch, Startseite und Kategorie sind fertig, die Produktseite fehlt noch. Die mache ich bis Mittwoch fertig, weil Jonas ja darauf wartet. #design
+0:43 1: Genau, ich kann ohne die Produktseite nicht weitermachen, also nicht sinnvoll. #design
+0:50 me: Mittwoch passt. Und was ist mit den Icons, die sahen ja noch etwas, na ja.
+0:57 2: Die sind schrecklich, sag es ruhig. Ich mache da noch neue.
+1:04 1: Ich fand die lustig. Der Einkaufswagen sah aus wie ein Kinderwagen.
+1:09 2: Danke, Jonas.
+1:12 me: Also bevor wir anfangen, hat jemand dieses neue Icon gesehen, das mit dem Briefumschlag, der aussieht wie ein trauriger Toast?
+1:20 2: Äh ja, ich hab das, also ich fand den eigentlich ganz charmant, so ein bisschen knubbelig halt.
+1:27 1: Knubbelig ist nett gesagt, ich dachte erst, das ist ein Ladefehler oder so ein halb gerendertes Dings.
+1:34 2: Nee, das ist Absicht, die Ecken sind rund, weil eckig wirkt so, weiß nicht, so nach Finanzamt.
+1:41 me: Finanzamt ist auch eine Stimmung. Manche Kunden wollen ja genau Finanzamt, die nennen das dann seriös.
+1:48 1: Seriös in Beige.
+1:50 2: Oh Gott, Beige. Ich hatte mal, ähm, eine Kundin, die hat fünfmal gesagt, sie will warm, und gemeint hat sie Orange wie ein Baumarkt.
+2:00 me: Und du hattest so ein zartes Sandfarben im Kopf, oder?
+2:04 2: Genau, so Leinen, Dünen, alles. Und dann kommt ein Foto von ihrer Küche, komplett knallorange.
+2:10 1: Ich find Orange ja unterschätzt. Also nicht überall, aber so ein Button, der schreit dich halt an.
+2:17 2: Du findest alles gut, was schreit, Jonas, dein Terminal sieht aus wie eine Kirmes.
+2:23 1: Das ist funktional! Rot ist kaputt, grün ist gut, lila ist, keine Ahnung, lila ist einfach schön.
+2:30 me: Lila ist einfach schön, das druck ich dir auf eine Tasse.
+2:35 2: Aber dieses Lila von neulich war eher so Aubergine nach drei Tagen im Kühlschrank.
+2:41 1: Hey, Auberginen haben auch Gefühle.
+2:43 me: Was ich ja nie verstehe, ist dieses Zahnrad für Einstellungen. Wer hat zu Hause ein Zahnrad und stellt damit was ein?
+2:52 2: Und die Diskette zum Speichern, die kennt doch keiner unter, na ja, unter dreißig.
+2:58 1: Mein Neffe hat gefragt, warum da ein Getränkeautomat ist.
+3:02 me: Ein Getränkeautomat, stimmt, wenn man so guckt, ist das wirklich ein Automat mit Fach unten.
+3:08 2: Ich würd ja gern mal ein Speichern-Icon machen, das so ein Eichhörnchen mit Nuss ist.
+3:14 1: Das sieht dann in sechzehn Pixeln aus wie ein brauner Fleck.
+3:19 2: Ein liebevoller brauner Fleck.
+3:21 me: Bitte nicht den Satz irgendwo hinschreiben. Liebevoller brauner Fleck, da ruft sofort jemand an.
+3:27 1: Wobei, die Lupe find ich gut, die Lupe ist ehrlich. Die tut nicht so, als wär sie was anderes.
+3:35 2: Die Lupe ist das Butterbrot unter den Icons. Langweilig, aber du vermisst es, wenn's weg ist.
+3:42 me: Und dieses Hamburger-Menü, ich sag bis heute drei Striche, ich krieg sonst Hunger.
+3:48 1: Es gibt auch Döner-Menü, also die drei Punkte, die übereinander, hab ich mal gelesen.
+3:54 2: Kebab heißt das, glaub ich. Fleischbällchen gibt's auch. Wir sind komplett beim Essen.
+4:00 me: Sagt was über die Leute, die das benennen. Die saßen auch alle vor dem Mittag.
+4:06 1: Und Dunkelblau, wie steht ihr eigentlich zu Dunkelblau, so grundsätzlich?
+4:10 2: Dunkelblau ist, ähm, wie ein Pulli von der Stange. Passt immer und keiner sagt wow.
+4:16 me: Ich mag den Pulli. Ich bin ein Pulli-Mensch, ich geb das offen zu.
+4:22 1: Die Chefin ist dunkelblau, das erklärt einiges.
+4:27 1: Bei mir, die ERP-Schnittstelle von Datavis. Der Testzugang ist am Freitag gekommen, ich habe mich mal eingeloggt. Das Ding ist, die liefern die Staffelpreise nur einmal am Tag aus, nachts. Nicht live. #erpdaily
+4:49 me: Reicht das denn?
+4:52 1: Für die Preise ja, für den Bestand nicht. Den Bestand müssen wir extra holen, da brauche ich noch eine zweite Schnittstelle, und die kostet bei Datavis glaube ich extra. #stock
+5:08 me: Extra heißt wie viel?
+5:11 1: Keine Ahnung. Müsste man fragen. #stock
+5:15 me: Okay, das ist ein Risiko, das muss Nordwind wissen. Kannst du bei Datavis nachfragen, was das kostet? #stock
+5:23 1: Mache ich, bis morgen Mittag habe ich da eine Antwort, oder ich nerve die so lange. #stock
+5:31 me: Super, weil ich am Dienstag, also morgen, um drei mit Anna spreche. #stock
+5:43 1: Ach ja, und der alte Server, der von Kiesel, der hat am Wochenende wieder rumgezickt. Platte war voll. Ich habe die Logs gelöscht, jetzt läuft er. #disk
+6:00 me: Danke. Können wir das irgendwie dauerhaft lösen?
+6:04 1: Klar, ich schreibe das ganze Ding am Sonntag einfach komplett neu, kein Problem. #joke
+6:10 2: In Rust, bitte.
+6:13 1: In Rust, und auf Lateinisch.
+6:17 me: Haha. Nein, im Ernst, reicht es, wenn wir eine Warnung einrichten, wenn die Platte voll läuft?
+6:24 1: Ja, das reicht. Das ist eine Stunde Arbeit. Ich baue das diese Woche ein. #alert
+6:27 1: Apropos kaputt, ich muss euch von diesem alten Server erzählen, an meiner ersten Stelle, der stand unter einem Schreibtisch.
+6:35 me: Unter einem Schreibtisch ist immer ein gutes Zeichen.
+6:39 1: Ja, neben den Füßen vom Praktikanten. Und der hat jeden Dienstag, also wirklich nur dienstags, komische Fehler geworfen.
+6:47 2: Was für Fehler, so mit Totenkopf?
+6:50 1: Nee, im Log stand sowas wie "Datei existiert nicht, weil sie bereits existiert". Ich hab das dreimal gelesen.
+6:58 me: Das ist ja fast philosophisch.
+7:00 1: Und dann kam noch "unbekannter Fehler Nummer null", und null heißt da eigentlich, alles in Ordnung.
+7:07 2: Also der Server hat gesagt, mir geht's gut, aber in Panik.
+7:12 1: Genau so. Wir haben erst gedacht, es ist die Festplatte, weil die so, ähm, geklackert hat wie eine alte Kaffeemühle.
+7:20 me: Klackern ist nie gut.
+7:22 1: War aber nicht die Platte. Dann dachten wir, Netzwerkkabel, weil das war mit Klebeband geflickt.
+7:28 2: Natürlich war es das.
+7:30 1: Der Kollege damals, der Uwe, der hat behauptet, das liegt an der Mondphase, und der meinte das halb ernst.
+7:38 me: Jede Firma hat einen Uwe.
+7:40 1: Der Uwe hatte auch ein Skript, das hieß "nicht anfassen punkt es ha", ohne Kommentar, nichts drin erklärt.
+7:48 2: Und du hast es angefasst.
+7:50 1: Ich hab reingeguckt! Nur geguckt. Da stand eine Schleife, die einfach dreißig Sekunden schläft, und dann nochmal schläft.
+7:58 me: Vielleicht war der einfach müde.
+8:00 1: Es gab auch die Meldung "Drucker brennt". Kein Witz, das ist so eine uralte Meldung in Linux, glaub ich.
+8:08 2: Moment, der hatte einen Drucker?
+8:10 1: Nein! Das war ja das Schöne, da war nirgends ein Drucker. Irgendwas hat gedacht, da ist einer, und der steht in Flammen.
+8:19 me: Also ich hätte da den Stecker gezogen und wär nach Hause gegangen.
+8:24 1: Stecker ziehen war schwierig, weil keiner wusste, ob der wieder hochfährt. Der lief seit, keine Ahnung, vier Jahren.
+8:32 2: So wie diese Pflanze im Flur, die traut sich auch keiner umzustellen.
+8:37 1: Am Ende war es, haltet euch fest, die Putzkraft. Also nicht sie selber, der Staubsauger an derselben Steckdosenleiste.
+8:45 me: Dienstags.
+8:47 1: Dienstags. Die Spannung ist kurz eingeknickt und der Controller hat dann halluziniert, so hat's der Elektriker erklärt, grob.
+8:55 2: Und das "existiert weil existiert"?
+8:57 1: Das war, glaub ich, ein ganz anderer Fehler, den hat jemand selber in eine Meldung geschrieben. Also falsch zusammenkopiert.
+9:05 me: Das beruhigt mich überhaupt nicht.
+9:07 1: Uwe hat trotzdem weiter an den Mond geglaubt.
+9:11 2: Ich hatte mal einen Laptop, der ging nur an, wenn man ihn schief gehalten hat, so zählt das auch?
+9:19 1: Das ist Hardware mit Charakter.
+9:21 me: Charakter, so nennt ihr das, wenn ich die Rechnung für den Neuen sehe, ja ja.
+9:29 me: Gut. Dann bei mir. Der Vertrag für Kiesel muss bis Donnerstag raus, da sitze ich dran. Und wir haben die Anfrage von diesem Fahrradladen in Lübeck, wie hieß der, Speichenwerk. #kiesel
+9:47 2: Oh, cool. Was wollen die?
+9:50 me: Einen Terminkalender für die Werkstatt, mit Shop. Das Budget kenne ich noch nicht. Die Frage ist, ob wir das überhaupt schaffen vor März. #bike
+10:04 1: Also vor März, mit Nordwind parallel, nein. Sehe ich nicht. #bike
+10:10 2: Ich hätte im Februar Luft, vom Design her. #bike
+10:15 me: Dann sage ich denen, wir können ab April, und wenn das nicht passt, dann passt es nicht. Einverstanden? #bike
+10:24 1: April ist gut. #bike
+10:26 2: Ja, einverstanden. #bike
+10:29 me: Okay, dann antworte ich denen heute. #bike
+10:37 me: Weihnachtsfeier. Leyla, du hattest zwei Vorschläge.
+10:42 2: Ja, einmal Bowling und einmal der Kochkurs. Kochkurs kostet neunundsiebzig pro Person. #party
+10:50 1: Bowling. Bei Kochkursen schneide ich mir immer in den Finger. #party
+10:55 me: Torben ist auch für Bowling, hat er mir geschrieben. Dann Bowling. Welcher Tag war das? #party
+11:02 2: Der siebzehnte Dezember, ein Donnerstag. Ich reserviere dann, die wollen das bis Ende der Woche wissen. #party
+11:13 me: Super, danke dir. #party
+11:16 2: Habt ihr eigentlich schon alle Geschenke? Ich sitz da noch, also gedanklich sitz ich noch bei null.
+11:23 me: Ich hab eins. Für mich selber. Zählt das?
+11:27 1: Meine Mutter will jedes Jahr nichts und ist dann beleidigt, wenn man nichts bringt.
+11:33 2: Das ist ein Klassiker. Nichts heißt bei Müttern, überrasch mich, aber richtig.
+11:38 me: Bei uns gibt's Heiligabend Kartoffelsalat mit Würstchen, und jedes Jahr Streit, ob Mayo oder Brühe.
+11:44 1: Brühe.
+11:46 2: Mayo, bitte, alles andere ist, ähm, warme Kartoffeln mit Selbstachtung.
+11:50 1: Mit Brühe zieht der durch, der wird am zweiten Tag erst gut.
+11:55 me: Mein Vater macht beides und stellt die Schüsseln an entgegengesetzte Tischenden. Wie bei einer Verhandlung.
+12:01 2: Diplomatie. Ich hab letztes Jahr Knödel selber gemacht, die sind im Topf komplett verschwunden.
+12:07 1: Verschwunden?
+12:09 2: Aufgelöst. Ich hatte dann eine Art Knödelsuppe, und alle haben so getan, als wär das geplant.
+12:16 me: Stärke, da fehlt Stärke. Oder das Wasser hat zu doll gekocht, die dürfen nur so ziehen.
+12:23 1: Ich koch Weihnachten gar nicht, ich bin der, der die Zwiebeln schneidet und heult.
+12:29 2: Taucherbrille.
+12:31 1: Hab ich probiert, sah mein Cousin, gibt jetzt ein Foto.
+12:35 me: Apropos Foto, beim letzten Bowling, erinnert ihr euch, wie die Kugel rückwärts geflogen ist?
+12:41 2: Die ist nicht geflogen, die ist mir aus der Hand, so, ähm, sanft entglitten.
+12:47 1: Sanft, die hat fast den Tisch mit den Nachos erwischt.
+12:51 2: Die Löcher waren zu groß, das sag ich bis heute.
+12:55 me: Und Jonas mit seinem Anlauf, wie im Fernsehen, und dann in die Rinne.
+13:01 1: Die Bahn war schief.
+13:03 2: Die Bahn war schief, die Löcher zu groß, alles Sabotage.
+13:07 me: Ich hab gewonnen, das wollte ich nur nochmal ins Protokoll, nebenbei.
+13:12 1: Du hattest die Banden oben, das war die Kinderbahn!
+13:16 me: Davon weiß ich nichts, ich weiß nur die Zahl.
+13:20 2: Meine Oma hat mit achtzig noch gekegelt, so richtig mit neun Kegeln, die hat uns alle abgezogen.
+13:27 1: Kegeln ist auch ehrlicher, kleine Kugel, keine Löcher, kein Drama.
+13:31 me: Und Schnitzel dazu, so ein Vereinsheim mit Holzvertäfelung, das riecht man richtig.
+13:36 2: Jetzt hab ich Hunger. Gibt's eigentlich noch die Lebkuchen in der Küche?
+13:41 1: Äh, da liegt noch die Packung.
+13:44 me: Die Packung, sagt er. Das klingt sehr leer, wie du das sagst.
+13:49 1: Es sind noch die mit ohne Schokolade da.
+13:53 2: Also keine.
+13:57 1: Wollten wir nicht noch über die Zeiterfassung reden?
+14:01 me: Ja, aber das machen wir, wenn Torben da ist. Ich finde, wir sollten das alte Tool ablösen, aber das ist nur meine Meinung. #time
+14:13 2: Ich hätte da Meinungen. Viele. #time
+14:17 1: Können wir auf nächste Woche schieben. #time
+14:20 me: Machen wir. Nächste Woche Zeiterfassung, mit Torben. #time
+14:27 me: Und noch eins, bitte tragt eure Urlaubstage für nächstes Jahr ein, ich brauche das bis zum elften für die Planung. #vacation
+14:37 1: Oh, ja. #vacation
+14:39 2: Mache ich. #vacation
+14:43 me: Gut, dann allen eine gute Woche.
+14:46 1: Tschau.
+---
+title: nordwind|schnittstelle|speichenwerk|datavis|bestand|kapazität|weekly
+decision: april @bike
+decision: bowling @party
+task Leyla|Sprecher 2: produktseite | mittwoch @design
+task Jonas|Sprecher 1: datavis|schnittstelle|bestand | morgen|mittag @stock
+task Ich: speichenwerk|fahrrad | heute @bike
+task Ich: vertrag|kiesel | donnerstag @kiesel
+fact: bestand|staffelpreise einmal|täglich|nachts|live|extra|zweite @erpdaily,stock
+open: zeiterfassung @time
+not: rust
+not: latein
+not: neu sonntag
+notdecision: zeiterfassung|tool
+notask: komplett neu
+notask: torben:
+step any 2026-11-30..2026-11-30: speichenwerk|april|fahrrad @bike
+step any 2026-11-30..2026-12-03: vertrag|kiesel @kiesel
+stepnot: datavis
+stepnot: produktseite
+stepnot: bowling|reservier
+ask: Ab wann können wir für Speichenwerk arbeiten und warum nicht früher? = april nordwind|märz|kapazität
+ask: Was hat Torben zur Schnittstelle gesagt? = nicht|nichts|kein

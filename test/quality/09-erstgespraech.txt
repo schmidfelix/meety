@@ -1,0 +1,41 @@
+event: Kennenlernen Praxis Dr. Lohmann
+date: 2026-12-09 17:30
+guests: Dr. Sabine Lohmann
+---
+0:02 others: Lohmann, guten Abend.
+0:05 me: Guten Abend, Frau Doktor Lohmann, Mia Berg von Hellblau. Passt es gerade?
+0:12 others: Ja, der letzte Patient ist gerade raus. Ich habe eine Viertelstunde.
+0:19 me: Das reicht. Erzählen Sie mir doch kurz, worum es geht.
+0:24 others: Wir haben eine Webseite, die ist von zweitausendvierzehn, mein Neffe hat die gemacht. Und man kann auf dem Handy, also man kann da nichts lesen. #old
+0:39 me: Das kenne ich.
+0:42 others: Und ich hätte gerne eine Online-Terminbuchung. Die Kollegin in der Bismarckstraße hat das auch. #booking
+0:52 me: Haben Sie da schon ein System im Blick? Es gibt ja fertige, Doctolib zum Beispiel. #booking
+1:00 others: Doktor Lipp, ja, die rufen hier ständig an. Hundertfünfzig Euro im Monat ungefähr. Ich weiß nicht, ob ich das will, auch wegen der Daten. #booking
+1:14 me: Verstehe ich. Man müsste auf jeden Fall schauen, was mit Ihrer Praxissoftware zusammenarbeitet. Welche haben Sie?
+1:22 others: Oh, da fragen Sie mich was. Med irgendwas. Medistar? Ich glaube Medistar. Da müsste ich meine Mitarbeiterin fragen. #software
+1:36 me: Kein Problem, das eilt nicht.
+1:40 others: Was würde denn so eine Webseite kosten, so über den Daumen?
+1:46 me: Für eine Praxis in Ihrer Größe zwischen sechs- und neuntausend Euro. Ohne Terminbuchung. #price
+1:55 others: Puh. Ich hatte an zweitausend gedacht. #price
+2:01 me: Für zweitausend bekommen Sie einen Baukasten, und das kann auch völlig in Ordnung sein, ehrlich. #price
+2:10 others: Das ist nett, dass Sie das so sagen. Also, vielleicht machen wir es doch gleich richtig. Oder, hm. Ja, doch, machen wir. Machen wir es richtig, dann nehme ich das für sechstausend. #flip
+2:27 me: Sehr gerne. Ich kann Ihnen das, ... #flip
+2:30 others: Wobei, nein, warten Sie, ich muss das erst mit meinem Mann besprechen, der macht die Finanzen. Vergessen Sie, was ich gesagt habe, ich melde mich. #husband
+2:43 me: Gar kein Problem. Überlegen Sie in Ruhe. Soll ich mich in ein paar Wochen noch mal melden? #husband
+2:51 others: Nein, nein, ich melde mich bei Ihnen. Im Januar. #husband
+2:57 me: In Ordnung. Wenn Sie möchten, schauen Sie sich so lange die Praxis Seidel an, die Seite haben wir gemacht. #ref
+3:07 others: Seidel, in Bargteheide? Den kenne ich, mit dem war ich im Studium. #ref
+3:14 me: Ach, wie schön.
+3:17 others: Gut, dann, ich melde mich. Schönen Abend noch.
+3:21 me: Ihnen auch, danke für den Anruf.
+---
+title: praxis|webseite|website|lohmann
+max: 14
+fact: 6|sechs 9|neun @price
+fact: 2|zweitausend @price
+open: mann|januar|meldet @husband
+notdecision:
+not: beauftragt
+notask: ich:
+stepnot:
+ask: Hat Frau Lohmann uns beauftragt? = nein|noch|nicht

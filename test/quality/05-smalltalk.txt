@@ -1,0 +1,30 @@
+event: Kurzer Check-in
+date: 2026-12-03 16:00
+guests: Anna Hoffmann
+---
+0:02 me: Hallo Anna!
+0:04 others: Hi Mia. Du, ich habe eigentlich gar nichts.
+0:09 me: Ich auch nicht. Wie war das Wochenende?
+0:13 others: Schön. Wir waren auf dem Weihnachtsmarkt in Lüneburg, das ist wirklich, also das ist traumhaft da. Aber voll.
+0:25 me: Oh ja, da war ich vor zwei Jahren. Habt ihr diese Kartoffelpuffer gegessen?
+0:32 others: Natürlich. Zwei Portionen. Mein Mann drei.
+0:38 me: Vernünftig.
+0:42 others: Und bei dir?
+0:45 me: Ruhig. Ich habe endlich das Regal aufgebaut, das seit August im Flur stand.
+0:53 others: Respekt. Bei uns steht so was seit zwei Jahren.
+0:59 me: Man gewöhnt sich dran, man hängt dann irgendwann eine Jacke drüber.
+1:05 others: Genau. Du, bei euch läuft alles?
+1:09 me: Ja, alles im Plan. Bei euch auch? #plan
+1:12 others: Ja, alles gut. Der Ben ist erkältet, aber sonst. #plan
+1:19 me: Gute Besserung an ihn.
+1:22 others: Richte ich aus. Wir müssten mal wieder zusammen Mittag essen.
+1:28 me: Unbedingt. Im neuen Jahr dann.
+1:32 others: Ja, im neuen Jahr. Also dann, bis Dienstag!
+1:36 me: Bis Dienstag, tschüss!
+---
+max: 4
+notdecision:
+notask:
+stepnot:
+ask: Was haben wir beschlossen? = nichts|keine|nicht
+briefnone:

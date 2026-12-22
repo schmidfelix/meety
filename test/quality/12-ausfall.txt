@@ -1,0 +1,54 @@
+event: Notfall Shop Kiesel
+date: 2026-12-19 08:40
+guests: Jonas Reuter, Torben Finke
+---
+0:02 me: Morgen, danke, dass ihr am Samstag rangeht. Der Shop von Kiesel ist weg, seit ungefähr sieben. #down
+0:12 1: Ich bin schon drauf. Die Platte ist nicht voll, das ist es diesmal nicht. #down
+0:20 2: Datenbank?
+0:22 1: Ja, die startet nicht. Irgendwas mit dem, warte. Da ist ein Update gelaufen heute Nacht, automatisch. #cause
+0:34 2: Das sollte da gar nicht an sein. Hatte ich ausgemacht. Dachte ich. #cause
+0:41 me: Erst mal egal, wer. Wie kriegen wir den wieder hoch?
+0:46 2: Zwei Möglichkeiten. Entweder die Sicherung von gestern Abend, dann fehlen die Bestellungen von heute Nacht. Oder ich gehe auf die alte Version zurück, das dauert länger, vielleicht eine Stunde. #options
+1:04 me: Wie viele Bestellungen wären das?
+1:07 1: Kann ich nicht sehen. Nachts, im Dezember, vielleicht zehn, zwanzig? #options
+1:14 me: Und wenn wir erst mal die Sicherung nehmen? Der Mayrhofer dreht durch, heute ist der letzte Samstag vor Weihnachten. #options
+1:25 2: Geht, aber dann sind die weg. Oder wir holen die nachher aus den Mails, da geht ja jede Bestellung auch als Mail raus. #options
+1:36 me: Dann machen wir das, Sicherung jetzt einspielen, Bestellungen aus den Mails nachtragen. #restore
+1:45 1: Halt, halt, warte. Der Zahlungsanbieter, die haben die Zahlungen ja schon. Wenn die Bestellungen dann neue Nummern kriegen, passt das nicht mehr zusammen. #payment
+1:58 2: Stimmt. Mist. Nee, dann alte Version. #rollback
+2:03 me: Okay, dann nicht die Sicherung. Torben, du gehst auf die alte Version zurück. #rollback
+2:11 2: Bin dran. Halb zehn ist realistisch, dass er wieder läuft. #rollback
+2:18 me: Halb zehn. Ich rufe den Mayrhofer jetzt an und sage ihm das. #call
+2:26 1: Soll ich eine Hinweisseite hinstellen? So, wir sind gleich wieder da? #page
+2:31 me: Ja, bitte, sofort. #page
+2:34 1: Zwei Minuten. #page
+2:52 1: Ist online, die Seite. #page
+2:58 me: Super. Und Montag müssen wir dann schauen, warum das Update überhaupt lief, und ob das bei den anderen Kunden auch an ist. #check
+3:10 2: Das prüfe ich, bei allen Servern. Bis Montagmittag habt ihr eine Liste. #check
+3:18 me: Danke. Dann brauchen wir auch noch einen Bericht für Kiesel, was passiert ist, der hat ja jetzt den großen Vertrag mit den vier Stunden. #report
+3:30 1: Den vier Stunden Reaktionszeit, da sind wir locker drin. #report
+3:35 me: Trotzdem. Den Bericht schreibe ich, Dienstag soll er den haben. Torben, dafür brauche ich deine Liste. #report
+3:45 2: Kriegst du. #report
+3:48 1: Wir könnten auch einfach alle Updates für immer abschalten.
+3:52 2: Genau, und das Internet gleich mit.
+3:55 me: Nach Weihnachten gerne. Okay, los, ich telefoniere. Schreibt mir, wenn er läuft. #call
+4:02 2: Mache ich.
+---
+title: kiesel|ausfall
+heldout:
+decision: alte|vorherige|ältere version @rollback
+task Torben|Sprecher 2: server|update|prüf|kunden|liste | montag @check
+task Ich: bericht | dienstag @report
+fact: update @cause
+fact: 9:30|9.30|halb zehn|09:30 @rollback
+notdecision: bestellungen nachtragen
+not: internet
+not: für immer
+notask: hinweisseite
+notask: abschalten
+step any 2026-12-21..2026-12-22: bericht @report
+stepnot: hinweis
+stepnot: liste
+ask: Warum haben wir nicht die Sicherung eingespielt? = zahlung|bestell
+brief: bericht
+brief: liste|server|update

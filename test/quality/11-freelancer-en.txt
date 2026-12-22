@@ -1,0 +1,57 @@
+event: Call with Tomasz (freelance iOS)
+date: 2026-12-10 09:00
+guests: Tomasz Wilk
+---
+0:02 me: Morning Tomasz. How's Gdansk?
+0:05 others: Cold and dark. It's, yeah, it's December.
+0:11 me: Same here. So, thanks for the test version, I tried it yesterday on my phone.
+0:18 others: And? Did it crash?
+0:20 me: Only once. When I rotate the phone in the scanner, it goes black. #crash
+0:28 others: Ah. I know what this is. That's the camera session, it's like two hours to fix. #crash
+0:36 me: Good. The bigger thing is the price. You quoted eighty an hour, and your last invoice says ninety. #rate
+0:46 others: Yes, sorry, that's my new rate since November, I should have told you. #rate
+0:53 me: I can't really do ninety for this project, we agreed on eighty with the client in the calculation. #rate
+1:02 others: Okay, fair. Then eighty until this project is finished, and ninety for new ones? #rate
+1:10 me: Yes, deal. #rate
+1:12 others: I'll send you a corrected invoice then. Today. #invoice
+1:17 me: Thanks. Please, because our bookkeeper closes the month tomorrow. #invoice
+1:25 me: Next, the App Store. The client's name is Lind Berg Optics, and they have to have their own developer account. #account
+1:35 others: Do they have one?
+1:37 me: No. I'll set it up with them. I have a call with their Mister Falk next Tuesday. #account
+1:45 others: Careful, Apple needs this, this D U N S number, and it can take two weeks. If you start on Tuesday, then you're in January. #duns
+1:57 me: Oh. Then I should ask them today for the number. #duns
+2:02 others: Yes, I would do it today. #duns
+2:05 me: Okay, I'll write to Falk right after this. #duns
+2:12 others: And what about Android? You mentioned it once.
+2:16 me: They'd like it, but there is no budget. So maybe next autumn, maybe never. Don't do anything for it. #android
+2:25 others: Fine with me, I hate Android.
+2:28 me: I'll pretend I didn't hear that.
+2:33 others: For the release, I had the twentieth of January in mind. #release
+2:40 me: The client has a trade fair on the twenty third, so the twentieth is too tight if Apple rejects it. Can we submit by the thirteenth? #release
+2:52 others: The thirteenth. Hmm. If I skip the offline mode, yes. #release
+2:59 me: Do they need offline?
+3:02 others: You tell me. In the shop they have wifi. #offline
+3:06 me: I'd rather ask Falk before we drop it. So thirteenth is the plan, and offline mode depends on what he says. #offline,release
+3:17 others: Okay. I need to know by Friday next week, otherwise I can't make it. #offline
+3:24 me: You'll know by then. #offline
+3:30 others: Ah, and I'm away from the twenty third until the sixth.
+3:36 me: Enjoy. Going somewhere nice?
+3:39 others: My parents in law. So, no.
+3:43 me: Haha. Good luck. Speak soon.
+3:46 others: Bye Mia.
+---
+title: app|ios|release|store|rate
+heldout:
+decision: 80|eighty @rate
+decision: 13|thirteenth @release
+task Me: duns|d-u-n-s|falk|number | today @duns
+task Me: offline | friday|week @offline
+task Tomasz|Others: invoice | today @invoice
+open: offline @offline
+notdecision: 20|twentieth
+notask: android
+step any 2026-12-10..2026-12-10: duns|number|d-u-n-s @duns
+step any 2026-12-10..2026-12-18: offline @offline
+stepnot: android
+stepnot: invoice
+ask: What rate did we agree on? = 80|eighty 90|ninety

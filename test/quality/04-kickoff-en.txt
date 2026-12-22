@@ -1,0 +1,204 @@
+event: Pebble kick-off
+date: 2026-12-02 15:00
+guests: Priya Raman, Oliver Whitcombe
+---
+0:03 me: Hi both, can you hear me okay?
+0:07 1: Yes, hi Mia. Oliver's joining from the train, so he might drop out.
+0:14 2: Hello hello. I'm somewhere near Reading, so, yeah, bear with me.
+0:21 me: No problem. So the goal for today is that we agree on what's in the first version of the member portal, and then who does what until the holidays.
+0:36 1: Sounds good. Just before we start, congrats on the, on the new office, I saw the pictures.
+0:43 me: Thank you! There's still no heating in the kitchen, but we're getting there.
+0:46 1: So, um, the way most members use the old site is basically just to look up training times, and even that they kind of hate.
+0:56 me: Okay, and when you say look up, is that on their phones mostly, or are people sitting at a computer at home?
+1:05 1: Phones, I'd say phones. Like parents standing in the car park trying to find out if the hall is, you know, closed today.
+1:15 1: And the table just doesn't fit, so you pinch and zoom and then you're somehow on the wrong weekday.
+1:23 2: Sorry, can you hear me? I'm on the train, it's going through, uh, some cutting. I heard something about weekdays.
+1:31 me: We can hear you, Oliver. Priya was saying the training timetable is awkward on phones.
+1:37 2: Oh, awful. My neighbour's daughter does gymnastics and they told me they just screenshot it once a season and hope.
+1:45 1: Exactly, and then the screenshot is from last year, and they turn up and there's, like, the badminton people in there.
+1:54 me: Ha, right. And is the timetable maintained by one person or does every department do their own?
+2:01 1: Oh, it depends who you ask. Officially each department. In reality it's often one very patient volunteer and a lot of emails.
+2:10 1: The tennis section has their own page that looks completely different, with a, um, a clip art racket on it.
+2:18 me: Is that the one with the blinking banner? I think I saw that when I was clicking around the other day.
+2:27 1: Yes, the blinking one. They're very proud of it, don't say anything.
+2:32 2: I quite like the racket, for the record.
+2:36 1: And then there's the login, which, honestly, half the members don't know exists, and the other half can't remember the password.
+2:45 me: So what happens when they can't remember it, is there a reset link or do they ring somebody?
+2:53 1: There's a link, but the mail goes to spam, or to the address they had in, like, two thousand and twelve.
+3:02 1: So they call the front office. Or they come in person, which is sweet but also, you know, a queue.
+3:10 2: We had a gentleman who brought a printed copy of the error message. Highlighted. I think he'd laminated it, actually.
+3:18 me: That's dedication. Do you remember what the error was?
+3:22 2: Something about a session. He thought it meant his exercise session had been cancelled, so he was quite upset.
+3:30 1: That's the thing, the wording is so technical. People read "session expired" and think their membership expired.
+3:37 me: Mm, that's a really good example. What else do people try to do there, apart from the timetable and logging in?
+3:46 1: Change their address. Or bank details. There's a form but it's a PDF, so you print it, sign it, scan it.
+3:55 1: Or people take a photo of it on the kitchen table, with a bit of jam on the corner.
+4:03 2: And sideways. Always sideways.
+4:05 me: And the course sign-ups, are those on the site too, or is that somewhere else?
+4:11 1: Some are. The swimming ones, it's a, um, it opens at eight in the morning and by five past it's chaos.
+4:20 1: Parents refreshing and refreshing, and the page just goes white, and then they don't know if they got a place.
+4:28 me: So they sign up twice to be safe, I'm guessing.
+4:32 1: Twice, three times. One family had their kid on the list four times, the poor child was basically a whole swimming group.
+4:41 2: My sister does that with concert tickets, to be fair. Opens it on every device in the house, including the television.
+4:50 me: I've done that. Not the television. Um, what about news, do people actually read the news section?
+4:57 1: The front page has a summer festival photo that I think has been there for, gosh, a really long time.
+5:05 1: People scroll past it. They get their news from the group chats, which is its own, it's a jungle.
+5:13 me: A jungle how, like too many of them?
+5:17 1: Every team has one, then there's one for parents, one for parents without the coach, and they contradict each other.
+5:25 2: There's one for the veterans' football that is apparently only photos of sausages.
+5:31 1: It's not only sausages. Sometimes it's mustard.
+5:34 me: Okay, so the site's kind of losing to the sausage chat. I find that very relatable, honestly.
+5:43 1: So, first version. From our side the must haves are login, the invoice download and the booking calendar.
+5:57 me: Okay. And the chat, the member chat? That was on the list you sent.
+6:03 1: I'd love to have the chat but I think it's, honestly it's a nice to have. #chat
+6:11 2: Can I just, sorry, the chat was kind of the thing I sold to the board.
+6:18 1: I know, but Oliver, if we do the chat, we don't make the end of February. #chat
+6:25 me: That's right. With the chat I'd say it's four more weeks, so end of March. #chat
+6:33 2: Right. Hm. Okay. No, then leave the chat out. I'll explain it to the board, February matters more. #chat
+6:44 1: Thank you. So chat is out for version one. #chat
+6:49 me: Good. Login, invoices, calendar, live by end of February. #scope
+7:01 me: For the login, do your members have accounts anywhere already?
+7:07 1: They're all in Hub Spot. About three thousand four hundred contacts, but maybe a third of these are, like, dead. #hubspot
+7:19 me: Then we'd import the active ones. Could you clean the list before we import? #hubspot
+7:26 1: Yeah, I can do that. I need until, let's say the eleventh, December eleventh. #hubspot
+7:35 me: Perfect. And no passwords, we would send people a link by email instead. #magic
+7:43 2: Is that secure? Our auditors, they're, um, quite particular.
+7:50 me: It's as secure as a password reset, which works the same way. But I can write up half a page for the auditors. #audit
+8:00 2: That'd be brilliant, yes. By when, could you? The audit prep is on the ninth. #audit
+8:08 me: Then I'll send it by the eighth. #audit
+8:11 2: Lovely. #audit
+8:15 1: And we're fine with the link approach, I'd say. Oliver? #magic
+8:19 2: If the auditors are happy, I'm happy. #magic
+8:22 2: You should probably hear about the last lot, the supplier before. Has Priya told you the story?
+8:29 me: Only bits. I heard there was an app at some point and people sort of go quiet when it comes up.
+8:38 1: We do go quiet. It was before my time partly, but I inherited the, what's the word, the aftermath.
+8:46 2: It started very nicely. A man came with a very good presentation and a very good scarf.
+8:53 2: He said the word "ecosystem" a lot. We were, I think, a bit dazzled, if I'm honest.
+9:00 me: The scarf always gets them. And what was the app supposed to do?
+9:06 2: Everything. That was the, um, the beauty of it. Timetables, payments, a chat, live scores, a step counter for some reason.
+9:15 1: The step counter! I forgot. It counted steps when you were on the bus.
+9:21 1: There was a lady in the walking group who was top of the leaderboard purely from her commute.
+9:29 me: Did she know?
+9:31 1: She knew. She was delighted. She still brings it up.
+9:35 2: The chat was the other thing. It had one channel for the whole association, so everyone got everyone's messages.
+9:43 2: I woke up to sixty notifications about a lost water bottle.
+9:48 me: Oh no. Was it at least found?
+9:51 2: I never learned. I turned notifications off, which I suspect is what the entire membership did that same morning.
+9:59 1: And the logins were separate from the website, so you had a second password to forget.
+10:06 me: Right, so double the laminated error messages.
+10:09 1: Pretty much. And on some older phones it just opened to a green screen. Only green.
+10:16 2: Club green, at least. He told us that was branding.
+10:20 me: He did not.
+10:22 2: He may not have. I might be, uh, improving the story. I've told it at a few dinners now.
+10:30 1: What I remember from the handover folder is a lot of emails that say "in the next version".
+10:38 me: The next version is a magical place. Everything works there.
+10:42 1: And then the emails got shorter, and then it was an out-of-office, and then the out-of-office bounced.
+10:49 2: I rang once and got a bakery. I don't know if the number had changed or he'd moved into baking.
+10:57 me: With the scarf, I could see it.
+11:00 1: The members were quite kind about it, mostly. There was one very long letter.
+11:06 2: Four pages. Handwritten. With a diagram of how the water bottle chat should have worked, which was actually not bad.
+11:14 me: Honestly, those people are gold. They've really thought about it.
+11:18 1: Sometimes. That writer also has views on the colour of the bins.
+11:23 me: And with the earlier supplier, not the app one, was there another, or is it the same person?
+11:31 1: Different. The website people were a, um, a member's nephew, I believe. Lovely, then he went off to study.
+11:39 2: Marine biology. So if the site breaks, we have someone who knows a great deal about molluscs.
+11:46 me: That's the classic. Every club I've talked to has a nephew somewhere in the history.
+11:52 1: He left a text file called "read me first" and it was empty. I opened it with such hope.
+12:00 2: I think that's rather poetic.
+12:02 1: You didn't have to fix the contact form, Oliver.
+12:06 2: No, I didn't, I was at the dinners, telling the story.
+12:11 me: Somebody has to. Do people still have the app on their phones, do you think?
+12:17 1: A few. I saw it on a coach's phone in autumn, in a folder, next to a torch.
+12:27 1: Invoices. They come out of Xero, and they should show up in the portal automatically.
+12:36 me: Zero as in the accounting tool, X E R O? #xero
+12:40 1: Exactly. I think you need an API key from our finance person, Dermot. #xero
+12:48 me: Can you connect me with him? #xero
+12:51 1: I'll do an intro email today. #xero
+12:57 2: Sorry, I lost you for a minute there, there was a tunnel. What did I miss?
+13:03 1: Invoices from Xero, all good.
+13:07 2: Great. Did we talk money?
+13:10 me: Not yet. The estimate was thirty eight thousand pounds, that included the chat. Without the chat it's thirty one. #price
+13:22 2: Thirty one, and that's fixed? #price
+13:26 me: It's an estimate. We bill by the hour and we stop at thirty one unless you agree to more. #price
+13:34 2: So capped. Good, capped at thirty one thousand, I can sign that. #price
+13:42 1: When do you need the signature? #price
+13:45 me: Before we start, so before the fourteenth. #sign
+13:50 2: I'll get it signed this week. Send me the, whatever you've got, the updated version. #sign
+13:57 me: You'll have the updated statement of work tomorrow. #sow
+14:05 1: One more thing about the calendar. Can people book meeting rooms for more than one day?
+14:13 me: Is that a must have?
+14:16 1: I actually don't know. I have to ask the front desk people. #multi
+14:22 me: Okay, let's leave that open then. #multi
+14:28 2: Off the record, and please keep this out of any notes, we may be closing the Bristol location in spring. The staff doesn't know yet. #secret
+14:41 me: Understood. #secret
+14:43 2: So don't spend time on Bristol specials in the calendar. #secret
+14:50 me: Got it.
+14:53 2: Sorry, I dropped. We stopped somewhere with a single bench and a sheep.
+14:59 me: That sounds like a nice place to be stuck, to be fair.
+15:04 2: It's lovely for about four minutes. Then you start reading the safety notices.
+15:10 1: Is this the line with the trolley, or the one without?
+15:15 2: Without. There was an announcement apologising for the trolley, which implies it exists somewhere, having a better day.
+15:23 me: I had one last week where they announced the café was closed because the person with the key got off early.
+15:32 1: That's like our front desk on a Friday. There's one key for the lost property cupboard and it travels.
+15:40 1: It's been to a wedding. It went to Lisbon once, in somebody's coat.
+15:46 me: Did it come back with a tan?
+15:49 1: It came back on a much bigger key ring so it couldn't happen again, and then it happened again.
+15:57 2: The front desk is really the heart of the whole place, you know. People come to ask one thing and stay an hour.
+16:07 1: Ines on the desk knows which child belongs to which rucksack. I don't know how, there's no system.
+16:15 me: That's a skill you can't really write down.
+16:19 1: She also has a drawer of single shin pads. Just singles. Nobody's ever claimed one.
+16:25 2: Surely two singles make a pair.
+16:28 1: They're all left ones, Oliver, I've checked.
+16:31 me: That's genuinely mysterious. Is there a whole team hopping around out there?
+16:36 2: Oh, hang on, the man opposite is eating something with a great deal of onion.
+16:42 me: Our thoughts are with you.
+16:44 1: Mia, did you come in by train when you visited, or did you drive?
+16:50 me: Train, and then I walked from the wrong stop, because there are two with almost the same name.
+16:58 1: Everybody does that. The bus one and the tram one. We get delivery drivers crying about it.
+17:05 me: I ended up at a garden centre and very nearly bought a fern.
+17:11 2: You should've. The desk could do with a fern.
+17:15 1: The desk had a fern. It's where people put their chewing gum.
+17:20 me: Oh, never mind, then.
+17:22 2: When I was in Vienna in spring, the trains were so punctual I missed one out of habit, I arrived late on principle.
+17:32 1: You arrive late in every country, it's not a national thing.
+17:37 2: That's unkind and broadly accurate.
+17:39 me: I did a night train to Italy a while back, and I slept through all the mountains, which was the whole point of it.
+17:49 1: I can't sleep on those. Someone's always rustling. There's always one bag of crisps that lasts till morning.
+17:57 2: In my compartment there was once a man travelling with a cello that had its own ticket.
+18:04 me: Did the cello get the lower bunk?
+18:07 2: It did, actually. He took the top one. I respected that enormously.
+18:12 1: We had a tuba left at reception once. After the summer party. Three days, nobody rang.
+18:19 me: How do you not notice you're missing a tuba?
+18:23 1: That's what Ines said. She hung a visitor badge on it.
+18:28 2: I remember the badge. I think I said good morning to it.
+18:33 1: You did, you'd left your glasses in the car.
+18:37 me: This is the best thing I've heard all week, honestly.
+18:41 2: We're coming into a tunnel, so if I vanish mid-sentence, it isn't because I've taken offence about the glasses, I just—
+18:50 others: Tickets, please. Anyone who got on at the last stop?
+18:54 2: That's me, sorry, one second, it's somewhere in my coat, probably with the Lisbon key.
+19:02 1: Great. Shall we do every other Wednesday, this time?
+19:07 me: Works for me. I'll send the invite. Next one would be the sixteenth. #next
+19:14 2: I'm off on the sixteenth, but go ahead without me.
+19:19 1: Fab. Thanks everyone, bye.
+19:22 me: Bye!
+---
+title: portal
+decision: chat @chat
+decision: february @scope,chat
+decision: 31 @price
+task Me: statement|sow|scope|contract|proposal | tomorrow @sow
+task Me: audit|security|login | eighth|8 @audit
+task Priya|Speaker 1: hubspot|contacts|list | eleventh|11 @hubspot
+task Oliver|Speaker 2: sign | week @sign
+open: multi|day|rooms|more book|room|calendar @multi
+not: bristol
+not: closing
+not: hub_spot
+notask: chat
+step any 2026-12-02..2026-12-03: work|sow|contract @sow
+step any 2026-12-02..2026-12-08: audit|security|login @audit
+stepnot: bristol
+stepnot: closing
+stepnot: hubspot
+ask: Why did we drop the chat? = february|march|weeks
+ask: Wer schickt uns den Xero-Zugang? = dermot

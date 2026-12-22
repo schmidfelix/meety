@@ -523,6 +523,16 @@ pub fn write(conn: &mut Connection, ask: &Ask, event: &Event, h: &History) -> Re
     Ok(true)
 }
 
+/// Everything from the meetings to the points, for `quality`.
+#[cfg(test)]
+pub fn points(conn: &mut Connection, ask: &Ask, event: &Event, now: i64) -> Result<Vec<Point>> {
+    let only = |conn: &Connection| gather(conn, std::slice::from_ref(event), now).map(|mut all| all.pop());
+    if let Some((_, history)) = only(conn)?.filter(|(_, h)| !h.meetings.is_empty()) {
+        write(conn, ask, event, &history)?;
+    }
+    Ok(only(conn)?.map_or(vec![], |(upcoming, _)| upcoming.points))
+}
+
 /// Written by others: names only, and neither too many nor too long.
 pub fn about_event(event: &Event) -> String {
     let short = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(120).collect::<String>();

@@ -1,0 +1,56 @@
+event: Telefonat Gartenmarkt Kiesel
+date: 2026-11-24 14:30
+guests: Hr. Mayrhofer (Gartenmarkt Kiesel)
+---
+0:02 me: Berg, Hellblau, guten Tag.
+0:05 others: Guten Tag Frau Berg, Meierhofer hier vom Gartenmarkt Kiesel. Ich hoffe, ich störe nicht.
+0:12 me: Nein, gar nicht, wir waren ja verabredet. Wie geht es Ihnen, Herr Mayrhofer?
+0:19 others: Ach, viel zu tun. Weihnachtsbaumverkauf, Sie können es sich vorstellen. Wir haben zwölfhundert Nordmanntannen auf dem Hof stehen.
+0:34 me: Das riecht bestimmt gut.
+0:37 others: Das riecht sehr gut, aber man kriegt das Harz nicht mehr von den Händen. Also, weshalb ich anrufe, der Wartungsvertrag. Der läuft ja aus.
+0:52 me: Genau, zum einunddreißigsten Dezember. Ich habe Ihnen da ja zwei Varianten geschickt. #ends
+1:01 others: Ja, die habe ich hier liegen. Einmal hundertneunzig im Monat und einmal zweihundertsechzig. Was ist denn da jetzt der Unterschied, das habe ich ehrlich gesagt nicht ganz verstanden.
+1:18 me: Bei der kleinen Variante machen wir die Updates und die Datensicherung. Bei der großen kommt dazu, dass wir bei einem Ausfall innerhalb von vier Stunden reagieren, auch am Samstag. #variants
+1:36 others: Samstag ist für uns der wichtigste Tag. Im Frühjahr, wenn da der Shop steht, das ist eine Katastrophe. Letztes Jahr im April, Sie erinnern sich.
+1:50 me: Ich erinnere mich sehr gut, ja.
+1:54 others: Da haben wir bestimmt achttausend Euro verloren an dem Tag. Also dann die große. Das ist, zweihundertsechzig ist netto, nehme ich an? #big
+2:09 me: Netto, ja. Und Laufzeit zwölf Monate, danach monatlich kündbar. #term
+2:17 others: Gut. Dann machen wir das so. Schicken Sie mir den Vertrag? #big
+2:23 me: Ja. Den mache ich fertig, Sie haben ihn bis nächsten Donnerstag. #contract
+2:31 others: Nächsten Donnerstag, das ist der, äh, übermorgen oder der dritte? #contract
+2:37 me: Der dritte Dezember. Übermorgen schaffe ich nicht. #contract
+2:42 others: Alles gut, dritter reicht. Ich muss den dann nur noch vor den Feiertagen unterschreiben, meine Frau muss auch mit drauf. #contract
+2:58 others: Dann hätte ich noch was. Unsere Öffnungszeiten auf der Seite sind falsch. Da steht im Dezember bis achtzehn Uhr, wir haben aber bis zwanzig Uhr auf, bis zum dreiundzwanzigsten. #hours
+3:16 me: Oh, das sollte schnell weg. Bis zwanzig Uhr, auch samstags? #hours
+3:22 others: Samstags auch, ja. Sonntag zu. Das wäre schön, wenn das heute noch ginge, da rufen dauernd Leute an. #hours
+3:33 me: Das mache ich direkt nach unserem Telefonat, das ist in fünf Minuten erledigt. #hours
+3:40 others: Wunderbar.
+3:44 others: Und dann, das ist jetzt keine Eile, mein Sohn liegt mir in den Ohren wegen so einer App. Wo die Leute Pflanzen fotografieren und dann sagt die App, was das ist. #app
+4:02 me: Das gibt es natürlich schon fertig, von anderen. Ich würde da ehrlich gesagt kein Geld reinstecken. #app
+4:12 others: Genau das habe ich ihm auch gesagt! Gut, dass Sie das sagen. Dann ist das Thema durch. #app
+4:20 me: Grüßen Sie ihn.
+4:23 others: Mache ich. Ach so, und wegen der Rechnung vom Oktober, da stand noch die alte Adresse drauf, wir sind ja jetzt Kieselweg vierzehn. Nicht mehr vier. #address
+4:38 me: Vierzehn, notiert. Brauchen Sie die Rechnung noch mal neu? #address
+4:43 others: Ja, unser Steuerberater ist da pingelig. Der Herr Doktor Brandt. Bis Ende des Monats bräuchte der das. #invoice
+4:54 me: Bekommen Sie. Dann schicke ich Ihnen die korrigierte Rechnung bis zum Dreißigsten. #invoice
+5:03 others: Prima. Dann war es das von mir. Einen schönen Advent, falls wir uns nicht mehr hören.
+5:10 me: Ihnen auch, und gute Verkäufe. Wiederhören!
+5:13 others: Wiederhören.
+---
+title: wartung|kiesel
+decision: 260 @big
+task Ich: vertrag | donnerstag|dezember|3.12|03.12 @contract
+task Ich: rechnung | dreißigsten|30|monat|november @invoice
+fact: 31|dezember|jahresende|ende läuft|aus|endet|ablauf|zum @ends
+fact: 20|zwanzig uhr|öffnung @hours
+not: meierhofer
+notdecision: 190
+not: übermorgen
+notask: app
+step any 2026-11-24..2026-12-03: vertrag @contract
+stepnot: app
+stepnot: advent
+ask: Was kostet die Wartung und was ist enthalten? = 260 vier|4 samstag
+ask: Bis wann muss der Vertrag da sein? = 3|dritte
+brief: vertrag
+brief: rechnung

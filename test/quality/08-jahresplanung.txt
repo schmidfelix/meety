@@ -1,0 +1,330 @@
+event: Jahresplanung 2027
+date: 2026-12-11 09:00
+guests: Henrik Lindner, Dörte Lamprecht
+---
+0:05 me: So, wir haben eine Stunde. Dörte, du hast die Zahlen, magst du anfangen?
+0:12 2: Ja. Also Stand Ende November, Umsatz sechshundertzwölftausend, geplant waren fünfhundertachtzig. Das ist schön. #revenue
+0:26 1: Hört, hört.
+0:29 2: Nicht so schön ist, was übrig bleibt. Wir liegen bei neun Prozent, und wir wollten fünfzehn. #margin
+0:41 me: Woran liegt das?
+0:44 2: An den Festpreisen. Ich habe das mal für die großen Projekte nachgerechnet, wir waren im Schnitt achtzehn Prozent über den Stunden, die wir angeboten haben. #fixed
+0:47 me: Also ich hab neulich nochmal drüber nachgedacht, warum das bei uns eigentlich immer, also wirklich immer, länger dauert als man so im Kopf hat.
+1:06 1: Ja das ist so ein Klassiker, ne, man sitzt da und denkt, ach, das ist doch nur eine kleine Seite.
+1:22 2: Ich seh das ja immer erst hinten raus, wenn die Stunden bei mir ankommen und ich denk, huch.
+1:38 me: Dieses Huch kenn ich, das hör ich dann durch zwei Türen.
+1:48 2: Na durch eine, die andere steht ja immer offen wegen der, äh, wegen der Luft.
+1:59 1: Beim Schulverein zum Beispiel, das war doch am Anfang so eine Sache mit fünf Seiten und einem Kalender.
+2:15 me: Fünf Seiten, ja. Und dann kam raus, dass jede AG ihre eigene Unterseite haben wollte.
+2:27 1: Jede AG. Die Schach AG, die Garten AG, die, was war das, die Imker.
+2:39 2: Die Imker gab's doch gar nicht mehr, oder? Da war doch nur noch der eine Vater mit dem Kasten.
+2:54 me: Genau, aber der eine Vater hatte sehr viele Fotos.
+3:02 1: Sehr viele Fotos von Bienen, alle unscharf, und alle sollten in die Galerie.
+3:14 me: Und dann der Vorstand, der hat ja alle zwei Monate gewechselt, gefühlt. Da war immer jemand neues der sagte, also ich hätte das anders.
+3:34 1: Ja und die trafen sich nur abends, einmal im Monat, und wenn da jemand krank war, dann lag das eben.
+3:50 2: Ich weiß noch, dass die Rechnung an eine Adresse ging, wo keiner mehr wohnte. Die kam dreimal zurück.
+4:05 me: Oh Gott, stimmt.
+4:09 1: Und das Lustige ist, technisch war da nichts dran. Also wirklich gar nichts. Das war alles das Drumherum.
+4:25 me: Das Drumherum ist halt das Projekt, das ist so mein Eindruck inzwischen.
+4:35 2: Bei meiner Schwester im Kindergarten ist das genauso, die reden seit dem Frühjahr über ein neues Klettergerüst.
+4:49 1: Na gut, ein Klettergerüst muss wenigstens halten.
+4:55 me: Eine Webseite eigentlich auch, Henrik.
+4:58 1: Ja, ja. Du weißt was ich meine.
+5:04 me: Beim Zahnlabor war es ja anders, da war es nicht das Gremium, da war es diese eine Schnittstelle.
+5:20 1: Oh, die Schnittstelle. Da krieg ich heute noch so ein Zucken am Auge.
+5:32 2: Das war die mit der alten Software, wo der Hersteller nie ans Telefon ging?
+5:44 1: Genau die. Die Dokumentation war ein PDF von zweitausendschlag, halb Englisch, halb irgendwas.
+5:56 me: Und der Chef vom Labor hat immer gesagt, das hat der Neffe damals in einem Nachmittag angeschlossen.
+6:09 1: Der Neffe. In jedem Projekt gibt es einen Neffen.
+6:17 2: Hat der Neffe eigentlich mal existiert, habt ihr den je gesehen?
+6:27 me: Nie. Der war wie so ein Fabelwesen, der war immer gerade in Australien.
+6:39 1: Und dann exportiert das Ding die Auftragsnummern mit führenden Nullen, aber nur manchmal. Nur bei Kronen, glaub ich.
+6:55 me: Bei Brücken. Kronen waren sauber.
+6:59 1: Siehst du, ich hab's schon verdrängt.
+7:04 2: Für mich sah das von außen so aus, als hättet ihr wochenlang auf eine einzige Zahl gestarrt.
+7:18 1: Haben wir auch. Das beschreibt es eigentlich ganz gut.
+7:26 me: Ich glaub, was mich da so, also, was da hängen geblieben ist, man schätzt immer den Weg den man kennt.
+7:42 1: Und nie den Weg wo man sich verläuft, weil den kennt man ja noch nicht.
+7:54 me: Das ist fast schon philosophisch für vor dem Mittag.
+8:02 1: Ich hatte zwei Kaffee, da kommt sowas.
+8:07 2: Mein Vater hat beim Hausbau immer gesagt, alles mal zwei und dann nochmal den Keller dazu.
+8:21 me: Den Keller dazu, das ist gut. Bei uns ist der Keller dann die Texte.
+8:33 1: Die Texte, die vom Kunden kommen sollten. Die ewig kommen sollten.
+8:43 2: Und dann kommen sie als Foto von einem Ausdruck.
+8:51 me: Schräg fotografiert, mit Daumen im Bild. Das Zahnlabor hatte sogar einen Kaffeefleck drauf.
+9:03 1: Den haben wir ja fast mit abgetippt.
+9:10 1: Dann lass uns doch gar keine Festpreise mehr machen. #fixed
+9:18 me: Gar keine ist hart. Nordwind hätte das nie so unterschrieben. #fixed
+9:27 2: Mein Vorschlag wäre, Festpreis nur noch bis zwanzigtausend, und darüber nach Aufwand mit Deckel. #cap
+9:41 1: Damit kann ich leben. #cap
+9:44 me: Ich auch. Dann gilt das ab Januar für alle neuen Angebote. #cap
+9:47 me: Apropos schwierig, ich musste gestern an den Herrn mit dem Möbelhaus denken, fragt mich nicht warum.
+10:02 1: Oh nein. Jetzt hast du ihn ausgesprochen, jetzt ruft er an.
+10:13 2: Ich hab seine Nummer noch im Kopf, das ist das Schlimme, ich kann meine eigene kaum.
+10:28 me: Der hat ja immer sonntags geschrieben. Sonntags, so kurz vor dem Tatort.
+10:39 1: Mit Betreff in Großbuchstaben. Und im Text stand dann nur, siehe Betreff.
+10:50 2: Und bei jeder Rechnung wollte er wissen, was eine Stunde ist.
+11:01 me: Wie, was eine Stunde ist?
+11:06 2: Na ob da die Pause drin ist. Er hat mich das wirklich gefragt, zweimal.
+11:19 1: Ich fand am schönsten, als er das Logo größer wollte und dann beschwert hat, dass es so groß ist.
+11:37 me: Und er hat gesagt, das haben Sie doch so entschieden.
+11:45 1: Ich hatte die Mail noch, wo er das selbst schreibt, aber das hat ihn null interessiert.
+12:01 2: Manche Leute lesen ihre eigenen Mails nicht, das ist wie so ein, wie ein fremder Mensch für die.
+12:18 me: Menschlich war der gar nicht so übel, wenn man ihn gesehen hat. Nur schriftlich halt.
+12:32 1: Persönlich hat er Kekse hingestellt. Die guten, mit Schokolade.
+12:40 2: Die hat er aber auch wieder weggestellt, als es um Geld ging.
+12:51 me: Stimmt, die Dose ging einfach vom Tisch. Das war so ein Moment.
+13:02 1: Und dann kam ja die Geschichte, dass sein Schwager jemanden kennt, der das für dreihundert macht.
+13:18 me: Dreihundert alles inklusive, mit Hosting, Fotos und, ich glaub, Seele.
+13:26 2: Lebenslang, hat er gesagt. Lebenslang Pflege.
+13:33 1: Ich frag mich bei sowas immer, wessen Leben.
+13:42 me: Diese Billigdinger, ich versteh ja, warum Leute da hingehen. Wenn man selber nicht sieht, was der Unterschied ist.
+13:59 1: Ja, von vorne sieht das erstmal gleich aus. Bild, Menü, Knopf.
+14:10 2: Das ist wie bei Steuerberatern, meine Nachbarin macht alles mit so einer App und ist glücklich bis Post kommt.
+14:28 me: Bis Post kommt, genau.
+14:32 1: Es gab doch diesen Anbieter mit dem Baukasten, der überall Plakate hatte, an jeder Bushaltestelle.
+14:46 me: Mit dem grinsenden Bäcker.
+14:50 1: Der Bäcker, ja. Ich hab den Bäcker gehasst, der sah so entspannt aus.
+15:03 2: Vielleicht hatte der wirklich eine gute Seite.
+15:10 1: Dörte, bitte. Auf welcher Seite stehst du.
+15:17 2: Ich mein ja nur, ein Bäcker braucht Öffnungszeiten und wo er ist.
+15:28 me: Da ist auch was dran, ehrlich gesagt. Manche brauchen wirklich nicht mehr.
+15:39 1: Und die anderen merken es erst, wenn sie was ändern wollen und keiner geht ran.
+15:52 me: Wie bei der Physiopraxis, die kam dann mit so einem Zugang, für den niemand mehr das Passwort hatte.
+16:09 2: Die mit dem Hund am Empfang?
+16:16 me: Ja, Bruno oder Benno. Der Hund war sehr nett, die Zugangsdaten waren weg.
+16:29 1: Ich glaub, Preisvergleich ist halt das Einfachste, was man vergleichen kann. Alles andere ist so weich.
+16:45 me: Vertrauen kannst du schlecht in eine Tabelle schreiben.
+16:53 2: Ich kann alles in eine Tabelle schreiben, das heißt nur nicht, dass es stimmt.
+17:07 1: Das sollte man auf eine Tasse drucken.
+17:13 me: Der Möbelherr hätte gefragt, was die Tasse kostet.
+17:22 2: Und ob die Pause drin ist.
+17:30 me: Stundensatz. Wir sind seit drei Jahren bei hundertfünf.
+17:38 1: Ich würde auf hundertfünfundzwanzig gehen.
+17:43 2: Hundertfünfundzwanzig ist mehr, als die meisten Kunden mitmachen, glaube ich. Hundertfünfzehn.
+17:55 1: Na gut, dann, hundertzwanzig?
+18:00 me: Hundertzwanzig für neue Kunden, okay. Und Bestandskunden? #rate
+18:08 2: Bestandskunden hundertfünfzehn, ab April, und wir kündigen das im Januar an. #rate
+18:17 1: Ja. #rate
+18:18 me: Gut, so machen wir das. Hundertzwanzig neu, hundertfünfzehn für die alten ab April. #rate
+18:29 2: Ich schreibe den Brief an die Bestandskunden, den Entwurf habt ihr bis zum achten Januar. #letter
+18:32 1: Habt ihr das gesehen, mein Onkel hat sich jetzt von so einer KI eine Speisekarte für seinen Geburtstag machen lassen.
+18:56 me: Und, war sie gut?
+19:03 1: Sah toll aus. Nur stand beim Nachtisch ein Gericht, das es glaub ich auf der Erde nicht gibt.
+19:27 2: Was denn?
+19:34 1: Irgendwas mit Quittenschaum an, äh, an gerösteter Stille. So ähnlich.
+19:46 me: Geröstete Stille würd ich sofort bestellen.
+19:55 2: Ich nutz das ja manchmal für so Formulierungen, wenn ich jemanden höflich ans Bezahlen erinnern will.
+20:17 me: Und wird es höflich?
+20:23 2: Sehr höflich. So höflich, dass ich denk, da zahlt keiner.
+20:36 1: Das ist ja das Ding, es klingt alles so glatt, so nach Hotelrezeption.
+20:55 me: Ich finde, man erkennt es inzwischen. Diese drei Sachen hintereinander, schnell, einfach, zuverlässig.
+21:13 1: Und am Ende immer noch so ein Fazit, falls man es nicht begriffen hat.
+21:32 me: Was ich mich frage, ob den Kunden das auffällt, oder nur uns, weil wir den ganzen Tag draufgucken.
+21:57 2: Mir fällt es auf und ich guck nicht den ganzen Tag drauf.
+22:12 me: Siehst du, das ist interessant.
+22:19 1: Also beim Programmieren, ich sag mal, manchmal ist es wie ein sehr schneller Praktikant, der nie sagt, weiß ich nicht.
+22:43 me: Wobei die neueren das schon öfter sagen, hab ich das Gefühl.
+22:59 1: Ja, stimmt, ist besser geworden. Vor zwei Jahren war das noch wilder.
+23:15 2: Mein Sohn lässt sich Mathe erklären davon, und dann erklärt er es mir, und dann versteht es keiner.
+23:39 me: Aber er redet wenigstens mit dir über Mathe.
+23:52 2: Das ist der Vorteil, ja.
+23:58 1: Ich hab mit einem vom Stammtisch geredet, der sagt, in fünf Jahren baut keiner mehr Webseiten.
+24:20 me: Das hat vor zehn Jahren auch einer gesagt, wegen der Baukästen.
+24:35 1: Und vor zwanzig wegen irgendwas anderem, ja. Ich weiß nur nicht, ob es diesmal nicht doch anders ist.
+25:00 me: Bin ich ehrlich zwiegespalten. An manchen Tagen denk ich, super, endlich weniger Fleißarbeit.
+25:19 1: Und an den anderen?
+25:25 me: An den anderen denk ich, die Fleißarbeit hat auch die Miete bezahlt.
+25:41 2: Die hat sie sehr zuverlässig bezahlt, kann ich bestätigen.
+25:53 1: Ich glaub, das Zuhören bleibt. Also rausfinden, was die Leute eigentlich wollen, weil das wissen die selber nicht.
+26:18 me: Der Schulverein wusste es nicht, und da hätte auch keine Maschine geholfen.
+26:34 1: Doch, die hätte dem Imker einfach noch mehr Bienen erzeugt.
+26:46 2: Bloß nicht.
+26:52 me: Neulich hat mir jemand im Zug erzählt, ihre Firma beantwortet Beschwerden damit, und die Kunden antworten auch damit.
+27:17 1: Dann streiten sich zwei Programme und die Menschen gehen Mittag essen.
+27:33 me: Eigentlich kein schlechtes Modell.
+27:39 2: Bis eins von den Programmen eine Gutschrift verspricht.
+27:51 1: Da spricht die Buchhaltung.
+27:58 2: Die Buchhaltung spricht, weil sie es dann ausbaden darf, rein theoretisch.
+28:13 me: Was mich eher wundert, wie schnell man sich dran gewöhnt. Am Anfang Staunen, jetzt meckert man, wenn es drei Sekunden braucht.
+28:41 1: Wie beim WLAN im Flugzeug. Ein Wunder, und alle schimpfen.
+28:54 2: Ich hab noch nie WLAN im Flugzeug gehabt.
+29:06 me: Du verpasst nichts, es ist wie bei uns im Besprechungsraum.
+29:20 1: Büro. Der Vermieter will eine Antwort, ob wir verlängern. #office
+29:29 me: Bis wann müssen wir das sagen? #office
+29:33 1: Einunddreißigster Januar, danach verlängert sich das automatisch um drei Jahre. #office
+29:44 2: Drei Jahre, oh Gott.
+29:47 me: Wir brauchen eigentlich weniger Platz. Aber umziehen will ich auch nicht. #office
+29:56 1: Ich könnte ihn fragen, ob wir das hintere Zimmer abgeben können. Dann wären das vierhundert Euro weniger im Monat. #office
+30:09 me: Ja, frag ihn das bitte, noch vor Weihnachten, damit wir im Januar entscheiden können. #office
+30:18 1: Mache ich. #office
+30:21 2: Kann jemand bitte mal hören, was die Heizung da macht? Die klopft seit heute früh.
+30:40 1: Das ist nicht Klopfen, das ist eine Botschaft.
+30:53 me: Ich dachte erst, jemand steht vor der Tür. Bin zweimal aufgestanden.
+31:09 2: Und in meinem Zimmer gluckert sie, so wie ein Magen.
+31:21 1: Im Homeoffice hab ich dafür den Nachbarn mit dem Laubbläser. Der hat keine Jahreszeit, der bläst immer.
+31:44 me: Auch jetzt, ohne Laub?
+31:50 1: Er findet welches. Er ist sehr begabt.
+32:00 me: Ich kann zu Hause ja irgendwie nur am Küchentisch, und dann räum ich plötzlich die Spülmaschine aus.
+32:22 2: Das ist bei mir die Wäsche. Ich hab noch nie so gefaltete Handtücher gehabt wie in der Zeit damals.
+32:48 1: Ich mag das eigentlich, morgens in Socken, keiner sieht's.
+33:01 me: Man sieht es, wenn du die Kamera kippst.
+33:14 1: Das war einmal.
+33:20 2: Zweimal. Einmal waren es die mit den Enten.
+33:33 1: Die Enten sind ein Geschenk, da kann ich nichts für.
+33:46 me: Ich merk aber schon, dass ich die Leute vermisse, wenn ich drei Tage nur zu Hause bin. Also sogar euch.
+34:11 2: Sogar. Danke.
+34:18 me: Du weißt schon. Dieses Nebenbei, was man so mitkriegt.
+34:31 1: Ja, wenn Dörte seufzt, weiß ich, irgendein Beleg fehlt.
+34:44 2: Es fehlt immer irgendein Beleg. Ich seufze auf Vorrat.
+34:56 me: Und die Kaffeemaschine, was ist eigentlich mit der, die macht so ein Geräusch wie ein Moped.
+35:19 1: Die lebt ihr eigenes Leben. Gestern wollte sie dreimal hintereinander entkalkt werden.
+35:35 2: Die will immer entkalkt werden, wenn ich davorstehe. Bei euch nie.
+35:51 1: Sie spürt, dass du Ordnung magst.
+36:01 me: Ich drück da einfach so lange, bis was rauskommt.
+36:13 2: Deswegen ist sie so, Mia. Deswegen.
+36:23 me: Möglich. Ich steh dazu, dass ich keine Ahnung von der habe.
+36:39 1: Der Kaffee selber ist ja gut, seit den neuen Bohnen, den Bohnen aus der Rösterei da am Kanal.
+37:05 2: Die riechen nach Schokolade, finde ich.
+37:14 me: Für mich riechen die nach Kaffee.
+37:24 1: Banausin.
+37:30 2: Insgesamt find ich die Stimmung gerade eigentlich nett, so ruhig. Weniger dieses Gerenne.
+37:50 me: Ja? Ich hatte im Herbst schon das Gefühl, alle ein bisschen dünnhäutig.
+38:06 1: Im Herbst war ich auch dünnhäutig, da hat mein Rücken gesponnen und ich hab's an der Maus ausgelassen.
+38:31 2: Die Maus hat man bis nach vorne gehört.
+38:44 me: Und jetzt, der Rücken?
+38:51 1: Geht. Ich sitz manchmal auf diesem Ball und komm mir vor wie im Geburtsvorbereitungskurs.
+39:10 2: Du rollst damit auch weg, das hab ich gesehen.
+39:23 1: Der Boden ist schief, das ist nicht meine Schuld.
+39:35 me: Der Boden ist wirklich schief, da rollt mir der Stift immer Richtung Fenster.
+39:55 2: Alle Stifte liegen unter der Heizung. Vielleicht klopft die deswegen.
+40:08 1: Die Heizung sammelt Kugelschreiber und ruft um Hilfe.
+40:20 me: Mir ist vor allem kalt an den Füßen und heiß am Kopf, egal wie man die dreht.
+40:43 2: Das ist ein Altbau, der hat eine Persönlichkeit.
+40:56 1: Eine schwierige. Wie der Möbelherr, nur mit Rohren.
+41:10 me: Einstellung. Ich hätte gerne noch jemanden für die Entwicklung. #hire
+41:18 2: Bei neun Prozent, Mia. #hire
+41:23 me: Ich weiß. Aber Jonas ist am Limit. #hire
+41:29 1: Lass uns doch bis nach dem ersten Quartal warten. Wenn wir im März über zwölf Prozent sind, stellen wir ein. #hire
+41:41 2: Das finde ich gut. #hire
+41:43 me: Hm. Ja, okay, einverstanden. Im April schauen wir auf die Zahlen, über zwölf Prozent schreiben wir die Stelle aus. #hire
+41:46 me: Wisst ihr noch die Messe in der Stadthalle, wo wir direkt neben dem Stand mit den Whirlpools waren?
+42:12 1: Wie könnte ich das vergessen. Dieses Blubbern, den ganzen Tag.
+42:25 2: Ich hab danach Prospekte gefunden, in meiner Tasche, von Whirlpools. Ich hab gar keinen Garten.
+42:45 me: Und unsere Gummibärchen waren um elf alle.
+42:55 1: Weil die Kinder vom Whirlpoolstand die geholt haben, systematisch.
+43:08 me: Gesprochen haben wir, glaub ich, vor allem mit anderen Ausstellern.
+43:22 1: Und mit dem Herrn, der wissen wollte, ob wir auch Drucker reparieren.
+43:38 2: Habt ihr ihm geholfen?
+43:45 1: Ich hab ihm geraten, ihn aus und wieder an zu machen. Er war zufrieden.
+44:05 me: Die andere Messe, die in dem Hotel, da war es so leer, dass man die eigene Stimme gehört hat.
+44:31 1: Da hab ich den Rollup dreimal neu aufgestellt, nur um was zu tun.
+44:51 2: Das Rollup steht noch hinterm Schrank, mit dem alten Logo.
+45:04 me: Irgendwie mag ich das alte Logo inzwischen wieder.
+45:18 1: Das kommt mit dem Alter.
+45:24 me: Du hattest doch mal diese Podcast-Idee, mit den, wie hieß das, Geschichten aus dem Ticketsystem.
+45:44 1: Ach ja. Das war so eine Spinnerei auf der Rückfahrt, da war ich unterzuckert.
+46:04 2: Ich fand den Namen schön, der Neffe in Australien.
+46:17 me: Der Neffe in Australien, ja! Jede Folge ein Projekt, wo der Neffe irgendwas angeschlossen hat.
+46:37 1: Und keiner weiß, was. Fast wie ein Krimi.
+46:50 2: Darf man das überhaupt erzählen, die erkennen sich doch.
+47:04 me: Man müsste alles verfremden, aus dem Zahnlabor wird dann eine, weiß nicht, eine Käserei.
+47:24 1: Käserei ist gut. Die Schnittstelle zum Reifelager.
+47:34 me: Ich seh das schon, du mit so einer tiefen Stimme. Es war ein Dienstag, als der Export versagte.
+48:00 1: Meine Stimme ist auf Aufnahmen ganz hoch, das ist das Problem.
+48:17 2: Alle finden ihre Stimme schrecklich.
+48:23 me: Es gibt aber auch schon eine Million Podcasts von Agenturen, die sich selbst zuhören.
+48:43 1: Ja, zwei Leute sagen spannend und dann sagt der andere, voll spannend.
+49:00 2: Ich würd einen über Belege hören.
+49:10 1: Du wärst die Einzige.
+49:16 2: Es gibt mehr von uns, als du denkst. Wir sind nur leise.
+49:33 me: Belege und Bekenntnisse. Menschen erzählen, was sie in ihrer Hosentasche mitgewaschen haben.
+49:49 2: Da hätte ich Material für Jahre.
+49:59 1: Oder was mit Geräuschen, jede Folge errät man, ob es die Heizung oder die Kaffeemaschine ist.
+50:23 me: Das wär ehrlich gesagt das Originellste bisher.
+50:32 1: Meine Frau sagt, ich soll erstmal den Keller aufräumen, bevor ich Medienmogul werde.
+50:52 2: Wer will, kann ja beides schlecht machen.
+51:02 me: Auf der Messe hätte man sowas am Stand laufen lassen können, gegen das Blubbern.
+51:22 1: Gegen das Blubbern kommt nichts an. Das hör ich heute noch.
+51:39 2: Vielleicht ist das auch nur die Heizung.
+51:49 me: Die Messe mit den Whirlpools hatte jedenfalls die beste Bratwurst, das muss man ihr lassen.
+52:09 1: Die Bratwurst war überragend. Daran erinnere ich mich besser als an jedes Gespräch.
+52:30 2: Ich brauche von euch noch die Belege für Oktober und November, sonst kann ich den Abschluss nicht machen. Mia, bei dir fehlen elf Stück. #receipts
+52:43 me: Oh je. Ja. Bis wann? #receipts
+52:46 2: Bis Mittwoch, sonst gibt es Ärger mit dem Steuerberater. #receipts
+52:52 me: Kriegst du bis Mittwoch. #receipts
+53:05 1: Und das Leasing vom Auto, wollen wir das behalten? Ich fahre das kaum. #car
+53:15 me: Dann weg damit. #car
+53:18 2: Der Vertrag geht noch bis September, vorher rauskommen kostet uns ungefähr tausendachthundert. #car
+53:29 1: Ach so. Nee, dann behalten wir es bis September. #car
+53:35 me: Gut, bis September, und dann nicht verlängern. #car
+53:38 2: Bei uns gibt's an Heiligabend wieder Kartoffelsalat, und wieder Streit darüber, mit oder ohne Mayonnaise.
+53:46 me: Mit.
+53:49 1: Ohne. Essig und Brühe, alles andere ist Pampe.
+53:55 me: Das ist der Süden in dir.
+53:59 1: Meine Mutter kommt aus Schwaben, da ist das keine Meinung, das ist Gesetz.
+54:08 2: Mein Mann macht beide, dann sind alle beleidigt, weil es nach Kompromiss schmeckt.
+54:17 me: Bei uns ist es Raclette, seit die Kinder mitreden. Alle sitzen ewig und keiner wird fertig.
+54:27 1: Und die Wohnung riecht bis Ostern.
+54:32 me: Bis Pfingsten. Der Vorhang hat ein Gedächtnis.
+54:36 2: Kommt deine Schwester auch, Mia, die aus Hamburg?
+54:42 me: Sie sagt ja, aber sie sagt immer ja und dann ist was mit der Bahn.
+54:51 1: Mit der Bahn ist ja auch immer was. Ich saß mal vier Stunden bei Göttingen, neben einem Mann mit Tanne.
+55:02 2: Mit einer ganzen Tanne?
+55:05 1: So eine kleine, im Topf. Wir haben uns abgewechselt mit Halten.
+55:13 me: Das ist doch schon fast ein Weihnachtsfilm.
+55:17 1: Ein sehr langweiliger.
+55:20 2: Mein Vater besteht ja auf echten Kerzen, und daneben steht der Eimer. Seit Jahrzehnten der gleiche Eimer.
+55:30 me: Hat der Eimer schon mal was getan?
+55:35 2: Einmal. Eine Serviette. Er redet heute noch davon wie von einem Großbrand.
+55:42 1: Bei uns hat der Hund mal die Krippe ausgeräumt, das Jesuskind war drei Tage weg.
+55:51 me: Wo war es?
+55:54 1: Im Hausschuh von meinem Schwiegervater. Er ist reingeschlüpft und hat sehr geflucht, unpassend für den Anlass.
+56:04 2: Ach nee.
+56:07 me: Meine Oma hat immer Geschenke so gut versteckt, dass wir im Sommer noch welche gefunden haben.
+56:17 2: Das passiert mir auch. Ich hab vorhin überlegt, wo das Buch für meine Nichte ist, keine Ahnung.
+56:27 1: Hinter der Heizung, bei den Kugelschreibern.
+56:32 2: Sehr witzig.
+56:35 me: Und diese Tage zwischen den Jahren, da weiß ich nie, welcher Wochentag ist.
+56:43 1: Man isst Kekse um zehn Uhr morgens und nennt das Frühstück.
+56:51 2: Ich liebe das. Keine Post, keine Belege, nur Jogginghose.
+56:57 me: Meine Große will dieses Jahr unbedingt ein Puzzle mit tausend Teilen, in Wahrheit puzzle dann ich.
+57:07 1: Himmelteile. Zweihundert Stück einfach nur blau.
+57:11 me: Ich mag die blauen, da kann man nebenbei nicht denken.
+57:17 2: Meine Schwiegermutter schenkt wieder Socken, das ist so sicher wie nichts.
+57:24 1: Vielleicht welche mit Enten.
+57:27 me: Dann könnt ihr im Partnerlook in die Kamera kippen.
+57:33 2: Auf keinen Fall sieht irgendwer meine Füße in einer Kamera.
+57:39 1: Sagt sie jetzt. Wart mal ab, bis die Socken warm sind.
+57:46 me: Bei dem Wetter wär mir alles recht, was warm ist, sogar die mit Enten.
+57:55 2: Draußen ist ja nicht mal Schnee, nur so ein nasses Grau.
+58:02 1: Weiße Weihnacht hatte ich zuletzt als Kind, glaub ich, oder ich hab's mir eingebildet.
+58:11 me: Man erinnert sich immer an Schnee. Wahrscheinlich war's damals auch nur Matsch.
+58:20 me: Ich fasse mal zusammen. Festpreise nur bis zwanzigtausend, neue Stundensätze, Einstellung hängt an den zwölf Prozent, Büro klärt Henrik. #recap,cap
+58:36 1: Und ich kaufe eine Yacht.
+58:39 2: Vom Leasing.
+58:42 me: Schönes Wochenende euch!
+---
+title: planung|festpreis|2027|stundens|preise
+decision: festpreis 20 @cap,recap
+decision: 120 @rate
+decision: 115 @rate
+decision: 12 stelle|einstell|entwickl @hire,recap
+decision: september leasing|auto|wagen @car
+task Ich: beleg | mittwoch @receipts
+task Dörte|Sprecher 2: brief|schreiben|anschreiben|bestandskunden | 8|achten @letter
+task Henrik|Sprecher 1: vermieter|zimmer|büro | weihnachten @office
+fact: 612 @revenue
+fact: 9 15|fünfzehn @margin
+fact: 31|einunddreißigste büro|vermiet|mietvertrag|verlänger @office
+not: yacht
+not: 125
+notdecision: büro|zimmer
+notask: leasing
+notask: stelle
+max: 45
+step any 2026-12-11..2026-12-16: beleg @receipts
+stepnot: vermieter
+stepnot: brief
+stepnot: yacht
+ask: Ab wann und für wen gelten welche Stundensätze? = 120 115 april
+ask: Stellen wir jemanden ein? = 12 quartal|märz|april

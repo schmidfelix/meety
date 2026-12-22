@@ -578,6 +578,24 @@ pub fn answer(
     Ok(reply)
 }
 
+/// Asks in a new chat and returns the answer as the AI wrote it, for `quality`.
+#[cfg(test)]
+pub fn ask_once(
+    conn: &mut Connection,
+    dir: &Path,
+    scope: Scope,
+    question: &str,
+    ask: &Ask,
+) -> std::result::Result<String, String> {
+    let id: i64 = conn.query_row("SELECT coalesce(max(id), 0) + 1 FROM turns", [], |r| r.get(0)).unwrap();
+    let turn = Turn { id, question: question.into(), reply: Reply::None, as_of: None };
+    save_question(conn, id, &scope, &turn).unwrap();
+    match answer(conn, (dir, dir), (id, id), ask, &AtomicBool::new(false), |_, _| {}).unwrap() {
+        Reply::Failed(e) => Err(e),
+        _ => Ok(conn.query_row("SELECT answer FROM turns WHERE id = ?1", [id], |r| r.get(0)).unwrap()),
+    }
+}
+
 /// Every passage removed from a transcript: meeting, source, start and end.
 fn removed(conn: &Connection) -> Result<HashSet<(String, String, i64, i64)>> {
     let mut q = conn.prepare("SELECT meeting_id, source, start_ms, end_ms FROM removed")?;

@@ -1,0 +1,58 @@
+event: Jonas / Mia 1:1
+date: 2026-12-07 11:00
+guests: Jonas Reuter
+---
+0:03 me: So, Tür ist zu. Wie geht es dir?
+0:07 others: Ganz gut. Ein bisschen müde, die Kleine schläft gerade nicht.
+0:13 me: Oje. Zähne?
+0:15 others: Zähne, Husten, alles.
+0:21 me: Sag Bescheid, wenn du mal später anfangen willst, das ist wirklich kein Thema.
+0:28 others: Danke. Das würde tatsächlich helfen, also, wenn ich dienstags und donnerstags erst um zehn komme. #ten
+0:37 me: Dann machen wir das so, bis Ende Januar, und dann schauen wir noch mal. #ten
+0:44 others: Super, danke dir. #ten
+0:51 me: Du hattest geschrieben, du willst über die Weiterbildung reden.
+0:56 others: Ja. Es gibt da diese Konferenz in Wien, im Mai, die Webweiten. Drei Tage. Ticket ist sechshundertfünfzig, plus Hotel und Bahn, ich schätze insgesamt zwölfhundert. #vienna
+1:15 me: Was hättest du davon?
+1:18 others: Da geht es viel um Barrierefreiheit, und das brauchen wir ja jetzt bei jedem Kunden. Ich könnte das danach intern vorstellen. #vienna
+1:31 me: Finde ich gut. Ich kann dir das aber noch nicht zusagen, ich muss erst das Budget für nächstes Jahr machen. #vienna
+1:42 others: Klar. Der Frühbucherpreis geht bis zum fünfzehnten Januar. #vienna
+1:49 me: Okay. Dann bekommst du bis zum zehnten Januar eine Antwort von mir. #vienna
+1:56 others: Perfekt. #vienna
+2:04 me: Dann das Thema Gehalt, das steht ja auch jedes Jahr an.
+2:10 others: Ja. Ich hatte an fünf Prozent gedacht. #salary
+2:16 me: Fünf ist viel. Drei könnte ich mir sofort vorstellen, fünf nur, wenn du die Leitung für Nordwind technisch richtig übernimmst. #salary
+2:29 others: Das mache ich ja eigentlich schon.
+2:33 me: Stimmt auch wieder. Lass mich eine Nacht drüber schlafen. Wir reden am Mittwoch noch mal. #salary
+2:42 others: Okay. #salary
+2:48 me: Noch was, das bleibt bitte unter uns, Torben hat mir am Freitag gesagt, dass er zum März aufhört. Er will es dem Team selbst sagen, nächste Woche. #torben
+3:02 others: Oh. Oh nein. Okay. Wow. #torben
+3:06 me: Ja. Ich war auch erst mal, na ja. Schreib das bitte nirgends hin. #torben
+3:14 others: Klar. Das heißt aber, die Serverthemen landen dann bei mir? #torben
+3:20 me: Erst mal vielleicht, das weiß ich noch nicht. #torben
+3:29 others: Okay, dann, anderes Thema. Bei Nordwind bin ich ungefähr drei Tage hinter dem Plan, wegen der Bestände. Das hole ich aber über den Dezember wieder auf. #behind
+3:44 me: Soll ich mit Anna reden?
+3:47 others: Nein, noch nicht nötig. Wenn ich bis zum achtzehnten nicht aufgeholt habe, sage ich es dir. #behind
+3:56 me: Gut. Kannst du mir die Doku für die Schnittstelle noch hochladen? Leyla hat danach gefragt. #doc
+4:04 others: Ja, die liegt schon im Projektordner, seit gestern. #doc
+4:09 me: Ach, super, dann habe ich nichts gesagt. #doc
+4:14 others: Ich gehe mal wieder rüber, der Build ist kaputt.
+4:18 me: Wie immer. Bis später!
+---
+title: weiterbildung|konferenz|gehalt|wien|jonas
+decision: 10|zehn dienstag|dienstags @ten
+task Ich: konferenz|wien|weiterbildung | 10|zehnten|januar @vienna
+open: gehalt|prozent|5|3 @salary
+fact: drei|3 tage nordwind|plan|rückstand @behind
+not: torben
+not: hört auf
+not: kündig
+notdecision: konferenz|wien
+notask: doku|hochladen
+notask: anna
+step any 2027-01-01..2027-01-10: konferenz|wien|weiterbildung @vienna
+stepnot: torben
+stepnot: doku
+ask: Hat Jonas die fünf Prozent bekommen? = nein|noch|nicht|offen
+ask: Ist die Konferenz in Wien genehmigt? = nein|noch|nicht
+brief: konferenz|wien|weiterbildung
+brief: gehalt|prozent
