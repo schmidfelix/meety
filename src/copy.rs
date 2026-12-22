@@ -98,7 +98,7 @@ fn answer(answer: &str) -> ClipboardContent {
     let markdown = without_marks(answer);
     let html = html(&markdown);
     // What `Links::resolve` took the power of; in plain text it can do no harm.
-    let plain = markdown.replace("]\\(", "](").replace("]\\:", "]:").replace("\\<", "<");
+    let plain = markdown.replace("  \n", "\n").replace("]\\(", "](").replace("]\\:", "]:").replace("\\<", "<");
     ClipboardContent::new(plain).with_html(html)
 }
 

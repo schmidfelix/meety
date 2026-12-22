@@ -15,6 +15,7 @@ use rune_kit::{
     Button, ButtonVariant, Callout, ControlSize, IconButton, IconButtonVariant, Kit, Markdown, MarkdownStyle, Spinner,
     TextArea, glyphs,
 };
+use rune_markdown::{Event, Options, Parser};
 use rusqlite::{Connection, Transaction, TransactionBehavior, params};
 use serde_json::json;
 
@@ -188,7 +189,7 @@ fn load(conn: &Connection, hex_dir: &Path, chat: i64) -> Result<(Scope, Vec<Turn
         let reply = match (r.get::<_, Option<String>>(2)?, r.get(3)?) {
             (Some(answer), _) => {
                 links.read = read_versions(r.get(4)?);
-                Reply::Answer(links.resolve(&answer, true).into())
+                Reply::Answer(with_breaks(&links.resolve(&answer, true)).into())
             }
             (None, Some(error)) => Reply::Failed(error),
             (None, None) => Reply::None,
@@ -543,7 +544,7 @@ pub fn answer(
             // Smooth enough to read along.
             if shown.elapsed() > Duration::from_millis(50) {
                 shown = Instant::now();
-                show(Some(links.resolve(&so_far, false).into()), "Writing…");
+                show(Some(with_breaks(&links.resolve(&so_far, false)).into()), "Writing…");
             }
         }
         ai::Event::Tool(name) => {
@@ -578,10 +579,23 @@ pub fn answer(
             "UPDATE turns SET answer = ?2, error = NULL, versions = ?3 WHERE id = ?1",
             params![turn, text, serde_json::to_string(&used)?],
         )?;
-        Reply::Answer(resolved.into())
+        Reply::Answer(with_breaks(&resolved).into())
     };
     tx.commit()?;
     Ok(reply)
+}
+
+/// Lines stay lines, as in the closing of an email. Markdown would join them.
+fn with_breaks(answer: &str) -> String {
+    let (mut out, mut at) = (String::new(), 0);
+    for (event, range) in Parser::new_ext(answer, Options::ENABLE_TABLES).into_offset_iter() {
+        if event == Event::SoftBreak {
+            out += &answer[at..range.start];
+            out += "  ";
+            at = range.start;
+        }
+    }
+    out + &answer[at..]
 }
 
 /// Asks in a new chat and returns the answer as the AI wrote it, for `quality`.
@@ -1690,6 +1704,19 @@ mod tests {
         let _ = run(&conn, 2, 2);
         let left: i64 = conn.query_row("SELECT count(*) FROM turns WHERE chat_id = 2", [], |r| r.get(0)).unwrap();
         assert_eq!(left, 0);
+    }
+
+    #[test]
+    fn lines_of_an_answer_stay_lines() {
+        for (text, want) in [
+            ("Best regards\nFelicity", "Best regards  \nFelicity"),
+            ("- a\n  b\n- c", "- a  \n  b\n- c"),
+            ("One.\n\nTwo.  \nThree", "One.\n\nTwo.  \nThree"),
+            ("| A |\n|---|\n| b |\n\n```\nx\ny\n```", "| A |\n|---|\n| b |\n\n```\nx\ny\n```"),
+        ] {
+            assert_eq!(with_breaks(text), want);
+            assert_eq!(with_breaks(want), want, "only once");
+        }
     }
 
     #[test]
