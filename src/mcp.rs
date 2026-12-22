@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 
 use crate::db::{self, Brief, Result};
 use crate::ui::fold;
-use crate::{filing, live, summary};
+use crate::{filing, from_notes, live, summary};
 
 /// From this version on, every request carries the version and `initialize` is gone.
 const MODERN: &str = "2026-07-28";
@@ -231,7 +231,8 @@ fn tools() -> Value {
             "Read transcript",
             "The wording of a meeting as lines \"[mm:ss] Speaker: Text\", in full or from start to end. Long \
              transcripts come in parts: if the answer contains next_start, continue there with start. \
-             Nobody recorded a meeting with from_notes: it has the user's own notes instead, without times.",
+             Nobody recorded a meeting with from_notes: it has the user's own notes instead, without times; prepared \
+             are those from before it, which do not say whether something came up.",
             json!({ "id": id, "start": { "type": "string", "description": "mm:ss or h:mm:ss" },
                     "end": { "type": "string", "description": "mm:ss or h:mm:ss" } }),
             &["id"],
@@ -567,6 +568,10 @@ fn get_transcript(source: Source, arguments: Value) -> Result<Value> {
     if result["from_notes"] == true {
         let notes = live::notes(&conn, &a.id)?.map(|n| summary::markdown(&n.html));
         result["notes"] = notes.unwrap_or_default().trim().into();
+        let prepared = from_notes::prepared(&conn, &a.id)?;
+        if !prepared.is_empty() {
+            result["prepared"] = json!(prepared);
+        }
     }
     Ok(result)
 }

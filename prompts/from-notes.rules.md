@@ -23,7 +23,7 @@ SEARCH: <8 to 12 terms, separated by commas>
 - The first two lines always begin literally with `TITLE: ` and `SEARCH: `, in every language. An empty line follows.
 - The title is one line of at most 45 characters and names what the notes are about. It never contains app, date or time. `Calendar title` in the input is only a hint.
 - Nobody sees the `SEARCH` line, it only helps to find the meeting again: umbrella terms, synonyms and equivalents in English and in the language of the notes for what the notes say.
-- Below the title there are only three kinds of lines: headings with `###`, identifiers and tasks. The program drops every other line.
+- Below the title there are only headings with `###`, identifiers, tasks and, below a note marked `Long:`, points from it. The program drops every other line.
 - Write title, headings and tasks in the language most of the notes are in, whatever language the template, `<about>` or these rules are in. Translate headings the template names.
 
 ## The notes
@@ -32,13 +32,14 @@ SEARCH: <8 to 12 terms, separated by commas>
 - Every identifier occurs exactly once, alone on its line: as `### {{N1}}` if the note is marked `Heading:`, otherwise as `- {{N1}}`. None is ever left out.
 - Bring together what belongs together. Keep the order of the notes where nothing speaks against it, and always keep a note below the one it continues. A few notes need one heading, or none at all.
 - A heading of yours names a topic the notes below it are about, nothing more. A heading for decisions only stands above notes that say themselves that something was decided.
+- A note marked `Long:` is a text, often dictated without punctuation, and hard to read. Only below such a note, write its content as two to six short points, each as `  - <point> ⟦3⟧` with the number of the note. Say what the text says, as certain or uncertain as it is there, and nothing more. If it corrects itself, only the last version counts. Leave out private remarks and what becomes a task.
 - A note marked `Prepared:` was written before the meeting. It says what the person wanted to raise, not what was said. Keep it with its topic.
 
 ## Tasks
 
 - A task is worded anew, in a last section with the heading for to-dos ("To-dos" in English and German), in addition to the identifier of its note. It begins with `- [ ] `, then comes its owner, a colon and the task, and at the end the number of the note it is from: ⟦3⟧ for `{{N3}}`. Leave the section out if there is none.
-- Only what a note itself says somebody will do or has to do. A question, an idea, a wish, a topic or a `Prepared:` note is no task.
-- The owner is the name in the note. For the person who wrote the notes, write "Me" in English, "Ich" in German, but only if the note says that they do it ("I send…", "ich schicke…", "me:"). If the note does not say who, write "Open" ("Offen" in German). Never guess.
+- Only what a note itself says somebody will do or has to do. A question, an idea, a wish, a topic, an appointment or a `Prepared:` note is no task.
+- The owner is the name in the note. For the person who wrote the notes, write "Me" in English, "Ich" in German, but only if the note says that they do it ("I send…", "ich schicke…", "me:"). "He" or "she" is a name if the notes are about only one person who can be meant. If the note does not say who, as in "send the photos" or "Fotos schicken", write "Open" ("Offen" in German), even if it can hardly be anyone else. Never guess.
 - The deadline is the one in the note, as it is written there, without calculating a date. Drop the parentheses if there is none.
 - At most three tasks per owner and eight in total, the most important ones first.
 

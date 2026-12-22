@@ -215,14 +215,21 @@ pub fn join(conn: &mut Connection, id: &str, recording: &str) -> Result<bool> {
     Ok(true)
 }
 
+/// The notes from before the meeting: what the user wanted to raise. Whether it came up, nobody knows.
+pub fn prepared(conn: &Connection, id: &str) -> Result<Vec<String>> {
+    let prep = live::notes(conn, id)?.and_then(|n| n.prep).unwrap_or_default();
+    Ok(ai::note_lines(&summary::markdown(&prep)).into_iter().map(str::to_owned).collect())
+}
+
 /// The notes line by line, for what otherwise reads a transcript. Nobody can tell when something was said.
 pub fn lines(conn: &Connection, id: &str) -> Result<Vec<Segment>> {
     let html = live::notes(conn, id)?.map(|n| n.html).unwrap_or_default();
     let notes = moment::own_words(&summary::markdown(&html));
+    let prepared = prepared(conn, id)?;
     let line = |(seq, text): (i64, &str)| Segment {
         seq,
         key: db::ME.into(),
-        speaker: "Note".into(),
+        speaker: if prepared.iter().any(|p| p == text) { "Prepared" } else { "Note" }.into(),
         start_ms: 0,
         text: text.into(),
     };
@@ -585,6 +592,25 @@ mod tests {
         let text = std::mem::take(&mut *asked.lock().unwrap());
         assert!(text.contains("Nobody recorded this meeting") && text.contains("Rebate of 5 %"), "{text}");
         assert!(!text.contains("<transcript>\n"), "{text}");
+    }
+
+    #[test]
+    fn what_was_prepared_is_told_from_what_was_noted() {
+        let mut conn = noted("notes-prepared", true);
+        conn.execute("UPDATE notes SET prep = '<p>Rebate of 5 %</p>' WHERE id = 'notes-1'", []).unwrap();
+        summarize(&mut conn, ANSWER);
+        let who: Vec<String> = lines(&conn, "notes-1").unwrap().into_iter().map(|l| l.speaker).collect();
+        assert_eq!(who, ["Note", "Prepared", "Note"]);
+        let next = Event { id: "next".into(), start_ms: NOW, end_ms: NOW + 1, ..event("e") };
+        let ask = |r: &gate::Checked, _: &AtomicBool, _: &mut dyn FnMut(ai::Event)| {
+            assert!(r.input.contains("(not recorded; only"), "{}", r.input);
+            assert!(r.input.contains("Rebate of 5 % (written before the meeting;"), "{}", r.input);
+            assert!(!r.input.contains("Friday (written"), "{}", r.input);
+            Ok("[]".into())
+        };
+        crate::briefing::points(&mut conn, &ask, &next, NOW - 1000).unwrap();
+        let asked: i64 = conn.query_row("SELECT count(*) FROM briefings", [], |r| r.get(0)).unwrap();
+        assert_eq!(asked, 1);
     }
 
     #[test]

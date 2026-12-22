@@ -17,7 +17,7 @@ use crate::chat::Ask;
 use crate::db::{self, Meeting, Result, split_lines};
 use crate::gate::{self, About};
 use crate::ui::fold;
-use crate::{ai, filing, jobs, live, spelling, suggest, summary};
+use crate::{ai, filing, from_notes, jobs, live, spelling, suggest, summary};
 
 /// Points, and to-dos as long as there are none.
 const MAX_POINTS: usize = 3;
@@ -391,6 +391,7 @@ fn history(conn: &Connection, found: &[&Meeting], event: &Event) -> Result<Histo
         lines.iter_mut().for_each(|(text, _)| *text = spelling::corrected(text, &corrections));
         let source = |line| Source { meeting: m.id.clone(), version: transcript.version, line };
         let one_line = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+        let prepared = if m.from_notes { from_notes::prepared(conn, &m.id)? } else { vec![] };
         let (mut notes, mut excerpts) = (String::new(), String::new());
         let mut numbers: HashMap<Option<i64>, usize> = HashMap::new();
         for (text, cited) in lines.iter().take(MAX_LINES) {
@@ -414,6 +415,9 @@ fn history(conn: &Connection, found: &[&Meeting], event: &Event) -> Result<Histo
             }
 
             notes += &text.chars().take(500).collect::<String>();
+            if prepared.iter().any(|p| p == text.trim_start_matches([' ', '#', '-'])) {
+                notes += " (written before the meeting; not known whether it came up)";
+            }
             if !text.starts_with('#') {
                 let mut own = Vec::new();
                 for (i, source) in sources.into_iter().enumerate() {
@@ -433,8 +437,9 @@ fn history(conn: &Connection, found: &[&Meeting], event: &Event) -> Result<Histo
             }
             notes.push('\n');
         }
-        h.text +=
-            &format!("Meeting \"{}\", {}\n\nNotes:\n{notes}", one_line(&m.title), db::date_of(conn, m.started_at_ms)?);
+        let own = if m.from_notes { " (not recorded; only what the person noted down)" } else { "" };
+        let date = db::date_of(conn, m.started_at_ms)?;
+        h.text += &format!("Meeting \"{}\", {date}{own}\n\nNotes:\n{notes}", one_line(&m.title));
         h.text += &if excerpts.is_empty() { "\n".into() } else { format!("\nExcerpts:\n{excerpts}\n") };
         h.meetings.push(m.id.clone());
         if h.meetings.len() == MEETINGS {

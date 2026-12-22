@@ -22,6 +22,7 @@ Then test every point: would it be embarrassing or costly to have forgotten this
 - Write in the language of the notes. Address the person directly ("You promised …", "Du hast … zugesagt"), never as "Me". Translate other labels such as "Others" or "Speaker 1", or phrase the sentence without them.
 - Deadlines such as "by Friday" were said on the day of that meeting. Say so ("by the Friday after December 10") or leave them out if it would mislead.
 - Use only what is in the notes and excerpts. Do not conclude that something was not done: an open task is "still open as of" its meeting. Guests of the event were not necessarily in the earlier meetings.
+- Of a meeting that was not recorded, only short notes are left. Keep to what a note says, also in how certain it is, and do not combine two of them into a conclusion. What was written before the meeting is neither promised nor decided.
 - A point that rests on something you know from elsewhere, or that you cannot support, is left out.
 
 ## Evidence

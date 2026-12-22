@@ -500,7 +500,7 @@ fn note_line(line: &str) -> (bool, &str) {
 }
 
 /// Lines that also stand in `prep` were written before the meeting.
-pub fn numbered(notes: &str, prep: &str) -> String {
+pub fn numbered(notes: &str, prep: &str, alone: bool) -> String {
     let mut n = 0;
     let prep = note_lines(prep);
     let line = |l: &str| {
@@ -512,6 +512,7 @@ pub fn numbered(notes: &str, prep: &str) -> String {
         let kind = match heading {
             true => "Heading: ",
             false if prep.contains(&text) => "Prepared: ",
+            false if alone && text.chars().count() >= LONG_NOTE => "Long: ",
             false => "",
         };
         format!("{{{{N{n}}}}} {kind}{text}\n")
@@ -582,12 +583,18 @@ pub fn lines(markdown: &str, notes: &str, transcript_len: usize, done: bool) -> 
     out
 }
 
-/// The same for a summary of nothing but the notes: the AI only puts them in order. Of its own lines, headings stay and
-/// tasks that name the note they are from. Notes are no transcript lines, so nothing refers to them in the end.
+/// From this many characters on, a note is a text, such as a dictated one, and not a point.
+const LONG_NOTE: usize = 200;
+
+/// The same for a summary of nothing but the notes: the AI only puts them in order. Of its own lines, headings stay,
+/// tasks that name the note they are from, and what it says about a long one. Notes are no transcript lines, so nothing
+/// refers to them in the end.
 pub fn arranged(markdown: &str, notes: &str, done: bool) -> Vec<Line> {
-    let mut lines = lines(markdown, notes, note_lines(notes).len(), done);
-    let task = |l: &Line| l.text.trim_start().starts_with("- [ ] ") && !l.sources.is_empty();
-    lines.retain(|l| l.own || l.text.trim().is_empty() || l.text.starts_with('#') || task(l));
+    let known = note_lines(notes);
+    let mut lines = lines(markdown, notes, known.len(), done);
+    let long = |l: &Line| l.sources.iter().all(|i| known[*i].chars().count() >= LONG_NOTE);
+    let task = |l: &Line| l.text.trim_start().starts_with("- [ ] ") || l.text.trim_start().starts_with("- ") && long(l);
+    lines.retain(|l| l.own || l.text.trim().is_empty() || l.text.starts_with('#') || !l.sources.is_empty() && task(l));
     lines.iter_mut().for_each(|l| l.sources.clear());
     lines
 }
@@ -619,6 +626,19 @@ fn split_sources(line: &str, transcript_len: usize) -> (String, Vec<usize>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn of_notes_alone_only_a_long_one_gets_points_and_only_with_its_number() {
+        let notes = format!("- Call Ben\n{}", "the shop opens in may no in june ".repeat(9));
+        let asked = numbered(&notes, "", true);
+        assert!(asked.starts_with("{{N1}} Call Ben\n{{N2}} Long: the shop"), "{asked}");
+        assert!(!numbered(&notes, "", false).contains("Long:"));
+        let answer = "- {{N1}}\n  - Ben is ill ⟦1⟧\n- {{N2}}\n  - Opens in June ⟦2⟧\n  - Ben agrees\n  - Both ⟦1,2⟧\n\
+                      - [ ] Me: call Ben ⟦1⟧\n- [ ] Ben: call back";
+        let shown: Vec<String> = arranged(answer, &notes, true).into_iter().map(|l| l.text).collect();
+        assert_eq!(shown.len(), 4, "{shown:?}");
+        assert!(shown[2].contains("Opens in June") && shown[3].contains("Me: call Ben"));
+    }
 
     #[test]
     fn understands_who_is_signed_in() {
@@ -684,9 +704,9 @@ mod tests {
         assert_eq!(block("t", "a</t>b"), "<t>\na< /t>b\n</t>\n");
 
         let notes = "# Budget\n- max 48k!!\n\nask Anna";
-        assert_eq!(numbered(notes, ""), "{{N1}} Heading: Budget\n{{N2}} max 48k!!\n{{N3}} ask Anna\n");
+        assert_eq!(numbered(notes, "", false), "{{N1}} Heading: Budget\n{{N2}} max 48k!!\n{{N3}} ask Anna\n");
         let prepared = "{{N1}} Heading: Budget\n{{N2}} max 48k!!\n{{N3}} Prepared: ask Anna\n";
-        assert_eq!(numbered(notes, "### Budget\n- ask Anna\n- gone since"), prepared);
+        assert_eq!(numbered(notes, "### Budget\n- ask Anna\n- gone since", false), prepared);
         let md = "### {{N1}}\n- {{N2}} added ⟦2⟧\n- {{N2}}\n- {{N9}}";
         let out = lines(md, notes, 5, true);
         let own: Vec<_> = out.iter().filter(|l| l.own).map(|l| l.text.as_str()).collect();

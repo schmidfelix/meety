@@ -220,7 +220,7 @@ fn generate(
     let gone = |t: &summary::Task| rest.as_ref().is_some_and(|r| summary::rests_on_removed(&current, t.range.start, r));
     let done = summary::tasks(&current).into_iter().filter(|t| t.done && !gone(t));
     let done: Vec<_> = done.map(|t| t.text).collect();
-    let numbered = ai::numbered(&notes, &summary::markdown(&prep));
+    let numbered = ai::numbered(&notes, &summary::markdown(&prep), meeting.from_notes);
     if meeting.from_notes && numbered.is_empty() {
         db::fail_summary(conn, id, ai::NO_NOTES)?;
         return Ok(true);
