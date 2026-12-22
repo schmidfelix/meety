@@ -496,6 +496,7 @@ impl State {
         self.filter();
         // While searching, the first hit is chosen and Return opens it.
         self.cursor = self.searching().then_some(0);
+        self.today.chosen = None;
         tx.scroll_to_y(LIST, 0.0);
     }
 
@@ -537,14 +538,24 @@ impl State {
         self.meetings.iter().find(|m| m.id == id)
     }
 
-    /// Arrow keys: move the choice and keep it in view, without animation.
-    fn step(&mut self, by: isize, tx: &mut Tx) {
-        let Some(last) = self.ids().count().checked_sub(1) else { return };
-        let next = self.cursor.map_or(if by > 0 { 0 } else { last }, |i| i.saturating_add_signed(by).min(last));
-        self.cursor = Some(next);
+    /// Arrow keys: move the choice and keep it in view, without animation. The coming events above the list are part
+    /// of it, but not of a selection (`meetings`).
+    fn step(&mut self, by: isize, meetings: bool, tx: &mut Tx) {
+        let events: Vec<String> = match meetings {
+            true => vec![],
+            false => self.shown_events().into_iter().map(|u| u.event.id.clone()).collect(),
+        };
+        let Some(last) = (events.len() + self.ids().count()).checked_sub(1) else { return };
+        let event = self.chosen_event().and_then(|e| events.iter().position(|id| *id == e.id));
+        let at = self.cursor.map(|at| events.len() + at).or(event);
+        let next = at.map_or(if by > 0 { 0 } else { last }, |i| i.saturating_add_signed(by).min(last));
+        self.today.chosen = events.get(next).cloned();
+        self.cursor = next.checked_sub(events.len());
         tx.instant();
         if next == 0 {
             tx.scroll_to_y(LIST, 0.0);
+        } else if let Some(id) = &self.today.chosen {
+            tx.scroll_into_view_in(LIST, format!("event-{id}"));
         } else if let Some(id) = self.chosen_id() {
             tx.scroll_into_view_in(LIST, self.row_key(&id).into_owned());
         }
@@ -657,12 +668,17 @@ fn list_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     match ev.key {
         Key::Down | Key::Up => {
             let from = s.chosen_id();
-            s.step(if ev.key == Key::Down { 1 } else { -1 }, tx);
+            s.step(if ev.key == Key::Down { 1 } else { -1 }, ev.mods.shift, tx);
             if ev.mods.shift {
                 s.extend_marks(from);
             }
         }
         Key::Enter => {
+            if let Some(event) = s.chosen_event().cloned() {
+                tx.instant();
+                s.open_event(&event, tx);
+                return true;
+            }
             let Some(id) = s.chosen_id() else { return false };
             tx.instant();
             let all = id == search::ALL;

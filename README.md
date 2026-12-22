@@ -206,7 +206,7 @@ All others:
 | ⇧⌘I | meeting | details: event, times, title from the calendar |
 | ⇧⌘P | meeting | people and the names of the speakers |
 | ⌥⌘← and ⌥⌘→ | meeting | previous and next meeting of the series |
-| ↑ ↓, Return | list | choose and open; ⇧ with an arrow or a click selects several, ⌘ with a click one more, ⌘A all |
+| ↑ ↓, Return | list and coming events | choose and open; ⇧ with an arrow or a click selects several, ⌘ with a click one more, ⌘A all |
 | Esc | everywhere | close what is on top, else go back |
 | ⌘[ | everywhere | go back |
 | ⇧⌘B | everywhere | show or hide the sidebar |

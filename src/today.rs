@@ -27,13 +27,45 @@ pub struct Today {
     pub over: bool,
     /// The day the user folded (`false`) or unfolded, if it is not the one of today.
     ahead: Option<(String, bool)>,
+    /// The event chosen with the arrow keys, as long as no meeting is. See `State::chosen_event`.
+    pub chosen: Option<String>,
     /// Events the user folded (`false`) or unfolded.
     unfolded: HashMap<String, bool>,
     /// Recordings made for an event, by its identifier, until the import knows them.
     pub recorded: HashMap<String, String>,
 }
 
+impl Today {
+    /// Of the events of today and those of the next day, how many show at first. 0: that day is folded.
+    fn few(&self, height: f32) -> (usize, usize) {
+        // The list has to stay in view, also in the smallest window.
+        let few = if height < LOW { 1 } else { SHOWN };
+        let now = self.list.iter().filter(|u| u.day.is_none()).count();
+        let day = self.list.iter().find_map(|u| u.day.as_ref());
+        // Today comes first. The next day only takes room once today has little left to say, or on request.
+        let unfolded = self.ahead.as_ref().filter(|(of, _)| Some(of) == day);
+        let unfolded = unfolded.map_or(now == 0 || self.over, |(_, open)| *open);
+        (few, if unfolded { few.saturating_sub(now).max(1) } else { 0 })
+    }
+}
+
 impl State {
+    /// The events in the block, from top to bottom.
+    pub fn shown_events(&self) -> Vec<&Upcoming> {
+        if !self.at_all() || self.manage.tag.is_some() {
+            return Vec::new();
+        }
+        let (few, ahead) = self.today.few(self.height.get());
+        let shown = |few: usize| if self.today.all && few > 0 { usize::MAX } else { few };
+        let of = |ahead: bool| self.today.list.iter().filter(move |u| u.day.is_some() == ahead);
+        of(false).take(shown(few)).chain(of(true).take(shown(ahead))).collect()
+    }
+
+    pub fn chosen_event(&self) -> Option<&Event> {
+        let id = self.today.chosen.as_ref().filter(|_| self.cursor.is_none() && self.open.is_none())?;
+        self.shown_events().into_iter().map(|u| &u.event).find(|e| e.id == *id)
+    }
+
     pub fn set_today(&mut self, list: Vec<Upcoming>) {
         self.today.list = list;
         self.refresh_event();
@@ -70,14 +102,10 @@ pub fn block(s: &State, width: f32, height: f32, k: &Kit) -> Option<El> {
     if today.list.is_empty() || !s.at_all() || s.manage.tag.is_some() {
         return None;
     }
-    // The list has to stay in view, also in the smallest window.
-    let few = if height < LOW { 1 } else { SHOWN };
+    let (few, ahead_few) = today.few(height);
+    let unfolded = ahead_few > 0;
     // Only the next one that has something to say.
     let (now, ahead): (Vec<&Upcoming>, Vec<&Upcoming>) = today.list.iter().partition(|u| u.day.is_none());
-    // Today comes first. The next day only takes room once today has little left to say, or on request.
-    let unfolded = today.ahead.as_ref().filter(|(day, _)| ahead.first().is_some_and(|u| u.day.as_ref() == Some(day)));
-    let unfolded = unfolded.map_or(now.is_empty() || today.over, |(_, open)| *open);
-    let ahead_few = if unfolded { few.saturating_sub(now.len()).max(1) } else { 0 };
     let visible = now.iter().take(few).chain(ahead.iter().take(ahead_few));
     let first = visible.copied().find(|u| !points(u).is_empty()).filter(|_| height >= ROOMY);
     let next_up = now.first().filter(|u| !u.running).map(|u| &u.event.id);
@@ -141,6 +169,8 @@ fn event(s: &State, u: &Upcoming, open: bool, now: bool, width: f32, k: &Kit) ->
     let noted = s.notes_for(&u.event).is_some();
     let noted = noted.then(|| icon(&NOTES, 13.0).color(k.c.icon_muted).ml(6.0).label("With your notes"));
     let line = row().grow(1.0).min_w(0.0).min_h(30.0).center_y().radius(8.0).px(8.0).ml(-8.0);
+    let chosen = s.chosen_event().is_some_and(|e| e.id == *id);
+    let line = if chosen { line.fill(k.c.pressed) } else { line };
     let line = line.child(row().w(HOURS).child(hours)).child(title.shrink()).children(noted);
     let of = u.event.clone();
     let line = k
@@ -243,6 +273,7 @@ pub mod tests {
     use crate::detail::Open;
     use crate::ui::tests::{opened, wait};
     use crate::{db, manage::Place};
+    use rune::{Key, KeyEvent, Mods};
 
     pub fn upcoming(id: &str, text: &str) -> Upcoming {
         let event = Event {
@@ -272,6 +303,34 @@ pub mod tests {
             todos: vec![],
             pending: false,
         }
+    }
+
+    #[test]
+    fn arrows_reach_the_coming_events_first() {
+        let (mut rt, _dir, _say) = opened("today-keys", "Text");
+        rt.update(|s, tx| {
+            s.go(Place::All, tx);
+            s.set_today(vec![upcoming("a", ""), upcoming("b", "")]);
+        });
+        let mut press = |key: Key, shift: bool| {
+            rt.key(KeyEvent { key, mods: Mods { shift, ..Mods::default() } });
+            rt.frame(1.0 / 60.0);
+            let s = &rt.state;
+            let page = s.open.as_ref().map(|o| o.id.clone());
+            page.or(s.chosen_event().map(|e| e.id.clone())).or(s.chosen_id()).unwrap_or_default()
+        };
+        let mut down = || press(Key::Down, false);
+        assert_eq!([down(), down(), down(), down(), down()], ["a", "b", "m1", "m2", "m2"]);
+        assert_eq!([press(Key::Up, false), press(Key::Up, false)], ["m1", "b"]);
+        assert_eq!(press(Key::Down, true), "m1", "events can’t be selected");
+        assert_eq!(press(Key::Up, true), "m1");
+        press(Key::Up, false);
+        assert_eq!(press(Key::Enter, false), crate::live::event_notes("b"));
+        // Out of the notes first.
+        press(Key::Escape, false);
+        assert_eq!(press(Key::Escape, false), "b", "back where it was");
+        rt.update(|s, tx| s.go(Place::All, tx));
+        assert!(rt.state.chosen_event().is_none());
     }
 
     #[test]
