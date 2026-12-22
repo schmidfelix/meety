@@ -1074,6 +1074,30 @@ pub mod tests {
     }
 
     #[test]
+    fn chats_survive_the_step_that_frees_them_from_meetings() {
+        let dir = at_version(
+            "chats-13",
+            11,
+            "INSERT INTO folders VALUES (1, 'A');
+             INSERT INTO meetings (id, title, started_at_ms, source_stamp) VALUES ('m1', 'x', 1, 'x');
+             INSERT INTO chats (id, scope, meeting_id, folder_id, deleted)
+                 VALUES (1, 'meeting', 'm1', NULL, 0), (2, 'folder', NULL, 1, 1), (7, 'all', NULL, NULL, 0);
+             INSERT INTO turns (id, chat_id, question, answer) VALUES (1, 1, 'q1', 'a1'), (2, 2, 'q2', 'a2'), (3, 7, 'q3', 'a3');",
+        );
+        let conn = open(&dir).unwrap();
+        let row = |r: &rusqlite::Row| Ok(format!("{:?}", (0..6).map(|i| r.get_ref(i).unwrap()).collect::<Vec<_>>()));
+        let sql = "SELECT chats.id, scope, meeting_id, chats.folder_id, deleted, question || answer
+                   FROM chats JOIN turns ON chat_id = chats.id ORDER BY 1";
+        let rows: Vec<String> = conn.prepare(sql).unwrap().query_map([], row).unwrap().map(|r| r.unwrap()).collect();
+        assert_eq!(rows.len(), 3, "{rows:?}");
+        assert!(rows[1].starts_with("[Integer(2)") && rows[1].contains("Integer(1), Integer(1)"), "{rows:?}");
+        // Answers still go with their chat, and a chat can be about a recording without a meeting.
+        conn.execute("INSERT INTO chats (scope, meeting_id) VALUES ('meeting', 'live')", []).unwrap();
+        conn.execute("DELETE FROM chats WHERE id = 7", []).unwrap();
+        assert_eq!(conn.query_row("SELECT count(*) FROM turns", [], |r| r.get::<_, i64>(0)).unwrap(), 2);
+    }
+
+    #[test]
     fn two_processes_can_start_at_once_after_an_update() {
         for i in 0..20 {
             let dir = at_version(

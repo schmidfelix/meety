@@ -489,7 +489,14 @@ pub fn lines(markdown: &str, notes: &str, transcript_len: usize, done: bool) -> 
             (i < notes.len()).then_some((pre.trim_end_matches('*'), i, post.trim_start_matches('*').trim()))
         });
         let Some((pre, i, post)) = hit else {
-            push(false, line, sources);
+            // An identifier no note has says nothing. What the AI wrote next to it stays.
+            let (line, unknown) = match line.split_once("{{N").and_then(|(a, r)| Some((a, r.split_once("}}")?.1))) {
+                Some((pre, post)) => (format!("{pre}{}", post.trim_start()), true),
+                None => (line, false),
+            };
+            if !unknown || line.contains(char::is_alphanumeric) {
+                push(false, line, sources);
+            }
             continue;
         };
         if !std::mem::replace(&mut used[i], true) {
@@ -603,6 +610,7 @@ mod tests {
         let own: Vec<_> = out.iter().filter(|l| l.own).map(|l| l.text.as_str()).collect();
         assert_eq!(own, ["### Budget", "- max 48k!!", "- ask Anna"]);
         assert!(out.contains(&Line { own: false, text: "  - added".into(), sources: vec![1] }));
+        assert_eq!(out.len(), 4, "nothing of the unknown {{N9}}: {out:?}");
     }
 
     #[test]

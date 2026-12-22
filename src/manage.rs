@@ -673,7 +673,7 @@ impl State {
     /// Queries the events around the open meeting.
     pub fn load_choices(&mut self) {
         let (Some(open), Some(back)) = (&self.open, &self.back) else { return };
-        if self.manage.access != Some(Access::Granted) {
+        if self.manage.access != Some(Access::Granted) || self.meeting(&open.id).is_none() {
             return;
         }
         let (id, app) = (open.id.clone(), back.app.clone());

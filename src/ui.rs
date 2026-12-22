@@ -238,6 +238,7 @@ impl State {
     ) {
         if let Some(library) = library {
             self.set_library(library);
+            self.stay_on_top(tx);
         }
         self.manage.set_access(access);
         self.scanned = true;
@@ -281,6 +282,19 @@ impl State {
     /// When quitting: everything onto the disk before the process ends.
     pub fn quit(&mut self) {
         self.settle();
+    }
+
+    /// The window is gone, the app goes on. What can’t be written now stays in `unsaved` and is tried again.
+    pub fn window_closed(&mut self) {
+        self.save();
+        self.save_template();
+        self.dismiss();
+    }
+
+    pub fn show_window(&self) {
+        if let Some(back) = &self.back {
+            back.app.open();
+        }
     }
 
     pub fn query_changed(&mut self, tx: &mut Tx) {
@@ -349,6 +363,13 @@ impl State {
 
     pub fn show_list(&self, tx: &mut Tx) {
         tx.scroll_to_y(LIST, self.list_offset.get());
+    }
+
+    /// New rows come in at the top. Whoever is there sees them; further down, nothing moves.
+    pub fn stay_on_top(&self, tx: &mut Tx) {
+        if self.list_offset.get() < 1.0 {
+            tx.scroll_to_y(LIST, 0.0);
+        }
     }
 }
 
@@ -449,7 +470,11 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     };
     let mut toolbar = Toolbar::new();
     let trailing = |rest: Option<El>| {
-        row().gap(6.0).center_y().children([record::toolbar(s, k), rest].into_iter().flatten()).key("trailing")
+        row()
+            .gap(6.0)
+            .center_y()
+            .children([rest.map(|r| r.key("page-actions")), record::toolbar(s, k)].into_iter().flatten())
+            .key("trailing")
     };
     if s.settings.is_some() {
         toolbar = toolbar.trailing(trailing(None));

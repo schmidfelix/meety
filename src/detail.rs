@@ -97,7 +97,7 @@ pub struct Open {
     /// Which of them the user asked for; otherwise the notes give way once there is a summary.
     wanted: Option<bool>,
     /// Notes were written after the recording had ended, so they stay until the user is done.
-    wrote: bool,
+    pub wrote: bool,
     /// The notes as saved.
     written: Option<live::Notes>,
     /// Wording of the lines that come from the AI.
@@ -260,7 +260,7 @@ impl State {
             tx.scroll_center_in_instant(transcript_key(&open.page), line_key(seq));
             if open.talk.as_ref().is_some_and(|t| t.shown) {
                 // Without a column of its own, the lower half may be below the chat.
-                tx.scroll_key_to(line_key(seq), 40.0);
+                tx.scroll_key_to(line_key(seq), 0.0);
             }
         }
     }
@@ -300,6 +300,7 @@ impl State {
                 if let Some(library) = library {
                     s.set_library(library);
                 }
+                s.stay_on_top(tx);
                 if let Some((summary, notes, id, edits)) = loaded {
                     s.loaded(&id, edits, summary, notes, tx);
                 }
@@ -650,8 +651,10 @@ pub fn view(s: &State, open: &Open, k: &Rc<Kit>, (width, height): (f32, f32), gl
     let split = (s.transcript_open && width >= SPLIT_MIN).then(|| (width * 0.42).clamp(300.0, 440.0));
     let page_width = width - split.unwrap_or(0.0);
     // So that a chat above the page never hides its end for good.
-    let below = 64.0 + s.floating_talk().map_or(0.0, |_| chat::panel_height(height));
-    let main = k.scroll_bar(scroller(page_key(&open.page), summary_page(s, open, m, page_width, k).pb(below)));
+    let covered = s.floating_talk().map_or(0.0, |_| chat::panel_height(height));
+    let below = 64.0 + covered;
+    let main = scroller(page_key(&open.page), summary_page(s, open, m, page_width, k).pb(below));
+    let main = k.scroll_bar(main.scroll_margin(covered));
     if !s.transcript_open {
         return above(main).key("page");
     }
@@ -664,10 +667,11 @@ pub fn view(s: &State, open: &Open, k: &Rc<Kit>, (width, height): (f32, f32), gl
             .gap(4.0)
             .center_y()
             .child(text("Transcript").font(k.ty.ui_medium).color(k.c.text_muted).role("heading"));
-        // During the recording it moves along, as long as nobody has scrolled up.
+        // During the recording it moves along, as long as nobody has scrolled up or jumped to a passage.
+        let follow = s.record.is_open(&open.id) && open.marked.is_none();
         let list =
             scroller(transcript_key(&open.page), transcript(s, open, k).pb(if split.is_none() { below } else { 64.0 }));
-        let list = k.scroll_bar(list.scroll(rune::ScrollSpec { stick_bottom: s.record.is_open(&open.id) }));
+        let list = k.scroll_bar(list.scroll(rune::ScrollSpec { stick_bottom: follow }));
         let column =
             col().key("transcript").h_full().child(head).child(col().w_full().grow(1.0).min_h(0.0).child(list));
         match width {

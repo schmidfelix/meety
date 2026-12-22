@@ -170,6 +170,8 @@ impl State {
         let at = tx.clock() + RETRY_SECONDS;
         self.unsaved.retry_at = Some(at);
         tx.wake_at(at);
+        // The window may be closed, and it has the notice.
+        self.show_window();
         QuitResponse::Defer
     }
 }
@@ -195,6 +197,7 @@ pub fn notice(s: &State, k: &Kit) -> Option<El> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::manage::Pick;
     use crate::ui::tests::{opened, wait, write as type_text};
 
     fn doc(s: &State) -> &str {
@@ -251,5 +254,34 @@ mod tests {
         conn.execute_batch("DROP TRIGGER full").unwrap();
         rt.update(|s, _| s.quit());
         assert!(db::summary(&conn, "m1").unwrap().html.unwrap().contains("MINE"));
+    }
+
+    #[test]
+    fn closing_the_window_saves_at_once_and_keeps_what_fails() {
+        let (mut rt, dir, _say) = opened("closed-window", "Text");
+        let conn = db::open(&dir).unwrap();
+        let html = || db::summary(&conn, "m1").unwrap().html.unwrap();
+        type_text(&mut rt, "FIRST ");
+        rt.update(|s, tx| {
+            s.pick(Pick::Folder, vec!["m1".into()], None, tx);
+            assert!(s.floating());
+            s.window_closed();
+        });
+        rt.state.back.as_ref().unwrap().store.flush();
+        assert!(html().contains("FIRST"), "without waiting for the pause in typing");
+        assert!(!rt.state.floating() && rt.state.open.is_some(), "same page, nothing above it");
+
+        let fail = "CREATE TRIGGER full BEFORE UPDATE ON summaries BEGIN SELECT RAISE(ABORT, 'disk full'); END;";
+        conn.execute_batch(fail).unwrap();
+        type_text(&mut rt, "SECOND ");
+        rt.update(|s, _| s.window_closed());
+        wait(&mut rt, |s| s.unsaved.changes.values().any(|c| c.error.is_some()));
+        assert!(doc(&rt.state).contains("SECOND"));
+        conn.execute_batch("DROP TRIGGER full").unwrap();
+        for _ in 0..400 {
+            rt.frame(1.0 / 60.0);
+        }
+        wait(&mut rt, |s| s.unsaved.changes.is_empty());
+        assert!(html().contains("SECOND"));
     }
 }

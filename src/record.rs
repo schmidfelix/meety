@@ -36,6 +36,10 @@ pub struct Recorder {
     shown: i64,
 }
 
+fn now() -> i64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64)
+}
+
 impl Recorder {
     fn is_current(&self, id: &str) -> bool {
         self.current.as_ref().is_some_and(|r| r.id == id)
@@ -43,9 +47,8 @@ impl Recorder {
 
     /// How long this recording has been going on; `None` if it is not being recorded.
     pub fn elapsed(&self, id: &str) -> Option<i64> {
-        let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64);
         let r = self.current.as_ref().filter(|r| r.id == id && r.status != Status::Transcribing)?;
-        Some((now - r.started_at_ms).max(0))
+        Some((now() - r.started_at_ms).max(0))
     }
 
     /// The title Hex has for the current recording.
@@ -100,7 +103,13 @@ impl State {
                 }
                 s.record.starting = None;
                 match result {
-                    Ok(Some(id)) => s.adopt(&draft, id),
+                    // Right away instead of with the next look at Hex, which then brings the exact time.
+                    Ok(Some(id)) => {
+                        s.record.starting = Some(draft);
+                        let started_at_ms = now();
+                        let r = Recording { id, title: None, started_at_ms, status: Status::Recording };
+                        s.recorded(Event::Changed(r), tx);
+                    }
                     // Whatever Hex reports next takes the open draft along.
                     Ok(None) => _ = s.record.failed.insert(draft, "Hex has not confirmed the recording yet.".into()),
                     Err(e) => {
@@ -202,6 +211,9 @@ impl State {
                 if self.record.is_current(&r.id) {
                     self.save();
                     (self.record.current, self.record.stopping) = (None, false);
+                    if let Some(open) = &mut self.open {
+                        open.wrote = false;
+                    }
                 }
                 match r.status {
                     Status::Failed(why) => _ = self.record.failed.insert(r.id, why),
@@ -215,6 +227,10 @@ impl State {
 
     /// Keeps the shown time going. `true`: it has changed.
     pub fn record_tick(&mut self, tx: &mut Tx) -> bool {
+        // Goes on once the window shows again (`on_visibility`).
+        if !tx.window_visible() {
+            return false;
+        }
         let Some(ms) = self.record.current.as_ref().and_then(|r| self.record.elapsed(&r.id)) else { return false };
         tx.wake_after_key(CLOCK, Duration::from_millis(1000 - (ms % 1000) as u64));
         std::mem::replace(&mut self.record.shown, ms / 1000) != ms / 1000
@@ -248,6 +264,11 @@ fn time(ms: i64, k: &Kit) -> El {
     text(clock(ms)).font(TIME).color(k.c.text_base)
 }
 
+fn chip(k: &Kit, content: Vec<El>) -> El {
+    let chip = row().gap(7.0).px(11.0).py(3.0).radius(14.0).center_y().fill(k.c.layer_02).children(content);
+    k.focus_ring(k.interactive(chip.role("button").focusable(true)), 2.0, 0.0)
+}
+
 /// Always at the same place in the toolbar: what is being recorded, or the button to begin.
 pub fn toolbar(s: &State, k: &Kit) -> Option<El> {
     let small = |label: &str| Button::new(label).variant(ButtonVariant::Neutral).control_size(ControlSize::Small);
@@ -256,29 +277,23 @@ pub fn toolbar(s: &State, k: &Kit) -> Option<El> {
         let home = s.open.is_none() && s.settings.is_none();
         let starting = s.record.starting.is_some();
         return (home && s.back.is_some()).then(|| {
-            let label = if starting { "Starting…" } else { "Record" };
-            small(label)
-                .on_press(|s: &mut State, tx: &mut Tx| s.record(tx))
-                .build(k)
-                .radius(14.0)
+            let label = text(if starting { "Starting…" } else { "Record" }).font(k.ty.ui_medium).color(k.c.text_base);
+            chip(k, vec![dot(k), label])
                 .key("record")
                 .help("Record a meeting and take notes  ⌘N")
+                .on_press(|s: &mut State, tx: &mut Tx| s.record(tx))
         });
     };
     let here = s.settings.is_none() && s.open.as_ref().is_some_and(|o| o.id == r.id);
     let state = match s.record.elapsed(&r.id) {
-        Some(ms) => row().gap(7.0).center_y().child(dot(k)).child(time(ms, k)),
-        None => text("Transcribing…").font(k.ty.ui).color(k.c.text_muted),
+        Some(ms) => vec![dot(k), time(ms, k)],
+        None => vec![text("Transcribing…").font(k.ty.ui).color(k.c.text_muted)],
     };
-    let line = row().gap(7.0).px(10.0).py(3.0).radius(14.0).center_y().key("recording").child(state);
     if !here {
-        let line = k.focus_ring(k.interactive(line.role("button").focusable(true)), 2.0, 0.0);
-        return Some(
-            line.label("Show the recording")
-                .help("Show the recording  ⌘N")
-                .on_press(|s: &mut State, tx: &mut Tx| s.record(tx)),
-        );
+        let line = chip(k, state).key("recording").label("Show the recording").help("Show the recording  ⌘N");
+        return Some(line.on_press(|s: &mut State, tx: &mut Tx| s.record(tx)));
     }
+    let line = row().gap(7.0).px(10.0).center_y().key("recording").children(state);
     let stop = s.record.elapsed(&r.id).map(|_| {
         let label = if s.record.stopping { "Stopping…" } else { "Stop" };
         small(label)

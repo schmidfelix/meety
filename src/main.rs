@@ -24,7 +24,7 @@ use std::path::PathBuf;
 use std::sync::mpsc::channel;
 use std::sync::{Arc, Mutex};
 
-use rune::{App, Chrome, CloseResponse, ColorScheme, MenuItem, QuitResponse};
+use rune::{App, Chrome, ColorScheme, MenuItem};
 
 use crate::jobs::Store;
 
@@ -85,15 +85,21 @@ fn main() {
         .chrome(Chrome { full_size_content: true, traffic_lights: Some((18.0, 25.0)), drag_regions: true })
         .transparent(true)
         .menu_item(
-            MenuItem::new("Settings…", |s: &mut ui::State, tx| s.open_settings(tx))
-                .key_equivalent("cmd+,".parse().expect("valid shortcut")),
+            MenuItem::new("Settings…", |s: &mut ui::State, tx| {
+                s.show_window();
+                s.open_settings(tx);
+            })
+            .key_equivalent("cmd+,".parse().expect("valid shortcut")),
         )
         .centered()
         .on_quit_request(|s, tx| s.may_quit(tx))
-        // Closing the window quits the app.
-        .on_close_request(|s, tx| match s.may_quit(tx) {
-            QuitResponse::Quit => CloseResponse::Close,
-            QuitResponse::Defer => CloseResponse::Defer,
+        // Closing the window hides it. The Dock icon brings it back by itself, only quitting ends the app.
+        .keep_running()
+        .on_close(|s, _| s.window_closed())
+        .on_visibility(|s, visible, tx| {
+            if visible {
+                s.record_tick(tx);
+            }
         })
         .on_quit(|s, _| {
             s.quit();

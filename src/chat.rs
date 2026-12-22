@@ -950,6 +950,8 @@ fn field_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
 
 /// The field for questions. `hint` says what about.
 pub fn field(s: &State, hint: &str, k: &Kit) -> El {
+    // Also while the chat is hidden: the next question continues it.
+    let hint = if s.any_talk().is_some() { "Ask a follow-up question…" } else { hint };
     let draft = s.open.as_ref().map_or(&s.chat.draft, |o| &o.draft);
     let running = s.waiting().is_some();
     let ready = !draft.text.trim().is_empty();
@@ -1017,7 +1019,7 @@ pub fn quick(s: &State, k: &Kit) -> Option<El> {
             .radius(12.0)
             .key(question)
     };
-    Some(row().key("quick").w_full().flex_wrap().gap(6.0).pb(8.0).children(QUICK.map(ask)))
+    Some(row().key("quick").w_full().gap(6.0).pb(8.0).scroll_x().children(QUICK.map(ask)))
 }
 
 /// The field at the bottom of a page or column; it has its own space and covers nothing.
@@ -1050,7 +1052,12 @@ pub fn actions(full: bool, k: &Kit) -> El {
 
 /// A chat that fills the page.
 pub fn page(s: &State, talk: &Talk, k: &Rc<Kit>) -> El {
-    col().key(talk.key() + "-page").w_full().h_full().child(thread(s, talk, 40.0, k)).child(foot(s, talk, 40.0, k))
+    col()
+        .key(talk.key() + "-page")
+        .w_full()
+        .h_full()
+        .child(thread(s, talk, 40.0, None, k))
+        .child(foot(s, talk, 40.0, k))
 }
 
 /// Name of what the chat is about, for the toolbar.
@@ -1064,9 +1071,11 @@ pub fn place_name(s: &State, talk: &Talk) -> String {
     }
 }
 
-/// How high the chat above a page of this height may get. The page can scroll that much further.
+/// How high the chat above a page of this height may get: the lower half of the text, without toolbar and question
+/// field. So the caret, which stays in the upper half (`scroll_margin`), is never behind it. The page can scroll that
+/// much further.
 pub fn panel_height(page: f32) -> f32 {
-    (page * 0.48).clamp(150.0, 400.0)
+    ((page - 180.0) / 2.0).clamp(110.0, 400.0)
 }
 
 /// The chat above the page, right on top of the question field. It leaves the page usable.
@@ -1086,12 +1095,11 @@ pub fn panel(s: &State, talk: &Talk, height: f32, margin: f32, glass: bool, k: &
         .label("Chat")
         .w_full()
         .max_w(760.0 - 2.0 * margin)
-        .max_h(panel_height(height))
         .radius(18.0)
         .border(1.0, k.c.border_base)
         .shadow(8.0, 28.0, rune::Color::BLACK.alpha(if k.dark { 0.45 } else { 0.16 }))
         .child(head)
-        .child(thread(s, talk, 16.0, k));
+        .child(thread(s, talk, 16.0, Some(panel_height(height) - 40.0), k));
     let surface = if glass {
         // Denser than a menu: this is text to read.
         surface.backdrop_blur(28.0).fill(k.c.layer_01.alpha(if k.dark { 0.86 } else { 0.88 }))
@@ -1117,7 +1125,8 @@ fn foot(s: &State, talk: &Talk, margin: f32, k: &Kit) -> El {
     docked(col().w_full().children(quick(s, k)).child(field(s, "Ask a follow-up question…", k)), margin)
 }
 
-fn thread(s: &State, talk: &Talk, margin: f32, k: &Rc<Kit>) -> El {
+/// `up_to`: only as high as its content, but no higher than this.
+fn thread(s: &State, talk: &Talk, margin: f32, up_to: Option<f32>, k: &Rc<Kit>) -> El {
     let mut turns = col().w_full().max_w(760.0).px(margin).pt(12.0).pb(12.0).gap(18.0);
     for (i, turn) in talk.turns.iter().enumerate() {
         let question = text(turn.question.clone()).font(BODY).color(k.c.text_base).wrap().min_w(0.0).selectable(true);
@@ -1131,13 +1140,15 @@ fn thread(s: &State, talk: &Talk, margin: f32, k: &Rc<Kit>) -> El {
     let list = col()
         .key(talk.key())
         .w_full()
-        .h_full()
         .items_center()
         .scroll(ScrollSpec { stick_bottom: true })
         .scroll_edge_fade(20.0)
         .child(turns)
         .on_scroll_offset(move |p| offset.set((p.offset[1], p.offset[1] >= p.max[1] - 1.0)));
-    col().w_full().grow(1.0).min_h(0.0).child(k.scroll_bar(list))
+    match up_to {
+        Some(height) => k.scroll_bar(list.max_h(height)),
+        None => col().w_full().grow(1.0).min_h(0.0).child(k.scroll_bar(list.h_full())),
+    }
 }
 
 fn reply(s: &State, turn: &Turn, last: bool, k: &Rc<Kit>) -> El {
@@ -1552,7 +1563,9 @@ mod tests {
         rt.update(|_, tx| tx.blur());
         rt.update(|s, tx| s.open("m1".into(), None, tx));
         rt.update(|s, tx| s.back(tx));
-        assert!(rt.state.talk().is_none() && rt.state.chats().count() == 1);
+        assert!(rt.state.talk().is_none());
+        // The writer may take a moment.
+        wait(&mut rt, |s| s.chats().count() == 1);
     }
 
     /// Asked during the recording, read after it.
