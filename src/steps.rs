@@ -765,10 +765,14 @@ fn step(s: &State, steps: &Steps, c: &Card, k: &Kit) -> El {
     let no = small(&glyphs::CLOSE, "Dismiss", &key("dismiss"), k)
         .on_press(move |s: &mut State, tx: &mut Tx| s.dismiss_step(id, tx));
     let hint = |s: &str| text(s.to_owned()).font(k.ty.ui).color(k.c.text_muted).wrap().pt(6.0);
+    let buttons = row().gap(4.0).center_y().child(add).child(no);
+    // The values have the full width below the buttons, so that they stay in one line next to the transcript.
+    let head = row().w_full().gap(12.0).items_start();
+    let head = head.child(row().grow(1.0).min_w(0.0).child(name.shrink().min_w(0.0))).child(buttons);
     let main = col()
         .grow(1.0)
         .min_w(0.0)
-        .child(row().w_full().child(name.shrink().min_w(0.0)))
+        .child(head)
         .child(values)
         .children(hints.into_iter().map(hint))
         .children(c.error.as_ref().map(|e| hint(e).color(k.c.danger.fg).key(key("error"))));
@@ -780,7 +784,6 @@ fn step(s: &State, steps: &Steps, c: &Card, k: &Kit) -> El {
         .items_start()
         .child(icon(glyph, 16.0).color(k.c.icon_muted).mt(2.0))
         .child(main)
-        .child(row().gap(4.0).center_y().child(add).child(no))
 }
 
 impl Value {
