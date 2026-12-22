@@ -34,7 +34,7 @@ max: 14
 fact: 6|sechs 9|neun @price
 fact: 2|zweitausend @price
 open: mann|januar|meldet @husband
-notdecision:
+notdecision: auftrag|zusage|6.000
 not: beauftragt
 notask: ich:
 stepnot:

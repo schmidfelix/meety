@@ -1,4 +1,4 @@
-//! How good the answers of the AI are, measured with the made-up conversations in `test/quality`. Costs about 60 calls
+//! How good the answers of the AI are, measured with the made-up conversations in `test/quality`. Costs about 70 calls
 //! and sends nothing but those conversations. The chat about all meetings needs the built program:
 //! `cargo build && MEETY_QUALITY=/tmp/quality cargo test -- --ignored --nocapture live_quality`
 //!

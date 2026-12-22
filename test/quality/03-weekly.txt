@@ -162,7 +162,7 @@ task Jonas|Sprecher 1: datavis|schnittstelle|bestand | morgen|mittag @stock
 task Ich: speichenwerk|fahrrad | heute @bike
 task Ich: vertrag|kiesel | donnerstag @kiesel
 fact: bestand|staffelpreise einmal|täglich|nachts|live|extra|zweite @erpdaily,stock
-open: zeiterfassung @time
+open: zeiterfassung|tool @time
 not: rust
 not: latein
 not: neu sonntag

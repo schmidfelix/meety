@@ -256,7 +256,7 @@ step any 2026-11-17..2026-11-17: bild|foto|größe @images
 stepnot: erp|datavis
 stepnot: newsletter
 ask: Warum nehmen wir nicht Shopify? = plus|tarif|2.300|staffel|kundengruppe
-ask: Was hat Ben zugesagt und bis wann? = zugang nächste|nächster
+ask: Was hat Ben zugesagt und bis wann? = zugang ende
 ask: Wann genau ist der Shop beim Start nicht erreichbar? = nicht|offen|unklar
 brief: angebot
 brief: erp|datavis|schnittstelle
