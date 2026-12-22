@@ -197,6 +197,9 @@ impl State {
         } else {
             self.manage.marked.clear();
             self.open(id, None, tx);
+            if let Some(open) = &mut self.open {
+                open.slides = true;
+            }
         }
     }
 

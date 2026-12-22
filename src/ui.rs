@@ -234,6 +234,7 @@ impl State {
     }
 
     pub fn query_changed(&mut self, tx: &mut Tx) {
+        tx.instant();
         self.save_template();
         self.settings = None;
         self.close();
@@ -420,7 +421,8 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         toolbar = toolbar.leading(el().size(28.0, 28.0).mount_whole().key("spacer"));
     }
     manage::overlays(s, k, sidebar_width, glass, &mut layer);
-    let main = enter(main, 0.0, 6.0);
+    let slides = s.settings.is_none() && s.open.as_ref().is_some_and(|o| o.slides);
+    let main = if slides { slide_in(main) } else { main };
     let ms = Duration::from_millis;
     let shell = SplitView::new(main)
         .sidebar(&s.sidebar, |s: &mut State| &mut s.sidebar, sidebar(s, k))
@@ -482,10 +484,13 @@ fn sidebar(s: &State, k: &Rc<Kit>) -> El {
     manage::sidebar(s, bar, k).build(k)
 }
 
-/// A view is fully there from the first frame and only shifts briefly into place; when it goes, it is gone at once.
-pub fn enter(view: El, x: f32, y: f32) -> El {
-    view.transition(Transition::offset(x, y))
+/// A meeting opened by click is fully there from the first frame and only shifts briefly into place. What was there
+/// before has to go in the same commit (`tx.instant()`): if an exit ends at once while the new page still moves, this
+/// version of Rune draws elements that are gone and crashes.
+fn slide_in(page: El) -> El {
+    page.transition(Transition::offset(0.0, 6.0))
         .transition_motion(Curve::tween(OPEN_SECONDS, Easing::EASE_OUT), Anim::INSTANT)
+        .enter_in_instant()
 }
 
 /// Scrolling area with a centered reading column.
@@ -1097,5 +1102,40 @@ pub mod tests {
         assert_eq!((rt.state.floating(), rt.state.manage.marked.len()), (false, 2));
         press(&mut rt, Key::Escape, false);
         assert!(rt.state.manage.marked.is_empty());
+    }
+
+    #[test]
+    fn zz_probe() {
+        let mode: u32 = std::env::var("PROBE").unwrap().parse().unwrap();
+        let (mut rt, dir, _say) = with_ai("probe");
+        let mut conn = db::open(&dir).unwrap();
+        db::begin_summary(&conn, "m1", 1).unwrap();
+        db::finish_summary(&mut conn, "m1", "<p>One</p>", None, "", false).unwrap();
+        rt.update(|s, _| s.reload());
+        for round in 0..30 {
+            for f in 0..20 {
+                eprintln!("LIST {round} {f}");
+                rt.frame(1.0 / 60.0);
+            }
+            if mode & 1 == 0 {
+                let (x, y) = rt.find("m1").unwrap();
+                rt.pointer_down(x, y);
+                rt.pointer_up(x, y);
+            } else {
+                rt.update(|s, tx| s.open("m1".into(), None, tx));
+            }
+            for f in 0..(if mode & 2 == 0 { 1 } else { 3 + round }) {
+                eprintln!("OPEN {round} {f}");
+                rt.frame(1.0 / 60.0);
+            }
+            if mode & 4 == 0 {
+                wait(&mut rt, |s| s.open.as_ref().is_some_and(|o| o.summary.is_some() && o.transcript.is_some()));
+            }
+            if mode & 8 == 0 {
+                rt.key(KeyEvent { key: Key::Escape, mods: Default::default() });
+            } else {
+                rt.update(|s, tx| s.back(tx));
+            }
+        }
     }
 }

@@ -22,7 +22,7 @@ use crate::filing::{self, Choice};
 use crate::jobs::{Progress, Run};
 use crate::manage;
 use crate::summary::{self, Source};
-use crate::ui::{Answer, BODY, QUICK, State, TIME, TITLE, clock, duration, enter, fold, pressable, rows, scroller};
+use crate::ui::{Answer, BODY, QUICK, State, TIME, TITLE, clock, duration, fold, pressable, rows, scroller};
 
 /// How long a transcript line stays highlighted after jumping to it.
 const MARK_SECONDS: f64 = 2.5;
@@ -71,6 +71,8 @@ pub struct Open {
     pub id: String,
     /// Transcript line (`Segment::seq`) still to jump to.
     target: Option<i64>,
+    /// Opened by click, so the page moves into place.
+    pub slides: bool,
     /// Highlighted line and when its highlight fades again.
     pub marked: Option<(i64, f64)>,
     /// The heading is scrolled out of view; the title then shows in the toolbar.
@@ -138,6 +140,7 @@ impl Open {
         Open {
             id,
             target,
+            slides: false,
             marked: None,
             title_hidden: false,
             transcript: None,
@@ -179,6 +182,7 @@ impl Open {
 impl State {
     /// Opens a meeting, with `target` right at a transcript line.
     pub fn open(&mut self, id: String, target: Option<i64>, tx: &mut Tx) {
+        tx.instant();
         self.save_template();
         self.settings = None;
         self.transcript_open |= target.is_some();
@@ -543,11 +547,12 @@ pub fn view(s: &State, open: &Open, k: &Rc<Kit>, width: f32, glass: bool, layer:
         }
     };
     let Some(split) = split else { return above(column(None)).key("page") };
-    row().key("page").w_full().h_full().child(col().grow(1.0).min_w(0.0).h_full().child(above(main))).child(enter(
-        column(Some(split)),
-        10.0,
-        0.0,
-    ))
+    row()
+        .key("page")
+        .w_full()
+        .h_full()
+        .child(col().grow(1.0).min_w(0.0).h_full().child(above(main)))
+        .child(column(Some(split)))
 }
 
 pub fn toolbar(s: &State, k: &Kit) -> El {
