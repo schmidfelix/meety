@@ -388,9 +388,6 @@ impl State {
     }
 
     fn discard_notes(&mut self, tx: &mut Tx) {
-        if self.is_next(self.open.as_ref()) {
-            self.drop_waiting();
-        }
         let id = self.open.as_ref().map(|o| o.id.clone());
         self.delete(id.into_iter().collect(), tx);
     }

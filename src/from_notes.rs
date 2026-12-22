@@ -349,6 +349,7 @@ impl State {
         }
         let Some(planner) = self.back.as_ref().map(|b| b.planner.clone()) else { return };
         tx.instant();
+        self.drop_waiting_for(std::slice::from_ref(&notes));
         self.keep_early();
         self.save();
         self.plan_notes();

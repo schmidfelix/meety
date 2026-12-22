@@ -719,6 +719,7 @@ impl State {
             _ => text + " Still in Hex until they expire there.",
         };
         tx.instant();
+        self.drop_waiting_for(&ids);
         if self.open.as_ref().is_some_and(|o| ids.contains(&o.id)) {
             self.close();
             self.restore(tx);

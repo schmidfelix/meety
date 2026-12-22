@@ -372,6 +372,19 @@ impl State {
         self.refresh_hud();
     }
 
+    /// These notes are gone, and with them what was to be recorded for them. Undo does not bring that back: a recording
+    /// must never come as a surprise.
+    pub fn drop_waiting_for(&mut self, ids: &[String]) {
+        let Some(waiting) = &self.calls.waiting else { return };
+        let page = match &waiting.what {
+            What::Notes(id, _) => id.clone(),
+            What::Event(e) => self.notes_for(e).map_or_else(|| live::event_notes(&e.id), |l| l.id.clone()),
+        };
+        if ids.contains(&page) || self.open.as_ref().is_some_and(|o| ids.contains(&o.id) && self.is_next(Some(o))) {
+            self.drop_waiting();
+        }
+    }
+
     /// Once more, for a recording that has not started by itself.
     pub fn record_missed(&mut self, tx: &mut Tx) {
         if let Some(waiting) = self.calls.waiting.take_if(|w| w.missed) {
@@ -908,5 +921,49 @@ mod tests {
         assert!(rt.animating(), "no jump");
         rt.frame(1.0);
         assert_eq!(rt.state.seen, seen);
+    }
+
+    #[test]
+    fn nothing_is_recorded_for_deleted_notes() {
+        type Delete<'a> = &'a dyn Fn(&mut Runtime<State>, &str);
+        let (mut rt, _dir, _ai) = opened("call-deleted", "Beet");
+        let hex = fake("call-deleted-hex");
+        answer(&hex, 0, r#"{"version":6,"status":"done","changed":true,"id":"7-2"}"#);
+        rt.state.back.as_mut().unwrap().hex = hex.clone();
+        let from_list = |rt: &mut Runtime<State>, page: &str| {
+            rt.update(|s, tx| s.back(tx));
+            rt.update(|s, tx| s.delete(vec![page.into()], tx));
+        };
+        let with_key = |rt: &mut Runtime<State>, _: &str| {
+            rt.frame(1.0 / 60.0);
+            rt.update(|_, tx| tx.blur());
+            rt.frame(1.0 / 60.0);
+            let mods = rune::Mods { cmd: true, ..Default::default() };
+            rt.key(rune::KeyEvent { key: rune::Key::Backspace, mods });
+            rt.frame(1.0 / 60.0);
+            assert!(rt.state.open.is_none());
+        };
+        let made = |rt: &mut Runtime<State>, page: &str| rt.update(|s, tx| s.make_meeting(page.into(), tx));
+        let gone: [Delete; 3] = [&from_list, &with_key, &made];
+        for (i, gone) in gone.iter().enumerate() {
+            recorded(&mut rt, "7-1", "Etwas anderes", Status::Transcribing);
+            rt.update(|s, tx| s.record(tx));
+            let page = rt.state.open.as_ref().unwrap().id.clone();
+            assert!(rt.state.is_next(None));
+            gone(&mut rt, &page);
+            assert!(!rt.state.is_next(None), "{i}");
+            rt.update(|s, tx| s.undo(tx));
+            recorded(&mut rt, "7-1", "Etwas anderes", Status::Finished);
+            assert!(!rt.state.is_next(None) && rt.state.record.starting.is_none(), "{i}, also after undo");
+        }
+
+        // The same for an event, but not for other notes.
+        recorded(&mut rt, "7-1", "Etwas anderes", Status::Transcribing);
+        let event = event("a", 1);
+        rt.update(|s, tx| assert!(s.record_next(Some(&event), None, tx)));
+        rt.update(|s, tx| s.delete(vec!["m2".into()], tx));
+        assert!(rt.state.is_next(None));
+        rt.update(|s, tx| s.delete(vec![live::event_notes("a")], tx));
+        assert!(!rt.state.is_next(None));
     }
 }
