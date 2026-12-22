@@ -199,6 +199,7 @@ pub struct Live {
 impl Open {
     pub fn new(id: String, target: Option<i64>, title: &str) -> Self {
         static VISITS: AtomicU64 = AtomicU64::new(0);
+        let edits = VISITS.fetch_add(1, Ordering::Relaxed) << 32;
         Open {
             page: id.clone(),
             id,
@@ -218,7 +219,7 @@ impl Open {
             selected: None,
             leftovers: None,
             no_ai: false,
-            steps: steps::Steps::default(),
+            steps: steps::Steps::new(edits),
             find: None,
             people: Vec::new(),
             title: TextEdit::new(title),
@@ -228,7 +229,7 @@ impl Open {
             title_changed: false,
             doc_changed: false,
             save_at: None,
-            edits: VISITS.fetch_add(1, Ordering::Relaxed) << 32,
+            edits,
             hover: None,
             overlay: None,
             choices: Vec::new(),

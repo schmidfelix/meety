@@ -50,7 +50,8 @@ pub struct Steps {
     asked: bool,
     /// The mail to open once it is loaded.
     review: Option<i64>,
-    /// Counts what shows before it is saved. Anything loaded that was requested before is outdated.
+    /// Counts what shows before it is saved. Anything loaded that was requested before is outdated, also by an earlier
+    /// visit.
     edits: u64,
 }
 
@@ -341,6 +342,11 @@ impl Open {
 }
 
 impl Steps {
+    /// `edits` differ for each visit.
+    pub fn new(edits: u64) -> Self {
+        Steps { edits, ..Steps::default() }
+    }
+
     fn card(&self, id: i64) -> Option<&Card> {
         self.cards.iter().find(|c| c.id == id)
     }
@@ -1506,6 +1512,22 @@ pub mod tests {
         overtake(&mut rt, |s, _| s.undo_step(1, true));
         settle(&mut rt);
         assert_eq!((ids(&rt), rt.state.open.as_ref().unwrap().steps.done.len()), (vec![1, 2, 3], 0));
+    }
+
+    #[test]
+    fn an_answer_for_an_earlier_visit_brings_no_card_back() {
+        let (mut rt, _dir, _say) = setup("steps-visit-race");
+        overtake(&mut rt, |s, tx| {
+            s.dismiss_step(1, tx);
+            s.close();
+            s.open("m1".into(), None, tx);
+        });
+        for _ in 0..4 {
+            assert!(cards(&rt.state).iter().all(|c| c.id != 1));
+            rt.state.back.as_ref().unwrap().store.flush();
+            rt.frame(1.0 / 60.0);
+        }
+        assert_eq!(cards(&rt.state).len(), 2);
     }
 
     #[test]
