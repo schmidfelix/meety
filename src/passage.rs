@@ -203,9 +203,9 @@ impl State {
     }
 
     /// A notice with undo and what to do next, if the meeting is still open and has a summary.
-    fn offer(&mut self, text: String, undo: Option<Revert>, next: Next, tx: &mut Tx) {
+    pub fn offer(&mut self, text: String, undo: Option<Revert>, next: Next, tx: &mut Tx) {
         let id = match &undo {
-            Some(Revert::Spelling { id, .. } | Revert::Passage { id, .. }) => id.clone(),
+            Some(Revert::Spelling { id, .. } | Revert::Passage { id, .. } | Revert::Voices(id)) => id.clone(),
             _ => return,
         };
         let open = self.open.as_ref().filter(|o| o.id == id);

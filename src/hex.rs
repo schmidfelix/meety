@@ -12,7 +12,7 @@ use serde::Deserialize;
 
 use crate::db::{self, NewMeeting, NewSegment, Result};
 use crate::filing::Linker;
-use crate::trash;
+use crate::{trash, voices};
 
 const POLL: Duration = Duration::from_secs(3);
 /// Held while a pass is running.
@@ -31,6 +31,14 @@ struct Manifest {
     speakers: Option<Vec<Speaker>>,
     notes: Option<Notes>,
     error: Option<serde_json::Value>,
+    system: Option<Track>,
+}
+
+/// What the others said.
+#[derive(Deserialize)]
+struct Track {
+    /// After `created_at_ms`.
+    first_arrival_us: Option<i64>,
 }
 
 #[derive(Deserialize)]
@@ -145,7 +153,13 @@ fn import(dir: &Path, id: &str, known: &HashMap<String, String>, conn: &mut Conn
     if stamp(dir) != before {
         return Ok(false); // Hex is writing right now, the next pass reads the finished state.
     }
+    let first_ms = manifest.system.as_ref().and_then(|s| s.first_arrival_us).unwrap_or(0) / 1000;
+    let start_ms = manifest.created_at_ms + first_ms;
     db::save(conn, &meeting(id, before, manifest, segments))?;
+    // The meeting is there, with or without names.
+    if let Err(e) = voices::settle(conn, id, start_ms) {
+        eprintln!("Names from Meet: {e}");
+    }
     Ok(true)
 }
 
@@ -400,5 +414,58 @@ pub mod tests {
         assert_eq!(speakers(&conn), ["Me", "Anna", "Raum Süd"]);
         db::rename_speaker(&conn, "m1", "s1", "").unwrap();
         assert_eq!(speakers(&conn), ["Me", "Speaker 1", "Raum Süd"]);
+    }
+
+    #[test]
+    fn names_from_meet_are_offered_until_taken() {
+        let (hex, mut conn) = setup("meet");
+        let shown = |conn: &Connection| -> Vec<String> {
+            db::transcript(conn, "m1").unwrap().lines.into_iter().map(|l| l.speaker).collect()
+        };
+        let count = |conn: &Connection| -> i64 {
+            conn.query_row("SELECT (SELECT count(*) FROM heard) + (SELECT count(*) FROM heard_names)", [], |r| r.get(0))
+                .unwrap()
+        };
+        let start = 1_767_260_000_000 + 200;
+        let heard = |voice, from: i64, to: i64| voices::Heard { voice, start_ms: start + from, end_ms: start + to };
+        let named = |voice, name: &str| voices::Named { voice, name: name.into(), sure: 0.8 };
+        let manifest = MANIFEST.replace("\"app\":null", "\"app\":null,\"system\":{\"first_arrival_us\":200000}");
+        write(&hex, "m1", &manifest, LINES);
+        let all = [heard(1, 4_100, 5_000), heard(2, 6_100, 7_100)];
+        voices::keep(&mut conn, "m1", &all, &[named(1, "Anna"), named(2, "Ben")]).unwrap();
+        voices::keep(&mut conn, "old", &all, &[named(1, "Cem")]).unwrap();
+        voices::keep(&mut conn, "other", &[heard(1, 1 << 40, 1 << 41)], &[]).unwrap();
+        assert!(scan(&hex, &mut conn).changed);
+        assert_eq!(count(&conn), 1, "gone with the import or after a few days");
+        assert_eq!(shown(&conn), ["Me", "Speaker 1", "Others"], "nothing by itself");
+        assert_eq!(voices::offer(&conn, "m1").unwrap(), ["Anna", "Ben"]);
+
+        // What the user has named stays.
+        db::rename_speaker(&conn, "m1", "s1", "Mia").unwrap();
+        assert_eq!(voices::offer(&conn, "m1").unwrap(), ["Ben"]);
+        voices::take(&conn, "m1").unwrap();
+        assert_eq!(shown(&conn), ["Me", "Mia", "Ben"]);
+        db::rename_speaker(&conn, "m1", "meet:2", "Benno").unwrap();
+        // Hex writes it anew.
+        write(&hex, "m1", &manifest, &LINES.replace("Möhren", "Radieschen"));
+        assert!(scan(&hex, &mut conn).changed);
+        assert_eq!(shown(&conn), ["Me", "Mia", "Benno"]);
+        voices::give_back(&conn, "m1").unwrap();
+        assert_eq!(shown(&conn), ["Me", "Mia", "Others"]);
+        voices::dismiss(&conn, "m1").unwrap();
+        assert!(voices::offer(&conn, "m1").unwrap().is_empty());
+        trash::delete(&mut conn, &["other".into()], 1).unwrap();
+        assert_eq!(count(&conn), 0);
+    }
+
+    #[test]
+    fn whom_hex_knows_keeps_the_name() {
+        let (hex, mut conn) = setup("meet-known");
+        write(&hex, "m1", &MANIFEST.replace("Speaker 1", "Mia"), LINES);
+        let heard = voices::Heard { voice: 1, start_ms: 1_767_260_004_000, end_ms: 1_767_260_005_000 };
+        let named = voices::Named { voice: 1, name: "Anna".into(), sure: 0.8 };
+        voices::keep(&mut conn, "m1", &[heard], &[named]).unwrap();
+        scan(&hex, &mut conn);
+        assert!(voices::offer(&conn, "m1").unwrap().is_empty());
     }
 }

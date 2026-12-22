@@ -3,10 +3,12 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use rusqlite::{Connection, TransactionBehavior, params};
+use rusqlite::{Connection, Transaction, TransactionBehavior, params};
+use serde_json::json;
 
 use crate::db::Result;
-use crate::trash;
+use crate::live::micros;
+use crate::{names, trash};
 
 /// One voice was audible, in Unix time.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -43,6 +45,95 @@ pub fn keep(conn: &mut Connection, recording: &str, heard: &[Heard], named: &[Na
         tx.execute(sql, params![recording, n.voice, n.name, n.sure])?;
     }
     Ok(tx.commit()?)
+}
+
+/// What the browser has heard goes after this long, even if Hex never finishes the recording.
+const MAX_AGE_MS: i64 = 3 * 24 * 3_600_000;
+
+/// Finds out who said which line of a meeting that was just imported, and drops what the browser heard. `start_ms`:
+/// when its transcript begins, in Unix time. Lines of people Hex knows by name are left alone.
+// ponytail: only once and by the times of the lines. If Hex cuts them anew later, those have no name from Meet anymore.
+pub fn settle(conn: &mut Connection, id: &str, start_ms: i64) -> Result<()> {
+    let heard: Vec<Heard> = conn
+        .prepare("SELECT voice, start_ms - ?2, end_ms - ?2 FROM heard WHERE recording_id = ?1")?
+        .query_map(params![id, start_ms], |r| Ok(Heard { voice: r.get(0)?, start_ms: r.get(1)?, end_ms: r.get(2)? }))?
+        .collect::<rusqlite::Result<_>>()?;
+    if heard.is_empty() {
+        return Ok(());
+    }
+    let named: Vec<Named> = conn
+        .prepare("SELECT voice, name, sure FROM heard_names WHERE recording_id = ?1")?
+        .query_map([id], |r| Ok(Named { voice: r.get(0)?, name: r.get(1)?, sure: r.get(2)? }))?
+        .collect::<rusqlite::Result<_>>()?;
+    let rows: Vec<(i64, i64, Option<String>, Option<String>)> = conn
+        .prepare(
+            "SELECT start_ms, end_ms, speaker, name FROM segments s
+             LEFT JOIN speakers p ON p.meeting_id = s.meeting_id AND p.key = s.speaker
+             WHERE s.meeting_id = ?1 AND source = 'system'",
+        )?
+        .query_map([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    let lines =
+        rows.iter().map(|(start_ms, end_ms, v, _)| Line { start_ms: *start_ms, end_ms: *end_ms, voice: v.as_deref() });
+    let said = assign(&lines.collect::<Vec<_>>(), heard, &named);
+
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    for ((start_ms, end_ms, _, known), said) in rows.iter().zip(said) {
+        let Some((voice, name)) = said.filter(|_| known.as_ref().is_none_or(|n| names::unnamed(n))) else { continue };
+        let sql = "INSERT OR REPLACE INTO meet_lines (meeting_id, start_ms, end_ms, voice, name)
+                   SELECT id, ?2, ?3, ?4, ?5 FROM meetings WHERE id = ?1";
+        tx.execute(sql, params![id, start_ms, end_ms, voice, name])?;
+    }
+    forget(&tx, &json!([id]).to_string())?;
+    forget_old(&tx)?;
+    Ok(tx.commit()?)
+}
+
+/// Drops what the browser has heard during these recordings, a JSON list.
+pub fn forget(tx: &Transaction, recordings: &str) -> Result<()> {
+    for table in ["heard", "heard_names"] {
+        let sql = format!("DELETE FROM {table} WHERE recording_id IN (SELECT value FROM json_each(?1))");
+        tx.execute(&sql, [recordings])?;
+    }
+    Ok(())
+}
+
+/// The same for recordings that came to nothing.
+pub fn forget_old(tx: &Transaction) -> Result<()> {
+    let sql = "DELETE FROM heard WHERE recording_id IN
+                   (SELECT recording_id FROM heard GROUP BY recording_id HAVING max(end_ms) < ?1)";
+    tx.execute(sql, [micros() / 1000 - MAX_AGE_MS])?;
+    tx.execute("DELETE FROM heard_names WHERE recording_id NOT IN (SELECT recording_id FROM heard)", [])?;
+    Ok(())
+}
+
+/// A line that has a name from Meet, unless the user has named that voice. `?1` is the meeting.
+const OPEN: &str = "meeting_id = ?1 AND NOT taken AND EXISTS (SELECT 1 FROM segments s
+    WHERE s.meeting_id = ?1 AND s.source = 'system' AND s.start_ms = meet_lines.start_ms AND s.end_ms = meet_lines.end_ms
+        AND NOT EXISTS (SELECT 1 FROM speaker_names n WHERE n.meeting_id = ?1 AND n.key = coalesce(s.speaker, 'system')))";
+
+/// The names to suggest, in the order they speak.
+pub fn offer(conn: &Connection, id: &str) -> Result<Vec<String>> {
+    let sql = format!("SELECT name FROM meet_lines WHERE {OPEN} GROUP BY name ORDER BY min(start_ms)");
+    Ok(conn.prepare(&sql)?.query_map([id], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?)
+}
+
+/// Gives the lines their names.
+pub fn take(conn: &Connection, id: &str) -> Result<()> {
+    conn.execute(&format!("UPDATE meet_lines SET taken = 1 WHERE {OPEN}"), [id])?;
+    Ok(())
+}
+
+/// Takes the names away again.
+pub fn give_back(conn: &Connection, id: &str) -> Result<()> {
+    conn.execute("UPDATE meet_lines SET taken = 0 WHERE meeting_id = ?1", [id])?;
+    Ok(())
+}
+
+/// The user does not want them.
+pub fn dismiss(conn: &Connection, id: &str) -> Result<()> {
+    conn.execute("DELETE FROM meet_lines WHERE meeting_id = ?1 AND NOT taken", [id])?;
+    Ok(())
 }
 
 /// A line of the transcript that is not from the user's microphone.

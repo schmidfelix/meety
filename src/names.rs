@@ -11,19 +11,21 @@ use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::db::{self, Result, Segment};
 use crate::detail::Open;
-use crate::manage::small;
+use crate::manage::{Next, Revert, small};
 use crate::ui::State;
-use crate::{ai, filing, folder, spelling};
+use crate::{ai, filing, folder, spelling, voices};
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Offers {
     pub word: Option<Word>,
+    /// Who spoke according to Google Meet.
+    pub meet: Vec<String>,
     pub speaker: Option<Speaker>,
 }
 
 impl Offers {
     pub fn any(&self) -> bool {
-        self.word.is_some() || self.speaker.is_some()
+        self.word.is_some() || !self.meet.is_empty() || self.speaker.is_some()
     }
 }
 
@@ -47,13 +49,8 @@ pub struct Speaker {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Kind {
     Word,
+    Meet,
     Speaker,
-}
-
-impl Kind {
-    fn key(self) -> &'static str {
-        if self == Kind::Word { "word" } else { "speaker" }
-    }
 }
 
 /// What to suggest for a meeting. Remembers the word, so that no other one comes after it.
@@ -63,15 +60,25 @@ pub fn offers(conn: &Connection, id: &str) -> Result<Offers> {
     // Not while it is recorded, the best word may still come.
     let Some(guests) = guests.map(db::split_lines) else { return Ok(Offers::default()) };
     let lines = db::transcript(conn, id)?.lines;
-    Ok(Offers { word: word(conn, id, &guests, &lines)?, speaker: speaker(conn, id, &guests, &lines)? })
+    Ok(Offers {
+        word: word(conn, id, &guests, &lines)?,
+        meet: voices::offer(conn, id)?,
+        speaker: speaker(conn, id, &guests, &lines)?,
+    })
 }
 
 /// The user took a suggestion or does not want it.
 pub fn answer(conn: &Connection, id: &str, kind: Kind, heard: &str, correct: &str, taken: bool) -> Result<()> {
     let state = if taken { "taken" } else { "dismissed" };
+    let kind = match kind {
+        Kind::Word => "word",
+        Kind::Speaker => "speaker",
+        // It keeps its own books, for each line.
+        Kind::Meet => return if taken { voices::take(conn, id) } else { voices::dismiss(conn, id) },
+    };
     conn.execute(
         "INSERT OR REPLACE INTO name_offers (meeting_id, kind, heard, correct, state) VALUES (?1, ?2, ?3, ?4, ?5)",
-        params![id, kind.key(), heard, correct, state],
+        params![id, kind, heard, correct, state],
     )?;
     Ok(())
 }
@@ -476,6 +483,20 @@ impl State {
         self.replace_name(heard, correct, Some(false));
     }
 
+    /// Names the speakers as in Google Meet.
+    pub fn take_meet(&mut self, tx: &mut Tx) {
+        let Some(open) = self.open.as_mut().filter(|o| !o.offers.meet.is_empty()) else { return };
+        let (id, names) = (open.id.clone(), std::mem::take(&mut open.offers.meet));
+        tx.instant();
+        self.change(
+            move |conn| answer(conn, &id, Kind::Meet, "", "", true).map(|()| id),
+            move |s, id, tx| {
+                s.load_transcript(tx);
+                s.offer(format!("Named {}.", listed(&names)), Some(Revert::Voices(id)), Next::Again, tx);
+            },
+        );
+    }
+
     /// Gives the other voice the name of the guest.
     pub fn take_speaker(&mut self, tx: &mut Tx) {
         let Some((id, Speaker { key, name, .. })) =
@@ -499,6 +520,7 @@ impl State {
         let (id, offers) = (open.id.clone(), &mut open.offers);
         let gone = match kind {
             Kind::Word => offers.word.take().map(|w| (w.heard, w.correct)),
+            Kind::Meet => Some(std::mem::take(&mut offers.meet)).filter(|m| !m.is_empty()).map(|_| Default::default()),
             Kind::Speaker => offers.speaker.take().map(|s| (s.key, s.name)),
         };
         let Some((heard, correct)) = gone else { return };
@@ -526,8 +548,23 @@ pub fn offer(open: &Open, k: &Kit) -> Option<El> {
     Some(quiet(line, take, State::take_word, Some(teach), Kind::Word, k))
 }
 
+/// "Anna, Ben and 3 more"
+fn listed(names: &[String]) -> String {
+    match names {
+        [all @ .., last] if (1..3).contains(&all.len()) => format!("{} and {last}", all.join(", ")),
+        [a, b, rest @ ..] if !rest.is_empty() => format!("{a}, {b} and {} more", rest.len()),
+        _ => names.join(""),
+    }
+}
+
 /// Above the transcript or at the people.
 pub fn speaker_offer(open: &Open, k: &Kit) -> Option<El> {
+    if !open.offers.meet.is_empty() {
+        let names = listed(&open.offers.meet);
+        let take = ("Name", format!("Name the speakers from Meet: {names}"));
+        let line = format!("Name the speakers from Meet? {names}");
+        return Some(quiet(line, take, State::take_meet, None, Kind::Meet, k));
+    }
     let Speaker { now, name, .. } = open.offers.speaker.as_ref()?;
     let line = format!("Is “{now}” {name}?");
     let take = ("Yes", format!("Call “{now}” {name} in this meeting"));
@@ -842,5 +879,52 @@ mod tests {
         rt.frame(1.0 / 60.0);
         assert_eq!(open(&rt.state), Offers::default(), "for good");
         assert!(first(&rt.state).text.contains("Maier"));
+    }
+
+    #[test]
+    fn names_from_meet_take_one_click() {
+        let (mut rt, dir, _say) = opened("names-meet", "Text");
+        let mut conn = db::open(&dir).unwrap();
+        meeting(&mut conn, "m1", &["Stefan Mayr"], &["Hier ist Herr Maier.", "Ja.", "Gut."]);
+        conn.execute_batch(
+            "INSERT INTO meet_lines (meeting_id, start_ms, end_ms, voice, name)
+                 VALUES ('m1', 0, 9000, 1, 'Anna'), ('m1', 20000, 29000, 2, 'Ben')",
+        )
+        .unwrap();
+        let speakers = |s: &State| {
+            let lines = s.open.as_ref().unwrap().lines();
+            lines.iter().map(|l| l.speaker.clone()).collect::<Vec<_>>().join(" ")
+        };
+        let offers = |s: &State| s.open.as_ref().unwrap().offers.clone();
+        rt.update(|s, tx| {
+            s.transcript_open = true;
+            s.load_transcript(tx);
+            s.load_offers();
+        });
+        wait(&mut rt, |s| offers(s).word.is_some() && speakers(s) == "Others Me Others");
+        rt.frame(1.0 / 60.0);
+        click(&mut rt, "offer-dismiss");
+        rt.frame(1.0 / 60.0);
+        assert_eq!((offers(&rt.state).word, offers(&rt.state).meet.len()), (None, 2));
+        click(&mut rt, "offer-take");
+        wait(&mut rt, |s| speakers(s) == "Anna Me Ben");
+        wait(&mut rt, |s| s.manage.note.as_ref().is_some_and(|n| n.text == "Named Anna and Ben." && n.next.is_some()));
+        rt.update(|s, tx| s.undo(tx));
+        wait(&mut rt, |s| speakers(s) == "Others Me Others" && offers(s).meet.len() == 2);
+        // The one about the only guest comes after it, never next to it.
+        rt.update(|s, tx| s.dismiss_offer(Kind::Meet, tx));
+        assert!(offers(&rt.state).meet.is_empty() && offers(&rt.state).speaker.is_some());
+        rt.state.back.as_ref().unwrap().store.flush();
+        assert_eq!(voices::offer(&conn, "m1").unwrap(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_few_names_and_how_many_more() {
+        let all = ["Anna", "Ben", "Cem", "Dora", "Eva"].map(String::from);
+        let shown = (1..=5).map(|n| listed(&all[..n])).collect::<Vec<_>>();
+        assert_eq!(
+            shown,
+            ["Anna", "Anna and Ben", "Anna, Ben and Cem", "Anna, Ben and 2 more", "Anna, Ben and 3 more"]
+        );
     }
 }

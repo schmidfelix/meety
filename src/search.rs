@@ -326,7 +326,9 @@ pub fn run(
         }
     }
     let mut q = conn.prepare(
-        "SELECT meeting_id, key, name FROM speaker_names UNION ALL SELECT meeting_id, key, name FROM speakers p
+        "WITH p AS (SELECT meeting_id, key, name FROM speakers
+                    UNION SELECT meeting_id, 'meet:' || voice, name FROM meet_lines WHERE taken)
+         SELECT meeting_id, key, name FROM speaker_names UNION ALL SELECT meeting_id, key, name FROM p
          WHERE NOT EXISTS (SELECT 1 FROM speaker_names WHERE meeting_id = p.meeting_id AND key = p.key)",
     )?;
     let mut rows = q.query([])?;
@@ -337,10 +339,8 @@ pub fn run(
             continue;
         }
         // Without those of whom everything was removed.
-        let mut q = conn.prepare_cached(
-            "SELECT seq FROM segments
-             WHERE meeting_id = ?1 AND source = 'system' AND coalesce(speaker, 'system') = ?2",
-        )?;
+        let sql = format!("SELECT seq FROM {} WHERE meeting_id = ?1 AND key = ?2", db::SPOKEN);
+        let mut q = conn.prepare_cached(&sql)?;
         let lines: HashSet<i64> = q.query_map([&c.id, &key], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
         if !lines.is_empty() {
             let has = c.person(name, &folded);
@@ -788,6 +788,15 @@ mod tests {
         assert_eq!(ids(&conn, "berg ki"), ["guest"]);
         assert!(ids(&conn, "berg jo").is_empty(), "short ones only as a whole name");
         assert!(ids(&conn, "nordwind").is_empty() && ids(&conn, "others preis").is_empty());
+
+        // With names from Meet, once they are taken.
+        let sql = "INSERT INTO meet_lines (meeting_id, start_ms, end_ms, voice, name)
+                   SELECT meeting_id, start_ms, end_ms, 1, 'Carla' FROM segments WHERE meeting_id = 'neither' AND seq = 1";
+        conn.execute(sql, []).unwrap();
+        assert!(ids(&conn, "carla").is_empty());
+        crate::voices::take(&conn, "neither").unwrap();
+        assert_eq!(look("carla")[0].people, ["Carla"]);
+        assert_eq!(look("carla johanna")[0].spot, Spot::Said { seq: 1, speaker: "Carla".into(), start_ms: 9_000 });
 
         // Nobody is left who said something.
         let version = db::transcript(&conn, "speaker").unwrap().version;

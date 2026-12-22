@@ -22,7 +22,7 @@ use crate::questions::Question;
 use crate::settings::Area;
 use crate::summary::TaskKey;
 use crate::ui::{BODY, QUICK, State, duration, fold, pressable};
-use crate::{from_notes, live, names, search, spelling, steps, suggest, trash, unsaved};
+use crate::{from_notes, live, names, search, spelling, steps, suggest, trash, unsaved, voices};
 
 const FOLDER_FIELD: &str = "folder-name";
 const PICKER_FIELD: &str = "picker-field";
@@ -183,6 +183,8 @@ pub enum Revert {
         batch: i64,
         id: String,
     },
+    /// Takes the names from Google Meet off the speakers of a meeting.
+    Voices(String),
     /// Turns a meeting back into the notes it was made from.
     Made {
         id: String,
@@ -575,6 +577,11 @@ impl State {
                 },
             ),
             Some(Revert::Step { id, added }) => self.undo_step(id, added),
+            Some(Revert::Voices(id)) => self.take_back(
+                Revert::Voices(id.clone()),
+                move |conn| voices::give_back(conn, &id),
+                |s, (), tx| s.load_transcript(tx),
+            ),
             Some(Revert::Made { id, notes }) => self.unmake_meeting(id, notes),
             Some(Revert::Joined(joined)) => self.take_apart(joined, tx),
             Some(Revert::Passage { batch, id }) => self.take_back(
@@ -1821,6 +1828,7 @@ fn note_bar(note: &Note, k: &Kit) -> El {
                 | Revert::Ticks(_)
                 | Revert::Spelling { .. }
                 | Revert::Step { .. }
+                | Revert::Voices(_)
                 | Revert::Made { .. }
                 | Revert::Joined(_)
                 | Revert::Passage { .. } => None,

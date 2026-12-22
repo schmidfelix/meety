@@ -9,10 +9,11 @@ use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, 
 use serde_json::json;
 
 use crate::db::{self, Result};
+use crate::voices;
 
 /// Every table with something about a meeting, and which rows; `?1` is a JSON list of meetings. In the order for
 /// bringing them back, because later ones refer to earlier ones. A new table belongs in here, a test reminds of it.
-const TABLES: [(&str, &str); 17] = [
+const TABLES: [(&str, &str); 18] = [
     ("meetings", "id IN (SELECT value FROM json_each(?1))"),
     ("speakers", OF_MEETING),
     ("segments", OF_MEETING),
@@ -34,6 +35,7 @@ const TABLES: [(&str, &str); 17] = [
     ("action_runs", OF_MEETING),
     ("actions", OF_MEETING),
     ("name_offers", OF_MEETING),
+    ("meet_lines", OF_MEETING),
 ];
 const OF_MEETING: &str = "meeting_id IN (SELECT value FROM json_each(?1))";
 
@@ -84,6 +86,7 @@ pub fn delete(conn: &mut Connection, ids: &[String], batch: i64) -> Result<()> {
         keep(&tx, table, rows, &list, batch)?;
     }
     remove(&tx, &list)?;
+    voices::forget(&tx, &list)?;
     tx.commit()?;
     Ok(())
 }
@@ -364,9 +367,14 @@ pub fn purge(conn: &mut Connection, batch: Option<i64>) -> Result<()> {
     let unsaid = "DELETE FROM name_offers WHERE kind = 'word' AND meeting_id IN (SELECT meeting_id FROM removed)
          AND meeting_id NOT IN (SELECT json_extract(row, '$.id') FROM trash WHERE tbl = 'passage')
          AND NOT EXISTS (SELECT 1 FROM segments s WHERE s.meeting_id = name_offers.meeting_id AND instr(s.text, heard))";
+    let unheard = "DELETE FROM meet_lines WHERE EXISTS (SELECT 1 FROM removed r WHERE r.source = 'system'
+             AND (r.meeting_id, r.start_ms, r.end_ms) = (meet_lines.meeting_id, meet_lines.start_ms, meet_lines.end_ms))
+         AND meeting_id NOT IN (SELECT json_extract(row, '$.id') FROM trash WHERE tbl = 'passage')";
     let stale = tx.execute(&format!("DELETE FROM actions WHERE status = 'open' AND {differs}"), [])?
         + tx.execute(&format!("UPDATE actions SET content = NULL WHERE content IS NOT NULL AND {differs}"), [])?
-        + tx.execute(unsaid, [])?;
+        + tx.execute(unsaid, [])?
+        + tx.execute(unheard, [])?;
+    voices::forget_old(&tx)?;
     if gone + stale > 0 {
         untidy(&tx)?;
     }
@@ -427,6 +435,7 @@ mod tests {
             conn.execute("INSERT INTO corrections VALUES (?1, 'x', ?2)", [id, text]).unwrap();
             conn.execute("INSERT INTO name_offers VALUES (?1, 'word', 'x', ?2, 'open')", [id, text]).unwrap();
             conn.execute("INSERT INTO removed VALUES (?1, 'system', 5000, 6000)", [id]).unwrap();
+            conn.execute("INSERT INTO meet_lines VALUES (?1, 7000, 8000, 1, ?2, 1)", [id, text]).unwrap();
             conn.execute("INSERT INTO suggestions (meeting_id, name) VALUES (?1, ?2)", [id, text]).unwrap();
             let sql = "INSERT INTO briefings VALUES ('e-' || ?1, 1, json_array('other', ?1), '', 1, ?2)";
             conn.execute(sql, [id, text]).unwrap();

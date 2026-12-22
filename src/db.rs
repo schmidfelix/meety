@@ -408,6 +408,19 @@ const MIGRATIONS: &[&str] = &[
     INSERT INTO name_offers SELECT * FROM old_offers;
     DROP TABLE old_offers;
 ",
+    "
+    -- Who said a line according to Google Meet. Only a suggestion until taken; see voices.rs.
+    CREATE TABLE meet_lines (
+        meeting_id TEXT NOT NULL REFERENCES meetings(id) ON DELETE CASCADE,
+        start_ms   INTEGER NOT NULL,
+        end_ms     INTEGER NOT NULL,
+        -- Two people can have the same name.
+        voice      INTEGER NOT NULL,
+        name       TEXT NOT NULL,
+        taken      INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (meeting_id, start_ms, end_ms)
+    ) WITHOUT ROWID;
+",
 ];
 
 /// A meeting as it comes from the source.
@@ -498,7 +511,7 @@ pub struct Transcript {
 pub struct Segment {
     /// Line number from 0; valid while the meeting's `transcript_version` stays the same.
     pub seq: i64,
-    /// Key from Hex, `ME` or `OTHERS`.
+    /// Key from Hex, `ME` or `OTHERS`, or `meet:` and the voice there.
     pub key: String,
     pub speaker: String,
     pub start_ms: i64,
@@ -862,6 +875,12 @@ pub const TRANSCRIPT_STATE: &str = "(SELECT m.transcript_version || ':' ||
     coalesce((SELECT group_concat(' ' || source || start_ms || '-' || end_ms, '' ORDER BY source, start_ms, end_ms)
               FROM removed r WHERE r.meeting_id = m.id), '') FROM meetings m WHERE m.id = meeting_id)";
 
+/// The lines with the key of their speaker, and the name from Google Meet if the user took it.
+pub const SPOKEN: &str = "(SELECT s.meeting_id, s.seq, s.source, s.start_ms, s.text, l.name AS meet,
+        CASE source WHEN 'system' THEN coalesce('meet:' || l.voice, speaker, 'system') ELSE source END AS key
+    FROM segments s LEFT JOIN meet_lines l ON l.taken AND s.source = 'system' AND l.meeting_id = s.meeting_id
+        AND l.start_ms = s.start_ms AND l.end_ms = s.end_ms)";
+
 /// The suggestions that still hold. What rests on another transcript may be about something the user removed. One without
 /// a source is from a chat and was asked for, so it only goes with a removed passage, which a state names after a space.
 pub fn holds() -> String {
@@ -1077,14 +1096,13 @@ pub fn line(conn: &Connection, id: &str, seq: i64) -> Result<Option<Segment>> {
 }
 
 fn lines(conn: &Connection, id: &str, only: Option<i64>) -> Result<Vec<Segment>> {
-    let mut q = conn.prepare_cached(
-        "WITH g AS (SELECT *, CASE source WHEN 'system' THEN coalesce(speaker, 'system') ELSE source END AS key
-                    FROM segments WHERE meeting_id = ?1 AND (?2 IS NULL OR seq = ?2))
-         SELECT g.seq, g.key, coalesce(n.name, p.name), g.start_ms, g.text FROM g
+    let mut q = conn.prepare_cached(&format!(
+        "WITH g AS (SELECT * FROM {SPOKEN} WHERE meeting_id = ?1 AND (?2 IS NULL OR seq = ?2))
+         SELECT g.seq, g.key, coalesce(n.name, g.meet, p.name), g.start_ms, g.text FROM g
          LEFT JOIN speakers p ON p.meeting_id = ?1 AND p.key = g.key
          LEFT JOIN speaker_names n ON n.meeting_id = ?1 AND n.key = g.key
-         ORDER BY g.seq",
-    )?;
+         ORDER BY g.seq"
+    ))?;
     let rows = q.query_map(params![id, only], |r| {
         let (key, name): (String, Option<String>) = (r.get(1)?, r.get(2)?);
         let speaker = name.unwrap_or_else(|| if key == ME { "Me" } else { "Others" }.into());
