@@ -958,6 +958,10 @@ pub mod tests {
         answer(&hex, 1, r#"{"status":"error","code":"busy","message":"still transcribing"}"#);
         let root = hex.dir.parent().unwrap().to_owned();
         let free = std::thread::spawn(move || {
+            // On a busy computer the first request alone takes longer than any fixed wait.
+            while fs::read_to_string(root.join("args")).unwrap().is_empty() {
+                std::thread::sleep(Duration::from_millis(5));
+            }
             std::thread::sleep(Duration::from_millis(200));
             for (file, text) in [("code", "0"), ("reply", r#"{"status":"done","changed":true,"id":"7-2"}"#)] {
                 fs::write(root.join("new"), text).unwrap();
