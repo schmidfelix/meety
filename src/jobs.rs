@@ -1,6 +1,7 @@
 //! Background work: the writer for everything the user changes, and the AI that summarizes meetings
 //! one after another.
 
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
@@ -74,8 +75,10 @@ pub fn summarize(
     notify: impl Fn(&str, Progress),
 ) {
     let (mut failures, mut rest_until, mut wait) = (0, Instant::now(), Duration::ZERO);
+    let mut requests = VecDeque::new();
     loop {
-        let id = match wanted.recv_timeout(wait) {
+        let next = requests.pop_front().map_or_else(|| wanted.recv_timeout(wait), Ok);
+        let id = match next {
             Ok(id) => Some(id),
             Err(RecvTimeoutError::Disconnected) => return,
             Err(RecvTimeoutError::Timeout) if Instant::now() < rest_until => None,
@@ -94,6 +97,9 @@ pub fn summarize(
                 failures = FAILURES;
             }
         }
+        // Asked for again before this run had begun: that is done now.
+        requests.extend(wanted.try_iter());
+        requests.retain(|r| *r != id);
         rest_until = Instant::now() + if failures >= FAILURES { REST } else { Duration::ZERO };
         notify(&id, Progress::Done);
     }
@@ -141,7 +147,9 @@ fn generate(
             let ai::Summary { title, keywords, .. } = ai::split_summary(&text);
             let (edit, from_ai) = document(&text, true);
             let html = summary::to_html(&edit, &from_ai);
-            db::finish_summary(conn, id, &html, title, keywords, run.touched.load(Ordering::SeqCst))?;
+            let behind = db::finish_summary(conn, id, &html, title, keywords, run.touched.load(Ordering::SeqCst))?;
+            // The interface may not have noticed.
+            run.touched.store(behind, Ordering::SeqCst);
             Ok(true)
         }
         Err(e) => {
@@ -271,5 +279,54 @@ mod tests {
         assert_eq!(asked.len(), 2, "then a pause instead of further calls");
         assert_eq!(db::summary(&conn, "m3").unwrap().error.as_deref(), Some("Kein Netz"));
         assert_eq!(db::next_pending(&conn).unwrap().as_deref(), Some("m1"), "the third stays queued");
+    }
+
+    fn html(conn: &Connection) -> String {
+        db::summary(conn, "m1").unwrap().html.unwrap()
+    }
+
+    /// The transcript changes after a summary was edited and written again on request.
+    #[test]
+    fn the_users_version_survives_a_run_by_itself() {
+        let mut conn = db::open(&crate::hex::tests::temp_dir("survives")).unwrap();
+        let mut meeting = db::tests::meeting("m1", 1);
+        db::save(&mut conn, &meeting).unwrap();
+        db::save_summary(&mut conn, "m1", "<p>MINE</p>").unwrap();
+        db::begin_summary(&conn, "m1", 1).unwrap();
+        db::finish_summary(&mut conn, "m1", "<p>AI</p>", None, "", false).unwrap();
+        meeting.segments[0].text += "New.";
+        db::save(&mut conn, &meeting).unwrap();
+        let (tx, wanted) = channel();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            drop(tx);
+        });
+        let ask = |_: &ai::Request, _: &AtomicBool, _: &mut dyn FnMut(ai::Event)| Ok("TITLE: X\n\n- Newer".into());
+        summarize(&mut conn, &wanted, ask, |_, _| {});
+        assert!(html(&conn).contains("Newer"));
+        db::swap_summary(&mut conn, "m1").unwrap();
+        db::swap_summary(&mut conn, "m1").unwrap();
+        assert!(html(&conn).contains("MINE"));
+    }
+
+    /// Saved while the AI works, without the interface knowing of the run.
+    #[test]
+    fn text_saved_during_a_run_stays_in_front() {
+        let dir = crate::hex::tests::temp_dir("during");
+        let mut conn = db::open(&dir).unwrap();
+        db::save(&mut conn, &db::tests::meeting("m1", 1)).unwrap();
+        let ask = |_: &ai::Request, _: &AtomicBool, _: &mut dyn FnMut(ai::Event)| {
+            db::save_summary(&mut db::open(&dir).unwrap(), "m1", "<p>MINE</p>").unwrap();
+            Ok("TITLE: X\n\n- AI".into())
+        };
+        let told = RefCell::new(None);
+        let notify = |_: &str, p: Progress| {
+            if let Progress::Started(run) = p {
+                *told.borrow_mut() = Some(run);
+            }
+        };
+        assert!(generate(&mut conn, "m1", &ask, &notify).unwrap());
+        assert!(html(&conn).contains("MINE"));
+        assert!(told.take().unwrap().touched.load(Ordering::SeqCst), "and the interface learns of it");
     }
 }

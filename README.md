@@ -108,6 +108,7 @@ Real meeting content does not belong in the repository, not even as a screenshot
 - `src/mcp.rs`: MCP server `meety mcp`, search for the AI
 - `src/filing.rs`: folders, tags, assignment to events and series
 - `src/suggest.rs`: folder suggestions by the AI. `live_suggestions` checks them with the real AI, only on request
+- `src/unsaved.rs`: what the user wrote and the database does not have yet; retries, and quitting waits for it
 - `src/chat.rs`: questions and answers, references to meetings
 - `src/jobs.rs`: writer and summarizing in the background
 - `src/ui.rs`: state, list, search, keys

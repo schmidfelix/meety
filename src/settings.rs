@@ -355,7 +355,7 @@ mod tests {
         };
         press(&mut rt, Key::Command(','));
         rt.update(|s, tx| s.edit_template(0, tx));
-        rt.frame(1.0 / 60.0);
+        wait(&mut rt, |s| s.settings.as_ref().unwrap().editing.is_some());
         press(&mut rt, Key::Command('a'));
         // Long and with empty lines and umlauts, as when pasting.
         let text = "- Schreib knapp.\n\n## Überschrift\n- Größe zählt\n".repeat(80);

@@ -2,6 +2,7 @@
 
 use std::borrow::Cow;
 use std::cell::Cell;
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::mpsc::Sender;
@@ -73,6 +74,8 @@ pub struct State {
     query: TextEdit,
     pub open: Option<Open>,
     pub live: Option<Live>,
+    /// Meetings the user wants summarized again and the AI has not finished yet.
+    pub asked: HashSet<String>,
     /// The transcript is shown; applies to all meetings.
     pub transcript_open: bool,
     /// Chosen meeting, by its position in the list.
@@ -117,6 +120,7 @@ impl State {
             query: TextEdit::new(""),
             open: None,
             live: None,
+            asked: HashSet::new(),
             transcript_open: false,
             cursor: None,
             manage: Manage::default(),
@@ -160,7 +164,7 @@ impl State {
         }
         self.filter();
         self.cursor = chosen.and_then(|id| self.listed().position(|m| m.id == id));
-        let listed: std::collections::HashSet<String> = self.listed().map(|m| m.id.clone()).collect();
+        let listed: HashSet<String> = self.listed().map(|m| m.id.clone()).collect();
         self.manage.marked.retain(|id| listed.contains(id));
     }
 
@@ -696,10 +700,19 @@ pub mod tests {
 
     /// App with two meetings, a running writer and an AI that only answers on demand.
     pub fn with_ai(name: &str) -> (Runtime<State>, std::path::PathBuf, Sender<&'static str>) {
+        with_ai_after(name, |_| {})
+    }
+
+    /// `prepare` changes the database before the AI starts.
+    fn with_ai_after(
+        name: &str,
+        prepare: impl Fn(&mut Connection),
+    ) -> (Runtime<State>, std::path::PathBuf, Sender<&'static str>) {
         let dir = crate::hex::tests::temp_dir(name);
         let mut conn = db::open(&dir).unwrap();
         db::save(&mut conn, &db::tests::meeting("m1", 1_767_260_000_000)).unwrap();
         db::save(&mut conn, &db::tests::meeting("m2", 1_767_250_000_000)).unwrap();
+        prepare(&mut conn);
         let app = App::new(spec());
         let handle = app.handle();
         let store = Store::start(db::open(&dir).unwrap());
@@ -768,12 +781,12 @@ pub mod tests {
 
     /// The first meeting with this summary, opened.
     pub fn opened(name: &str, text: &str) -> (Runtime<State>, std::path::PathBuf, Sender<&'static str>) {
-        let (mut rt, dir, say) = with_ai(name);
-        let mut conn = db::open(&dir).unwrap();
-        for id in ["m1", "m2"] {
-            db::begin_summary(&conn, id, 1).unwrap();
-            db::finish_summary(&mut conn, id, &format!("<p>{text}</p>"), None, "", false).unwrap();
-        }
+        let (mut rt, dir, say) = with_ai_after(name, |conn| {
+            for id in ["m1", "m2"] {
+                db::begin_summary(conn, id, 1).unwrap();
+                db::finish_summary(conn, id, &format!("<p>{text}</p>"), None, "", false).unwrap();
+            }
+        });
         rt.update(|s, tx| s.open("m1".into(), None, tx));
         wait(&mut rt, |s| !doc(s).is_empty() && s.open.as_ref().unwrap().transcript.is_some());
         (rt, dir, say)
@@ -799,6 +812,29 @@ pub mod tests {
         write(&mut rt, "a");
         (0..3).for_each(|_| _ = rt.frame(1.0 / 60.0));
         assert!(doc(&rt.state).starts_with("aü"));
+    }
+
+    #[test]
+    fn asking_for_a_new_version_several_times_runs_once() {
+        let (mut rt, _dir, say) = opened("twice", "Text");
+        let mods = rune::Mods { cmd: true, ..Default::default() };
+        for _ in 0..3 {
+            rt.key(KeyEvent { key: Key::Command('r'), mods });
+            rt.frame(1.0 / 60.0);
+        }
+        wait(&mut rt, |s| s.live.is_some());
+        rt.key(KeyEvent { key: Key::Command('r'), mods });
+        say.send("TITLE: A\n\n- First").unwrap();
+        wait(&mut rt, |s| doc(s).starts_with("First"));
+        for _ in 0..60 {
+            rt.frame(1.0 / 60.0);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(rt.state.live.is_none() && rt.state.asked.is_empty(), "no second run");
+        rt.key(KeyEvent { key: Key::Command('r'), mods });
+        wait(&mut rt, |s| s.live.is_some());
+        say.send("TITLE: A\n\n- Second").unwrap();
+        wait(&mut rt, |s| doc(s).starts_with("Second"));
     }
 
     #[test]
@@ -1041,8 +1077,12 @@ pub mod tests {
 
     #[test]
     fn escape_closes_the_topmost_layer_first_and_nothing_stays_open() {
-        let (mut rt, dir, _say) = with_ai("esc");
+        let (mut rt, dir, say) = with_ai("esc");
         let mut conn = db::open(&dir).unwrap();
+        // The AI gives up on both meetings and is out of the way.
+        drop(say);
+        let failed = || conn.query_row("SELECT count(error) FROM summaries", [], |r| r.get::<_, i64>(0)).unwrap();
+        wait(&mut rt, |s| failed() == 2 && s.live.is_none());
         let garden = filing::create_folder(&conn, "Garden").unwrap();
         db::begin_summary(&conn, "m1", 1).unwrap();
         db::finish_summary(&mut conn, "m1", "<p>One</p>", None, "", false).unwrap();

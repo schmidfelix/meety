@@ -156,6 +156,22 @@ const MIGRATIONS: &[&str] = &[
     -- Web domains of the guests' companies, one per line. NULL: not read from the event yet.
     ALTER TABLE meetings ADD COLUMN companies TEXT;
 ",
+    "
+    -- The other versions of a summary, the next one to show first (lowest id). At most one is the AI's; those with
+    -- text of the user all stay. Who wrote what was kept so far is not known, so it counts as the user's.
+    CREATE TABLE versions (
+        id         INTEGER PRIMARY KEY,
+        meeting_id TEXT NOT NULL REFERENCES meetings(id) ON DELETE CASCADE,
+        html       TEXT NOT NULL,
+        by_user    INTEGER NOT NULL
+    );
+    CREATE INDEX versions_meeting ON versions(meeting_id);
+    INSERT INTO versions (meeting_id, html, by_user)
+        SELECT meeting_id, previous_html, 1 FROM summaries WHERE previous_html <> '';
+    ALTER TABLE summaries DROP COLUMN previous_html;
+    -- The user changed or chose the text since the AI began its latest attempt.
+    ALTER TABLE summaries ADD COLUMN touched INTEGER NOT NULL DEFAULT 0;
+",
 ];
 
 /// A meeting as it comes from the source.
@@ -616,7 +632,7 @@ pub fn rename_meeting(conn: &mut Connection, id: &str, title: &str) -> Result<()
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Summary {
     pub html: Option<String>,
-    /// Changed by the user; the AI then only replaces it on request.
+    /// Contains text of the user; the AI then only replaces it on request.
     pub edited: bool,
     /// There is another version to bring back.
     pub has_previous: bool,
@@ -647,7 +663,8 @@ fn pending() -> String {
 
 pub fn summary(conn: &Connection, id: &str) -> Result<Summary> {
     let sql = format!(
-        "SELECT s.html, coalesce(s.edited, 0), s.previous_html IS NOT NULL, s.error, {}, {}
+        "SELECT s.html, coalesce(s.edited, 0), EXISTS (SELECT 1 FROM versions v WHERE v.meeting_id = m.id),
+             s.error, {}, {}
          FROM meetings m LEFT JOIN summaries s ON s.meeting_id = m.id WHERE m.id = ?1",
         worthwhile(),
         pending()
@@ -678,7 +695,7 @@ pub fn next_pending(conn: &Connection) -> Result<Option<String>> {
 pub fn begin_summary(conn: &Connection, id: &str, version: i64) -> Result<()> {
     conn.execute(
         "INSERT INTO summaries (meeting_id, tried_version, attempts) VALUES (?1, ?2, 1)
-         ON CONFLICT (meeting_id) DO UPDATE SET error = NULL, tried_version = ?2,
+         ON CONFLICT (meeting_id) DO UPDATE SET error = NULL, touched = 0, tried_version = ?2,
              attempts = CASE WHEN tried_version IS ?2 AND error IS NULL THEN attempts + 1 ELSE 1 END",
         params![id, version],
     )?;
@@ -690,8 +707,9 @@ pub fn fail_summary(conn: &Connection, id: &str, error: &str) -> Result<()> {
     Ok(())
 }
 
-/// Stores a finished AI version. With `keep_current` the user's text stays and the new version becomes
-/// the other one; otherwise the reverse. None is ever lost.
+/// Stores a finished AI version. It takes the front, unless the user is writing (`keep_current`) or has changed the
+/// text since the AI began. The version behind stays available: text of the user always, that of the AI until the
+/// next one. `true`: the new version is the one behind.
 pub fn finish_summary(
     conn: &mut Connection,
     id: &str,
@@ -699,22 +717,50 @@ pub fn finish_summary(
     title: Option<&str>,
     keywords: &str,
     keep_current: bool,
-) -> Result<()> {
+) -> Result<bool> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    tx.execute(
-        if keep_current {
-            "UPDATE summaries SET previous_html = ?2, keywords = ?3, attempts = 0, error = NULL WHERE meeting_id = ?1"
-        } else {
-            "UPDATE summaries SET previous_html = coalesce(nullif(html, ''), previous_html), html = ?2, edited = 0,
-                 keywords = ?3, attempts = 0, error = NULL WHERE meeting_id = ?1"
-        },
-        [id, html, keywords],
-    )?;
+    let (current, edited, touched): (Option<String>, bool, bool) =
+        tx.query_row("SELECT html, edited, touched FROM summaries WHERE meeting_id = ?1", [id], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })?;
+    let keep = keep_current || touched;
+    tx.execute("DELETE FROM versions WHERE meeting_id = ?1 AND NOT by_user", [id])?;
+    if keep {
+        add_version(&tx, id, html, false, Next::First)?;
+    } else {
+        add_version(&tx, id, &current.unwrap_or_default(), edited, Next::First)?;
+        tx.execute("UPDATE summaries SET html = ?2, edited = 0 WHERE meeting_id = ?1", [id, html])?;
+    }
+    tx.execute("UPDATE summaries SET keywords = ?2, attempts = 0, error = NULL WHERE meeting_id = ?1", [id, keywords])?;
     tx.execute("UPDATE meetings SET ai_title = coalesce(nullif(?2, ''), ai_title) WHERE id = ?1", params![id, title])?;
     index_title(&tx, id)?;
     index_text(&tx, id, "keywords", keywords.into())?;
     index_summary(&tx, id)?;
     tx.commit()?;
+    Ok(keep)
+}
+
+/// When a version behind the current one is shown.
+enum Next {
+    First,
+    Last,
+}
+
+fn add_version(tx: &Transaction, meeting: &str, html: &str, by_user: bool, next: Next) -> Result<()> {
+    if summary::plain(html).trim().is_empty() {
+        return Ok(());
+    }
+    let id = match next {
+        Next::First => "min(id) - 1",
+        Next::Last => "max(id) + 1",
+    };
+    tx.execute(
+        &format!(
+            "INSERT INTO versions (id, meeting_id, html, by_user)
+             SELECT coalesce({id}, 0), ?1, ?2, ?3 FROM versions"
+        ),
+        params![meeting, html, by_user],
+    )?;
     Ok(())
 }
 
@@ -722,8 +768,8 @@ pub fn finish_summary(
 pub fn save_summary(conn: &mut Connection, id: &str, html: &str) -> Result<()> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     tx.execute(
-        "INSERT INTO summaries (meeting_id, html, edited) VALUES (?1, ?2, 1)
-         ON CONFLICT (meeting_id) DO UPDATE SET html = ?2, edited = 1",
+        "INSERT INTO summaries (meeting_id, html, edited, touched) VALUES (?1, ?2, 1, 1)
+         ON CONFLICT (meeting_id) DO UPDATE SET html = ?2, edited = 1, touched = 1",
         [id, html],
     )?;
     index_summary(&tx, id)?;
@@ -731,13 +777,22 @@ pub fn save_summary(conn: &mut Connection, id: &str, html: &str) -> Result<()> {
     Ok(())
 }
 
-/// Swaps the current version for the other one; called again, swaps back.
+/// Shows the next version; called as often as there are versions, the first one is back.
 pub fn swap_summary(conn: &mut Connection, id: &str) -> Result<()> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let next = tx
+        .query_row("SELECT id, html, by_user FROM versions WHERE meeting_id = ?1 ORDER BY id LIMIT 1", [id], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })
+        .optional()?;
+    let Some((version, html, by_user)): Option<(i64, String, bool)> = next else { return Ok(()) };
+    let (current, edited): (Option<String>, bool) =
+        tx.query_row("SELECT html, edited FROM summaries WHERE meeting_id = ?1", [id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    add_version(&tx, id, &current.unwrap_or_default(), edited, Next::Last)?;
+    tx.execute("DELETE FROM versions WHERE id = ?1", [version])?;
     tx.execute(
-        "UPDATE summaries SET html = previous_html, previous_html = html, edited = 1
-         WHERE meeting_id = ?1 AND previous_html IS NOT NULL",
-        [id],
+        "UPDATE summaries SET html = ?2, edited = ?3, touched = 1 WHERE meeting_id = ?1",
+        params![id, html, by_user],
     )?;
     index_summary(&tx, id)?;
     tx.commit()?;
@@ -877,6 +932,35 @@ pub mod tests {
         assert_eq!(files().len(), 6, "nothing to migrate, no further copy");
     }
 
+    /// A database as an older version left it.
+    fn at_version(name: &str, version: usize, content: &str) -> std::path::PathBuf {
+        let dir = crate::hex::tests::temp_dir(name);
+        let old = Connection::open(dir.join("meety.db")).unwrap();
+        MIGRATIONS[..version].iter().for_each(|m| old.execute_batch(m).unwrap());
+        old.execute_batch(content).unwrap();
+        old.pragma_update(None, "user_version", version).unwrap();
+        dir
+    }
+
+    #[test]
+    fn earlier_versions_of_unknown_origin_count_as_the_users() {
+        let dir = at_version(
+            "herkunft",
+            7,
+            "INSERT INTO meetings (id, title, started_at_ms, source_stamp) VALUES ('m1', 'x', 1, 'x'), ('m2', 'x', 1, 'x');
+             INSERT INTO summaries (meeting_id, html, previous_html) VALUES ('m1', '<p>Now</p>', '<p>Before</p>'), ('m2', 'x', NULL);",
+        );
+        let mut conn = open(&dir).unwrap();
+        assert!(!summary(&conn, "m2").unwrap().has_previous);
+        for _ in 0..2 {
+            begin_summary(&conn, "m1", 1).unwrap();
+            finish_summary(&mut conn, "m1", "<p>AI</p>", None, "", false).unwrap();
+        }
+        swap_summary(&mut conn, "m1").unwrap();
+        swap_summary(&mut conn, "m1").unwrap();
+        assert_eq!(summary(&conn, "m1").unwrap().html.unwrap(), "<p>Before</p>");
+    }
+
     #[test]
     fn german_defaults_become_english_but_not_the_users_names() {
         let dir = crate::hex::tests::temp_dir("english");
@@ -942,19 +1026,44 @@ pub mod tests {
         assert_eq!(hits(&conn, "eins"), 0, "the old text is gone from the index");
 
         // Regenerated on request: the user's version becomes the other one.
-        finish_summary(&mut conn, "m1", "<p>KI zwei</p>", None, "", false).unwrap();
+        begin_summary(&conn, "m1", 1).unwrap();
+        assert!(!finish_summary(&mut conn, "m1", "<p>KI zwei</p>", None, "", false).unwrap());
         assert_eq!(html(&conn), "<p>KI zwei</p>");
         assert!(!summary(&conn, "m1").unwrap().edited);
+        // And stays available however often the AI writes again.
+        begin_summary(&conn, "m1", 2).unwrap();
+        finish_summary(&mut conn, "m1", "<p>KI drei</p>", None, "", false).unwrap();
+        let mut around = || {
+            swap_summary(&mut conn, "m1").unwrap();
+            (html(&conn), summary(&conn, "m1").unwrap().edited)
+        };
+        let all = [("<p>KI zwei</p>", false), ("<p>Meine Fassung</p>", true), ("<p>KI drei</p>", false)];
+        for (text, edited) in all.iter().chain(&all[..2]) {
+            assert_eq!(around(), (text.to_string(), *edited));
+        }
+        // Edited in the meantime, whether the interface knows of the run or not: the user's text stays in front.
+        for (known, ai) in [(true, "<p>KI vier</p>"), (false, "<p>KI fünf</p>")] {
+            begin_summary(&conn, "m1", 2).unwrap();
+            if !known {
+                save_summary(&mut conn, "m1", "<p>Meine zweite</p>").unwrap();
+            }
+            assert!(finish_summary(&mut conn, "m1", ai, None, "", known).unwrap());
+            assert!(html(&conn).contains("Meine"));
+        }
         swap_summary(&mut conn, "m1").unwrap();
-        assert_eq!(html(&conn), "<p>Meine Fassung</p>");
-        // Edited in the meantime: the user's text stays in front.
-        finish_summary(&mut conn, "m1", "<p>KI drei</p>", None, "", true).unwrap();
-        assert_eq!(html(&conn), "<p>Meine Fassung</p>");
+        assert_eq!(html(&conn), "<p>KI fünf</p>");
+        // A text of the user in front is kept as well, next to an older one.
         swap_summary(&mut conn, "m1").unwrap();
-        assert_eq!(html(&conn), "<p>KI drei</p>");
+        save_summary(&mut conn, "m1", "<p>Meine dritte</p>").unwrap();
+        begin_summary(&conn, "m1", 2).unwrap();
+        finish_summary(&mut conn, "m1", "<p>KI sechs</p>", None, "", false).unwrap();
+        swap_summary(&mut conn, "m1").unwrap();
+        assert_eq!(html(&conn), "<p>Meine dritte</p>");
+        swap_summary(&mut conn, "m1").unwrap();
+        assert_eq!(html(&conn), "<p>KI sechs</p>");
         // Import and renaming leave everything as it is.
         save(&mut conn, &meeting("m1", 1)).unwrap();
-        assert_eq!(html(&conn), "<p>KI drei</p>");
+        assert_eq!(html(&conn), "<p>KI sechs</p>");
     }
 
     #[test]

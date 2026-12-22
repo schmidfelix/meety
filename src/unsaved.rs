@@ -90,7 +90,15 @@ impl State {
 
     fn written(&mut self, place: &Place, number: Option<u64>, error: Option<String>, tx: &mut Tx) {
         match self.unsaved.changes.get_mut(place).filter(|c| Some(c.number) == number) {
-            Some(change) if error.is_some() => change.error = error,
+            Some(change) if error.is_some() => {
+                change.error = error;
+                // The request for a new version did not go out either.
+                if let Place::Summary(id) = place
+                    && self.asked.remove(id)
+                {
+                    self.reload();
+                }
+            }
             Some(_) => _ = self.unsaved.changes.remove(place),
             None => {}
         }

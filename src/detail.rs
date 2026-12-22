@@ -260,6 +260,10 @@ impl State {
         // What could not be written yet counts, not what the database has.
         let unsaved = |place| self.unsaved.value(&place).cloned().flatten();
         let title = unsaved(Place::Title(id.to_owned())).filter(|t| !t.trim().is_empty()).or(title);
+        if let Ok(summary) = &mut summary {
+            // The request may not have reached the AI yet.
+            summary.pending |= self.asked.contains(id);
+        }
         if let (Ok(summary), Some(html)) = (&mut summary, unsaved(Place::Summary(id.to_owned()))) {
             (summary.html, summary.edited) = (Some(html), true);
         }
@@ -347,6 +351,7 @@ impl State {
                 }
             }
             Progress::Done => {
+                self.asked.remove(id);
                 let touched = self.live.take().is_some_and(|l| l.run.touched.load(Ordering::SeqCst));
                 if let Some(open) = self.open.as_mut().filter(|o| o.id == id) {
                     open.fresh_version = touched;
@@ -358,6 +363,10 @@ impl State {
 
     /// Summarizes again; an edited version only after asking.
     pub fn regenerate(&mut self, confirmed: bool, tx: &mut Tx) {
+        // One run is enough, however often the key is pressed.
+        if self.open.as_ref().is_none_or(|o| is_live(self, o) || self.asked.contains(&o.id)) {
+            return;
+        }
         self.save();
         let (Some(open), Some(back)) = (&mut self.open, &self.back) else { return };
         let edited = matches!(&open.summary, Some(Ok(s)) if s.edited);
@@ -372,6 +381,7 @@ impl State {
         }
         // Not before the user's text is written, or the new version would not know that it replaces it.
         let (id, wanted) = (open.id.clone(), back.wanted.clone());
+        self.asked.insert(id.clone());
         self.write_then(Place::Summary(id.clone()), move |_| Ok(wanted.send(id)?));
     }
 
