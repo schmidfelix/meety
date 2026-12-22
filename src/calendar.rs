@@ -580,6 +580,9 @@ pub struct Created {
     external: Option<String>,
     /// Checksum of how it was right after saving.
     seen: u32,
+    /// The same for the finer points. `None`: added before Meety looked at them.
+    #[serde(default)]
+    extras: Option<u32>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -851,6 +854,7 @@ mod mac {
                 id: item.calendarItemIdentifier().to_string(),
                 external: item.calendarItemExternalIdentifier().map(|s| s.to_string()),
                 seen: seen(&item),
+                extras: Some(extras(&item)),
             })
         })
     }
@@ -867,7 +871,7 @@ mod mac {
                 store.calendarItemsWithExternalIdentifier(&external).iter().next()
             });
             let Some(item) = item else { return Ok(Removal::Gone) };
-            if seen(&item) != created.seen {
+            if seen(&item) != created.seen || created.extras.is_some_and(|e| e != extras(&item)) {
                 return Ok(Removal::Changed);
             }
             match item.downcast::<EKEvent>() {
@@ -880,6 +884,23 @@ mod mac {
             .map_err(failed)?;
             Ok(Removal::Removed)
         })
+    }
+
+    /// Checksum of what a user may add without changing the entry itself.
+    // ponytail: not the alarms of an event, since accounts may add their default ones while syncing, and then nothing
+    // could be undone. An alarm the user has set goes with the event.
+    unsafe fn extras(item: &EKCalendarItem) -> u32 {
+        unsafe {
+            let url = item.URL().and_then(|u| u.absoluteString()).map(|u| u.to_string());
+            let own = if let Some(e) = item.downcast_ref::<EKEvent>() {
+                format!("{:?}", e.availability())
+            } else if let Some(r) = item.downcast_ref::<EKReminder>() {
+                format!("{:?}", (r.priority(), r.alarms().map_or(0, |a| a.len())))
+            } else {
+                String::new()
+            };
+            summary::hash(&format!("{url:?} {own}"))
+        }
     }
 
     /// Checksum of what a user would change, without what an account adds on its own.
@@ -958,7 +979,7 @@ mod file {
                 calendar: "Reminders".into(),
             },
         };
-        let created = Created { id: item.id.clone(), external: None, seen: seen(&item) };
+        let created = Created { id: item.id.clone(), external: None, seen: seen(&item), extras: None };
         items.push(item);
         save(calendar, &items)?;
         Ok(created)
