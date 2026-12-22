@@ -65,7 +65,7 @@ pub fn question(s: &State, k: &Kit) -> Option<El> {
         1 => "Summarize your meeting from Hex?".to_owned(),
         n => format!("Summarize your {n} meetings from Hex?"),
     };
-    let body = "Claude writes the summaries, so the transcripts are sent to Anthropic, from then on after each meeting. To keep \
+    let body = "Claude writes the summaries, so transcripts are sent to Anthropic, from then on after each meeting. To keep \
                 one out, first choose “Never send to Claude” in its menu. Until you decide, nothing is sent by itself.";
     let button = |label: &str, key: &str, variant| {
         Button::new(label).variant(variant).control_size(ControlSize::Regular).build(k).key(key.to_owned())
