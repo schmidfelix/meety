@@ -1,8 +1,8 @@
 # Meety
 
-Macht aus den Meeting-Transkripten von Hex eine durchsuchbare Mac-App. Gebaut in Rust mit [Rune](https://github.com/anomalyco/rune). Neue Aufnahmen erscheinen von selbst, sobald Hex sie fertig transkribiert hat. Meety liest den Hex-Ordner nur und schreibt nie hinein.
+Turns the meeting transcripts from Hex into a searchable Mac app. Built in Rust with [Rune](https://github.com/anomalyco/rune). New recordings show up on their own once Hex has transcribed them. Meety only reads the Hex folder and never writes to it.
 
-Jedes neue Meeting fasst Meety über die angemeldete `claude`-CLI zusammen. Dabei geht das Transkript an Anthropic. Zusammenfassung, Titel und Sprechernamen lassen sich in der App ändern; jeder Stichpunkt trägt seine Belege aus dem Transkript.
+Meety summarizes every new meeting through the signed-in `claude` CLI, which sends the transcript to Anthropic, along with the event title and the names of the people invited if a calendar is connected. Summary, title and speaker names can be changed in the app; every bullet point carries its references from the transcript. Meetings are kept in folders and tags, and a series stays in its folder by itself.
 
 ## Install with Homebrew
 
@@ -40,73 +40,70 @@ Raise `version` in `Cargo.toml`, run `nix develop -c cargo check` to update `Car
 ./release.sh              # tag, GitHub release, cask update, push; safe to run again after an interruption
 ```
 
-## Bauen, starten, testen
+## Build, run, test
 
-Nötig ist nur Nix, alles Weitere bringt `flake.nix` mit. Der erste Bau dauert einige Minuten.
+All it takes is Nix, `flake.nix` brings the rest. The first build takes a few minutes.
 
 ```sh
-nix develop -c cargo run            # App starten
-nix develop -c cargo test           # Tests, ohne Fenster
+nix develop -c cargo run            # start the app
+nix develop -c cargo test           # tests, without a window
 nix develop -c cargo clippy --all-targets
-nix develop -c ./bundle.sh          # target/bundle/Meety.app, lokal signiert
+nix develop -c ./bundle.sh          # target/bundle/Meety.app, signed locally
 ```
 
-`cargo run -- import` führt einen Importdurchlauf ohne Fenster aus und zeigt Probleme an.
+`cargo run -- import` runs one import pass without a window and prints problems.
 
-`meety kalender` zeigt den Stand des Kalenderzugriffs und, falls erlaubt, die Termine der nächsten Tage. Nur mit `meety kalender fragen` erscheint der Dialog von macOS. Die Erlaubnis gilt der App, von der aus gestartet wird, also über das Bundle prüfen (die Datei enthält echte Termine, danach löschen):
+`meety calendar` shows the state of the calendar access and, if allowed, the events of the next few days. Only `meety calendar request` brings up the macOS dialog. The permission belongs to the app it is started from, so check through the bundle (the file contains real events, delete it afterwards):
 
 ```sh
-open -W --stdout /tmp/kalender.txt target/bundle/Meety.app --args kalender fragen
+open -W --stdout /tmp/calendar.txt target/bundle/Meety.app --args calendar request
 ```
 
-| Variable | Bedeutung | Vorgabe |
+| Variable | Meaning | Default |
 | --- | --- | --- |
-| `MEETY_DATA_DIR` | Ordner von `meety.db` | `~/Library/Application Support/Meety` |
-| `MEETY_HEX_DIR` | Meetings von Hex | `~/Library/Application Support/hex/meetings` |
-| `MEETY_APPEARANCE` | `hell` oder `dunkel` erzwingen | wie das System |
-| `MEETY_TEST_KALENDER` | nur Debug: `offen`, `verweigert` oder JSON-Datei mit erfundenen Terminen; der Dialog von macOS bleibt dann aus | echter Kalender |
-| `MEETY_TEST_ANTWORT` | nur Debug: Datei statt KI-Antwort; beginnt sie mit `FEHLER`, schlägt der Aufruf fehl | echte KI |
+| `MEETY_DATA_DIR` | folder of `meety.db` | `~/Library/Application Support/Meety` |
+| `MEETY_HEX_DIR` | meetings from Hex | `~/Library/Application Support/hex/meetings` |
+| `MEETY_APPEARANCE` | force `light` or `dark` | same as the system |
+| `MEETY_TEST_CALENDAR` | debug only: `not-asked`, `denied` or a JSON file with made-up events; the macOS dialog then never appears | real calendar |
+| `MEETY_TEST_ANSWER` | debug only: file used instead of the AI's answer; if it starts with `ERROR`, the call fails | real AI |
 
 ## Meetings in Claude Code (MCP)
 
-`meety mcp` ist ein MCP-Server über stdin und stdout. Er liest nur, öffnet kein Fenster und läuft neben der App. Einmal für alle Projekte eintragen:
+`meety mcp` is an MCP server over stdin and stdout. It only reads, opens no window and runs next to the app. See [Install with Homebrew](#install-with-homebrew) for how to register it.
 
-```sh
-claude mcp add --scope user meety -- /Users/schmid/Developer/private/meety/target/bundle/Meety.app/Contents/MacOS/meety mcp
-```
-
-| Werkzeug | Parameter |
+| Tool | Parameters |
 | --- | --- |
-| `search_meetings` | `queries` (1 bis 30 Alternativen), `sort` (`relevance`, `newest`), `folder`, `from`, `to`, `limit` (10, höchstens 50) |
-| `list_meetings` | `folder`, `from`, `to`, `limit` (50, höchstens 100), `offset` |
-| `get_transcript` | `id`, `start`, `end`; ab etwa 40.000 Zeichen in Teilen mit `next_start` |
+| `search_meetings` | `queries` (1 to 30 alternatives), `sort` (`relevance`, `newest`), `folder`, `from`, `to`, `limit` (10, at most 50) |
+| `list_meetings` | `folder`, `from`, `to`, `limit` (50, at most 100), `offset` |
+| `get_transcript` | `id`, `start`, `end`; from about 40,000 characters in parts with `next_start` |
 | `get_summary` | `id` |
 
-Was Claude damit liest, geht an Anthropic. Nach einem Update der App, das die Datenbank ändert, braucht eine offene Claude-Sitzung einen Neustart. `live_question` und `tool_times` in `src/mcp.rs` prüfen Antworten der echten KI und Antwortzeiten, beide nur auf Zuruf.
+Whatever Claude reads this way goes to Anthropic. After an app update that changes the database, an open Claude session needs a restart. `live_question` and `tool_times` in `src/mcp.rs` check answers of the real AI and response times, both only on request.
 
-## Im Hintergrund prüfen
+## Check in the background
 
-Beim Entwickeln keine Fenster öffnen, sie reißen den Fokus an sich. Debug-Builds zeichnen ohne Fenster in eine Datei und melden dabei die Bildzeiten:
+Do not open windows while developing, they steal the focus. Debug builds draw into a file without a window and report frame times:
 
 ```sh
-MEETY_DATA_DIR=/tmp/meety-test target/debug/meety --snap start.png --theme dark
-MEETY_DATA_DIR=/tmp/meety-test target/debug/meety --snap suche.png --script eingaben.json --realtime --at 1.8
+MEETY_DATA_DIR=/tmp/meety-test target/debug/meety --snap home.png --theme dark
+MEETY_DATA_DIR=/tmp/meety-test target/debug/meety --snap search.png --script input.json --realtime --at 1.8
 ```
 
-`eingaben.json` ist eine Liste wie `[{"t":0.6,"type":"key","name":"k","cmd":true},{"t":0.8,"type":"type","text":"plan"}]`. `--realtime` ist nötig, sobald Import oder Hintergrundabfragen mitspielen. Ohne `MEETY_TEST_ANTWORT` ruft jeder Lauf mit `--realtime` für offene Meetings wirklich die KI auf. Für Messungen mit `--release --features rune/tooling` bauen. Natives Glas ist so nicht zu sehen, dort steht eine deckende Ersatzfarbe.
+`input.json` is a list such as `[{"t":0.6,"type":"key","name":"k","cmd":true},{"t":0.8,"type":"type","text":"plan"}]`. `--realtime` is needed as soon as the import or background queries are involved. Without `MEETY_TEST_ANSWER`, every run with `--realtime` really calls the AI for meetings that are due. Build with `--release --features rune/tooling` to measure. Native glass is not visible this way; an opaque color stands in for it.
 
-Echte Meeting-Inhalte gehören nicht ins Repo, auch nicht als Bildschirmfoto oder Testdaten.
+Real meeting content does not belong in the repository, not even as a screenshot or test data.
 
-## Aufbau
+## Structure
 
-- `src/db.rs`: SQLite, Migrationen, Volltextindex
-- `src/hex.rs`: Import aus dem Hex-Ordner
-- `src/ai.rs`, `prompts/`: Aufruf der `claude`-CLI und Zerlegen ihrer Antwort
-- `src/summary.rs`: Zusammenfassung als Editortext, Belege und Kästchen
-- `src/mcp.rs`: MCP-Server `meety mcp`, Suche für die KI
-- `src/filing.rs`: Ordner, Tags, Zuordnung zu Terminen und Serien
-- `src/jobs.rs`: Schreiber und Zusammenfassen im Hintergrund
-- `src/ui.rs`: Zustand, Liste, Suche, Tasten
-- `src/detail.rs`: Seite eines Meetings
-- `src/calendar.rs`: Termine aus macOS lesen und Meetings zuordnen
-- `DESIGN.md`: Regeln für die Gestaltung
+- `src/db.rs`: SQLite, migrations, full-text index
+- `src/hex.rs`: import from the Hex folder
+- `src/ai.rs`, `prompts/`: calling the `claude` CLI and taking its answer apart
+- `src/summary.rs`: the summary as editor text, references and checkboxes
+- `src/mcp.rs`: MCP server `meety mcp`, search for the AI
+- `src/filing.rs`: folders, tags, assignment to events and series
+- `src/jobs.rs`: writer and summarizing in the background
+- `src/ui.rs`: state, list, search, keys
+- `src/detail.rs`: page of a meeting
+- `src/manage.rs`: sidebar folders, pickers, menus and notices for filing
+- `src/calendar.rs`: read events from macOS and match meetings
+- `DESIGN.md`: design rules

@@ -1,4 +1,4 @@
-//! Import aus dem Meetings-Ordner von Hex. Liest dort nur, schreibt nie.
+//! Import from Hex's meetings folder. Only reads there, never writes.
 
 use std::collections::HashMap;
 use std::fs;
@@ -13,7 +13,7 @@ use crate::db::{self, NewMeeting, NewSegment, Result};
 use crate::filing::Linker;
 
 const POLL: Duration = Duration::from_secs(3);
-/// Gehalten, solange eine Runde läuft.
+/// Held while a pass is running.
 pub static IMPORTING: Mutex<()> = Mutex::new(());
 
 #[derive(Deserialize)]
@@ -59,20 +59,20 @@ enum Source {
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Report {
-    /// Mindestens ein Meeting ist neu oder wurde aktualisiert.
+    /// At least one meeting is new or was updated.
     pub changed: bool,
-    /// Lesbare Meldungen zu allem, was gerade nicht importiert werden kann.
+    /// Readable messages about everything that cannot be imported right now.
     pub problems: Vec<String>,
 }
 
-/// Importiert laufend und ruft `notify` beim ersten Durchlauf, bei Änderungen, bei neuen oder
-/// behobenen Problemen und beim Tageswechsel („Heute“) auf. Kehrt nicht zurück.
-// ponytail: Polling, je Runde zwei stat-Aufrufe pro Meeting. FSEvents erst bei tausenden Meetings.
+/// Imports continuously and calls `notify` on the first pass, on changes, on new or resolved
+/// problems and when the day changes ("Today"). Never returns.
+// ponytail: polling, two stat calls per meeting and pass. FSEvents only once there are thousands of meetings.
 pub fn watch(hex_dir: &Path, conn: &mut Connection, notify: impl Fn(&Connection, &Report)) {
     let mut last: Option<(Vec<String>, String)> = None;
     let mut linker = Linker::new();
     loop {
-        // Erst mit Termin und Teilnehmern ist ein neues Meeting bereit für die KI.
+        // A new meeting is ready for the AI only once its event and guests are known.
         let importing = IMPORTING.lock();
         let mut report = scan(hex_dir, conn);
         report.changed |= linker.run(conn, report.changed);
@@ -87,21 +87,21 @@ pub fn watch(hex_dir: &Path, conn: &mut Connection, notify: impl Fn(&Connection,
     }
 }
 
-/// Ein Importdurchlauf. Fehler einzelner Meetings lassen deren vorhandene Daten unberührt und
-/// werden beim nächsten Durchlauf erneut versucht.
+/// One import pass. If a meeting fails, its existing data stays untouched and
+/// the next pass tries again.
 pub fn scan(hex_dir: &Path, conn: &mut Connection) -> Report {
     let mut report = Report::default();
     let entries = match fs::read_dir(hex_dir) {
         Ok(entries) => entries,
         Err(e) => {
-            report.problems.push(format!("Der Hex-Ordner {} ist nicht lesbar: {e}", hex_dir.display()));
+            report.problems.push(format!("The Hex folder {} cannot be read: {e}", hex_dir.display()));
             return report;
         }
     };
     let known = match db::stamps(conn) {
         Ok(known) => known,
         Err(e) => {
-            report.problems.push(format!("Die Meety-Datenbank ist nicht lesbar: {e}"));
+            report.problems.push(format!("The Meety database cannot be read: {e}"));
             return report;
         }
     };
@@ -123,33 +123,33 @@ fn import(dir: &Path, id: &str, known: &HashMap<String, String>, conn: &mut Conn
         return Ok(false);
     }
     let manifest: Manifest = serde_json::from_slice(&fs::read(dir.join("manifest.json"))?)
-        .map_err(|e| format!("manifest.json ist unlesbar ({e})"))?;
+        .map_err(|e| format!("manifest.json is unreadable ({e})"))?;
     if manifest.status.as_deref() != Some("complete") {
         return Ok(false);
     }
     let transcript = fs::read_to_string(dir.join("transcript.ndjson"))
-        .map_err(|e| format!("transcript.ndjson ist unlesbar ({e})"))?;
+        .map_err(|e| format!("transcript.ndjson is unreadable ({e})"))?;
     let segments = parse_transcript(&transcript)?;
     if segments.is_empty() && db::segment_count(conn, id)? > 0 {
-        return Err("transcript.ndjson ist leer, das vorhandene Transkript bleibt erhalten".into());
+        return Err("transcript.ndjson is empty, keeping the existing transcript".into());
     }
     if stamp(dir) != before {
-        return Ok(false); // Hex schreibt gerade, der nächste Durchlauf liest den fertigen Stand.
+        return Ok(false); // Hex is writing right now, the next pass reads the finished state.
     }
     db::save(conn, &meeting(id, before, manifest, segments))?;
     Ok(true)
 }
 
 fn meeting(id: &str, source_stamp: String, m: Manifest, segments: Vec<NewSegment>) -> NewMeeting {
-    // Fasst auch geschützte Leerzeichen zusammen, die Hex aus Fenstertiteln übernimmt.
+    // Also collapses the non-breaking spaces Hex takes over from window titles.
     let filled =
         |s: Option<String>| s.map(|s| s.split_whitespace().collect::<Vec<_>>().join(" ")).filter(|s| !s.is_empty());
-    // „default“ heißt: Hex kannte nur App und Uhrzeit. Dann sagt der Titel der Kurzfassung mehr.
+    // "default" means Hex only knew app and time. Then the title of its short notes says more.
     let default_title = m.title_source.as_deref() == Some("default");
     let (title, note_title) = (filled(m.title), filled(m.notes.and_then(|n| n.title)));
     let app = filled(m.app);
     let title = if default_title { note_title.or(title) } else { title.or(note_title) };
-    // „Google Meet – Jour fixe“: Die App steht schon in `app`.
+    // "Google Meet – Weekly": the app is already in `app`.
     let title = title.map(|t| {
         let rest =
             app.as_ref().and_then(|a| t.strip_prefix(a.as_str())?.trim_start().strip_prefix(['–', '—', '-', '|', ':']));
@@ -157,7 +157,6 @@ fn meeting(id: &str, source_stamp: String, m: Manifest, segments: Vec<NewSegment
     });
     let speakers = m.speakers.unwrap_or_default().into_iter().map(|s| {
         let name = filled(s.name).unwrap_or_else(|| s.id.clone());
-        let name = name.strip_prefix("Speaker ").map_or(name.clone(), |n| format!("Sprecher {n}"));
         (s.id, name)
     });
     NewMeeting {
@@ -175,12 +174,12 @@ fn meeting(id: &str, source_stamp: String, m: Manifest, segments: Vec<NewSegment
     }
 }
 
-/// Eine unlesbare Zeile verwirft das ganze Transkript: Es ist dann vermutlich halb geschrieben.
+/// One unreadable line discards the whole transcript, as it is probably half written.
 fn parse_transcript(ndjson: &str) -> Result<Vec<NewSegment>> {
     let mut segments = Vec::new();
     for (i, line) in ndjson.lines().enumerate().filter(|(_, l)| !l.trim().is_empty()) {
         let line: Line =
-            serde_json::from_str(line).map_err(|e| format!("transcript.ndjson, Zeile {} ist unlesbar ({e})", i + 1))?;
+            serde_json::from_str(line).map_err(|e| format!("transcript.ndjson, line {} is unreadable ({e})", i + 1))?;
         let text = line.text.trim();
         if !text.is_empty() {
             segments.push(NewSegment {
@@ -199,7 +198,7 @@ fn parse_transcript(ndjson: &str) -> Result<Vec<NewSegment>> {
     Ok(segments)
 }
 
-/// Änderungszeit und Größe beider Dateien.
+/// Modification time and size of both files.
 fn stamp(dir: &Path) -> String {
     ["manifest.json", "transcript.ndjson"]
         .map(|name| match fs::metadata(dir.join(name)) {
@@ -254,11 +253,11 @@ pub mod tests {
 
         let lines = db::transcript(&conn, "m1").unwrap().lines;
         let speakers: Vec<_> = lines.iter().map(|l| l.speaker.as_str()).collect();
-        assert_eq!(speakers, ["Ich", "Sprecher 1", "Andere"], "nach Zeit sortiert");
+        assert_eq!(speakers, ["Me", "Speaker 1", "Others"], "sorted by time");
 
         write(&hex, "m1", &MANIFEST.replace("Planung", "Plan"), LINES);
         assert!(scan(&hex, &mut conn).changed);
-        assert_eq!(db::transcript(&conn, "m1").unwrap().version, 1, "neuer Titel, gleiches Transkript");
+        assert_eq!(db::transcript(&conn, "m1").unwrap().version, 1, "new title, same transcript");
 
         let changed = LINES.replace("Möhren", "Radieschen");
         write(&hex, "m1", MANIFEST, &changed);
@@ -266,12 +265,12 @@ pub mod tests {
         assert_eq!(db::transcript(&conn, "m1").unwrap().version, 2);
         assert_eq!(db::meetings(&conn).unwrap().len(), 1);
         assert_eq!(db::transcript(&conn, "m1").unwrap().lines.len(), 3);
-        assert_eq!(hits(&conn, "Möhren"), 0, "alter Text ist nicht mehr auffindbar");
+        assert_eq!(hits(&conn, "Möhren"), 0, "old text is no longer found");
         assert_eq!(hits(&conn, "Radieschen"), 1);
 
         fs::remove_dir_all(hex.join("m1")).unwrap();
         assert_eq!(scan(&hex, &mut conn), Report::default());
-        assert_eq!(db::meetings(&conn).unwrap().len(), 1, "in Hex gelöscht, in Meety noch da");
+        assert_eq!(db::meetings(&conn).unwrap().len(), 1, "deleted in Hex, still in Meety");
     }
 
     #[test]
@@ -290,7 +289,7 @@ pub mod tests {
         assert_eq!(db::meetings(&conn).unwrap().len(), 2);
 
         write(&hex, "m1", MANIFEST, LINES);
-        assert!(scan(&hex, &mut conn).problems.is_empty(), "erholt sich von selbst");
+        assert!(scan(&hex, &mut conn).problems.is_empty(), "recovers by itself");
         assert_eq!(scan(&hex.join("fehlt"), &mut conn).problems.len(), 1);
     }
 
@@ -303,7 +302,7 @@ pub mod tests {
         let manifest = r#"{"title":"Meeting — 10:56","title_source":"default","status":"complete",
             "created_at_ms":1,"notes":{"title":"Saatgut bestellen"}}"#;
         write(&hex, "m1", manifest, "");
-        assert!(scan(&hex, &mut conn).changed, "ein leeres Transkript ist beim ersten Import erlaubt");
+        assert!(scan(&hex, &mut conn).changed, "an empty transcript is fine on the first import");
         assert_eq!(db::meetings(&conn).unwrap()[0].title, "Saatgut bestellen");
     }
 
@@ -318,8 +317,8 @@ pub mod tests {
         let speakers = |c: &Connection| -> Vec<String> {
             db::transcript(c, "m1").unwrap().lines.into_iter().map(|l| l.speaker).collect()
         };
-        assert_eq!(speakers(&conn), ["Ich", "Anna", "Raum Süd"]);
+        assert_eq!(speakers(&conn), ["Me", "Anna", "Raum Süd"]);
         db::rename_speaker(&conn, "m1", "s1", "").unwrap();
-        assert_eq!(speakers(&conn), ["Ich", "Sprecher 1", "Raum Süd"]);
+        assert_eq!(speakers(&conn), ["Me", "Speaker 1", "Raum Süd"]);
     }
 }

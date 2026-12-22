@@ -1,4 +1,4 @@
-//! Seite eines Meetings: Zusammenfassung als Editor, Transkript als Spalte daneben, Belege.
+//! A meeting's page: the summary as an editor, the transcript as a column next to it, references.
 
 use std::borrow::Cow;
 use std::cell::RefCell;
@@ -23,89 +23,89 @@ use crate::manage;
 use crate::summary::{self, Source};
 use crate::ui::{Answer, BODY, QUICK, State, TIME, TITLE, clock, duration, enter, fold, pressable, rows, scroller};
 
-/// So lange bleibt eine angesprungene Transkriptstelle hervorgehoben.
+/// How long a transcript line stays highlighted after jumping to it.
 const MARK_SECONDS: f64 = 2.5;
-/// So lange nach der letzten Eingabe wird gespeichert.
+/// Saves this long after the last keystroke.
 const SAVE_SECONDS: f64 = 0.6;
-pub const DOC: &str = "zusammenfassung";
-const TITLE_FIELD: &str = "titel";
-const NAME_FIELD: &str = "sprechername";
+pub const DOC: &str = "summary";
+const TITLE_FIELD: &str = "title";
+const NAME_FIELD: &str = "speaker-name";
 const SYMBOL_WIDTH: f32 = 22.0;
-const AGAIN: &str = "neu";
+const AGAIN: &str = "again";
 
 pub const fn line_icon(name: &'static str, body: &'static str) -> Icon {
     Icon { name, view: 16.0, body }
 }
 static QUOTE: Icon = line_icon(
-    "beleg",
+    "reference",
     r#"<path d="M3 4.5C3 3.67 3.67 3 4.5 3H11.5C12.33 3 13 3.67 13 4.5V9.5C13 10.33 12.33 11 11.5 11H7.5L4.75 13.25V11H4.5C3.67 11 3 10.33 3 9.5V4.5Z M5.75 6H10.25 M5.75 8.25H8.75" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/>"#,
 );
 static BOX: Icon =
-    line_icon("offen", r#"<rect x="2.5" y="2.5" width="11" height="11" rx="3.25" stroke="currentColor"/>"#);
+    line_icon("open", r#"<rect x="2.5" y="2.5" width="11" height="11" rx="3.25" stroke="currentColor"/>"#);
 static BOX_DONE: Icon = line_icon(
-    "erledigt",
+    "done",
     r#"<rect x="2.5" y="2.5" width="11" height="11" rx="3.25" stroke="currentColor"/><path d="M5.25 8.25L7.25 10.25L10.75 6" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/>"#,
 );
 static HEADING: Icon =
-    line_icon("ueberschrift", r#"<path d="M4 3V13 M12 3V13 M4 8H12" stroke="currentColor" stroke-linecap="round"/>"#);
+    line_icon("heading", r#"<path d="M4 3V13 M12 3V13 M4 8H12" stroke="currentColor" stroke-linecap="round"/>"#);
 static LIST: Icon = line_icon(
-    "liste",
+    "list",
     r#"<path d="M6.5 4.5H13 M6.5 8H13 M6.5 11.5H13 M3.25 4.5H3.26 M3.25 8H3.26 M3.25 11.5H3.26" stroke="currentColor" stroke-linecap="round"/>"#,
 );
 static BOLD: Icon = line_icon(
-    "fett",
+    "bold",
     r#"<path d="M4.75 3H8.5C9.88 3 11 4.01 11 5.4C11 6.79 9.88 7.8 8.5 7.8H4.75V3Z M4.75 7.8H9C10.52 7.8 11.75 8.9 11.75 10.4C11.75 11.9 10.52 13 9 13H4.75V7.8Z" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/>"#,
 );
 static SWAP: Icon = line_icon(
-    "andere-fassung",
+    "other-version",
     r#"<path d="M3 3.25V6H5.75 M3.3 6C4.1 4.2 5.9 3 8 3C10.76 3 13 5.24 13 8C13 10.76 10.76 13 8 13C5.9 13 4.1 11.8 3.3 10 M8 5.5V8L9.75 9.25" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/>"#,
 );
 static TRANSCRIPT: Icon = line_icon(
-    "transkript",
+    "transcript",
     r#"<path d="M2.5 4.5C2.5 3.4 3.4 2.5 4.5 2.5H11.5C12.6 2.5 13.5 3.4 13.5 4.5V11.5C13.5 12.6 12.6 13.5 11.5 13.5H4.5C3.4 13.5 2.5 12.6 2.5 11.5V4.5Z M9 2.75V13.25 M10.9 5.5H11.6 M10.9 8H11.6 M10.9 10.5H11.6" stroke="currentColor" stroke-linecap="round"/>"#,
 );
 
-/// Das geöffnete Meeting.
+/// The open meeting.
 pub struct Open {
     pub id: String,
-    /// Transkriptstelle (`Segment::seq`), zu der noch zu springen ist.
+    /// Transcript line (`Segment::seq`) still to jump to.
     target: Option<i64>,
-    /// Hervorgehobene Stelle und wann ihre Markierung wieder verblasst.
+    /// Highlighted line and when its highlight fades again.
     pub marked: Option<(i64, f64)>,
-    /// Die Überschrift ist weggescrollt; dann steht der Titel in der Werkzeugleiste.
+    /// The heading is scrolled out of view; the title then shows in the toolbar.
     title_hidden: bool,
     pub transcript: Option<Answer<Transcript>>,
-    /// Kennung und Name der Sprecher in der Reihenfolge ihres ersten Beitrags.
+    /// Key and name of the speakers in the order they first speak.
     people: Vec<(String, String)>,
 
     title: TextEdit,
     pub doc: TextEdit,
-    /// Wortlaut der Zeilen, die von der KI stammen.
+    /// Wording of the lines that come from the AI.
     ai: HashSet<u32>,
     pub summary: Option<Answer<db::Summary>>,
     title_changed: bool,
     doc_changed: bool,
     save_at: Option<f64>,
     save_error: Option<String>,
-    /// Zählt Eingaben und Speichern. Geladenes, das davor angefordert wurde, ist überholt.
+    /// Counts edits and saves. Anything loaded that was requested before is outdated.
     edits: u64,
-    /// Textstelle unter dem Mauszeiger.
+    /// Position in the text under the pointer.
     hover: Option<usize>,
     pub overlay: Option<Overlay>,
-    /// Termine, die man zuordnen kann.
+    /// Events that can be assigned.
     pub choices: Vec<Choice>,
-    /// Während der Nutzer schrieb, kam eine neue KI-Fassung an.
+    /// A new AI version arrived while the user was writing.
     fresh_version: bool,
 }
 
-#[allow(clippy::large_enum_variant)] // Es gibt immer nur eins.
+#[allow(clippy::large_enum_variant)] // There is only ever one.
 pub enum Overlay {
-    /// `id` ist die Kennung des Belegs im Text; `writing`: Der Cursor stand im Text und soll dorthin zurück.
+    /// `id` identifies the reference in the text; `writing`: the cursor was in the text and should return there.
     Sources {
         rect: [f32; 4],
         id: String,
         source: Source,
-        /// Die Zeile hat nicht mehr den Wortlaut der KI.
+        /// The line no longer has the AI's wording.
         changed: bool,
         writing: bool,
     },
@@ -117,7 +117,7 @@ pub enum Overlay {
     Regenerate,
 }
 
-/// Die Zusammenfassung, an der die KI gerade schreibt.
+/// The summary the AI is writing right now.
 pub struct Live {
     pub id: String,
     run: Run,
@@ -159,7 +159,7 @@ impl Open {
 }
 
 impl State {
-    /// Öffnet ein Meeting, mit `target` direkt an einer Transkriptstelle.
+    /// Opens a meeting, with `target` right at a transcript line.
     pub fn open(&mut self, id: String, target: Option<i64>, tx: &mut Tx) {
         self.transcript_open |= target.is_some();
         if let Some(open) = self.open.as_mut().filter(|o| o.id == id) {
@@ -174,13 +174,13 @@ impl State {
         self.load_choices();
     }
 
-    /// Verlässt das offene Meeting; Ungespeichertes geht vorher auf den Weg.
+    /// Leaves the open meeting; unsaved changes are sent off first.
     pub fn close(&mut self) {
         self.save();
         self.open = None;
     }
 
-    /// Springt zur gewünschten Stelle, sobald das Transkript geladen ist.
+    /// Jumps to the requested line once the transcript is loaded.
     fn reveal(&mut self, tx: &mut Tx) {
         if let Some(open) = &mut self.open
             && open.transcript.is_some()
@@ -205,7 +205,7 @@ impl State {
         self.reveal(tx);
     }
 
-    /// Liest Titel und, falls eins offen ist, die Zusammenfassung neu ein.
+    /// Reloads the titles and, if one is open, the summary.
     pub fn reload(&self) {
         let Some(back) = &self.back else { return };
         let open = self.open.as_ref().map(|o| (o.id.clone(), o.edits));
@@ -240,7 +240,7 @@ impl State {
             && !open.doc_changed
         {
             let html = new.html.as_deref().unwrap_or_default();
-            // Unverändertes stehen lassen: sonst wären Cursor und Rückgängig-Schritte weg.
+            // Leave unchanged text alone: otherwise cursor and undo history would be gone.
             if summary::text_of(html) != open.doc.to_html() {
                 (open.doc, open.ai) = (summary::load(html), summary::ai_lines(html));
                 open.overlay = None;
@@ -267,7 +267,7 @@ impl State {
         }
     }
 
-    /// Schickt Ungespeichertes an den Schreiber.
+    /// Sends unsaved changes to the writer.
     pub fn save(&mut self) {
         let (Some(open), Some(back)) = (&mut self.open, &self.back) else { return };
         open.save_at = None;
@@ -276,7 +276,7 @@ impl State {
         if title.is_none() && html.is_none() {
             return;
         }
-        // Was jetzt noch geladen wird, kennt diese Änderung nicht.
+        // Whatever is still being loaded does not know this change.
         open.edits += 1;
         if html.is_some()
             && let Some(Ok(summary)) = &mut open.summary
@@ -299,16 +299,16 @@ impl State {
 
     fn saved(&mut self, id: &str, title: bool, doc: bool, error: Option<String>) {
         if let Some(open) = self.open.as_mut().filter(|o| o.id == id) {
-            // Nicht gespeichert: bleibt vorgemerkt und geht mit der nächsten Eingabe oder beim Verlassen mit.
+            // Not saved: stays marked and goes along with the next edit or when leaving.
             open.title_changed |= title && error.is_some();
             open.doc_changed |= doc && error.is_some();
             open.save_error = error;
         } else if let Some(error) = error {
-            self.problems.push(format!("Eine Änderung ließ sich nicht speichern: {error}"));
+            self.problems.push(format!("A change could not be saved: {error}"));
         }
     }
 
-    /// Läuft in jedem Bild. `true`: Es hat sich etwas geändert.
+    /// Runs every frame. `true`: something changed.
     pub fn tick(&mut self, now: f64) -> bool {
         let Some(open) = &mut self.open else { return false };
         let faded = open.marked.is_some_and(|(_, until)| now >= until);
@@ -339,7 +339,7 @@ impl State {
         }
     }
 
-    /// Lässt neu zusammenfassen; eine bearbeitete Fassung nur nach Rückfrage.
+    /// Summarizes again; an edited version only after asking.
     pub fn regenerate(&mut self, confirmed: bool, tx: &mut Tx) {
         self.save();
         let (Some(open), Some(back)) = (&mut self.open, &self.back) else { return };
@@ -356,7 +356,7 @@ impl State {
         let _ = back.wanted.send(open.id.clone());
     }
 
-    /// Holt die andere Fassung nach vorn.
+    /// Brings the other version to the front.
     pub fn swap(&mut self) {
         self.save();
         let (Some(open), Some(back)) = (&mut self.open, &self.back) else { return };
@@ -371,11 +371,11 @@ impl State {
         self.reload();
     }
 
-    /// Zeigt die Belege der Zeile an `byte`.
+    /// Shows the references of the line at `byte`.
     fn show_sources(&mut self, byte: usize, rect: [f32; 4], tx: &mut Tx) {
         let Some(open) = &mut self.open else { return };
         let mut found = summary::sources_at(&open.doc, byte);
-        // Mehrere Symbole hat nur eine zusammengelegte Zeile; dann zählt das nächstliegende.
+        // Only a merged line has several symbols; then the nearest one counts.
         found.sort_by_key(|(range, _)| range.start.abs_diff(byte));
         if let Some((id, source)) = found.iter().find_map(|(_, id)| Some((id, Source::parse(id)?))) {
             let changed = !summary::is_ai(&open.doc, byte, &open.ai);
@@ -422,14 +422,14 @@ fn close_overlay(s: &mut State, tx: &mut Tx) {
     }
 }
 
-/// Tasten der Seite, auch während im Text geschrieben wird.
+/// Keys of the page, also while writing in the text.
 pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if ev.is_command('t') {
         s.toggle_transcript(tx);
     } else if ev.is_command('r') {
         s.regenerate(false, tx);
     } else if ev.is_command('e') {
-        // Belege der Zeile, in der der Cursor steht.
+        // References of the line the cursor is in.
         let Some(byte) = s.open.as_ref().map(|o| o.doc.range().1) else { return true };
         tx.text_line(DOC, byte, move |s: &mut State, line, tx| {
             if let Some(line) = line {
@@ -463,20 +463,20 @@ pub fn page_key(id: &str) -> String {
 }
 
 pub fn transcript_key(id: &str) -> String {
-    format!("transkript-{id}")
+    format!("transcript-{id}")
 }
 
 pub fn line_key(seq: i64) -> String {
-    format!("zeile-{seq}")
+    format!("line-{seq}")
 }
 
-/// Schmaler passt die Transkriptspalte nicht neben die Zusammenfassung; dann ersetzt sie sie.
+/// Any narrower and the transcript column does not fit next to the summary; it then replaces it.
 const SPLIT_MIN: f32 = 700.0;
 
-/// `width`: Breite der Inhaltskarte.
+/// `width`: width of the content card.
 pub fn view(s: &State, open: &Open, k: &Rc<Kit>, width: f32, glass: bool, layer: &mut Vec<El>) -> El {
     let Some(m) = s.meetings.iter().find(|m| m.id == open.id) else {
-        return crate::ui::message(k, "Meeting nicht gefunden", "Es ist nicht mehr in der Meety-Datenbank.");
+        return crate::ui::message(k, "Meeting not found", "It is no longer in the Meety database.");
     };
     if let Some(overlay) = &open.overlay {
         overlay_view(open, m, overlay, k, glass, layer);
@@ -485,7 +485,7 @@ pub fn view(s: &State, open: &Open, k: &Rc<Kit>, width: f32, glass: bool, layer:
     let page_width = width - split.unwrap_or(0.0);
     let main = k.scroll_bar(scroller(page_key(&open.id), summary_page(s, open, m, page_width, k)));
     if !s.transcript_open {
-        return main.key("seite");
+        return main.key("page");
     }
     let column = |width: Option<f32>| {
         let head = row()
@@ -494,10 +494,10 @@ pub fn view(s: &State, open: &Open, k: &Rc<Kit>, width: f32, glass: bool, layer:
             .pt(8.0)
             .pb(6.0)
             .center_y()
-            .child(text("Transkript").font(k.ty.ui_medium).color(k.c.text_muted).role("heading"));
+            .child(text("Transcript").font(k.ty.ui_medium).color(k.c.text_muted).role("heading"));
         let list = k.scroll_bar(scroller(transcript_key(&open.id), transcript(open, k)).key(transcript_key(&open.id)));
         let column =
-            col().key("transkript").h_full().child(head).child(col().w_full().grow(1.0).min_h(0.0).child(list));
+            col().key("transcript").h_full().child(head).child(col().w_full().grow(1.0).min_h(0.0).child(list));
         match width {
             Some(w) => row()
                 .w(w)
@@ -507,8 +507,8 @@ pub fn view(s: &State, open: &Open, k: &Rc<Kit>, width: f32, glass: bool, layer:
             None => column.w_full(),
         }
     };
-    let Some(split) = split else { return column(None).key("seite") };
-    row().key("seite").w_full().h_full().child(col().grow(1.0).min_w(0.0).h_full().child(main)).child(enter(
+    let Some(split) = split else { return column(None).key("page") };
+    row().key("page").w_full().h_full().child(col().grow(1.0).min_w(0.0).h_full().child(main)).child(enter(
         column(Some(split)),
         10.0,
         0.0,
@@ -539,7 +539,7 @@ pub fn toolbar(s: &State, k: &Kit) -> El {
                 .label(help)
                 .checked(on)
                 .child(rune::icon(icon, 16.0).color(color))
-                // Nähme die Leiste dem Text den Fokus, verschwände sie noch vor dem Loslassen.
+                // If the bar took focus from the text, it would vanish before the button is released.
                 .focusable(false)
                 .preserve_focus_on_press(true)
                 .on_press(move |s: &mut State, tx: &mut Tx| {
@@ -550,35 +550,31 @@ pub fn toolbar(s: &State, k: &Kit) -> El {
                 })
         };
         bar = bar
-            .child(k.interactive(format(
-                &HEADING,
-                "Überschrift",
-                "format-h",
-                matches!(block, Block::Heading(_)),
-                |d| d.toggle_block(Block::Heading(3)),
-            )))
-            .child(k.interactive(format(&LIST, "Liste", "format-liste", matches!(block, Block::Bullet(_)), |d| {
+            .child(k.interactive(format(&HEADING, "Heading", "format-h", matches!(block, Block::Heading(_)), |d| {
+                d.toggle_block(Block::Heading(3))
+            })))
+            .child(k.interactive(format(&LIST, "List", "format-list", matches!(block, Block::Bullet(_)), |d| {
                 d.toggle_block(Block::Bullet(0))
             })))
-            .child(k.interactive(format(&BOLD, "Fett", "format-fett", open.doc.has_mark(&Mark::Bold), |d| {
+            .child(k.interactive(format(&BOLD, "Bold", "format-bold", open.doc.has_mark(&Mark::Bold), |d| {
                 d.toggle_mark(Mark::Bold)
             })))
             .child(el().size(1.0, 16.0).mx(6.0).fill(k.c.border_base));
     }
     if let Some(Ok(summary)) = &open.summary {
         if summary.has_previous {
-            bar = bar
-                .child(button(&SWAP, "Andere Fassung zeigen", "andere").on_press(|s: &mut State, _: &mut Tx| s.swap()));
+            bar =
+                bar.child(button(&SWAP, "Show other version", "other").on_press(|s: &mut State, _: &mut Tx| s.swap()));
         }
         if summary.worthwhile && !summary.pending && !is_live(s, open) && !open.is_blank() {
             bar = bar.child(
-                button(&glyphs::SPARKLE, "Neu zusammenfassen  ⌘R", AGAIN)
+                button(&glyphs::SPARKLE, "Summarize again  ⌘R", AGAIN)
                     .on_press(|s: &mut State, tx: &mut Tx| s.regenerate(false, tx)),
             );
         }
     }
     let on = s.transcript_open;
-    let label = if on { "Transkript ausblenden  ⌘T" } else { "Transkript einblenden  ⌘T" };
+    let label = if on { "Hide transcript  ⌘T" } else { "Show transcript  ⌘T" };
     bar.child(
         IconButton::new(&TRANSCRIPT)
             .variant(IconButtonVariant::GhostMuted)
@@ -586,12 +582,12 @@ pub fn toolbar(s: &State, k: &Kit) -> El {
             .help(label)
             .pressed(on)
             .build(k)
-            .key("transkript-knopf")
+            .key("transcript-button")
             .on_press(|s: &mut State, tx: &mut Tx| s.toggle_transcript(tx)),
     )
 }
 
-/// Der Titel für die Werkzeugleiste, solange die Überschrift nicht zu sehen ist.
+/// The title for the toolbar while the heading is out of view.
 pub fn toolbar_title(s: &State) -> Option<String> {
     s.open.as_ref().filter(|o| o.title_hidden).map(|o| o.title.text.clone())
 }
@@ -601,21 +597,21 @@ fn is_live(s: &State, open: &Open) -> bool {
 }
 
 fn summary_page(s: &State, open: &Open, m: &Meeting, width: f32, k: &Rc<Kit>) -> El {
-    let facts = [Some(m.day.clone()), Some(format!("{} Uhr", m.time)), m.duration_ms.map(duration), m.app.clone()];
-    // Ein zugeordneter Termin steht darunter mit eigenem Knopf.
+    let facts = [Some(m.day.clone()), Some(m.time.clone()), m.duration_ms.map(duration), m.app.clone()];
+    // An assigned event has its own button below.
     let planned = m.planned.clone().filter(|p| *p != open.title.text && m.event.is_none());
     let title = text_input(&open.title, TITLE)
         .key(TITLE_FIELD)
-        .label("Titel")
+        .label("Title")
         .w_full()
         .color(k.c.text_base)
         .caret_color(k.c.text_accent)
-        .placeholder("Ohne Titel", k.c.text_faint)
+        .placeholder("Untitled", k.c.text_faint)
         .on_edit_opt(|s: &mut State| s.open.as_mut().map(|o| &mut o.title))
         .on_input_change(|s: &mut State, tx: &mut Tx| {
             if let Some(open) = &mut s.open {
                 open.title_changed = true;
-                // Eine Zeile, auch wenn mehrere eingefügt wurden.
+                // One line, even if several were pasted.
                 if open.title.text.contains('\n') {
                     open.title = TextEdit::new(open.title.text.replace('\n', " "));
                 }
@@ -628,7 +624,7 @@ fn summary_page(s: &State, open: &Open, m: &Meeting, width: f32, k: &Rc<Kit>) ->
                 open.title_hidden = !visible;
             }
         });
-    let mut people = row().key("personen").w_full().flex_wrap().gap(6.0).pt(12.0).ml(-8.0);
+    let mut people = row().key("people").w_full().flex_wrap().gap(6.0).pt(12.0).ml(-8.0);
     for (i, (key, name)) in open.people.iter().enumerate() {
         let dot = row().size(8.0, 8.0).radius(4.0).fill(speaker_color(i, key, k));
         let chip = row()
@@ -655,32 +651,32 @@ fn summary_page(s: &State, open: &Open, m: &Meeting, width: f32, k: &Rc<Kit>) ->
         .children((!open.people.is_empty()).then_some(people))
         .child(el().h(22.0));
     if let Some(error) = &open.save_error {
-        let note = Callout::danger().title("Deine Änderung ist noch nicht gespeichert").description(error.clone());
+        let note = Callout::danger().title("Your change isn’t saved yet").description(error.clone());
         page = page.child(note.build(k).mb(16.0));
     }
     let live = s.live.as_ref().filter(|l| l.id == open.id);
     let summary = match &open.summary {
         None => return page,
         Some(Err(e)) => {
-            let note = Callout::danger().title("Die Zusammenfassung lässt sich nicht laden").description(e.clone());
+            let note = Callout::danger().title("The summary can’t be loaded").description(e.clone());
             return page.child(note.build(k));
         }
         Some(Ok(summary)) => summary,
     };
     let blank = open.is_blank();
-    let status = status(open, summary, live.is_some(), blank, k).map(|el| el.key("stand"));
+    let status = status(open, summary, live.is_some(), blank, k).map(|el| el.key("status"));
     match live.and_then(|l| l.text.as_ref()) {
-        // Solange noch nichts Eigenes da ist, schreibt die KI sichtbar mit. Der Fortschritt steht
-        // darunter, damit am Ende nichts springt.
+        // As long as the user has written nothing, the AI's writing is visible. Progress is shown below it
+        // so that nothing jumps at the end.
         Some(text) if blank => {
-            page.child(doc_input(text, open, true, k).key("entwurf")).child(el().h(12.0)).children(status)
+            page.child(doc_input(text, open, true, k).key("draft")).child(el().h(12.0)).children(status)
         }
         _ if blank && (live.is_some() || summary.pending) => page.children(status),
         _ => page.children(status).child(editor(open, width, k)),
     }
 }
 
-/// Was über der Zusammenfassung steht: Fortschritt, Fehler oder ein Angebot.
+/// What is above the summary: progress, an error or an offer.
 fn status(open: &Open, summary: &db::Summary, live: bool, blank: bool, k: &Kit) -> Option<El> {
     let line = |label: &str| {
         row()
@@ -698,11 +694,12 @@ fn status(open: &Open, summary: &db::Summary, live: bool, blank: bool, k: &Kit) 
             .build(k)
             .key(key.to_owned())
     };
-    let start = |label: &str| button(label, "starten").on_press(|s: &mut State, tx: &mut Tx| s.regenerate(true, tx));
+    let start =
+        |label: &str| button(label, "start-summary").on_press(|s: &mut State, tx: &mut Tx| s.regenerate(true, tx));
     if live {
-        let label = if blank { "Zusammenfassung entsteht …" } else { "Neue Fassung entsteht …" };
+        let label = if blank { "Writing summary…" } else { "Writing new version…" };
         let label = text(label).font(BODY).color(k.c.text_muted);
-        let cancel = Button::new("Abbrechen").variant(ButtonVariant::GhostMuted).build(k).key("abbrechen").on_press(
+        let cancel = Button::new("Cancel").variant(ButtonVariant::GhostMuted).build(k).key("cancel").on_press(
             |s: &mut State, _: &mut Tx| {
                 if let Some(live) = &s.live {
                     live.run.cancel.store(true, Ordering::Relaxed);
@@ -713,20 +710,14 @@ fn status(open: &Open, summary: &db::Summary, live: bool, blank: bool, k: &Kit) 
         return Some(row().w_full().gap(10.0).center_y().pb(16.0).child(spinner).child(label).child(cancel));
     }
     if summary.pending {
-        return Some(line(if blank {
-            "Die Zusammenfassung ist gleich an der Reihe."
-        } else {
-            "Eine neue Fassung ist gleich an der Reihe."
-        }));
+        return Some(line(if blank { "The summary is up next." } else { "A new version is up next." }));
     }
     if open.fresh_version && summary.has_previous && summary.error.is_none() {
-        let show = button("Ansehen", "ansehen").on_press(|s: &mut State, _: &mut Tx| s.swap());
-        return Some(line("Eine neue Fassung liegt bereit. Dein Text ist unverändert.").child(show));
+        let show = button("View", "view").on_press(|s: &mut State, _: &mut Tx| s.swap());
+        return Some(line("A new version is ready. Your text is unchanged.").child(show));
     }
     match &summary.error {
-        Some(e) if e == ai::CANCELLED && blank => {
-            Some(line("Zusammenfassung abgebrochen.").child(start("Zusammenfassen")))
-        }
+        Some(e) if e == ai::CANCELLED && blank => Some(line("Summary canceled.").child(start("Summarize"))),
         Some(e) if e == ai::CANCELLED => None,
         Some(e) => Some(
             col()
@@ -734,24 +725,20 @@ fn status(open: &Open, summary: &db::Summary, live: bool, blank: bool, k: &Kit) 
                 .gap(10.0)
                 .pb(16.0)
                 .items_start()
-                .child(
-                    Callout::danger().title("Die Zusammenfassung hat nicht geklappt").description(e.clone()).build(k),
-                )
-                .child(start("Erneut versuchen")),
+                .child(Callout::danger().title("Couldn’t summarize this meeting").description(e.clone()).build(k))
+                .child(start("Try again")),
         ),
-        None if blank && !summary.worthwhile => {
-            Some(line("In diesem Meeting wurde zu wenig gesprochen, um es zusammenzufassen."))
-        }
-        None if blank => Some(line("Noch keine Zusammenfassung.").child(start("Zusammenfassen"))),
+        None if blank && !summary.worthwhile => Some(line("Too little was said in this meeting to summarize it.")),
+        None if blank => Some(line("No summary yet.").child(start("Summarize"))),
         None => None,
     }
 }
 
-/// `width`: Breite der Karte, in der die Lesespalte mittig steht.
+/// `width`: width of the card the reading column is centered in.
 fn editor(open: &Open, width: f32, k: &Kit) -> El {
     let input = doc_input(&open.doc, open, false, k)
         .key(DOC)
-        .placeholder("Eigene Notizen", k.c.text_faint)
+        .placeholder("Your notes", k.c.text_faint)
         .return_inserts_newline(true)
         .line_home_end(true)
         .on_edit_opt(|s: &mut State| s.open.as_mut().map(|o| &mut o.doc))
@@ -771,10 +758,10 @@ fn editor(open: &Open, width: f32, k: &Kit) -> El {
             });
             true
         });
-    // Bis an die Ränder der Karte, damit das Symbol auf ganzer Breite der Zeile erscheint.
+    // Up to the edges of the card, so that the symbol appears across the full width of the line.
     let margin = 40.0 + ((width - 760.0) / 2.0).max(0.0);
     col()
-        .key("textflaeche")
+        .key("text-area")
         .mx(-margin)
         .px(margin)
         .child(input)
@@ -792,12 +779,12 @@ fn editor(open: &Open, width: f32, k: &Kit) -> El {
         })
 }
 
-/// Text der KI: zurückgenommen, aber gut lesbar, denn er ist das meiste, was man hier liest.
+/// Text by the AI: subdued but easy to read, as it is most of what people read here.
 fn ai_text(k: &Kit) -> Color {
-    rune::hex(if k.dark { "#a3a3aa" } else { "#66666c" }).expect("gültige Farbe")
+    rune::hex(if k.dark { "#a3a3aa" } else { "#66666c" }).expect("valid color")
 }
 
-/// Ein Symbol als Bild, 22 mal 16 Punkte: nur Bilder nehmen im Text Klicks an.
+/// A symbol as an image, 22 by 16 points: only images take clicks inside text.
 fn symbol(icon: &'static Icon, color: Color) -> Pixels {
     thread_local!(static DRAWN: RefCell<HashMap<(&'static str, [u8; 4]), Pixels>> = RefCell::default());
     let byte = |v: f32| (v * 255.0).round() as u8;
@@ -807,7 +794,7 @@ fn symbol(icon: &'static Icon, color: Color) -> Pixels {
     let draw = || {
         let svg = format!(
             r#"<svg xmlns="http://www.w3.org/2000/svg" width="22" height="16" viewBox="{} 0 22 16" fill="none">{}</svg>"#,
-            // Ein Kästchen steht links bündig über dem Text, ein Beleg mit etwas Abstand dahinter.
+            // A checkbox is flush left above the text, a reference follows it with a little distance.
             if icon.name == QUOTE.name { -3 } else { 1 },
             icon.body
         );
@@ -818,8 +805,8 @@ fn symbol(icon: &'static Icon, color: Color) -> Pixels {
     DRAWN.with_borrow_mut(|drawn| drawn.entry((icon.name, color)).or_insert_with(draw).clone())
 }
 
-/// Der gesetzte Text: Zeilen der KI in Grau, eigene in Textfarbe. Das Belegsymbol ist nur an der Zeile
-/// unter dem Mauszeiger zu sehen; seinen Platz behält es immer, damit nichts springt.
+/// The laid out text: the AI's lines in gray, the user's own in the text color. The reference symbol only
+/// shows on the line under the pointer; it always keeps its space so that nothing jumps.
 fn doc_input(doc: &TextEdit, open: &Open, read_only: bool, k: &Kit) -> El {
     let shown = open.overlay.as_ref().and_then(|o| match o {
         Overlay::Sources { id, .. } => Some(id.clone()),
@@ -840,7 +827,7 @@ fn doc_input(doc: &TextEdit, open: &Open, read_only: bool, k: &Kit) -> El {
     for p in paragraphs.iter().filter(|p| !matches!(p.block, Block::Heading(_)) && from_ai(p.range.start)) {
         spans.push(Span::new(p.range.start, p.range.end).color(ai_text(k)));
     }
-    // Aufgaben: der Umbruch rückt hinter das Kästchen, Erledigtes tritt zurück.
+    // Tasks: wrapped lines align after the checkbox, finished ones recede.
     let mut layouts = vec![LineLayout::default(); paragraphs.len()];
     for (range, id) in doc.pills().filter(|(_, id)| [summary::TODO, summary::DONE].contains(id)) {
         let Some(p) = paragraphs.iter().find(|p| p.range.contains(&range.start)) else { continue };
@@ -849,13 +836,13 @@ fn doc_input(doc: &TextEdit, open: &Open, read_only: bool, k: &Kit) -> El {
             spans.push(Span::new(p.range.start, p.range.end).color(k.c.text_faint));
         }
     }
-    // Ein Beleg bricht nur zusammen mit dem Wort davor um: Allein ergäbe er eine scheinbar leere Zeile.
+    // A reference only wraps together with the word before it: alone it would look like an empty line.
     let with_word = |start: usize| doc.text[..start].rfind(char::is_whitespace).map_or(0, |i| i + 1);
     let glued: Vec<_> =
         doc.pills().filter(|(_, id)| id.starts_with('q')).map(|(r, _)| with_word(r.start)..r.end).collect();
     let mut input = text_input(doc, BODY)
         .no_wrap_ranges(glued)
-        .label("Zusammenfassung")
+        .label("Summary")
         .w_full()
         .read_only(read_only)
         .color(k.c.text_base)
@@ -865,13 +852,13 @@ fn doc_input(doc: &TextEdit, open: &Open, read_only: bool, k: &Kit) -> El {
         .spans(spans)
         .pill_inline_image(move |id| {
             let (icon, color, label) = match id {
-                summary::TODO => (&BOX, strong, "Offen"),
-                summary::DONE => (&BOX_DONE, accent, "Erledigt"),
-                _ if near.iter().any(|n| n == id) => (&QUOTE, strong, "Belege"),
-                _ => (&QUOTE, Color::TRANSPARENT, "Belege"),
+                summary::TODO => (&BOX, strong, "To do"),
+                summary::DONE => (&BOX_DONE, accent, "Done"),
+                _ if near.iter().any(|n| n == id) => (&QUOTE, strong, "References"),
+                _ => (&QUOTE, Color::TRANSPARENT, "References"),
             };
             let image = InlineImage::new(symbol(icon, color), SYMBOL_WIDTH, 13.0, 3.0).label(label);
-            Some(if label == "Belege" { image.help("Belege  ⌘E") } else { image })
+            Some(if label == "References" { image.help("References  ⌘E") } else { image })
         })
         .pill_copy_text(|id| {
             Some(match id {
@@ -880,14 +867,14 @@ fn doc_input(doc: &TextEdit, open: &Open, read_only: bool, k: &Kit) -> El {
                 _ => String::new(),
             })
         });
-    // Luft über jeder Zwischenüberschrift.
+    // Space above every heading.
     for p in paragraphs.iter().filter(|p| p.index > 0 && matches!(p.block, Block::Heading(_))) {
         input = input.line_widget(p.range.start - 1, 14.0, el());
     }
     input
 }
 
-/// Glas über dem Inhalt. Liegt im Fenster; natives Glas gibt es nur hinter dem Fenster.
+/// Glass above the content. It lies inside the window; native glass only exists behind the window.
 pub fn popover(key: &str, label: &str, k: &Kit, glass: bool) -> Popover {
     let p = Popover::new(key).label(label).open(true).padding(8.0);
     if glass { p.backdrop_blur(28.0).surface_fill(k.c.layer_01.alpha(if k.dark { 0.72 } else { 0.78 })) } else { p }
@@ -902,18 +889,18 @@ fn overlay_view(open: &Open, m: &Meeting, overlay: &Overlay, k: &Rc<Kit>, glass:
             let current = matches!(&open.transcript, Some(Ok(t)) if t.version == source.version);
             if !current {
                 body = body.child(note(
-                    "Dieser Beleg ist veraltet: Das Transkript wurde seitdem neu erstellt, die Stelle lässt sich nicht \
-                     mehr sicher zuordnen.",
+                    "This reference is outdated: the transcript has been recreated since, so the lines can no longer be \
+                     matched reliably.",
                 ));
             } else {
                 if *changed {
-                    body = body.child(note("Du hast die Zeile geändert. Belegt ist die ursprüngliche Fassung."));
+                    body = body.child(note("You changed this line. The references are for the original wording."));
                 }
                 for l in source.seqs.iter().filter_map(|seq| open.lines().iter().find(|l| l.seq == *seq)) {
                     body = body.child(quote(open, l, k));
                 }
             }
-            popover("belege", "Belege")
+            popover("references", "References")
                 .anchor_rect(*rect)
                 .placement(Placement::BottomEnd)
                 .focus_return_key(if *writing { DOC } else { AGAIN })
@@ -923,7 +910,7 @@ fn overlay_view(open: &Open, m: &Meeting, overlay: &Overlay, k: &Rc<Kit>, glass:
         }
         Overlay::Rename { anchor, name, .. } => {
             let field = TextInput::new(name)
-                .label("Name des Sprechers")
+                .label("Speaker name")
                 .placeholder("Name")
                 .width(Some(220.0))
                 .on_edit_opt(|s: &mut State| match s.open.as_mut()?.overlay.as_mut()? {
@@ -933,17 +920,17 @@ fn overlay_view(open: &Open, m: &Meeting, overlay: &Overlay, k: &Rc<Kit>, glass:
                 .on_submit(|s: &mut State, tx: &mut Tx| s.renamed(tx))
                 .build(k)
                 .key(NAME_FIELD);
-            let save = Button::new("Sichern")
+            let save = Button::new("Save")
                 .variant(ButtonVariant::Contrast)
                 .on_press(|s: &mut State, tx: &mut Tx| s.renamed(tx))
                 .build(k);
-            // Eingeladene, die noch keinem Sprecher gehören; nach dem ersten Tippen nur passende.
+            // Guests who do not belong to a speaker yet; after typing starts, only matching ones.
             let typed = name.text.trim();
             let typed = if open.people.iter().any(|(_, n)| n == typed) { "" } else { typed };
             let free = m.attendees.iter().filter(|a| !open.people.iter().any(|(_, n)| n == *a));
             let free: Vec<_> = free.filter(|a| fold(a).contains(&fold(typed)) && *a != typed).take(6).collect();
             let guests = (!free.is_empty()).then(|| {
-                free.into_iter().fold(row().key("gaeste").flex_wrap().gap(4.0).pt(8.0), |line, guest| {
+                free.into_iter().fold(row().key("guests").flex_wrap().gap(4.0).pt(8.0), |line, guest| {
                     let name = guest.clone();
                     let pick = move |s: &mut State, tx: &mut Tx| {
                         if let Some(Overlay::Rename { name: field, .. }) =
@@ -955,41 +942,41 @@ fn overlay_view(open: &Open, m: &Meeting, overlay: &Overlay, k: &Rc<Kit>, glass:
                     };
                     let button = Button::new(guest.clone()).variant(ButtonVariant::Neutral);
                     line.child(
-                        button.control_size(ControlSize::Small).on_press(pick).build(k).key(format!("gast-{guest}")),
+                        button.control_size(ControlSize::Small).on_press(pick).build(k).key(format!("guest-{guest}")),
                     )
                 })
             });
-            popover("umbenennen", "Sprecher umbenennen")
+            popover("rename", "Rename speaker")
                 .anchor_key(anchor.clone())
                 .placement(Placement::BottomStart)
                 .max_width(340.0)
                 .child(row().gap(8.0).center_y().child(field).child(save))
                 .child(col().children(guests))
-                .child(note("Gilt für dieses Meeting und seine nächsten Zusammenfassungen."))
+                .child(note("Applies to this meeting and its future summaries."))
                 .build_overlay(k, layer);
         }
         Overlay::Regenerate => {
-            let go = Button::new("Neu zusammenfassen")
+            let go = Button::new("Summarize again")
                 .variant(ButtonVariant::Contrast)
                 .on_press(|s: &mut State, tx: &mut Tx| {
                     tx.instant();
                     s.regenerate(true, tx);
                 })
                 .build(k)
-                .key("bestaetigen");
-            let no = Button::new("Abbrechen").variant(ButtonVariant::Ghost).on_press(close_overlay).build(k);
-            popover("rueckfrage", "Neu zusammenfassen")
+                .key("confirm");
+            let no = Button::new("Cancel").variant(ButtonVariant::Ghost).on_press(close_overlay).build(k);
+            popover("confirm-again", "Summarize again")
                 .anchor_key(AGAIN)
                 .placement(Placement::BottomEnd)
                 .width(320.0)
-                .child(note("Du hast diese Zusammenfassung bearbeitet. Deine Fassung bleibt erhalten und lässt sich zurückholen."))
+                .child(note("You edited this summary. Your version is kept and you can bring it back."))
                 .child(row().w_full().gap(6.0).justify_end().pt(4.0).child(no).child(go))
                 .build_overlay(k, layer);
         }
     }
 }
 
-/// Eine belegte Aussage; ein Klick springt ins Transkript.
+/// A quoted statement; a click jumps to the transcript.
 fn quote(open: &Open, l: &Segment, k: &Kit) -> El {
     let (id, seq) = (open.id.clone(), l.seq);
     let head = row()
@@ -1001,7 +988,7 @@ fn quote(open: &Open, l: &Segment, k: &Kit) -> El {
         .mx(0.0)
         .py(7.0)
         .gap(1.0)
-        .key(format!("beleg-{seq}"))
+        .key(format!("reference-{seq}"))
         .child(head)
         .child(text(l.text.clone()).font(BODY).color(k.c.text_base).wrap())
         .on_press(move |s: &mut State, tx: &mut Tx| {
@@ -1010,25 +997,23 @@ fn quote(open: &Open, l: &Segment, k: &Kit) -> El {
         })
 }
 
-/// Öffnet auf Klick das Umbenennen. „Ich“ bleibt „Ich“: daran erkennt die KI, für wen sie schreibt.
+/// A click opens renaming. "Me" stays "Me": that is how the AI knows who it is writing for.
 fn renamable(name: El, anchor: String, key: &str, k: &Kit) -> El {
     if key == db::ME {
         return name;
     }
     let key = key.to_owned();
     k.focus_ring(k.interactive(name.role("button").focusable(true)), 2.0, 0.0)
-        .help("Umbenennen")
+        .help("Rename")
         .on_press(move |s: &mut State, tx: &mut Tx| s.rename(anchor.clone(), key.clone(), tx))
 }
 
 fn transcript(open: &Open, k: &Rc<Kit>) -> El {
     match &open.transcript {
         None => col(),
-        Some(Err(e)) => {
-            Callout::danger().title("Das Transkript lässt sich nicht laden").description(e.clone()).build(k)
-        }
+        Some(Err(e)) => Callout::danger().title("The transcript can’t be loaded").description(e.clone()).build(k),
         Some(Ok(t)) if t.lines.is_empty() => {
-            text("Hex hat in diesem Meeting nichts Gesprochenes erkannt.").font(BODY).color(k.c.text_muted).wrap()
+            text("Hex didn’t detect any speech in this meeting.").font(BODY).color(k.c.text_muted).wrap()
         }
         Some(Ok(t)) => {
             let kit = k.clone();
@@ -1042,7 +1027,7 @@ fn transcript(open: &Open, k: &Rc<Kit>) -> El {
     }
 }
 
-/// Transkriptzeile `i` und ob mit ihr ein neuer Sprecherwechsel beginnt.
+/// Transcript line `i` and whether a new turn starts with it.
 fn line(s: &State, i: usize) -> Option<(&Open, &Segment, bool)> {
     let open = s.open.as_ref()?;
     let lines = open.lines();
@@ -1052,7 +1037,7 @@ fn line(s: &State, i: usize) -> Option<(&Open, &Segment, bool)> {
 
 fn line_row(open: &Open, l: &Segment, first: bool, k: &Kit) -> El {
     let speaker = first.then(|| {
-        let anchor = format!("sprecher-{}", l.seq);
+        let anchor = format!("speaker-{}", l.seq);
         let name = text(l.speaker.clone()).font(k.ty.ui_medium).color(color_of(open, l, k));
         let name = row().key(anchor.clone()).px(6.0).mx(-6.0).py(1.0).radius(7.0).child(name);
         row()

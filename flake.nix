@@ -1,7 +1,7 @@
 {
-  description = "Meety: Meeting-Notizen aus Hex-Transkripten";
+  description = "Meety: meeting notes from Hex transcripts";
 
-  # unstable, weil Rune genau Rust 1.99.1 verlangt und nixpkgs-26.05 noch 1.95 führt.
+  # unstable, because Rune requires exactly Rust 1.99.1 and nixpkgs-26.05 still has 1.95.
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
 
   outputs = { nixpkgs, ... }:
@@ -11,7 +11,7 @@
     {
       devShells.aarch64-darwin.default = pkgs.mkShell {
         packages = with pkgs; [ rustc cargo clippy rustfmt rust-analyzer ];
-        # macOS gibt Programmen, die gegen ein älteres SDK gelinkt sind, den alten Fensterrahmen.
+        # macOS gives programs linked against an older SDK the old window frame.
         buildInputs = [ pkgs.apple-sdk_27 ];
         RUST_SRC_PATH = "${pkgs.rustPlatform.rustLibSrc}";
       };

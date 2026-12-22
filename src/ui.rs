@@ -1,4 +1,4 @@
-//! Oberfläche: Zustand, Ansichten und Tasten. Abfragen laufen über `Latest` im Hintergrund.
+//! Interface: state, views and keys. Queries run in the background through `Latest`.
 
 use std::borrow::Cow;
 use std::cell::Cell;
@@ -25,56 +25,56 @@ use crate::filing::{self, Library};
 use crate::jobs::Store;
 use crate::manage::{self, Manage, Place};
 
-/// Gemeinsame Leseverbindung; der Import schreibt über seine eigene.
+/// Shared read connection; the import writes through its own.
 pub type Reader = Arc<Mutex<Connection>>;
 pub type Answer<T> = Result<T, String>;
 
-const SEARCH_FIELD: &str = "suchfeld";
+const SEARCH_FIELD: &str = "search-field";
 pub const TITLE: TextStyle =
     TextStyle::new(28.0, 500.0).family(Family::Named("ui-serif, Charter")).lh(36.0).tracking(-0.2);
-/// Schlüssel der Meetingliste auf der Startseite.
-const LIST: &str = "startseite";
-/// Punkte je Druck auf eine Pfeiltaste im Transkript.
+/// Key of the meeting list on the home page.
+const LIST: &str = "home";
+/// Points per arrow key press in the transcript.
 const LINE_STEP: f64 = 66.0;
-/// Dauer der Bewegung, mit der eine Ansicht nach einem Klick erscheint.
+/// Duration of the motion with which a view appears after a click.
 const OPEN_SECONDS: f32 = 0.11;
-/// Für Farbwechsel wie die Auswahl in der Seitenleiste.
+/// For color changes such as the selection in the sidebar.
 pub const QUICK: Spring = Spring::new(0.1, 0.0);
 pub const BODY: TextStyle = TextStyle::new(14.0, 400.0).lh(22.0);
 pub const TIME: TextStyle = TextStyle::new(13.0, 400.0).lh(20.0).features("\"tnum\"");
 
-/// Verbindung zu den Hintergrundaufträgen. Fehlt, wenn die Datenbank nicht aufgeht.
+/// Connection to the background jobs. Missing if the database does not open.
 pub struct Back {
     pub app: AppHandle<State>,
     pub store: Store,
-    /// Meetings, die der Nutzer jetzt zusammengefasst haben will.
+    /// Meetings the user wants summarized now.
     pub wanted: Sender<String>,
 }
 
 pub struct State {
     pub back: Option<Back>,
     reader: Option<Reader>,
-    /// Datenbank ließ sich nicht öffnen: nichts anderes kann funktionieren.
+    /// The database could not be opened: nothing else can work.
     fatal: Option<String>,
     pub meetings: Vec<Meeting>,
-    /// Zeilen der Startseite, nach `query` gefiltert: Tagesüberschriften und Verweise in `meetings`.
+    /// Rows of the home page after filtering: day headings and indices into `meetings`.
     home: Vec<HomeRow>,
-    /// Der erste Importdurchlauf ist gelaufen.
+    /// The first import pass is done.
     scanned: bool,
     pub problems: Vec<String>,
     query: TextEdit,
     pub open: Option<Open>,
     pub live: Option<Live>,
-    /// Das Transkript ist eingeblendet; gilt für alle Meetings.
+    /// The transcript is shown; applies to all meetings.
     pub transcript_open: bool,
-    /// Gewähltes Meeting, als wievieltes der Liste.
+    /// Chosen meeting, by its position in the list.
     pub cursor: Option<usize>,
     pub manage: Manage,
-    /// Scrollstand der Liste, für den Rückweg aus einem Meeting.
+    /// Scroll position of the list, for the way back from a meeting.
     list_offset: Rc<Cell<f32>>,
     transcripts: Latest<(String, Answer<Transcript>)>,
     pub sidebar: PaneState,
-    /// Erzwungene Darstellung; `None` folgt dem System.
+    /// Forced appearance; `None` follows the system.
     force_dark: Option<bool>,
     kits: [Rc<Kit>; 2],
 }
@@ -87,7 +87,7 @@ enum HomeRow {
 impl State {
     pub fn new(reader: db::Result<Reader>, back: Option<Back>, force_dark: Option<bool>) -> Self {
         let kit = |bg, fg, accent| {
-            let c = |s| hex(s).expect("gültige Farbe");
+            let c = |s| hex(s).expect("valid color");
             let mut kit = Kit::from_palette(PaletteSeed { bg: c(bg), fg: c(fg), accent: c(accent) });
             kit.radius = Radius { xs: 6.0, sm: 8.0, md: 10.0, lg: 14.0, xl: 18.0 };
             Rc::new(kit)
@@ -114,7 +114,7 @@ impl State {
         };
         match reader {
             Ok(reader) => {
-                // Eine kleine Tabelle, einmal vor dem ersten Bild: So startet die App gefüllt.
+                // A small table, read once before the first frame, so the app starts filled.
                 let library = filing::library(&reader.lock().unwrap());
                 match library {
                     Ok(library) => s.set_library(library),
@@ -128,7 +128,7 @@ impl State {
     }
 
     pub fn set_library(&mut self, (meetings, folders): Library) {
-        // Die Auswahl hängt an der Zeile, nicht an ihrer Nummer.
+        // The choice belongs to the row, not to its number.
         let chosen = self.chosen().map(|m| m.id.clone());
         self.meetings = meetings;
         self.manage.folders = folders;
@@ -147,8 +147,8 @@ impl State {
         !self.query.text.trim().is_empty()
     }
 
-    /// Baut die Startseite: beim Suchen alle Meetings, deren Titel alle Suchwörter enthält, sonst die
-    /// des gewählten Ordners und Tags.
+    /// Builds the home page: when searching, all meetings whose title contains every search word, otherwise
+    /// those of the chosen folder and tag.
     fn filter(&mut self) {
         let query = fold(&self.query.text);
         let words: Vec<&str> = query.split_whitespace().collect();
@@ -176,7 +176,7 @@ impl State {
         }
     }
 
-    /// Ergebnis eines Importdurchlaufs; frischt auch das offene Meeting auf.
+    /// Result of an import pass; also refreshes the open meeting.
     pub fn imported(&mut self, library: Option<Library>, access: Access, changed: bool, problems: Vec<String>) {
         if let Some(library) = library {
             self.set_library(library);
@@ -206,7 +206,7 @@ impl State {
         self.query_changed(tx);
     }
 
-    /// Beim Beenden: alles auf die Platte, bevor der Prozess endet.
+    /// When quitting: everything onto the disk before the process ends.
     pub fn quit(&mut self) {
         self.save();
         if let Some(back) = &self.back {
@@ -218,12 +218,12 @@ impl State {
         self.close();
         self.manage.marked.clear();
         self.filter();
-        // Beim Suchen ist der erste Treffer gewählt, die Eingabetaste öffnet ihn.
+        // While searching, the first hit is chosen and Return opens it.
         self.cursor = self.searching().then_some(0);
         tx.scroll_to_y(LIST, 0.0);
     }
 
-    /// Die sichtbaren Meetings, von oben nach unten.
+    /// The visible meetings, from top to bottom.
     pub fn listed(&self) -> impl Iterator<Item = &Meeting> {
         self.home.iter().filter_map(|row| match row {
             HomeRow::Meeting(i) => Some(&self.meetings[*i]),
@@ -235,7 +235,7 @@ impl State {
         self.listed().nth(self.cursor?)
     }
 
-    /// Pfeiltasten: Auswahl versetzen und in Sicht halten, ohne Animation.
+    /// Arrow keys: move the choice and keep it in view, without animation.
     fn step(&mut self, by: isize, tx: &mut Tx) {
         let Some(last) = self.listed().count().checked_sub(1) else { return };
         let next = self.cursor.map_or(if by > 0 { 0 } else { last }, |i| i.saturating_add_signed(by).min(last));
@@ -248,7 +248,7 @@ impl State {
         }
     }
 
-    /// Zurück zur Liste, an dieselbe Stelle.
+    /// Back to the list, at the same place.
     fn back(&mut self, tx: &mut Tx) {
         tx.instant();
         self.close();
@@ -292,7 +292,7 @@ fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     true
 }
 
-/// Tasten der Liste; das Suchfeld reicht sie durch, damit Tippen und Blättern zusammengehen.
+/// Keys of the list; the search field passes them on so that typing and browsing go together.
 fn list_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     match ev.key {
         Key::Down | Key::Up => {
@@ -323,7 +323,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     let mut layer = Vec::new();
     let sidebar_width = if s.sidebar.is_open() { s.sidebar.width() } else { 0.0 };
     let main = if let Some(error) = &s.fatal {
-        message(k, "Meety kann seine Datenbank nicht öffnen", error)
+        message(k, "Meety can’t open its database", error)
     } else if let Some(open) = &s.open {
         detail::view(s, open, k, cx.window_width() - sidebar_width, glass, &mut layer)
     } else {
@@ -338,16 +338,16 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             IconButton::new(&glyphs::CHEVRON_LEFT)
                 .variant(IconButtonVariant::GhostMuted)
                 .control_size(ControlSize::Large)
-                .help("Zurück")
+                .help("Back")
                 .shortcut("esc")
                 .build(k)
                 .mount_whole()
                 .on_press(|s: &mut State, tx: &mut Tx| s.back(tx))
-                .key("zurueck"),
+                .key("back"),
         );
     } else {
-        // Hält den Platz des Zurück-Pfeils, damit die Leiste beim Öffnen nicht wächst.
-        toolbar = toolbar.leading(el().size(28.0, 28.0).mount_whole().key("platz"));
+        // Keeps the space of the back arrow so that the bar does not grow when opening.
+        toolbar = toolbar.leading(el().size(28.0, 28.0).mount_whole().key("spacer"));
     }
     manage::overlays(s, k, sidebar_width, glass, &mut layer);
     let main = enter(main, 0.0, 6.0);
@@ -360,19 +360,16 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         .no_background()
         .titlebar_inset(cx.titlebar_inset())
         .sidebar_toggle(
-            SidebarToggle::new()
-                .size(ControlSize::Large)
-                .past_lights(12.0)
-                .labels("Seitenleiste einblenden", "Seitenleiste ausblenden"),
+            SidebarToggle::new().size(ControlSize::Large).past_lights(12.0).labels("Show sidebar", "Hide sidebar"),
         )
         .sidebar_peek(SidebarPeek::new().edge(12.0, ms(60)).hold(12.0, ms(120)).spring(Spring::new(0.2, 0.0)))
         .pane_motion(PaneMotion::new().spring(Spring::new(0.3, 0.0)))
-        .grip_labels("Breite der Seitenleiste", "")
-        .region_labels("Seitenleiste", "")
+        .grip_labels("Sidebar width", "")
+        .region_labels("Sidebar", "")
         .reduced_motion(cx.is_reduced_motion())
         .build(k);
-    // Das Fenster selbst ist die Glasfläche, die Inhaltskarte liegt deckend darauf. Das native
-    // Glas ersetzt die Füllung seines Elements; der Schleier darüber hält Text lesbar.
+    // The window itself is the glass surface, the content card lies opaque on top. The native glass
+    // replaces the fill of its element; the veil above it keeps text readable.
     let window = el().w_full().h_full();
     if !glass {
         return window.fill(k.c.layer_01).child(shell).children(layer);
@@ -387,8 +384,8 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
 
 fn sidebar(s: &State, k: &Rc<Kit>) -> El {
     let mut search = TextInput::new(&s.query)
-        .label("Meeting nach Titel suchen")
-        .placeholder("Meeting suchen")
+        .label("Search meetings by title")
+        .placeholder("Search meetings")
         .leading_icon(&glyphs::SEARCH)
         .width(None)
         .on_edit(|s: &mut State| &mut s.query)
@@ -397,12 +394,12 @@ fn sidebar(s: &State, k: &Rc<Kit>) -> El {
     if !s.query.text.is_empty() {
         search = search
             .clear_button()
-            .clear_button_label("Suche leeren")
+            .clear_button_label("Clear search")
             .on_action(|s: &mut State, tx: &mut Tx| s.go_home(tx));
     }
     let search = search.build(k).key(SEARCH_FIELD);
     let at_home = s.open.is_none() && !s.searching() && s.manage.place == Place::All;
-    let start = SidebarRow::new("Alle Meetings")
+    let start = SidebarRow::new("All meetings")
         .icon(&glyphs::FILE_TEXT)
         .selected(at_home)
         .height(32.0)
@@ -410,18 +407,18 @@ fn sidebar(s: &State, k: &Rc<Kit>) -> El {
         .build(k)
         .radius(16.0)
         .motion(QUICK)
-        .key("start");
+        .key("all");
     let bar = Sidebar::new().label("Navigation").header_gap(8.0).header(search).header(start);
     manage::sidebar(s, bar, k).build(k)
 }
 
-/// Eine Ansicht steht ab dem ersten Bild voll da und rückt nur noch kurz nach; geht sie, ist sie sofort weg.
+/// A view is fully there from the first frame and only shifts briefly into place; when it goes, it is gone at once.
 pub fn enter(view: El, x: f32, y: f32) -> El {
     view.transition(Transition::offset(x, y))
         .transition_motion(Curve::tween(OPEN_SECONDS, Easing::EASE_OUT), Anim::INSTANT)
 }
 
-/// Scrollende Fläche mit einer zentrierten Lesespalte.
+/// Scrolling area with a centered reading column.
 pub fn scroller(key: String, content: El) -> El {
     col()
         .key(key)
@@ -439,7 +436,7 @@ pub fn rows(
     key: impl for<'a> Fn(&'a State, usize) -> Cow<'a, str> + 'static,
     build: impl Fn(&State, usize) -> El + 'static,
 ) -> El {
-    col().key("zeilen").w_full().growth(GrowthSpec::default()).virtual_rows(count, height, key, build)
+    col().key("rows").w_full().growth(GrowthSpec::default()).virtual_rows(count, height, key, build)
 }
 
 pub fn message(k: &Kit, title: &str, body: &str) -> El {
@@ -456,30 +453,26 @@ pub fn message(k: &Kit, title: &str, body: &str) -> El {
 fn problems(s: &State, k: &Kit) -> Option<El> {
     let title = match s.problems.len() {
         0 => return None,
-        1 => "Beim Import gibt es ein Problem".to_owned(),
-        n => format!("Beim Import gibt es {n} Probleme"),
+        1 => "There’s a problem with the import".to_owned(),
+        n => format!("There are {n} problems with the import"),
     };
     let mut lines: Vec<&str> = s.problems.iter().take(3).map(String::as_str).collect();
     if s.problems.len() > lines.len() {
         lines.push("…");
     }
-    Some(Callout::warning().title(title).description(lines.join("\n")).build(k).key("probleme"))
+    Some(Callout::warning().title(title).description(lines.join("\n")).build(k).key("problems"))
 }
 
 fn home(s: &State, k: &Rc<Kit>) -> El {
     if s.meetings.is_empty() && s.problems.is_empty() {
         return if s.scanned {
-            message(
-                k,
-                "Noch keine Meetings",
-                "Sobald Hex eine Aufnahme fertig transkribiert hat, erscheint sie hier von selbst.",
-            )
+            message(k, "No meetings yet", "Recordings show up here on their own once Hex has transcribed them.")
         } else {
-            message(k, "Meetings werden importiert", "Das dauert nur einen Moment.")
+            message(k, "Importing meetings", "This only takes a moment.")
         };
     }
     if s.home.is_empty() && s.searching() {
-        return message(k, "Kein Meeting gefunden", &format!("Kein Titel passt zu „{}“.", s.query.text.trim()));
+        return message(k, "No meetings found", &format!("No title matches “{}”.", s.query.text.trim()));
     }
     let kit = k.clone();
     let chosen = s.chosen().map(|m| m.id.clone());
@@ -487,7 +480,7 @@ fn home(s: &State, k: &Rc<Kit>) -> El {
         s.home.len(),
         58.0,
         |s, i| match &s.home[i] {
-            HomeRow::Day(day) => Cow::Owned(format!("tag/{day}")),
+            HomeRow::Day(day) => Cow::Owned(format!("day/{day}")),
             HomeRow::Meeting(m) => Cow::Borrowed(&s.meetings[*m].id),
         },
         move |s, i| match &s.home[i] {
@@ -503,7 +496,7 @@ fn home(s: &State, k: &Rc<Kit>) -> El {
         },
     );
     let title = match s.manage.place {
-        _ if s.searching() => "Suche".to_owned(),
+        _ if s.searching() => "Search".to_owned(),
         Place::Folder(id) => s.folder(Some(id)).map_or_else(String::new, |f| f.name.clone()),
         Place::All => "Meetings".to_owned(),
     };
@@ -512,7 +505,7 @@ fn home(s: &State, k: &Rc<Kit>) -> El {
         .children(problems(s, k).map(|p| p.mt(16.0)))
         .child(list)
         .children(s.home.is_empty().then(|| {
-            text("Hier liegt noch nichts. Zieh Meetings auf den Ordner oder wähl sie aus und drück ⌘O.")
+            text("Nothing here yet. Drag meetings onto the folder, or select them and press ⌘O.")
                 .font(BODY)
                 .color(k.c.text_muted)
                 .wrap()
@@ -522,7 +515,7 @@ fn home(s: &State, k: &Rc<Kit>) -> El {
     k.scroll_bar(scroller(LIST.into(), content).on_scroll_offset(move |p| offset.set(p.offset[1])))
 }
 
-/// Anklickbare Zeile. Ihre Fläche ragt seitlich über die Lesespalte, der Inhalt fluchtet mit ihr.
+/// Clickable row. Its surface extends sideways beyond the reading column, its content aligns with it.
 pub fn pressable(line: El, chosen: bool, k: &Kit) -> El {
     let line =
         k.focus_ring(k.interactive(line.role("button").focusable(true)), 2.0, 0.0).radius(12.0).px(10.0).mx(-10.0);
@@ -556,12 +549,12 @@ fn meeting_row(m: &Meeting, chosen: bool, folder: Option<String>, k: &Kit) -> El
     col().w_full().child(manage::row_actions(line, m))
 }
 
-/// Für die Titelsuche: Groß-/Kleinschreibung und Umlaute zählen nicht.
+/// For the title search: case and umlauts do not matter.
 pub fn fold(s: &str) -> String {
     s.to_lowercase().replace('ä', "a").replace('ö', "o").replace('ü', "u").replace('ß', "ss")
 }
 
-/// `4:05` oder `1:02:03`.
+/// `4:05` or `1:02:03`.
 pub fn clock(ms: i64) -> String {
     let s = ms.max(0) / 1000;
     let (h, m, s) = (s / 3600, s / 60 % 60, s % 60);
@@ -570,14 +563,14 @@ pub fn clock(ms: i64) -> String {
 
 pub fn duration(ms: i64) -> String {
     match (ms + 30_000) / 60_000 {
-        ..1 => "unter 1 Min.".into(),
-        m @ 1..60 => format!("{m} Min."),
-        m if m % 60 == 0 => format!("{} Std.", m / 60),
-        m => format!("{} Std. {} Min.", m / 60, m % 60),
+        ..1 => "< 1 min".into(),
+        m @ 1..60 => format!("{m} min"),
+        m if m % 60 == 0 => format!("{} hr", m / 60),
+        m => format!("{} hr {} min", m / 60, m % 60),
     }
 }
 
-/// Fensterbeschreibung ohne Zustand; den setzt `App::init`.
+/// Window description without state; `App::init` sets that.
 pub fn spec() -> AppSpec<State> {
     AppSpec {
         min_size: Some((480.0, 400.0)),
@@ -587,7 +580,7 @@ pub fn spec() -> AppSpec<State> {
         }),
         poll: Some(poll),
         on_key: Some(on_key),
-        ..AppSpec::new("Meety", (1080.0, 720.0), || unreachable!("App::init setzt den Zustand"), view)
+        ..AppSpec::new("Meety", (1080.0, 720.0), || unreachable!("App::init sets the state"), view)
     }
 }
 
@@ -598,7 +591,7 @@ mod tests {
     use rune::{App, Env, Runtime};
     use std::sync::mpsc::channel;
 
-    /// Lässt Bilder laufen, bis `done` gilt; die Abfragen antworten von Hintergrundthreads.
+    /// Runs frames until `done` holds; queries answer from background threads.
     #[track_caller]
     fn wait(rt: &mut Runtime<State>, done: impl Fn(&State) -> bool) {
         for _ in 0..500 {
@@ -610,10 +603,10 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         let titles: Vec<_> = rt.state.meetings.iter().map(|m| &m.title).collect();
-        panic!("Zeitüberschreitung: {titles:?}, Text {:?}", doc(&rt.state));
+        panic!("timed out: {titles:?}, text {:?}", doc(&rt.state));
     }
 
-    /// App mit einem Meeting, laufendem Schreiber und einer KI, die nur auf Zuruf antwortet.
+    /// App with two meetings, a running writer and an AI that only answers on demand.
     fn with_ai(name: &str) -> (Runtime<State>, std::path::PathBuf, Sender<&'static str>) {
         let dir = crate::hex::tests::temp_dir(name);
         let mut conn = db::open(&dir).unwrap();
@@ -654,11 +647,11 @@ mod tests {
         say.send("TITEL: Beratung\n\n- Nachlass steht ⟦1⟧").unwrap();
         wait(&mut rt, |s| doc(s).starts_with("Nachlass steht"));
         assert_eq!(rt.state.meetings[0].title, "Beratung");
-        // Das zweite Meeting ist dran, danach auf Wunsch wieder das erste.
+        // The second meeting is next, then the first again on request.
         say.send("TITEL: Zwei\n\n- Zwei ⟦1⟧").unwrap();
         rt.update(|s, tx| s.regenerate(false, tx));
         wait(&mut rt, |s| s.live.as_ref().is_some_and(|l| l.id == "m1"));
-        rt.update(|_, tx| tx.focus("zusammenfassung", false));
+        rt.update(|_, tx| tx.focus("summary", false));
         rt.frame(1.0 / 60.0);
         rt.key(KeyEvent { key: Key::Text("Mein ".into()), mods: Default::default() });
         rt.frame(1.0 / 60.0);
@@ -667,8 +660,8 @@ mod tests {
         wait(&mut rt, |s| s.live.is_none());
         rt.update(|s, _| s.save());
         wait(&mut rt, |s| matches!(&s.open.as_ref().unwrap().summary, Some(Ok(v)) if v.has_previous));
-        assert!(doc(&rt.state).contains("Mein "), "der Nutzer gewinnt");
-        // Eine bearbeitete Fassung wird erst nach Rückfrage neu erzeugt.
+        assert!(doc(&rt.state).contains("Mein "), "the user wins");
+        // An edited version is only regenerated after asking.
         rt.update(|s, tx| s.regenerate(false, tx));
         assert!(matches!(rt.state.open.as_ref().unwrap().overlay, Some(detail::Overlay::Regenerate)));
         rt.update(|s, _| s.swap());
@@ -676,7 +669,7 @@ mod tests {
         rt.update(|s, _| s.swap());
         wait(&mut rt, |s| doc(s).contains("Mein "));
         let html = db::summary(&db::open(&dir).unwrap(), "m1").unwrap().html.unwrap();
-        assert!(html.contains("Mein "), "und das steht auch in der Datenbank: {html}");
+        assert!(html.contains("Mein "), "and that is in the database, too: {html}");
     }
 
     #[test]
@@ -685,22 +678,22 @@ mod tests {
         rt.update(|s, tx| s.open("m1".into(), None, tx));
         say.send("TITEL: Beratung\n\n- Nachlass steht ⟦1⟧").unwrap();
         wait(&mut rt, |s| doc(s).starts_with("Nachlass steht"));
-        rt.update(|_, tx| tx.focus("zusammenfassung", false));
+        rt.update(|_, tx| tx.focus("summary", false));
         rt.frame(1.0 / 60.0);
         rt.update(|s, _| s.open.as_mut().unwrap().doc.set_selection(0, 8));
         rt.frame(1.0 / 60.0);
-        for button in ["format-h", "format-liste", "format-fett"] {
-            let (x, y) = rt.find(button).expect("die Leiste ist da");
+        for button in ["format-h", "format-list", "format-bold"] {
+            let (x, y) = rt.find(button).expect("the bar is there");
             rt.pointer_down(x, y);
             for _ in 0..12 {
                 rt.frame(1.0 / 60.0);
-                assert!(rt.find(button).is_some(), "{button} bleibt beim Drücken stehen");
+                assert!(rt.find(button).is_some(), "{button} stays while pressed");
             }
             rt.pointer_up(x, y);
             rt.frame(1.0 / 60.0);
             let doc = &rt.state.open.as_ref().unwrap().doc;
-            assert!(doc.focused, "{button} nimmt den Fokus nicht");
-            assert_eq!(doc.range(), (0, 8), "{button} lässt die Auswahl stehen");
+            assert!(doc.focused, "{button} does not take focus");
+            assert_eq!(doc.range(), (0, 8), "{button} leaves the selection alone");
         }
         assert!(rt.state.open.as_ref().unwrap().doc.has_mark(&rune::Mark::Bold));
         rt.key(KeyEvent { key: Key::Text("Rabatt".into()), mods: Default::default() });
@@ -739,7 +732,7 @@ mod tests {
         let shift = rune::Mods { shift: true, ..Default::default() };
 
         // Dragging one meeting files its whole series, and undo takes that back.
-        let (from, to) = (rt.find("m1").unwrap(), rt.find(&format!("ordner-{garden}")).unwrap());
+        let (from, to) = (rt.find("m1").unwrap(), rt.find(&format!("folder-{garden}")).unwrap());
         rt.pointer_down(from.0, from.1);
         for i in 1..=10 {
             let t = i as f32 / 10.0;
@@ -776,11 +769,11 @@ mod tests {
             rt.key(KeyEvent { key: Key::Text(text.into()), mods: Default::default() });
             rt.frame(1.0 / 60.0);
         };
-        write(&mut rt, "titel", " mit Anna");
+        write(&mut rt, "title", " mit Anna");
         rt.update(|s, _| s.close());
         rt.update(|s, tx| s.open("m1".into(), None, tx));
         wait(&mut rt, |s| doc(s).starts_with("Nachlass steht") && s.meetings[0].title == "Beratung mit Anna");
-        write(&mut rt, "zusammenfassung", "Alles neu");
+        write(&mut rt, "summary", "Alles neu");
         rt.update(|s, _| s.quit());
         let conn = db::open(&dir).unwrap();
         assert!(db::summary(&conn, "m1").unwrap().html.unwrap().contains("Alles neu"));
@@ -816,24 +809,24 @@ mod tests {
         let app = App::new(spec()).init(move || State::new(Ok(Arc::new(Mutex::new(conn))), None, None));
         let mut rt = app.headless_runtime((1080.0, 720.0), Env { system_dark: false, scale: 1.0 });
         rt.frame(0.0);
-        assert!(rt.find("startseite").is_some());
+        assert!(rt.find("home").is_some());
 
         rt.update(|s, tx| s.open("m1".into(), Some(700), tx));
         wait(&mut rt, |s| s.open.as_ref().is_some_and(|o| o.transcript.is_some()));
         for _ in 0..30 {
             rt.frame(1.0 / 60.0);
         }
-        let (_, y) = rt.find(&line_key(700)).expect("Zeile 700 ist aufgebaut");
-        assert!((100.0..620.0).contains(&y), "und liegt im Fenster: {y}");
-        assert!(rt.find(&line_key(0)).is_none(), "entfernte Zeilen sind nicht aufgebaut");
+        let (_, y) = rt.find(&line_key(700)).expect("line 700 is built");
+        assert!((100.0..620.0).contains(&y), "and inside the window: {y}");
+        assert!(rt.find(&line_key(0)).is_none(), "distant lines are not built");
         let marked = |rt: &Runtime<State>| rt.state.open.as_ref().unwrap().marked.map(|(seq, _)| seq);
         assert_eq!(marked(&rt), Some(700));
         for _ in 0..180 {
             rt.frame(1.0 / 60.0);
         }
-        assert_eq!(marked(&rt), None, "die Markierung verblasst");
+        assert_eq!(marked(&rt), None, "the highlight fades");
 
-        // Zweiter Verweis ins schon offene Meeting.
+        // A second reference into the meeting that is already open.
         rt.update(|s, tx| s.open("m1".into(), Some(20), tx));
         rt.frame(1.0 / 60.0);
         rt.frame(1.0 / 60.0);
@@ -880,23 +873,23 @@ mod tests {
         for _ in 0..25 {
             press(&mut rt, Key::Down);
         }
-        let (_, before) = rt.find("m24").expect("gewählte Zeile ist aufgebaut");
-        assert!((0.0..720.0).contains(&before), "und in Sicht: {before}");
+        let (_, before) = rt.find("m24").expect("the chosen row is built");
+        assert!((0.0..720.0).contains(&before), "and in view: {before}");
         press(&mut rt, Key::Enter);
         assert_eq!(rt.state.open.as_ref().unwrap().id, "m24");
         rt.key(KeyEvent { key: Key::Escape, mods: Default::default() });
         rt.frame(1.0 / 60.0);
-        assert!(rt.find("titel").is_none(), "Zurück ist nach einem Bild fertig");
+        assert!(rt.find("title").is_none(), "going back takes one frame");
         rt.key(KeyEvent { key: Key::Enter, mods: Default::default() });
         rt.frame(1.0 / 60.0);
-        assert!(rt.find("titel").is_some() && rt.find("m24").is_none(), "Öffnen per Taste auch");
+        assert!(rt.find("title").is_some() && rt.find("m24").is_none(), "so does opening by key");
         press(&mut rt, Key::Escape);
         assert!(rt.state.open.is_none());
-        let (_, after) = rt.find("m24").expect("Zeile ist nach dem Zurück wieder da");
-        assert!((before - after).abs() < 2.0, "an derselben Stelle: {before} und {after}");
+        let (_, after) = rt.find("m24").expect("the row is back afterwards");
+        assert!((before - after).abs() < 2.0, "at the same place: {before} and {after}");
     }
 
-    /// Grundlage für Etappe 2: Übersteht eine Zusammenfassung den Editor?
+    /// Does a summary survive the editor?
     #[test]
     fn editor_html_round_trip() {
         let html = concat!(
@@ -905,8 +898,8 @@ mod tests {
             "<h3>Offen</h3><p>Ende &amp; Schluss</p>",
         );
         let out = TextEdit::from_html(html).to_html();
-        assert_eq!(TextEdit::from_html(&out).to_html(), out, "der zweite Rundweg ändert nichts mehr");
-        // Bekannte Abweichungen: andere Tagnamen, und Unterlisten stehen neben ihrem `<li>` statt darin.
+        assert_eq!(TextEdit::from_html(&out).to_html(), out, "the second round trip changes nothing");
+        // Known differences: other tag names, and nested lists sit next to their `<li>` instead of inside it.
         let expected = html
             .replace("<b>", "<strong>")
             .replace("</b>", "</strong>")

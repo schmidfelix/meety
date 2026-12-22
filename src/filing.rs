@@ -1,5 +1,5 @@
-//! Ablage: Ordner, Tags und die Zuordnung zu Terminen und Serien.
-//! Alle Funktionen blockieren und gehören deshalb nicht auf den UI-Thread.
+//! Filing: folders, tags and the assignment to events and series.
+//! Every function blocks and therefore does not belong on the UI thread.
 
 use std::time::{Duration, Instant};
 
@@ -16,19 +16,19 @@ pub struct Folder {
     pub name: String,
 }
 
-/// Was gilt, wenn ein Meeting einer Serie abgelegt wird.
+/// What applies when a meeting of a series is filed.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Scope {
-    /// Hat die Serie noch keinen Ordner, bekommt sie ihn. Sonst ist es eine Ausnahme.
+    /// If the series has no folder yet, it gets this one. Otherwise it is an exception.
     Auto,
     Single,
     Series,
 }
 
-/// Der Stand vor einer Änderung, für „Rückgängig“.
+/// The state before a change, for "Undo".
 #[derive(Clone, Debug, Default)]
 pub struct Undo {
-    /// Kennung, Ordner, von Hand gewählt.
+    /// Id, folder, chosen by hand.
     meetings: Vec<(String, Option<i64>, bool)>,
     series: Vec<(String, Option<i64>)>,
     folder: Option<Folder>,
@@ -36,15 +36,15 @@ pub struct Undo {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Placed {
-    /// Nur die genannten Meetings, ohne Serie.
+    /// Only the given meetings, no series.
     Meetings,
-    /// Die ganze Serie, auch künftige Termine.
+    /// The whole series, including future events.
     Series,
-    /// Ein Termin weicht von seiner Serie ab.
+    /// One event differs from its series.
     Exception,
 }
 
-/// Namen von Ordnern und Tags, Termintitel, Teilnehmer: eine Zeile ohne doppelte Leerzeichen.
+/// Names of folders and tags, event titles, guests: one line without repeated spaces.
 fn clean(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
@@ -66,18 +66,18 @@ pub fn folders(conn: &Connection) -> Result<Vec<Folder>> {
     Ok(folders)
 }
 
-/// Was die Oberfläche immer im Speicher hat.
+/// What the interface always keeps in memory.
 pub type Library = (Vec<Meeting>, Vec<Folder>);
 
 pub fn library(conn: &Connection) -> Result<Library> {
     Ok((db::meetings(conn)?, folders(conn)?))
 }
 
-/// Legt einen Ordner an; gibt es den Namen schon, ist es dieser.
+/// Creates a folder; if the name exists already, returns that one.
 pub fn create_folder(conn: &Connection, name: &str) -> Result<i64> {
     let name = clean(name);
     if name.is_empty() {
-        return Err("Der Ordner braucht einen Namen.".into());
+        return Err("The folder needs a name.".into());
     }
     conn.execute("INSERT OR IGNORE INTO folders (name) VALUES (?1)", [&name])?;
     Ok(conn.query_row("SELECT id FROM folders WHERE name = ?1", [&name], |r| r.get(0))?)
@@ -90,12 +90,12 @@ pub fn rename_folder(conn: &mut Connection, id: i64, name: &str) -> Result<()> {
     }
     let tx = begin(conn)?;
     if tx.execute("UPDATE OR IGNORE folders SET name = ?2 WHERE id = ?1", params![id, name])? == 0 {
-        return Err(format!("Einen Ordner „{name}“ gibt es schon.").into());
+        return Err(format!("There’s already a folder named “{name}”.").into());
     }
     finish(tx)
 }
 
-/// Löscht nur den Ordner. Seine Meetings liegen danach in keinem.
+/// Deletes only the folder. Its meetings are in none afterwards.
 pub fn delete_folder(conn: &mut Connection, id: i64) -> Result<Undo> {
     let tx = begin(conn)?;
     let name = tx.query_row("SELECT name FROM folders WHERE id = ?1", [id], |r| r.get(0))?;
@@ -114,7 +114,7 @@ pub fn delete_folder(conn: &mut Connection, id: i64) -> Result<Undo> {
     })
 }
 
-/// Legt Meetings in einen Ordner oder nimmt sie heraus (`None`).
+/// Puts meetings into a folder or takes them out (`None`).
 pub fn place(conn: &mut Connection, ids: &[String], folder: Option<i64>, scope: Scope) -> Result<(Undo, Placed)> {
     let tx = begin(conn)?;
     let (mut undo, mut placed) = (Undo::default(), Placed::Meetings);
@@ -141,7 +141,7 @@ pub fn place(conn: &mut Connection, ids: &[String], folder: Option<i64>, scope: 
                 placed = Placed::Exception;
             }
         }
-        // Wer dort liegt, wo auch seine Serie liegt, folgt ihr weiter.
+        // A meeting in the same place as its series keeps following it.
         let by_user = folder != rule;
         tx.execute(
             "UPDATE meetings SET folder_id = ?2, folder_by_user = ?3 WHERE id = ?1",
@@ -165,7 +165,7 @@ pub fn undo(conn: &mut Connection, undo: &Undo) -> Result<()> {
     if let Some(folder) = &undo.folder {
         tx.execute("INSERT INTO folders VALUES (?1, ?2)", params![folder.id, folder.name])?;
     }
-    // Rückwärts, falls eine Serie zweimal vorkommt: Der älteste Stand gewinnt.
+    // Backwards, in case a series occurs twice: the oldest state wins.
     for (series, folder) in undo.series.iter().rev() {
         set_rule(&tx, series, *folder)?;
     }
@@ -178,7 +178,7 @@ pub fn undo(conn: &mut Connection, undo: &Undo) -> Result<()> {
     finish(tx)
 }
 
-/// Vergibt ein Tag oder nimmt es weg. Danach gelten für diese Meetings nur noch die Tags aus Meety.
+/// Adds or removes a tag. From then on, only the tags in Meety count for these meetings.
 pub fn tag(conn: &mut Connection, ids: &[String], name: &str, on: bool) -> Result<()> {
     let name = clean(name);
     if name.is_empty() {
@@ -197,7 +197,7 @@ pub fn tag(conn: &mut Connection, ids: &[String], name: &str, on: bool) -> Resul
     finish(tx)
 }
 
-/// Hält fest, zu welchem Termin ein Meeting gehört. Eine Wahl des Nutzers ändert nur der Nutzer.
+/// Records which event a meeting belongs to. Only the user changes a choice of the user.
 pub fn link(conn: &mut Connection, id: &str, event: Option<&Event>, by_user: bool) -> Result<()> {
     let tx = begin(conn)?;
     let title = event.map(|e| clean(&e.title)).filter(|t| !t.is_empty());
@@ -230,7 +230,7 @@ impl Candidate {
     }
 }
 
-/// Das Meeting `only`, sonst alle, die noch keinen Termin haben und bei denen der Nutzer nichts entschieden hat.
+/// The meeting `only`, otherwise all without an event where the user has not decided anything.
 fn unlinked(conn: &Connection, only: Option<&str>) -> Result<Vec<Candidate>> {
     let mut q = conn.prepare(
         "SELECT id, started_at_ms, duration_ms, title, app FROM meetings
@@ -242,11 +242,11 @@ fn unlinked(conn: &Connection, only: Option<&str>) -> Result<Vec<Candidate>> {
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
-/// Ordnet zu, was sicher ist. `true`: Es hat sich etwas geändert.
-// ponytail: Ein einmal zugeordneter Termin wird nicht nachgezogen, wenn sich im Kalender später Titel oder
-// Teilnehmer ändern. Nötig wäre dafür ein Abgleich über `event_id`.
+/// Assigns what is certain. `true`: something changed.
+// ponytail: an assigned event is not updated if its title or guests change in the calendar later. That
+// would take a comparison by `event_id`.
 fn link_sure(conn: &mut Connection, events: impl Fn(i64, i64) -> Result<Vec<Event>>) -> Result<bool> {
-    /// EventKit liefert höchstens vier Jahre am Stück; ältere Aufnahmen bleiben ohne Termin.
+    /// EventKit returns at most four years at once; older recordings stay without an event.
     const SPAN: i64 = 4 * 364 * DAY;
     let open = unlinked(conn, None)?;
     let Some(last) = open.iter().map(|m| m.start_ms).max() else { return Ok(false) };
@@ -264,17 +264,17 @@ fn link_sure(conn: &mut Connection, events: impl Fn(i64, i64) -> Result<Vec<Even
     Ok(changed)
 }
 
-/// Ein Termin, den man einem Meeting zuordnen kann.
+/// An event that can be assigned to a meeting.
 pub struct Choice {
     pub event: Event,
     pub when: String,
-    /// Überschneidet sich mit der Aufnahme.
+    /// Overlaps with the recording.
     pub likely: bool,
 }
 
-/// Termine rund um ein Meeting: erst die passenden, beste zuerst, dann die zeitlich nächsten.
+/// Events around a meeting: first those that fit, best first, then the closest in time.
 pub fn choices(conn: &Connection, id: &str) -> Result<Vec<Choice>> {
-    let m = unlinked(conn, Some(id))?.pop().ok_or("Das Meeting gibt es nicht mehr.")?;
+    let m = unlinked(conn, Some(id))?.pop().ok_or("This meeting no longer exists.")?;
     let events = calendar::events(m.start_ms - DAY, m.start_ms + DAY)?;
     let fitting = match calendar::assign(&m.recording(), &events) {
         Assignment::Sure(e) => vec![e],
@@ -289,12 +289,12 @@ pub fn choices(conn: &Connection, id: &str) -> Result<Vec<Choice>> {
         let sql = "SELECT strftime('%H:%M', ?1 / 1000, 'unixepoch', 'localtime')
                    || '–' || strftime('%H:%M', ?2 / 1000, 'unixepoch', 'localtime')";
         let time: String = conn.query_row(sql, [e.start_ms, e.end_ms], |r| r.get(0))?;
-        Ok(if e.all_day { "ganztägig".into() } else { time })
+        Ok(if e.all_day { "all day".into() } else { time })
     };
     list.take(8).map(|(e, likely)| Ok(Choice { when: when(e)?, event: e.clone(), likely })).collect()
 }
 
-/// Hält die Zuordnung aktuell; läuft im Import nach jeder Runde.
+/// Keeps assignments up to date; runs in the import after every pass.
 pub struct Linker {
     access: Access,
     next: Instant,
@@ -305,7 +305,7 @@ impl Linker {
         Linker { access: Access::NotAsked, next: Instant::now() }
     }
 
-    /// `imported`: Es gibt neue oder geänderte Meetings. `true`: Es hat sich etwas geändert.
+    /// `imported`: there are new or changed meetings. `true`: something changed.
     pub fn run(&mut self, conn: &mut Connection, imported: bool) -> bool {
         let access = calendar::access();
         let was = std::mem::replace(&mut self.access, access);
@@ -314,7 +314,7 @@ impl Linker {
         }
         self.next = Instant::now() + Duration::from_secs(5 * 60);
         let linked = link_sure(conn, calendar::events).unwrap_or_else(|e| {
-            eprintln!("Termine zuordnen: {e}");
+            eprintln!("Assigning events: {e}");
             false
         });
         linked || access != was
@@ -336,7 +336,7 @@ mod tests {
         conn
     }
 
-    /// Meeting `m<i>`, am i-ten Tag, eine Stunde lang.
+    /// Meeting `m<i>`, on day i, one hour long.
     fn recording(i: i64) -> NewMeeting {
         NewMeeting { duration_ms: Some(DAY / 24), ..db::tests::meeting(&format!("m{i}"), i * DAY) }
     }
@@ -365,7 +365,7 @@ mod tests {
         db::meetings(conn).unwrap().into_iter().find(|m| m.id == id).unwrap()
     }
 
-    /// Ordner von m1, m2, … als Zeichenkette, ohne Ordner `-`.
+    /// Folders of m1, m2, … as a string, `-` without one.
     fn map(conn: &Connection) -> String {
         let folders = folders(conn).unwrap();
         let name = |id: i64| folders.iter().find(|f| f.id == id).unwrap().name.clone();
@@ -379,24 +379,24 @@ mod tests {
 
     #[test]
     fn folders_hold_meetings_and_deleting_one_keeps_them() {
-        let mut conn = setup("ordner", 3);
+        let mut conn = setup("folders", 3);
         let a = create_folder(&conn, "  A ").unwrap();
         let b = create_folder(&conn, "B").unwrap();
-        assert_eq!(create_folder(&conn, "a").unwrap(), a, "denselben Namen gibt es nur einmal");
+        assert_eq!(create_folder(&conn, "a").unwrap(), a, "a name exists only once");
         assert!(create_folder(&conn, " ").is_err());
         assert!(rename_folder(&mut conn, b, "A").is_err());
 
         let (_, placed) = place(&mut conn, &ids(&["m1", "m3"]), Some(a), Scope::Auto).unwrap();
         assert_eq!((placed, map(&conn).as_str()), (Placed::Meetings, "A-A"));
         let (back, _) = place(&mut conn, &ids(&["m1", "m2"]), Some(b), Scope::Auto).unwrap();
-        assert_eq!(map(&conn), "BBA", "ein Meeting liegt nur in einem Ordner");
+        assert_eq!(map(&conn), "BBA", "a meeting is in one folder only");
         undo(&mut conn, &back).unwrap();
         assert_eq!(map(&conn), "A-A");
         db::save(&mut conn, &recording(1)).unwrap();
-        assert_eq!(map(&conn), "A-A", "ein Import ändert nichts");
+        assert_eq!(map(&conn), "A-A", "an import changes nothing");
 
         rename_folder(&mut conn, a, "Kunde Nordwind").unwrap();
-        assert_eq!(hits(&conn, "Nordwind"), 2, "auch unter dem Ordner zu finden");
+        assert_eq!(hits(&conn, "Nordwind"), 2, "found by its folder, too");
         let back = delete_folder(&mut conn, a).unwrap();
         assert_eq!((map(&conn).as_str(), hits(&conn, "Nordwind")), ("---", 0));
         undo(&mut conn, &back).unwrap();
@@ -413,15 +413,15 @@ mod tests {
         }
         place(&mut conn, &ids(&["m3"]), Some(b), Scope::Single).unwrap();
         let (back, placed) = place(&mut conn, &ids(&["m1"]), Some(a), Scope::Auto).unwrap();
-        assert_eq!((placed, map(&conn).as_str()), (Placed::Series, "AAB-"), "die Ausnahme bleibt");
+        assert_eq!((placed, map(&conn).as_str()), (Placed::Series, "AAB-"), "the exception stays");
         undo(&mut conn, &back).unwrap();
         assert_eq!(map(&conn), "--B-");
 
         place(&mut conn, &ids(&["m1"]), Some(a), Scope::Auto).unwrap();
         link(&mut conn, "m4", Some(&event(4, Some("s"))), false).unwrap();
-        assert_eq!(map(&conn), "AABA", "ein künftiger Termin landet von selbst dort");
+        assert_eq!(map(&conn), "AABA", "a future event ends up there by itself");
         let (_, placed) = place(&mut conn, &ids(&["m2"]), None, Scope::Auto).unwrap();
-        assert_eq!((placed, map(&conn).as_str()), (Placed::Exception, "A-BA"), "auch „kein Ordner“ ist eine Ausnahme");
+        assert_eq!((placed, map(&conn).as_str()), (Placed::Exception, "A-BA"), "\"no folder\" is an exception, too");
         place(&mut conn, &ids(&["m2"]), Some(a), Scope::Auto).unwrap();
         let (_, placed) = place(&mut conn, &ids(&["m2"]), Some(b), Scope::Series).unwrap();
         assert_eq!((placed, map(&conn).as_str()), (Placed::Series, "BBBB"));
@@ -429,13 +429,13 @@ mod tests {
         let back = delete_folder(&mut conn, b).unwrap();
         assert_eq!(map(&conn), "----");
         undo(&mut conn, &back).unwrap();
-        assert_eq!(map(&conn), "BBBB", "samt Serienregel");
+        assert_eq!(map(&conn), "BBBB", "including the series rule");
     }
 
     #[test]
     fn sure_events_are_linked_and_the_users_choice_stays() {
         let mut conn = setup("termin", 3);
-        // m2 passt auf zwei gleichzeitige Termine, m3 auf keinen.
+        // m2 fits two simultaneous events, m3 none.
         let other = Event { id: "x".into(), title: "Beete planen".into(), ..event(2, None) };
         let events = |_, _| Ok(vec![event(1, Some("s")), event(2, None), other.clone()]);
         assert!(link_sure(&mut conn, events).unwrap());
@@ -444,9 +444,9 @@ mod tests {
         assert_eq!((m.event.as_deref(), m.attendees), (Some("e1"), ids(&["Anna Beispiel"])));
         assert_eq!((get(&conn, "m2").event, get(&conn, "m3").event), (None, None));
         assert_eq!((hits(&conn, "Jour"), hits(&conn, "Beispiel")), (1, 1));
-        assert!(!link_sure(&mut conn, events).unwrap(), "nichts mehr zu tun");
+        assert!(!link_sure(&mut conn, events).unwrap(), "nothing left to do");
 
-        // Vorrang der Titel: eigener vor KI vor Termin.
+        // Precedence of titles: own before AI before event.
         db::begin_summary(&conn, "m1", 1).unwrap();
         db::finish_summary(&mut conn, "m1", "", Some("Hochbeet"), "", false).unwrap();
         assert_eq!(
@@ -457,7 +457,7 @@ mod tests {
         assert_eq!(get(&conn, "m1").title, "Mein Titel");
 
         link(&mut conn, "m1", None, true).unwrap();
-        assert!(!link_sure(&mut conn, events).unwrap(), "„Kein Termin“ bleibt");
+        assert!(!link_sure(&mut conn, events).unwrap(), "\"No event\" stays");
         link(&mut conn, "m1", Some(&event(1, Some("s"))), false).unwrap();
         assert_eq!(get(&conn, "m1").event, None);
         link(&mut conn, "m1", Some(&Event { title: "Andere Runde".into(), ..event(9, None) }), true).unwrap();
@@ -482,6 +482,6 @@ mod tests {
         for t in ["garten", "neu"] {
             tag(&mut conn, &ids(&["m1"]), t, false).unwrap();
         }
-        assert!(hex(&mut conn, &["angebot"]).is_empty(), "Entferntes kommt nicht wieder");
+        assert!(hex(&mut conn, &["angebot"]).is_empty(), "what was removed does not come back");
     }
 }

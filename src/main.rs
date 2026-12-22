@@ -1,6 +1,6 @@
-#![deny(unsafe_code)] // Ausnahme nur in calendar.rs
+#![deny(unsafe_code)] // calendar.rs is the only exception
 
-#[allow(dead_code)] // Werkzeuge und Notizen folgen in Etappe 4 und 5.
+#[allow(dead_code)] // Tools and notes follow in stages 4 and 5.
 mod ai;
 mod calendar;
 mod db;
@@ -29,20 +29,20 @@ fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     let command = args.first().map(String::as_str);
     match command {
-        // Ein Importdurchlauf ohne Fenster, für Tests und Diagnose.
+        // One import pass without a window, for tests and diagnosis.
         Some("import") => {
-            let report = hex::scan(&hex_dir, &mut db::open(&data_dir).expect("Datenbank"));
+            let report = hex::scan(&hex_dir, &mut db::open(&data_dir).expect("database"));
             return println!("{report:#?}");
         }
-        // Kalenderzugriff prüfen, ebenfalls ohne Fenster.
-        Some("kalender") => return calendar::diagnose(args.get(1).is_some_and(|a| a == "fragen")),
-        // Lesender Zugriff für Claude über stdin und stdout, ohne Fenster und ohne Import.
+        // Check calendar access, also without a window.
+        Some("calendar") => return calendar::diagnose(args.get(1).is_some_and(|a| a == "request")),
+        // Read access for Claude over stdin and stdout, without a window and without importing.
         Some("mcp") => return mcp::run(&data_dir),
         _ if starts_app(command, env::var_os("MEETY_DATA_DIR").is_some()) => {}
         _ => {
             let arg = command.unwrap_or_default();
             eprintln!(
-                "Unbekannter Aufruf „{arg}“. Es gibt: import, kalender [fragen], mcp. Ohne Angabe startet die App."
+                "Unknown command \"{arg}\". Available: import, calendar [request], mcp. Without a command, the app starts."
             );
             std::process::exit(2);
         }
@@ -52,10 +52,10 @@ fn main() {
     let can_import = reader.is_ok();
     let app = App::new(ui::spec());
     let handle = app.handle();
-    // Für Bildschirmfotos und zum Ausprobieren, unabhängig von der Systemeinstellung.
+    // For screenshots and for trying things out, independent of the system setting.
     let force_dark = match env::var("MEETY_APPEARANCE").as_deref() {
-        Ok("hell") => Some(false),
-        Ok("dunkel") => Some(true),
+        Ok("light") => Some(false),
+        Ok("dark") => Some(true),
         _ => None,
     };
     if let Some(dark) = force_dark {
@@ -81,13 +81,13 @@ fn main() {
                     let id = id.to_owned();
                     app.update(move |s, _| s.progress(&id, progress));
                 }),
-                Err(e) => eprintln!("Zusammenfassen nicht möglich: {e}"),
+                Err(e) => eprintln!("Cannot summarize: {e}"),
             });
             let (handle, hex_dir, data_dir) = (handle.clone(), hex_dir.clone(), data_dir.clone());
             std::thread::spawn(move || {
                 let mut conn = match db::open(&data_dir) {
                     Ok(conn) => conn,
-                    Err(e) => return eprintln!("Import nicht möglich: {e}"),
+                    Err(e) => return eprintln!("Cannot import: {e}"),
                 };
                 hex::watch(&hex_dir, &mut conn, |conn, report| {
                     let (changed, mut problems) = (report.changed, report.problems.clone());
@@ -100,19 +100,19 @@ fn main() {
         .run();
 }
 
-/// Ordner aus der Umgebungsvariable, sonst unter `~/Library/Application Support`.
+/// Folder from the environment variable, otherwise below `~/Library/Application Support`.
 fn dir(var: &str, default: &str) -> PathBuf {
     env::var_os(var)
         .map(PathBuf::from)
-        .unwrap_or_else(|| env::home_dir().expect("Home-Verzeichnis").join("Library/Application Support").join(default))
+        .unwrap_or_else(|| env::home_dir().expect("home directory").join("Library/Application Support").join(default))
 }
 
-/// Ein Tippfehler darf nicht das Fenster auf den echten Daten öffnen.
+/// A typo must not open the window on the real data.
 fn starts_app(arg: Option<&str>, own_data: bool) -> bool {
     match arg {
         None => true,
-        // Ältere macOS-Versionen übergeben beim Start aus dem Finder eine Prozessnummer; `--…` sind
-        // Schalter von Rune für Bilder und Messungen, nur mit eigenem Datenordner.
+        // Older macOS versions pass a process number when started from the Finder; `--…` are Rune's
+        // switches for screenshots and measurements, only with a data folder of their own.
         Some(arg) => arg.starts_with("-psn_") || own_data && arg.starts_with("--"),
     }
 }

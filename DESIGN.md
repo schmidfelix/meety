@@ -1,18 +1,22 @@
-# Gestaltung
+# Design
 
-Ruhig, rund, dicht, mit wenig Farbe.
+Calm, round, dense, with little color.
 
-- **Zwei Ebenen.** Das Fenster ist die Glasfläche (`SystemMaterial::Glass` plus Schleier), darauf liegt die Seitenleiste. Der Inhalt liegt auf einer deckenden Karte. Lesetext steht nie auf Glas. Bei „Transparenz reduzieren“ wird die Glasfläche deckend.
-- **Farbe.** Neutrales Grau und ein blauer Akzent, nur für Fokus, „Ich“ und Markierungen. Farben kommen immer aus dem `Kit` (`k.c.…`), nie als fester Wert in einer Ansicht. Sprecherfarben liefert `speaker_color`.
-- **Schrift.** Systemschrift, Seitentitel in Serif (`TITLE`), Fließtext 14/22 (`BODY`), Zeiten mit Tabellenziffern (`TIME`).
-- **Maße.** Lesespalte höchstens 760 breit mit 40 Rand. Radien: Zeilen der Seitenleiste 16 (Kapsel, 32 hoch), Inhaltszeilen 12, Kacheln 10, Markierungen 8. Zeilenflächen ragen seitlich über, der Text fluchtet mit der Spalte (`pressable`).
-- **Bedienung.** Alles geht per Tastatur: ⌘K oder ⌘F sucht Titel, Pfeile wählen, Eingabe öffnet, Esc geht zurück an dieselbe Stelle, ⌘⇧B schaltet die Seitenleiste. Klickbares braucht Hover, Druck und Fokusring (`pressable` oder Kit-Bausteine).
-- **Bewegung.** Inhalt ist ab dem ersten Bild voll zu sehen, nie blendet er sich erst ein. Ansichten und Popover bewegen sich höchstens 0,12 s über wenige Punkte, ohne Nachschwingen (`OPEN_SECONDS`). Schließen und Zurück sind sofort da, Tastenaktionen auch (`tx.instant()`). Nur die Seitenleiste federt länger (0,2 bis 0,3 s), weil sie einen großen Weg hat. Runes Standard (0,3 s Überblendung) gilt für Neues also ausdrücklich nicht. „Bewegung reduzieren“ gilt immer.
-- **Meeting.** Die Zusammenfassung ist die Seite, das Transkript eine Spalte daneben (⌘T); unter 700 Punkten ersetzt es sie. Fortschritt, Fehler und Angebote stehen als eine Zeile im Text, nie als Fenster. Belege sind ein Symbol am Zeilenende, das nur erscheint, solange der Mauszeiger auf der Zeile steht (ganze Kartenbreite) oder das Popover offen ist; seinen Platz behält es immer. ⌘E öffnet sie für die Zeile mit dem Cursor. Was der Nutzer geschrieben hat, wird nie ungefragt ersetzt. Eigene Symbole im Text zeichnet `symbol`.
-- **KI oder Mensch.** Zeilen der KI stehen in Grau (`ai_text`, mindestens 5,5:1), eigene und geänderte Zeilen in Textfarbe, Überschriften immer in Textfarbe. Es zählt der Wortlaut: Abhaken, Fettdruck, Teilen und Verschieben ändern nichts, das erste geänderte Zeichen macht die Zeile zur eigenen, Rückgängig wieder zu der der KI (`src/summary.rs`).
-- **Titel.** Der eigene schlägt den der KI, dieser den des Termins. Der Titel des Termins steht, wenn er anders lautet, in der Metazeile und bleibt auffindbar.
-- **Leisten.** Knöpfe, die auf den Text wirken, nehmen ihm nie den Fokus (`focusable(false)`, `preserve_focus_on_press`).
-- **Popover.** Glas über dem Inhalt (`popover` in `src/detail.rs`), Lesetext darin auf mindestens 72 % Deckung. Öffnen und Schließen mit `tx.instant()`.
-- **Zustände.** Leer, lädt, Fehler sind eigene Ansichten mit einem Satz, was los ist. Keine Knöpfe ohne Funktion.
-- **Tempo.** Datenbank und Dateien laufen über `Latest` oder eigene Threads, lange Listen über `rows` (virtuell).
-- **Prüfen.** Nur ohne Fenster, siehe README. Jede Ansicht hell, dunkel und bei 480 × 400 ansehen. Natives Glas nimmt der Nutzer im echten Fenster ab.
+- **Two levels.** The window is the glass surface (`SystemMaterial::Glass` plus a veil) and carries the sidebar. Content lies on an opaque card. Reading text never sits on glass. With "Reduce transparency", the glass becomes opaque.
+- **Color.** Neutral gray and one blue accent, only for focus, "Me" and highlights. Colors always come from the `Kit` (`k.c.…`), never as a fixed value in a view. `speaker_color` provides the speaker colors.
+- **Type.** System font, page titles in serif (`TITLE`), body text 14/22 (`BODY`), times with tabular figures (`TIME`).
+- **Language.** English, short, in the tone of macOS: sentence case, no exclamation marks, "…" only where something is still to be asked. 24-hour times.
+- **Sizes.** Reading column at most 760 wide with a margin of 40. Radii: sidebar rows 16 (capsule, 32 high), content rows 12, tiles 10, highlights 8. Row surfaces extend sideways, their text aligns with the column (`pressable`).
+- **Operation.** Everything works from the keyboard: ⌘K or ⌘F searches titles, arrows choose, Return opens, Esc returns to the same place, ⌘⇧B toggles the sidebar. Anything clickable needs hover, press and focus ring (`pressable` or Kit components).
+- **Motion.** Content is fully visible from the first frame and never fades in. Views and popovers move for at most 0.12 s over a few points, without overshoot (`OPEN_SECONDS`). Closing and going back are immediate, and so are keyboard actions (`tx.instant()`). Only the sidebar springs longer (0.2 to 0.3 s), as it travels far. Rune's default (0.3 s cross-fade) explicitly does not apply to anything new. "Reduce motion" always applies.
+- **Meeting.** The summary is the page, the transcript a column next to it (⌘T); below 700 points it replaces the summary. Progress, errors and offers are one line in the text, never a window. References are a symbol at the end of a line that only shows while the pointer is on the line (full width of the card) or the popover is open; it always keeps its space. ⌘E opens them for the line with the cursor. What the user wrote is never replaced without asking. `symbol` draws the app's own symbols in text.
+- **AI or human.** Lines by the AI are gray (`ai_text`, at least 5.5:1), own and changed lines are in the text color, and so are all headings. What counts is the wording: ticking off, bold, splitting and moving change nothing, the first changed character makes a line the user's own, undo makes it the AI's again (`src/summary.rs`).
+- **Titles.** The user's own beats the AI's, which beats the event's, which beats the one from Hex. If the event's title differs, it is shown below the title and stays searchable.
+- **Folders and tags.** Folders come first and live in the sidebar, a meeting is in one at most. Tags are secondary: small filters above the list. Assign with ⌘O (folder) and ⇧⌘T (tags), by dragging or from the context menu, always for the whole selection. Every picker is the same field with a list below (`Picker` in `src/manage.rs`); typing filters or creates.
+- **Series.** Filing one meeting files its whole series, including future events, until the series has a folder; after that it is an exception. The notice at the bottom says what happened and offers the other way and Undo (⌘Z). ⌥⌘← and ⌥⌘→ move through the events. Without a calendar, no series are guessed.
+- **Calendar.** macOS only asks after a click on "Connect calendar". Certain matches are taken over, uncertain ones become a question with suggestions. A choice of the user is never overwritten.
+- **Bars.** Buttons that act on the text never take its focus (`focusable(false)`, `preserve_focus_on_press`).
+- **Popovers.** Glass above the content (`popover` in `src/detail.rs`), reading text in them on at least 72% opacity. Open and close with `tx.instant()`.
+- **States.** Empty, loading and error are views of their own with one sentence saying what is going on. No buttons without a function.
+- **Speed.** Database and files run through `Latest` or threads of their own, long lists through `rows` (virtual).
+- **Checking.** Only without a window, see README. Look at every view in light, in dark and at 480 × 400. The user approves native glass in the real window.

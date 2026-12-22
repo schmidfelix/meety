@@ -1,4 +1,4 @@
-//! Oberfläche für Ordner, Tags, Termine und Serien: Seitenleiste, Auswahl, Menüs und Hinweise.
+//! Interface for folders, tags, events and series: sidebar, pickers, menus and notices.
 
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -16,11 +16,11 @@ use crate::detail::{self, Open, line_icon};
 use crate::filing::{self, Folder, Placed, Scope, Undo};
 use crate::ui::{QUICK, State, fold};
 
-const FOLDER_FIELD: &str = "ordnername";
-const PICKER_FIELD: &str = "auswahlfeld";
-const PICKER_LIST: &str = "auswahlliste";
-const CALENDAR_ROW: &str = "kalender";
-/// So lange bleibt ein Hinweis mit „Rückgängig“ stehen.
+const FOLDER_FIELD: &str = "folder-name";
+const PICKER_FIELD: &str = "picker-field";
+const PICKER_LIST: &str = "picker-list";
+const CALENDAR_ROW: &str = "calendar";
+/// How long a notice with "Undo" stays.
 const NOTE_SECONDS: f64 = 8.0;
 
 static TAG: Icon = line_icon(
@@ -28,11 +28,11 @@ static TAG: Icon = line_icon(
     r#"<path d="M2.75 3.75C2.75 3.2 3.2 2.75 3.75 2.75H7.9C8.2 2.75 8.45 2.85 8.65 3.05L12.95 7.35C13.35 7.75 13.35 8.35 12.95 8.75L8.75 12.95C8.35 13.35 7.75 13.35 7.35 12.95L3.05 8.65C2.85 8.45 2.75 8.2 2.75 7.9V3.75Z M5.75 5.75H5.76" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/>"#,
 );
 static MORE: Icon = line_icon(
-    "mehr",
+    "more",
     r#"<path d="M3.5 8H3.51 M8 8H8.01 M12.5 8H12.51" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>"#,
 );
 
-/// Was die Startseite zeigt, solange nicht gesucht wird.
+/// What the home page shows while not searching.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub enum Place {
     #[default]
@@ -44,19 +44,19 @@ pub enum Place {
 pub struct Manage {
     pub folders: Vec<Folder>,
     pub place: Place,
-    /// Zeigt nur Meetings mit diesem Tag.
+    /// Shows only meetings with this tag.
     pub tag: Option<String>,
-    /// Mehrfachauswahl der Startseite.
+    /// Multiple selection on the home page.
     pub marked: HashSet<String>,
-    /// Name in Arbeit: `Some(None)` legt einen neuen Ordner an.
+    /// Name being edited: `Some(None)` creates a new folder.
     renaming: Option<Option<i64>>,
     folder_name: TextEdit,
     pub picker: Option<Picker>,
     menu: Option<(MenuFor, f32, f32)>,
     note: Option<Note>,
-    /// Ordner, über dem gerade Meetings schweben.
+    /// Folder that dragged meetings are hovering over.
     drop_on: Option<i64>,
-    /// `None`: noch nicht abgefragt.
+    /// `None`: not known yet.
     pub access: Option<Access>,
     connecting: bool,
 }
@@ -65,13 +65,13 @@ pub struct Manage {
 pub enum Pick {
     Folder,
     Tags,
-    /// Alle Termine der Serie des offenen Meetings.
+    /// All events in the series of the open meeting.
     Series,
-    /// Termine rund um das offene Meeting.
+    /// Events around the open meeting.
     Event,
 }
 
-/// Feld mit Liste darunter, dieselbe für alles, was man auswählt.
+/// A field with a list below, the same for everything one can pick.
 pub struct Picker {
     pick: Pick,
     ids: Vec<String>,
@@ -95,12 +95,12 @@ enum MenuFor {
 struct Note {
     text: String,
     undo: Option<Undo>,
-    /// Dasselbe noch einmal, aber für die ganze Serie oder nur für diese Termine.
+    /// The same again, but for the whole series or only for these events.
     instead: Option<(&'static str, Vec<String>, Option<i64>, Scope)>,
     until: f64,
 }
 
-/// Meetings, die gerade gezogen werden.
+/// Meetings being dragged.
 struct Dragged(Vec<String>);
 
 struct Item {
@@ -131,7 +131,7 @@ impl State {
         self.meetings.iter().find(|m| m.id == id)
     }
 
-    /// Worauf sich Befehle beziehen: das offene Meeting, sonst die Auswahl der Liste.
+    /// What commands apply to: the open meeting, otherwise the selection in the list.
     fn targets(&self) -> Vec<String> {
         if let Some(open) = &self.open {
             vec![open.id.clone()]
@@ -142,7 +142,7 @@ impl State {
         }
     }
 
-    /// Klick auf eine Zeile der Liste: öffnen, mit ⌘ oder ⇧ auswählen.
+    /// Click on a row of the list: open, or select with ⌘ or ⇧.
     pub fn row_pressed(&mut self, id: String, tx: &mut Tx) {
         let mods = tx.mods();
         let Some(at) = self.listed().position(|m| m.id == id) else { return };
@@ -155,7 +155,7 @@ impl State {
             self.manage.marked.extend(ids);
             self.cursor.get_or_insert(at);
         } else if mods.cmd {
-            // Eine mit den Pfeilen gewählte Zeile gehört zur Auswahl dazu.
+            // A row chosen with the arrow keys belongs to the selection.
             if self.manage.marked.is_empty()
                 && let Some(chosen) = self.chosen().map(|m| m.id.clone()).filter(|c| *c != id)
             {
@@ -171,7 +171,7 @@ impl State {
         }
     }
 
-    /// Nach einer Bewegung mit ⇧ und Pfeil: `from` und die neue Zeile sind ausgewählt; zurück nimmt weg.
+    /// After moving with ⇧ and an arrow: `from` and the new row are selected; going back deselects.
     pub fn extend_marks(&mut self, from: Option<String>) {
         let Some(to) = self.chosen().map(|m| m.id.clone()) else { return };
         match from.filter(|f| *f != to) {
@@ -186,7 +186,7 @@ impl State {
         self.go_home(tx);
     }
 
-    /// Führt eine Änderung auf dem Schreiber aus; `then` läuft danach auf dem UI-Thread.
+    /// Runs a change on the writer; `then` runs afterwards on the UI thread.
     fn change<T: Send + 'static>(
         &mut self,
         work: impl FnOnce(&mut rusqlite::Connection) -> db::Result<T> + Send + 'static,
@@ -228,25 +228,22 @@ impl State {
                 Ok((filing::place(conn, &targets, folder, scope)?, name))
             },
             move |s, ((undo, placed), name), tx| {
-                let only = if ids.len() == 1 { "Nur dieser Termin" } else { "Nur diese Termine" };
-                let count = if ids.len() == 1 { "Das Meeting".into() } else { format!("{} Meetings", ids.len()) };
-                let verb = |one: bool| match (one, &name) {
-                    (true, Some(_)) => "liegt",
-                    (true, None) => "ist",
-                    (false, Some(_)) => "liegen",
-                    (false, None) => "sind",
+                let only = if ids.len() == 1 { "Only this event" } else { "Only these events" };
+                let what = match (placed, ids.len()) {
+                    (Placed::Series, _) => "the whole series".into(),
+                    (Placed::Exception, _) => only.to_lowercase(),
+                    (Placed::Meetings, 1) => "the meeting".into(),
+                    (Placed::Meetings, n) => format!("{n} meetings"),
                 };
-                let to = name.as_ref().map_or("in keinem Ordner".into(), |n| format!("in „{n}“"));
-                let one = ids.len() == 1;
-                let text = match placed {
-                    Placed::Meetings => format!("{count} {} jetzt {to}.", verb(one)),
-                    Placed::Series => format!("Die ganze Serie {} jetzt {to}, auch künftige Termine.", verb(true)),
-                    Placed::Exception => format!("{only} {} jetzt {to}.", verb(one)),
+                let future = if placed == Placed::Series { ", including future events" } else { "" };
+                let text = match &name {
+                    Some(name) => format!("Moved {what} to “{name}”{future}."),
+                    None => format!("Removed {what} from the folder{future}."),
                 };
                 let instead = match placed {
                     Placed::Meetings => None,
                     Placed::Series => Some((only, ids, folder, Scope::Single)),
-                    Placed::Exception => Some(("Ganze Serie", ids, folder, Scope::Series)),
+                    Placed::Exception => Some(("Whole series", ids, folder, Scope::Series)),
                 };
                 s.note(Note { text, undo: Some(undo), instead, until: 0.0 }, tx);
             },
@@ -259,7 +256,7 @@ impl State {
         }
     }
 
-    /// Läuft in jedem Bild. `true`: Der Hinweis ist abgelaufen.
+    /// Runs every frame. `true`: the notice has expired.
     pub fn note_faded(&mut self, now: f64) -> bool {
         self.manage.note.take_if(|n| now >= n.until).is_some()
     }
@@ -295,22 +292,22 @@ impl State {
         self.change(
             move |conn| filing::delete_folder(conn, id),
             move |s, undo, tx| {
-                let text = format!("Ordner „{name}“ gelöscht. Seine Meetings sind noch da.");
+                let text = format!("Deleted the folder “{name}”. Its meetings are still there.");
                 s.note(Note { text, undo: Some(undo), instead: None, until: 0.0 }, tx);
             },
         );
     }
 
-    /// Öffnet die Auswahl am zugehörigen Knopf der Detailseite oder an der Zeile der Liste.
+    /// Opens the picker at its button on the meeting page or at the row in the list.
     fn pick(&mut self, pick: Pick, ids: Vec<String>, anchor: Option<Anchor>, tx: &mut Tx) {
         let Some(first) = ids.first() else { return };
         let anchor = anchor.unwrap_or_else(|| {
             let key = match pick {
-                _ if self.open.is_none() && !self.manage.marked.is_empty() => "auswahlleiste".into(),
+                _ if self.open.is_none() && !self.manage.marked.is_empty() => "selection-bar".into(),
                 _ if self.open.is_none() => first.clone(),
-                Pick::Folder => "ordner-wahl".into(),
-                Pick::Tags => "tag-wahl".into(),
-                Pick::Series | Pick::Event => "termin-wahl".into(),
+                Pick::Folder => "pick-folder".into(),
+                Pick::Tags => "pick-tags".into(),
+                Pick::Series | Pick::Event => "pick-event".into(),
             };
             Anchor::Key(key)
         });
@@ -318,7 +315,7 @@ impl State {
         tx.focus_when_shown(PICKER_FIELD, false);
         let mut picker = Picker { pick, ids, query: TextEdit::new(""), cursor: 0, anchor };
         if pick == Pick::Series {
-            // Beim offenen Termin beginnen.
+            // Start at the open event.
             picker.cursor = self.items(&picker).iter().position(|i| i.checked).unwrap_or(0);
         }
         self.manage.picker = Some(picker);
@@ -335,7 +332,7 @@ impl State {
                 let current: HashSet<_> = p.ids.iter().filter_map(of).map(|m| m.folder).collect();
                 for f in self.manage.folders.iter().filter(|f| fits(&f.name)) {
                     items.push(Item {
-                        key: format!("wahl-{}", f.id),
+                        key: format!("pick-{}", f.id),
                         icon: &glyphs::FOLDER,
                         label: f.name.clone(),
                         detail: String::new(),
@@ -347,18 +344,18 @@ impl State {
                     && !self.manage.folders.iter().any(|f| f.name.to_lowercase() == query.to_lowercase())
                 {
                     items.push(Item {
-                        key: "wahl-neu".into(),
+                        key: "pick-new".into(),
                         icon: &glyphs::PLUS,
-                        label: format!("„{query}“ anlegen"),
+                        label: format!("Create “{query}”"),
                         detail: String::new(),
                         checked: false,
                         act: Act::Create(query),
                     });
                 } else if query.is_empty() && current.iter().any(Option::is_some) {
                     items.push(Item {
-                        key: "wahl-kein".into(),
+                        key: "pick-none".into(),
                         icon: &glyphs::CLOSE,
-                        label: "Aus dem Ordner nehmen".into(),
+                        label: "Remove from folder".into(),
                         detail: String::new(),
                         checked: false,
                         act: Act::Place(None),
@@ -370,7 +367,7 @@ impl State {
                 for (tag, _) in all.iter().filter(|(t, _)| fits(t)) {
                     let on = !p.ids.is_empty() && p.ids.iter().filter_map(of).all(|m| m.tags.contains(tag));
                     items.push(Item {
-                        key: format!("wahl-{tag}"),
+                        key: format!("pick-{tag}"),
                         icon: &TAG,
                         label: tag.clone(),
                         detail: String::new(),
@@ -380,9 +377,9 @@ impl State {
                 }
                 if !query.is_empty() && !all.iter().any(|(t, _)| t.to_lowercase() == query.to_lowercase()) {
                     items.push(Item {
-                        key: "wahl-neu".into(),
+                        key: "pick-new".into(),
                         icon: &glyphs::PLUS,
-                        label: format!("„{query}“ anlegen"),
+                        label: format!("Create “{query}”"),
                         detail: String::new(),
                         checked: false,
                         act: Act::Tag(query, true),
@@ -394,7 +391,7 @@ impl State {
                     let label = format!("{}, {}", m.day, m.time);
                     if fits(&label) || fits(&m.title) {
                         items.push(Item {
-                            key: format!("wahl-{}", m.id),
+                            key: format!("pick-{}", m.id),
                             icon: &glyphs::FILE_TEXT,
                             label,
                             detail: m.title.clone(),
@@ -405,9 +402,9 @@ impl State {
                 }
                 if query.is_empty() {
                     items.push(Item {
-                        key: "wahl-anderer".into(),
+                        key: "pick-other".into(),
                         icon: &glyphs::CALENDAR,
-                        label: "Termin ändern …".into(),
+                        label: "Change event…".into(),
                         detail: String::new(),
                         checked: false,
                         act: Act::Pick(Pick::Event),
@@ -419,7 +416,7 @@ impl State {
                 let choices = self.open.as_ref().map_or(&[][..], |o| &o.choices);
                 for (i, c) in choices.iter().enumerate().filter(|(_, c)| fits(&c.event.title)) {
                     items.push(Item {
-                        key: format!("wahl-{i}"),
+                        key: format!("pick-{i}"),
                         icon: &glyphs::CALENDAR,
                         label: c.when.clone(),
                         detail: c.event.title.clone(),
@@ -429,9 +426,9 @@ impl State {
                 }
                 if query.is_empty() {
                     items.push(Item {
-                        key: "wahl-kein".into(),
+                        key: "pick-none".into(),
                         icon: &glyphs::CLOSE,
-                        label: "Kein Termin".into(),
+                        label: "No event".into(),
                         detail: String::new(),
                         checked: current.is_some_and(|m| m.event.is_none() && m.event_by_user),
                         act: Act::Link(None),
@@ -447,7 +444,7 @@ impl State {
         let ids = picker.ids.clone();
         tx.instant();
         if let Act::Tag(name, on) = act {
-            // Bleibt offen: Oft folgt noch ein Tag.
+            // Stays open: often another tag follows.
             picker.query = TextEdit::new("");
             picker.query.focused = true;
             return self.change(move |conn| filing::tag(conn, &ids, &name, on), |_, (), _| {});
@@ -474,7 +471,7 @@ impl State {
         self.change(move |conn| filing::link(conn, &id, event.as_ref(), true), |_, (), _| {});
     }
 
-    /// Fragt die Termine rund um das offene Meeting ab.
+    /// Queries the events around the open meeting.
     pub fn load_choices(&mut self) {
         let (Some(open), Some(back)) = (&self.open, &self.back) else { return };
         if self.manage.access != Some(Access::Granted) {
@@ -483,7 +480,7 @@ impl State {
         let (id, app) = (open.id.clone(), back.app.clone());
         back.store.run(move |conn| {
             let choices = filing::choices(conn, &id).unwrap_or_else(|e| {
-                eprintln!("Termine lesen: {e}");
+                eprintln!("Reading events: {e}");
                 Vec::new()
             });
             app.update(move |s: &mut State, _: &mut Tx| {
@@ -494,12 +491,12 @@ impl State {
         });
     }
 
-    /// Alle Termine der Serie, neueste zuerst. Ohne Serie leer.
+    /// All events of the series, newest first. Empty without a series.
     fn series<'a>(&'a self, m: &'a Meeting) -> impl Iterator<Item = &'a Meeting> {
         self.meetings.iter().filter(|o| o.series.is_some() && o.series == m.series)
     }
 
-    /// Zum vorigen (`-1`) oder nächsten (`1`) Termin der Serie.
+    /// The previous (`-1`) or next (`1`) event of the series.
     fn neighbour(&self, by: isize) -> Option<String> {
         let m = self.meeting(&self.open.as_ref()?.id)?;
         let all: Vec<_> = self.series(m).collect();
@@ -510,7 +507,7 @@ impl State {
     fn connect(&mut self) {
         let Some(back) = &self.back else { return };
         let app = back.app.clone();
-        // Der Import merkt die Freigabe von selbst und ordnet dann zu.
+        // The import notices the permission by itself and then assigns events.
         calendar::request_access(move |access| {
             app.update(move |s: &mut State, _: &mut Tx| {
                 s.manage.access = Some(access);
@@ -520,7 +517,7 @@ impl State {
     }
 }
 
-/// Tasten, die überall gelten, auch während im Text geschrieben wird.
+/// Keys that work everywhere, also while writing in the text.
 pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     let step = |s: &mut State, by, tx: &mut Tx| {
         if let Some(id) = s.neighbour(by) {
@@ -550,7 +547,7 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     true
 }
 
-/// Tasten, die nur gelten, solange kein Textfeld sie braucht.
+/// Keys that only work while no text field needs them.
 pub fn on_free_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if ev.is_command('z') && s.manage.note.as_ref().is_some_and(|n| n.undo.is_some()) {
         tx.instant();
@@ -565,7 +562,7 @@ pub fn on_free_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     true
 }
 
-/// Tags nach Häufigkeit, bei Gleichstand nach Alphabet.
+/// Tags by frequency, ties in alphabetical order.
 pub fn tags<'a>(meetings: impl IntoIterator<Item = &'a Meeting>) -> Vec<(String, usize)> {
     let mut count: HashMap<&str, usize> = HashMap::new();
     for tag in meetings.into_iter().flat_map(|m| &m.tags) {
@@ -585,12 +582,12 @@ fn small(icon: &'static Icon, label: &str, key: &str, k: &Kit) -> El {
         .key(key.to_owned())
 }
 
-/// Ordner und Kalenderhinweis der Seitenleiste.
+/// Folders and the calendar offer in the sidebar.
 pub fn sidebar(s: &State, mut bar: Sidebar, k: &Rc<Kit>) -> Sidebar {
     let m = &s.manage;
-    let plus = small(&glyphs::PLUS, "Neuer Ordner  ⇧⌘N", "neuer-ordner", k)
+    let plus = small(&glyphs::PLUS, "New folder  ⇧⌘N", "new-folder", k)
         .on_press(|s: &mut State, tx: &mut Tx| s.start_rename(None, tx));
-    bar = bar.child(SidebarHeader::new("Ordner").action(plus).build(k).key("ordner"));
+    bar = bar.child(SidebarHeader::new("Folders").action(plus).build(k).key("folders"));
     let shown = match &s.open {
         Some(open) => s.meeting(&open.id).and_then(|m| m.folder),
         None if s.searching() => None,
@@ -622,7 +619,7 @@ pub fn sidebar(s: &State, mut bar: Sidebar, k: &Rc<Kit>) -> Sidebar {
         let selected = shown == Some(id);
         let mut line = base(&f.name, selected).selected(selected);
         if m.renaming == Some(Some(id)) {
-            bar = bar.child(editing(line).build(k).radius(16.0).key(format!("ordner-{id}")));
+            bar = bar.child(editing(line).build(k).radius(16.0).key(format!("folder-{id}")));
             continue;
         }
         if let Some(n) = count.get(&id) {
@@ -634,7 +631,7 @@ pub fn sidebar(s: &State, mut bar: Sidebar, k: &Rc<Kit>) -> Sidebar {
             .build(k)
             .radius(16.0)
             .motion(QUICK)
-            .key(format!("ordner-{id}"))
+            .key(format!("folder-{id}"))
             .on_secondary_press(move |s: &mut State, at, tx: &mut Tx| {
                 tx.instant();
                 s.manage.menu = Some((MenuFor::Folder(id), at.x, at.y));
@@ -656,10 +653,10 @@ pub fn sidebar(s: &State, mut bar: Sidebar, k: &Rc<Kit>) -> Sidebar {
         bar = bar.child(line);
     }
     if m.renaming == Some(None) {
-        bar = bar.child(editing(base("", false)).build(k).radius(16.0).key("ordner-neu"));
+        bar = bar.child(editing(base("", false)).build(k).radius(16.0).key("folder-new"));
     } else if m.folders.is_empty() && !s.meetings.is_empty() {
         bar = bar.child(
-            text("Ein Ordner je Kunde oder Projekt hält Meetings zusammen.")
+            text("Keep meetings together with a folder for each client or project.")
                 .font(k.ty.ui)
                 .color(k.c.text_faint)
                 .wrap()
@@ -669,7 +666,7 @@ pub fn sidebar(s: &State, mut bar: Sidebar, k: &Rc<Kit>) -> Sidebar {
     }
     if matches!(m.access, Some(Access::NotAsked | Access::Denied)) {
         bar = bar.footer(
-            SidebarRow::new("Kalender verbinden")
+            SidebarRow::new("Connect calendar")
                 .icon(&glyphs::CALENDAR)
                 .height(32.0)
                 .selected(m.connecting)
@@ -685,15 +682,15 @@ pub fn sidebar(s: &State, mut bar: Sidebar, k: &Rc<Kit>) -> Sidebar {
     bar
 }
 
-/// Kopf der Startseite: Titel und Tags zum Filtern.
+/// Head of the home page: title and tags to filter by.
 pub fn home_head(s: &State, title: El, k: &Kit) -> El {
     let folder = match s.manage.place {
         Place::Folder(id) if !s.searching() => Some(id),
         _ => None,
     };
     let more = folder.map(|id| {
-        // Auch ohne Maus erreichbar, anders als das Kontextmenü.
-        small(&MORE, "Ordner bearbeiten", "ordner-mehr", k).on_press(move |s: &mut State, tx: &mut Tx| {
+        // Reachable without a mouse, unlike the context menu.
+        small(&MORE, "Edit folder", "folder-more", k).on_press(move |s: &mut State, tx: &mut Tx| {
             let at = tx.press_point().map(|p| (p.window_x, p.window_y));
             let (x, y) = at.unwrap_or((s.sidebar.width() + 40.0, 90.0));
             tx.instant();
@@ -730,7 +727,7 @@ fn pressed_chip(chip: El, on: bool, k: &Kit) -> El {
     if on { chip.fill(k.c.pressed) } else { chip }
 }
 
-/// Zeile der Detailseite mit Ordner, Termin und Tags.
+/// Line on the meeting page with folder, event and tags.
 pub fn chips(s: &State, m: &Meeting, open: &Open, k: &Kit) -> El {
     let chip = |glyph: &'static Icon, label: String, set: bool, key: &str, pick: Pick| {
         let color = if set { k.c.text_base } else { k.c.text_muted };
@@ -743,14 +740,14 @@ pub fn chips(s: &State, m: &Meeting, open: &Open, k: &Kit) -> El {
     };
     let folder = s.folder(m.folder).map(|f| f.name.clone());
     let set = folder.is_some();
-    let label = folder.unwrap_or_else(|| "Ordner".into());
+    let label = folder.unwrap_or_else(|| "Folder".into());
     let mut line = row().w_full().flex_wrap().gap(6.0).pt(10.0).ml(-8.0);
-    line = line.child(chip(&glyphs::FOLDER, label, set, "ordner-wahl", Pick::Folder).help("In Ordner legen  ⌘O"));
+    line = line.child(chip(&glyphs::FOLDER, label, set, "pick-folder", Pick::Folder).help("Move to folder  ⌘O"));
 
-    let name = m.planned.clone().unwrap_or_else(|| "Termin".into());
+    let name = m.planned.clone().unwrap_or_else(|| "Event".into());
     let all: Vec<_> = s.series(m).collect();
     if let Some(at) = all.iter().position(|o| o.id == m.id) {
-        let label = format!("{name} · {} von {}", all.len() - at, all.len());
+        let label = format!("{name} · {} of {}", all.len() - at, all.len());
         let step = |icon, help: &str, key: &str, by: isize| {
             let id = s.neighbour(by);
             let button = small(icon, help, key, k);
@@ -765,27 +762,29 @@ pub fn chips(s: &State, m: &Meeting, open: &Open, k: &Kit) -> El {
         line = line.child(
             row()
                 .center_y()
-                .child(step(&glyphs::CHEVRON_LEFT, "Voriger Termin  ⌥⌘←", "serie-zurueck", -1))
-                .child(chip(&glyphs::CALENDAR, label, true, "termin-wahl", Pick::Series).help("Alle Termine der Serie"))
-                .child(step(&glyphs::CHEVRON_RIGHT, "Nächster Termin  ⌥⌘→", "serie-vor", 1)),
+                .child(step(&glyphs::CHEVRON_LEFT, "Previous event  ⌥⌘←", "series-previous", -1))
+                .child(
+                    chip(&glyphs::CALENDAR, label, true, "pick-event", Pick::Series).help("All events in this series"),
+                )
+                .child(step(&glyphs::CHEVRON_RIGHT, "Next event  ⌥⌘→", "series-next", 1)),
         );
     } else if s.manage.access == Some(Access::Granted) || m.event.is_some() {
         let set = m.event.is_some();
-        let label = if set { name } else { "Termin".into() };
-        line = line.child(chip(&glyphs::CALENDAR, label, set, "termin-wahl", Pick::Event).help("Termin zuordnen"));
+        let label = if set { name } else { "Event".into() };
+        line = line.child(chip(&glyphs::CALENDAR, label, set, "pick-event", Pick::Event).help("Assign event"));
     }
     let tags = if m.tags.is_empty() {
         "Tags".into()
     } else {
         m.tags.iter().map(|t| format!("#{t}")).collect::<Vec<_>>().join("  ")
     };
-    line = line.child(chip(&TAG, tags, !m.tags.is_empty(), "tag-wahl", Pick::Tags).help("Tags  ⇧⌘T"));
+    line = line.child(chip(&TAG, tags, !m.tags.is_empty(), "pick-tags", Pick::Tags).help("Tags  ⇧⌘T"));
 
     let mut block = col().w_full().child(line);
     let likely: Vec<_> = open.choices.iter().enumerate().filter(|(_, c)| c.likely).take(3).collect();
     if m.event.is_none() && !m.event_by_user && !likely.is_empty() {
-        let ask = text("Welcher Termin war das?").font(k.ty.ui).color(k.c.text_muted).mr(2.0);
-        let mut line = row().key("terminfrage").w_full().flex_wrap().gap(6.0).pt(10.0).center_y().child(ask);
+        let ask = text("Which event was this?").font(k.ty.ui).color(k.c.text_muted).mr(2.0);
+        let mut line = row().key("event-question").w_full().flex_wrap().gap(6.0).pt(10.0).center_y().child(ask);
         let button = |label: String, when: String, key: String, choice: Option<usize>| {
             let content = row()
                 .child(text(label).font(k.ty.ui).color(k.c.text_base).truncate().shrink())
@@ -798,23 +797,23 @@ pub fn chips(s: &State, m: &Meeting, open: &Open, k: &Kit) -> El {
             )
         };
         for (i, c) in likely {
-            line = line.child(button(c.event.title.clone(), c.when.clone(), format!("vorschlag-{i}"), Some(i)));
+            line = line.child(button(c.event.title.clone(), c.when.clone(), format!("suggestion-{i}"), Some(i)));
         }
-        block = block.child(line.child(button("Kein Termin".into(), String::new(), "kein-termin".into(), None)));
+        block = block.child(line.child(button("No event".into(), String::new(), "no-event".into(), None)));
     }
     if !m.attendees.is_empty() {
         const SHOWN: usize = 8;
         let mut names = m.attendees.iter().take(SHOWN).cloned().collect::<Vec<_>>().join(", ");
         if m.attendees.len() > SHOWN {
-            names += &format!(" und {} weitere", m.attendees.len() - SHOWN);
+            names += &format!(" and {} more", m.attendees.len() - SHOWN);
         }
-        let line = text(format!("Eingeladen: {names}")).font(k.ty.ui).color(k.c.text_muted).wrap();
-        block = block.child(line.key("eingeladen").pt(8.0));
+        let line = text(format!("Invited: {names}")).font(k.ty.ui).color(k.c.text_muted).wrap();
+        block = block.child(line.key("invited").pt(8.0));
     }
     block
 }
 
-/// Macht eine Zeile der Liste ziehbar und gibt ihr das Kontextmenü.
+/// Makes a row of the list draggable and gives it the context menu.
 pub fn row_actions(line: El, m: &Meeting) -> El {
     let (id, dragged) = (m.id.clone(), m.id.clone());
     let selection = |s: &State, id: &String| {
@@ -829,7 +828,7 @@ pub fn row_actions(line: El, m: &Meeting) -> El {
         })
 }
 
-/// Was über allem schwebt. `left`: Breite der Seitenleiste, `glass`: Transparenz ist erlaubt.
+/// Whatever floats above everything. `left`: width of the sidebar, `glass`: transparency is allowed.
 pub fn overlays(s: &State, k: &Rc<Kit>, left: f32, glass: bool, layer: &mut Vec<El>) {
     let m = &s.manage;
     let mut bars = Vec::new();
@@ -857,7 +856,7 @@ pub fn overlays(s: &State, k: &Rc<Kit>, left: f32, glass: bool, layer: &mut Vec<
                 bar.fill(k.c.layer_01)
             }
         });
-        let stack = col().key("leisten").pin(Some(left), None, Some(0.0), Some(20.0));
+        let stack = col().key("bars").pin(Some(left), None, Some(0.0), Some(20.0));
         layer.push(stack.px(16.0).gap(8.0).items_center().children(bars));
     }
     if let Some((target, x, y)) = &m.menu {
@@ -876,22 +875,22 @@ fn note_bar(note: &Note, k: &Kit) -> El {
     let button = |label: &str, key: &str| {
         Button::new(label).variant(ButtonVariant::Ghost).control_size(ControlSize::Small).build(k).key(key.to_owned())
     };
-    let mut bar = row().key("hinweis").max_w(640.0).child(line);
+    let mut bar = row().key("notice").max_w(640.0).child(line);
     if let Some((label, ids, folder, scope)) = &note.instead {
         let (ids, folder, scope) = (ids.clone(), *folder, *scope);
-        bar = bar.child(button(label, "stattdessen").on_press(move |s: &mut State, tx: &mut Tx| {
+        bar = bar.child(button(label, "instead").on_press(move |s: &mut State, tx: &mut Tx| {
             tx.instant();
             let before = s.manage.note.take().and_then(|n| n.undo);
             s.place(ids.clone(), folder, scope, before);
         }));
     }
     if note.undo.is_some() {
-        bar = bar.child(button("Rückgängig", "rueckgaengig").on_press(|s: &mut State, tx: &mut Tx| {
+        bar = bar.child(button("Undo", "undo").on_press(|s: &mut State, tx: &mut Tx| {
             tx.instant();
             s.undo();
         }));
     }
-    bar.child(small(&glyphs::CLOSE, "Schließen", "hinweis-zu", k).on_press(|s: &mut State, tx: &mut Tx| {
+    bar.child(small(&glyphs::CLOSE, "Close", "notice-close", k).on_press(|s: &mut State, tx: &mut Tx| {
         tx.instant();
         s.manage.note = None;
     }))
@@ -908,11 +907,11 @@ fn selection_bar(count: usize, k: &Kit) -> El {
             .key(key.to_owned())
     };
     row()
-        .key("auswahlleiste")
-        .child(text(format!("{count} ausgewählt")).font(k.ty.ui_medium).color(k.c.text_base).mr(4.0))
-        .child(button(&glyphs::FOLDER, "Ordner", "auswahl-ordner", Pick::Folder).help("In Ordner legen  ⌘O"))
-        .child(button(&TAG, "Tags", "auswahl-tags", Pick::Tags).help("Tags  ⇧⌘T"))
-        .child(small(&glyphs::CLOSE, "Auswahl aufheben  esc", "auswahl-zu", k).on_press(
+        .key("selection-bar")
+        .child(text(format!("{count} selected")).font(k.ty.ui_medium).color(k.c.text_base).mr(4.0))
+        .child(button(&glyphs::FOLDER, "Folder", "selection-folder", Pick::Folder).help("Move to folder  ⌘O"))
+        .child(button(&TAG, "Tags", "selection-tags", Pick::Tags).help("Tags  ⇧⌘T"))
+        .child(small(&glyphs::CLOSE, "Clear selection  esc", "selection-clear", k).on_press(
             |s: &mut State, tx: &mut Tx| {
                 tx.instant();
                 s.manage.marked.clear();
@@ -922,7 +921,7 @@ fn selection_bar(count: usize, k: &Kit) -> El {
 
 fn menu(s: &State, target: &MenuFor, x: f32, y: f32, k: &Kit, glass: bool, layer: &mut Vec<El>) {
     let mut menu =
-        Menu::new("kontextmenue").at(x, y).open(true).min_width(200.0).on_close_tx(|s: &mut State, tx: &mut Tx| {
+        Menu::new("context-menu").at(x, y).open(true).min_width(200.0).on_close_tx(|s: &mut State, tx: &mut Tx| {
             tx.instant();
             s.manage.menu = None;
         });
@@ -934,12 +933,12 @@ fn menu(s: &State, target: &MenuFor, x: f32, y: f32, k: &Kit, glass: bool, layer
             let id = *id;
             menu = menu
                 .item(
-                    MenuItem::new("Umbenennen")
+                    MenuItem::new("Rename")
                         .on_select_tx(move |s: &mut State, tx: &mut Tx| s.start_rename(Some(id), tx)),
                 )
                 .separator()
                 .item(
-                    MenuItem::new("Ordner löschen")
+                    MenuItem::new("Delete folder")
                         .danger(true)
                         .on_select_tx(move |s: &mut State, _: &mut Tx| s.delete_folder(id)),
                 );
@@ -948,7 +947,7 @@ fn menu(s: &State, target: &MenuFor, x: f32, y: f32, k: &Kit, glass: bool, layer
             if let [id] = &ids[..] {
                 let id = id.clone();
                 menu = menu
-                    .item(MenuItem::new("Öffnen").icon(&glyphs::FILE_TEXT).on_select_tx(
+                    .item(MenuItem::new("Open").icon(&glyphs::FILE_TEXT).on_select_tx(
                         move |s: &mut State, tx: &mut Tx| {
                             s.manage.marked.clear();
                             s.open(id.clone(), None, tx);
@@ -962,8 +961,8 @@ fn menu(s: &State, target: &MenuFor, x: f32, y: f32, k: &Kit, glass: bool, layer
                     s.pick(pick, ids.clone(), Some(Anchor::Point(x, y)), tx)
                 })
             };
-            menu = menu.item(pick("In Ordner legen …", "⌘O", &glyphs::FOLDER, Pick::Folder)).item(pick(
-                "Tags …",
+            menu = menu.item(pick("Move to folder…", "⌘O", &glyphs::FOLDER, Pick::Folder)).item(pick(
+                "Tags…",
                 "⇧⌘T",
                 &TAG,
                 Pick::Tags,
@@ -971,7 +970,7 @@ fn menu(s: &State, target: &MenuFor, x: f32, y: f32, k: &Kit, glass: bool, layer
             if ids.iter().filter_map(|id| s.meeting(id)).any(|m| m.folder.is_some()) {
                 let ids = ids.clone();
                 menu = menu.separator().item(
-                    MenuItem::new("Aus dem Ordner nehmen")
+                    MenuItem::new("Remove from folder")
                         .icon(&glyphs::CLOSE)
                         .on_select_tx(move |s: &mut State, _: &mut Tx| s.place(ids.clone(), None, Scope::Auto, None)),
                 );
@@ -983,10 +982,10 @@ fn menu(s: &State, target: &MenuFor, x: f32, y: f32, k: &Kit, glass: bool, layer
 
 fn picker_view(s: &State, p: &Picker, k: &Rc<Kit>, glass: bool, layer: &mut Vec<El>) {
     let (label, placeholder) = match p.pick {
-        Pick::Folder => ("Ordner wählen", "Ordner suchen oder anlegen"),
-        Pick::Tags => ("Tags", "Tag suchen oder anlegen"),
-        Pick::Series => ("Termine der Serie", "Termin suchen"),
-        Pick::Event => ("Termin zuordnen", "Termin suchen"),
+        Pick::Folder => ("Choose folder", "Find or create folder"),
+        Pick::Tags => ("Tags", "Find or create tag"),
+        Pick::Series => ("Events in this series", "Find event"),
+        Pick::Event => ("Assign event", "Find event"),
     };
     let items = s.items(p);
     let field = TextInput::new(&p.query)
@@ -1029,9 +1028,9 @@ fn picker_view(s: &State, p: &Picker, k: &Rc<Kit>, glass: bool, layer: &mut Vec<
     let mut list = col().key(PICKER_LIST).w_full().max_h(280.0).scroll(Default::default()).role("listbox");
     if items.is_empty() {
         let hint = match p.pick {
-            Pick::Folder => "Noch kein Ordner. Tipp einen Namen, um ihn anzulegen.",
-            Pick::Tags => "Noch keine Tags. Tipp einen Namen, um ihn anzulegen.",
-            _ => "Nichts gefunden.",
+            Pick::Folder => "No folders yet. Type a name to create one.",
+            Pick::Tags => "No tags yet. Type a name to create one.",
+            _ => "Nothing found.",
         };
         list = list.child(text(hint).font(k.ty.ui).color(k.c.text_muted).wrap().px(10.0).py(8.0));
     }
@@ -1047,7 +1046,7 @@ fn picker_view(s: &State, p: &Picker, k: &Rc<Kit>, glass: bool, layer: &mut Vec<
             .center_y()
             .role("option")
             .checked(item.checked)
-            // Das Feld behält den Fokus, damit man weitertippen kann.
+            // The field keeps focus so that typing can continue.
             .focusable(false)
             .preserve_focus_on_press(true)
             .child(icon(item.icon, 14.0).color(k.c.icon_muted))
@@ -1059,7 +1058,7 @@ fn picker_view(s: &State, p: &Picker, k: &Rc<Kit>, glass: bool, layer: &mut Vec<
         list = list.child(if i == cursor { line.fill(k.c.pressed) } else { line });
     }
     let writing = s.open.as_ref().is_some_and(|o| o.doc.focused);
-    let mut popover = detail::popover("auswahl", label, k, glass)
+    let mut popover = detail::popover("picker", label, k, glass)
         .on_close_tx(|s: &mut State, tx: &mut Tx| {
             tx.instant();
             s.manage.picker = None;
@@ -1079,16 +1078,16 @@ fn picker_view(s: &State, p: &Picker, k: &Rc<Kit>, glass: bool, layer: &mut Vec<
 fn connect_view(denied: bool, k: &Rc<Kit>, glass: bool, layer: &mut Vec<El>) {
     let (body, label) = if denied {
         (
-            "Meety darf deinen Kalender noch nicht lesen. Schalte es in den Systemeinstellungen unter Datenschutz & \
-             Sicherheit, Kalender ein: „Voller Zugriff“.",
-            "Systemeinstellungen öffnen",
+            "Meety isn’t allowed to read your calendar. Turn it on in System Settings under Privacy & Security, \
+             Calendars: Full Access.",
+            "Open System Settings",
         )
     } else {
         (
-            "Mit deinem Kalender bekommen Meetings Titel, Teilnehmer und Serie ihres Termins. Meety liest nur, ändert \
-             nichts und fragt macOS erst, wenn du hier klickst. Titel und Namen der Eingeladenen helfen der KI beim \
-             Zusammenfassen und gehen dafür mit dem Transkript an Anthropic.",
-            "Kalender verbinden",
+            "With your calendar, meetings get the title, guests and series of their event. Meety only reads, changes \
+             nothing, and macOS asks for permission once you click here. Event titles and guest names help the AI \
+             summarize and are sent to Anthropic along with the transcript.",
+            "Connect calendar",
         )
     };
     let go = Button::new(label)
@@ -1097,15 +1096,15 @@ fn connect_view(denied: bool, k: &Rc<Kit>, glass: bool, layer: &mut Vec<El>) {
             if !denied {
                 return s.connect();
             }
-            // Runes `open_url` lässt nur Webadressen zu.
+            // Rune's `open_url` only allows web addresses.
             let pane = "x-apple.systempreferences:com.apple.preference.security?Privacy_Calendars";
             if let Err(e) = std::process::Command::new("/usr/bin/open").arg(pane).spawn() {
-                s.problems.push(format!("Die Systemeinstellungen lassen sich nicht öffnen: {e}"));
+                s.problems.push(format!("System Settings can’t be opened: {e}"));
             }
         })
         .build(k)
-        .key("kalender-los");
-    detail::popover("kalenderhinweis", "Kalender verbinden", k, glass)
+        .key("connect-calendar");
+    detail::popover("calendar-popover", "Connect calendar", k, glass)
         .on_close_tx(|s: &mut State, tx: &mut Tx| {
             tx.instant();
             s.manage.connecting = false;

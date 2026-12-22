@@ -1,5 +1,5 @@
-//! Datenschicht: SQLite-Datei mit Meetings, Transkriptzeilen und Volltextindex.
-//! Alle Funktionen blockieren und gehören deshalb nicht auf den UI-Thread.
+//! Data layer: SQLite file with meetings, transcript lines and full-text index.
+//! Every function blocks and therefore does not belong on the UI thread.
 
 use std::collections::HashMap;
 use std::os::unix::fs::DirBuilderExt;
@@ -12,7 +12,7 @@ use crate::summary;
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
-/// Schritt `i` hebt `user_version` von `i` auf `i + 1`. Neue Etappen hängen nur hinten an.
+/// Step `i` raises `user_version` from `i` to `i + 1`. New steps are only ever appended.
 const MIGRATIONS: &[&str] = &[
     "
     CREATE TABLE meetings (
@@ -44,27 +44,27 @@ const MIGRATIONS: &[&str] = &[
         PRIMARY KEY (meeting_id, seq)
     ) WITHOUT ROWID;
 
-    -- kind: 'title' (seq NULL) oder 'segment'. Weitere Textarten bekommen eigene Werte.
+    -- kind: 'title' (seq NULL) or 'segment'. Further kinds of text get values of their own.
     CREATE VIRTUAL TABLE search USING fts5(
         text, meeting_id UNINDEXED, kind UNINDEXED, seq UNINDEXED,
         tokenize = 'unicode61 remove_diacritics 2', prefix = '2 3'
     );
 ",
     "
-    -- Steigt, sobald sich das Transkript ändert. Wer sich eine Zeile (seq) merkt, merkt sich diese
-    -- Version dazu; weicht sie später ab, kann die Zeile woanders stehen.
+    -- Rises whenever the transcript changes. Whoever remembers a line (seq) also remembers this
+    -- version; if it differs later, the line may be elsewhere.
     ALTER TABLE meetings ADD COLUMN transcript_version INTEGER NOT NULL DEFAULT 1;
 ",
     "
-    -- Was der Nutzer oder die KI hinzufügt, steht getrennt von den Importdaten; kein Import fasst es an.
-    -- default_title: Hex kannte nur App und Uhrzeit, der Titel darf dem der KI weichen.
+    -- What the user or the AI adds is kept apart from the imported data; no import touches it.
+    -- default_title: Hex only knew app and time, so the title may give way to the AI's.
     ALTER TABLE meetings ADD COLUMN default_title INTEGER NOT NULL DEFAULT 0;
     ALTER TABLE meetings ADD COLUMN ai_title TEXT;
     ALTER TABLE meetings ADD COLUMN user_title TEXT;
-    -- Einmal neu einlesen, damit default_title stimmt.
+    -- Read once more so that default_title is right.
     UPDATE meetings SET source_stamp = '';
 
-    -- key: Kennung aus Hex, oder 'system' für nicht getrennte Stimmen.
+    -- key: from Hex, or 'system' for voices that were not told apart.
     CREATE TABLE speaker_names (
         meeting_id TEXT NOT NULL REFERENCES meetings(id) ON DELETE CASCADE,
         key        TEXT NOT NULL,
@@ -77,16 +77,16 @@ const MIGRATIONS: &[&str] = &[
         html          TEXT,
         edited        INTEGER NOT NULL DEFAULT 0,
         previous_html TEXT,
-        -- Suchbegriffe der KI, nur für den Index.
+        -- Search terms from the AI, only for the index.
         keywords      TEXT NOT NULL DEFAULT '',
-        -- Transkriptversion des letzten Versuchs, begonnene und nicht beendete Versuche, letzter Fehler.
+        -- Transcript version of the last attempt, attempts started but not finished, last error.
         tried_version INTEGER,
         attempts      INTEGER NOT NULL DEFAULT 0,
         error         TEXT
     );
 
-    -- Trigramme finden Wortteile: „Nachlass“ auch in „Preisnachlass“.
-    -- kind: 'title', 'segment' (mit seq), 'summary', 'keywords', 'folder', 'tags' oder 'participants'.
+    -- Trigrams find parts of words: 'Nachlass' also in 'Preisnachlass'.
+    -- kind: 'title', 'segment' (with seq), 'summary', 'keywords', 'folder', 'tags' or 'participants'.
     CREATE VIRTUAL TABLE search_new USING fts5(
         text, meeting_id UNINDEXED, kind UNINDEXED, seq UNINDEXED,
         tokenize = 'trigram remove_diacritics 1'
@@ -96,35 +96,38 @@ const MIGRATIONS: &[&str] = &[
     ALTER TABLE search_new RENAME TO search;
 ",
     "
-    -- Einmal neu einlesen: Titel ohne App-Namen davor, Index mit KI- und Kalendertitel.
+    -- Read once more: titles without the app name in front, index with AI and calendar titles.
     UPDATE meetings SET source_stamp = '';
 ",
     "
     CREATE TABLE folders (id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE COLLATE NOCASE);
-    -- Ordner einer Terminserie. Ihre Meetings liegen dort, auch künftige, außer folder_by_user sagt es anders.
+    -- Folder of a series. Its meetings are in there, future ones too, unless folder_by_user says otherwise.
     CREATE TABLE series (id TEXT PRIMARY KEY, folder_id INTEGER NOT NULL REFERENCES folders(id) ON DELETE CASCADE);
-    -- Gilt nur mit folder_by_user; dann heißt NULL ausdrücklich: in keinem Ordner.
+    -- Only counts with folder_by_user; NULL then explicitly means: in no folder.
     ALTER TABLE meetings ADD COLUMN folder_id INTEGER REFERENCES folders(id) ON DELETE SET NULL;
     ALTER TABLE meetings ADD COLUMN folder_by_user INTEGER NOT NULL DEFAULT 0;
-    -- Je Zeile ein Tag. NULL: Weder Hex noch der Nutzer hat je welche vergeben.
+    -- One tag per line. NULL: neither Hex nor the user ever assigned any.
     ALTER TABLE meetings ADD COLUMN tags TEXT;
-    -- Der zugeordnete Termin. Mit event_by_user gewählt oder (event_id NULL) ausdrücklich keiner.
+    -- The assigned event. With event_by_user chosen by the user, or (event_id NULL) explicitly none.
     ALTER TABLE meetings ADD COLUMN event_id TEXT;
     ALTER TABLE meetings ADD COLUMN event_title TEXT;
     ALTER TABLE meetings ADD COLUMN series TEXT;
-    -- Je Zeile ein Name, ohne mich und Absagen.
+    -- One name per line, without me and those who declined.
     ALTER TABLE meetings ADD COLUMN attendees TEXT;
     ALTER TABLE meetings ADD COLUMN event_by_user INTEGER NOT NULL DEFAULT 0;
-    -- Einmal neu einlesen, wegen der Tags.
+    -- Older versions stored the names from Hex in German.
+    UPDATE speakers SET name = 'Speaker ' || substr(name, 10) WHERE name GLOB 'Sprecher [0-9]*';
+    UPDATE summaries SET error = 'Cancelled.' WHERE error = 'Abgebrochen.';
+    -- Read once more because of the tags.
     UPDATE meetings SET source_stamp = '';
 ",
 ];
 
-/// Ein Meeting, wie es aus der Quelle kommt.
+/// A meeting as it comes from the source.
 pub struct NewMeeting {
     pub id: String,
     pub title: String,
-    /// Der Titel ist nur ein Platzhalter aus App und Uhrzeit.
+    /// The title is only a placeholder made of app and time.
     pub default_title: bool,
     pub app: Option<String>,
     pub started_at_ms: i64,
@@ -137,7 +140,7 @@ pub struct NewMeeting {
 }
 
 pub struct NewSegment {
-    /// `microphone` oder `system`.
+    /// `microphone` or `system`.
     pub source: &'static str,
     pub speaker: Option<String>,
     pub start_ms: i64,
@@ -149,51 +152,51 @@ pub struct NewSegment {
 pub struct Meeting {
     pub id: String,
     pub title: String,
-    /// Titel des Termins; kann `title` gleichen.
+    /// Title of the event; may equal `title`.
     pub planned: Option<String>,
     pub app: Option<String>,
-    /// „Heute“, „Gestern“ oder „Donnerstag, 17. Dezember“.
+    /// "Today", "Yesterday" or "Thursday, December 17".
     pub day: String,
-    /// Beginn in Ortszeit, `HH:MM`.
+    /// Start in local time, `HH:MM`.
     pub time: String,
     pub duration_ms: Option<i64>,
     pub folder: Option<i64>,
     pub tags: Vec<String>,
-    /// Kennung des zugeordneten Termins.
+    /// Id of the assigned event.
     pub event: Option<String>,
-    /// Der Nutzer hat den Termin gewählt oder ausdrücklich keinen.
+    /// The user chose the event, or explicitly none.
     pub event_by_user: bool,
-    /// Kennung der Serie, zu der der Termin gehört.
+    /// Id of the series the event belongs to.
     pub series: Option<String>,
-    /// Eingeladene außer mir.
+    /// Guests other than me.
     pub attendees: Vec<String>,
 }
 
-/// Sprecherkennung des eigenen Mikrofons.
+/// Speaker key of the user's own microphone.
 pub const ME: &str = "microphone";
-/// Sprecherkennung für Stimmen, die Hex nicht trennen konnte.
+/// Speaker key for voices Hex could not tell apart.
 pub const OTHERS: &str = "system";
 
 pub struct Transcript {
-    /// Zusammen mit `Segment::seq` eine überprüfbare Fundstelle.
+    /// Together with `Segment::seq` a verifiable location.
     pub version: i64,
     pub lines: Vec<Segment>,
 }
 
 #[derive(Clone, Debug)]
 pub struct Segment {
-    /// Zeilennummer ab 0; gilt, solange `transcript_version` des Meetings gleich bleibt.
+    /// Line number from 0; valid while the meeting's `transcript_version` stays the same.
     pub seq: i64,
-    /// Kennung aus Hex, `ME` oder `OTHERS`.
+    /// Key from Hex, `ME` or `OTHERS`.
     pub key: String,
     pub speaker: String,
     pub start_ms: i64,
     pub text: String,
 }
 
-/// Öffnet (und erstellt) `meety.db` im Datenordner und bringt das Schema auf Stand.
+/// Opens (and creates) `meety.db` in the data folder and brings the schema up to date.
 pub fn open(data_dir: &Path) -> Result<Connection> {
-    // Nur für den Nutzer lesbar, wie der Hex-Ordner auch.
+    // Readable only by the user, like Hex's folder.
     std::fs::DirBuilder::new().recursive(true).mode(0o700).create(data_dir)?;
     let mut conn = Connection::open(data_dir.join("meety.db"))?;
     conn.busy_timeout(Duration::from_secs(5))?;
@@ -201,7 +204,7 @@ pub fn open(data_dir: &Path) -> Result<Connection> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let version: usize = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     if version > MIGRATIONS.len() {
-        return Err("Die Datenbank stammt von einer neueren Meety-Version.".into());
+        return Err("The database is from a newer version of Meety.".into());
     }
     for (i, sql) in MIGRATIONS.iter().enumerate().skip(version) {
         tx.execute_batch(sql)?;
@@ -211,29 +214,31 @@ pub fn open(data_dir: &Path) -> Result<Connection> {
     Ok(conn)
 }
 
-/// Öffnet die vorhandene Datenbank nur zum Lesen, auch neben der laufenden App. Legt nichts an und hebt kein
-/// Schema an.
+/// Opens the existing database only for reading, also next to the running app. Creates nothing and does not
+/// migrate the schema.
 pub fn open_read_only(data_dir: &Path) -> Result<Connection> {
     let path = data_dir.join("meety.db");
     if !path.is_file() {
-        return Err("Es gibt noch keine Meety-Datenbank. Bitte die App Meety einmal starten.".into());
+        return Err("There is no Meety database yet. Please start the Meety app once.".into());
     }
     let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     conn.busy_timeout(Duration::from_secs(5))?;
     conn.execute_batch("PRAGMA query_only = ON;")?;
     let version: usize = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     if version < MIGRATIONS.len() {
-        return Err("Die Meety-Datenbank ist auf einem älteren Stand. Bitte die App Meety einmal starten.".into());
+        return Err("The Meety database is from an older version. Please start the Meety app once.".into());
     }
     if version > MIGRATIONS.len() {
-        return Err("Die Meety-Datenbank ist neuer als dieser Server. Bitte ihn neu starten, etwa durch eine neue \
-                    Claude-Sitzung, und prüfen, ob er aus der aktuellen Meety-App stammt."
-            .into());
+        return Err(
+            "The Meety database is newer than this server. Please restart it, for example with a new Claude session, \
+                    and check that it belongs to the current Meety app."
+                .into(),
+        );
     }
     Ok(conn)
 }
 
-/// Kopfdaten eines Meetings für den MCP-Server.
+/// Key data of a meeting for the MCP server.
 pub struct Brief {
     pub id: String,
     pub title: String,
@@ -242,13 +247,13 @@ pub struct Brief {
     pub tags: Vec<String>,
     pub series: Option<String>,
     pub attendees: Vec<String>,
-    /// Beginn in Ortszeit, `JJJJ-MM-TT HH:MM`.
+    /// Start in local time, `YYYY-MM-DD HH:MM`.
     pub date: String,
-    /// Aktuelle Fassung der Zusammenfassung als HTML.
+    /// Current version of the summary as HTML.
     pub html: Option<String>,
 }
 
-/// Meetings im Zeitraum (`JJJJ-MM-TT`, beide Tage eingeschlossen), neueste zuerst.
+/// Meetings in the period (`YYYY-MM-DD`, both days included), newest first.
 pub fn briefs(conn: &Connection, from: &str, to: &str) -> Result<Vec<Brief>> {
     let mut q = conn.prepare(&format!(
         "SELECT id, {TITLE}, strftime('%Y-%m-%d %H:%M', started_at_ms / 1000, 'unixepoch', 'localtime') AS date, html,
@@ -282,10 +287,10 @@ pub fn segment_count(conn: &Connection, id: &str) -> Result<usize> {
     Ok(conn.query_row("SELECT count(*) FROM segments WHERE meeting_id = ?1", [id], |r| r.get(0))?)
 }
 
-/// Legt ein Meeting an oder ersetzt seine Quelldaten, ganz oder gar nicht.
+/// Creates a meeting or replaces its source data, all or nothing.
 pub fn save(conn: &mut Connection, m: &NewMeeting) -> Result<()> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    // Upsert statt REPLACE: REPLACE würde per CASCADE auch alles löschen, was am Meeting hängt.
+    // Upsert instead of REPLACE, which would cascade and delete everything attached to the meeting.
     tx.execute(
         "INSERT INTO meetings (id, title, default_title, app, started_at_ms, ended_at_ms, duration_ms, source_stamp)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
@@ -295,7 +300,7 @@ pub fn save(conn: &mut Connection, m: &NewMeeting) -> Result<()> {
              duration_ms = excluded.duration_ms, source_stamp = excluded.source_stamp",
         params![m.id, m.title, m.default_title, m.app, m.started_at_ms, m.ended_at_ms, m.duration_ms, m.source_stamp],
     )?;
-    // Tags aus Hex gelten nur, solange Meety keine kennt; sonst kämen entfernte wieder.
+    // Tags from Hex only count while Meety knows none; otherwise removed ones would come back.
     let tags = m.tags.join("\n");
     if tx.execute("UPDATE meetings SET tags = ?2 WHERE id = ?1 AND tags IS NULL AND ?2 <> ''", [&m.id, &tags])? > 0 {
         index_filing(&tx)?;
@@ -311,8 +316,8 @@ fn save_details(tx: &Transaction, m: &NewMeeting) -> Result<()> {
     }
     tx.execute("DELETE FROM speakers WHERE meeting_id = ?1", [&m.id])?;
     tx.execute("DELETE FROM segments WHERE meeting_id = ?1", [&m.id])?;
-    // ponytail: durchsucht den ganzen Index, weil meeting_id dort nicht indiziert ist. Fällt nur
-    // beim Import an; ab einigen hunderttausend Zeilen eine Zuordnungstabelle rowid -> Meeting.
+    // ponytail: scans the whole index because meeting_id is not indexed there. Only happens on
+    // import; from a few hundred thousand lines, a mapping table rowid -> meeting.
     tx.execute("DELETE FROM search WHERE meeting_id = ?1 AND kind = 'segment'", [&m.id])?;
     index_title(tx, &m.id)?;
 
@@ -333,7 +338,7 @@ fn save_details(tx: &Transaction, m: &NewMeeting) -> Result<()> {
     Ok(())
 }
 
-/// Ob das gespeicherte Transkript von `m` abweicht; beim ersten Import gibt es noch keins.
+/// Whether the stored transcript differs from `m`; on the first import there is none yet.
 fn transcript_differs(tx: &Transaction, m: &NewMeeting) -> Result<bool> {
     let mut q =
         tx.prepare("SELECT source, speaker, start_ms, end_ms, text FROM segments WHERE meeting_id = ?1 ORDER BY seq")?;
@@ -343,9 +348,9 @@ fn transcript_differs(tx: &Transaction, m: &NewMeeting) -> Result<bool> {
     Ok(!old.is_empty() && !new.eq(old))
 }
 
-/// Der angezeigte Titel: der eigene, sonst der von der KI, sonst der des Termins, sonst der aus Hex.
+/// The displayed title: the user's own, else the AI's, else the event's, else the one from Hex.
 const TITLE: &str = "coalesce(user_title, ai_title, event_title, title)";
-/// Der Titel des Termins, aus dem Kalender oder von Hex; Platzhalter aus App und Uhrzeit sind keiner.
+/// The title of the event, from the calendar or from Hex; placeholders made of app and time are none.
 const PLANNED: &str = "coalesce(event_title, CASE WHEN NOT default_title THEN title END)";
 const FOLDER: &str =
     "CASE WHEN folder_by_user THEN folder_id ELSE (SELECT folder_id FROM series WHERE id = meetings.series) END";
@@ -354,9 +359,9 @@ pub fn split_lines(s: Option<String>) -> Vec<String> {
     s.iter().flat_map(|s| s.lines()).map(str::to_owned).collect()
 }
 
-/// Macht Ordner, Tags und Teilnehmer aller Meetings auffindbar.
-// ponytail: immer alle neu, denn ein Ordnername oder eine Serie betrifft viele Meetings auf einmal. Das kostet
-// einen Durchlauf des Index je Änderung; siehe `save_details` für die Grenze.
+/// Makes folders, tags and guests of all meetings searchable.
+// ponytail: always rebuilds all, since one folder name or series affects many meetings at once. That costs
+// one pass over the index per change; see `save_details` for the limit.
 pub fn index_filing(tx: &Transaction) -> Result<()> {
     tx.execute_batch(&format!(
         "DELETE FROM search WHERE kind IN ('folder', 'tags', 'participants');
@@ -370,14 +375,14 @@ pub fn index_filing(tx: &Transaction) -> Result<()> {
     Ok(())
 }
 
-/// Zu finden ist ein Meeting unter dem angezeigten Titel und dem des Termins.
+/// A meeting can be found by its displayed title and by that of its event.
 pub fn index_title(tx: &Transaction, id: &str) -> Result<()> {
     let sql = format!("SELECT {TITLE} || coalesce(char(10) || {PLANNED}, '') FROM meetings WHERE id = ?1");
     let title = tx.query_row(&sql, [id], |r| r.get(0))?;
     index_text(tx, id, "title", title)
 }
 
-/// Ersetzt den Indextext einer Art, die es je Meeting einmal gibt.
+/// Replaces the index text of a kind that exists once per meeting.
 fn index_text(tx: &Transaction, id: &str, kind: &str, text: String) -> Result<()> {
     tx.execute("DELETE FROM search WHERE meeting_id = ?1 AND kind = ?2", [id, kind])?;
     tx.execute("INSERT INTO search (text, meeting_id, kind) VALUES (?1, ?2, ?3)", [&text, id, kind])?;
@@ -396,7 +401,7 @@ fn meeting(r: &Row) -> rusqlite::Result<Meeting> {
     Ok(Meeting {
         id: r.get(7)?,
         planned: r.get(9)?,
-        title: if title.is_empty() { "Ohne Titel".into() } else { title },
+        title: if title.is_empty() { "Untitled".into() } else { title },
         app: r.get(0)?,
         duration_ms: r.get(1)?,
         day: day_label(&day, weekday, &r.get::<_, String>(5)?, &r.get::<_, String>(6)?),
@@ -410,36 +415,36 @@ fn meeting(r: &Row) -> rusqlite::Result<Meeting> {
     })
 }
 
-/// `day`, `today` und `yesterday` als `JJJJ-MM-TT`.
+/// `day`, `today` and `yesterday` as `YYYY-MM-DD`.
 fn day_label(day: &str, weekday: usize, today: &str, yesterday: &str) -> String {
-    const DAYS: [&str; 7] = ["Sonntag", "Montag", "Dienstag", "Mittwoch", "Donnerstag", "Freitag", "Samstag"];
+    const DAYS: [&str; 7] = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
     const MONTHS: [&str; 12] = [
-        "Januar",
-        "Februar",
-        "März",
+        "January",
+        "February",
+        "March",
         "April",
-        "Mai",
-        "Juni",
-        "Juli",
+        "May",
+        "June",
+        "July",
         "August",
         "September",
-        "Oktober",
+        "October",
         "November",
-        "Dezember",
+        "December",
     ];
     if day == today {
-        return "Heute".into();
+        return "Today".into();
     }
     if day == yesterday {
-        return "Gestern".into();
+        return "Yesterday".into();
     }
     let mut parts = day.split('-').map(|p| p.parse::<usize>().unwrap_or(1));
     let (year, month, d) = (parts.next().unwrap_or(1), parts.next().unwrap_or(1), parts.next().unwrap_or(1));
-    let label = format!("{}, {d}. {}", DAYS[weekday % 7], MONTHS[(month - 1) % 12]);
-    if today.starts_with(&format!("{year:04}")) { label } else { format!("{label} {year}") }
+    let label = format!("{}, {} {d}", DAYS[weekday % 7], MONTHS[(month - 1) % 12]);
+    if today.starts_with(&format!("{year:04}")) { label } else { format!("{label}, {year}") }
 }
 
-/// Alle Meetings, neueste zuerst.
+/// All meetings, newest first.
 pub fn meetings(conn: &Connection) -> Result<Vec<Meeting>> {
     let mut q = conn.prepare(&format!(
         "SELECT {MEETING_COLUMNS}, id, {TITLE}, {PLANNED}, {FOLDER}, tags, event_id, series, attendees, event_by_user
@@ -450,7 +455,7 @@ pub fn meetings(conn: &Connection) -> Result<Vec<Meeting>> {
 }
 
 pub fn transcript(conn: &Connection, id: &str) -> Result<Transcript> {
-    // Version und Zeilen aus demselben Stand, auch wenn der Import dazwischenkommt.
+    // Version and lines from the same state, even if the import comes in between.
     let conn = conn.unchecked_transaction()?;
     let version = conn.query_row("SELECT transcript_version FROM meetings WHERE id = ?1", [id], |r| r.get(0))?;
     let mut q = conn.prepare(
@@ -463,14 +468,14 @@ pub fn transcript(conn: &Connection, id: &str) -> Result<Transcript> {
     )?;
     let rows = q.query_map([id], |r| {
         let (key, name): (String, Option<String>) = (r.get(1)?, r.get(2)?);
-        let speaker = name.unwrap_or_else(|| if key == ME { "Ich" } else { "Andere" }.into());
+        let speaker = name.unwrap_or_else(|| if key == ME { "Me" } else { "Others" }.into());
         Ok(Segment { seq: r.get(0)?, key, speaker, start_ms: r.get(3)?, text: r.get(4)? })
     })?;
     Ok(Transcript { version, lines: rows.collect::<rusqlite::Result<_>>()? })
 }
 
-/// Setzt den Namen eines Sprechers für dieses Meeting; leer gilt wieder der aus Hex.
-// ponytail: hängt an der Kennung aus Hex. Trennt Hex die Stimmen neu, kann der Name bei jemand anderem landen.
+/// Sets the name of a speaker for this meeting; empty restores the one from Hex.
+// ponytail: tied to the key from Hex. If Hex separates the voices anew, the name may end up with someone else.
 pub fn rename_speaker(conn: &Connection, id: &str, key: &str, name: &str) -> Result<()> {
     if name.trim().is_empty() {
         conn.execute("DELETE FROM speaker_names WHERE meeting_id = ?1 AND key = ?2", [id, key])?;
@@ -480,7 +485,7 @@ pub fn rename_speaker(conn: &Connection, id: &str, key: &str, name: &str) -> Res
     Ok(())
 }
 
-/// Setzt den eigenen Titel; leer gilt wieder der automatische.
+/// Sets the user's own title; empty restores the automatic one.
 pub fn rename_meeting(conn: &mut Connection, id: &str, title: &str) -> Result<()> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     tx.execute("UPDATE meetings SET user_title = nullif(?2, '') WHERE id = ?1", [id, title.trim()])?;
@@ -492,27 +497,27 @@ pub fn rename_meeting(conn: &mut Connection, id: &str, title: &str) -> Result<()
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Summary {
     pub html: Option<String>,
-    /// Vom Nutzer geändert; dann ersetzt die KI sie nur auf Wunsch.
+    /// Changed by the user; the AI then only replaces it on request.
     pub edited: bool,
-    /// Es gibt eine andere Fassung zum Zurückholen.
+    /// There is another version to bring back.
     pub has_previous: bool,
     pub error: Option<String>,
-    /// Das Transkript enthält genug für eine Zusammenfassung.
+    /// The transcript has enough in it for a summary.
     pub worthwhile: bool,
-    /// Die KI kommt von selbst noch dran.
+    /// The AI will still get to it by itself.
     pub pending: bool,
 }
 
-/// Darunter (etwa 20 Sekunden Gespräch) gibt es nichts zusammenzufassen.
+/// Below this (about 20 seconds of talking) there is nothing to summarize.
 const MIN_CHARS: i64 = 250;
-/// Abgebrochene Anläufe, etwa durch Beenden der App, werden so oft von selbst wiederholt.
+/// Interrupted attempts, for example by quitting the app, are repeated automatically this many times.
 const MAX_ATTEMPTS: i64 = 3;
 
 fn worthwhile() -> String {
     format!("(SELECT total(length(text)) FROM segments WHERE meeting_id = m.id) >= {MIN_CHARS}")
 }
 
-/// Je Transkriptversion ein Versuch. Nach einem Fehler ist Schluss, bis der Nutzer es selbst anstößt.
+/// One attempt per transcript version. After an error that is it until the user starts one.
 fn pending() -> String {
     format!(
         "(coalesce(s.edited, 0) = 0 AND (s.tried_version IS NULL OR s.tried_version < m.transcript_version
@@ -540,7 +545,7 @@ pub fn summary(conn: &Connection, id: &str) -> Result<Summary> {
     })?)
 }
 
-/// Das neueste Meeting, das die KI noch zusammenfassen soll.
+/// The newest meeting the AI still has to summarize.
 pub fn next_pending(conn: &Connection) -> Result<Option<String>> {
     let sql = format!(
         "SELECT m.id FROM meetings m LEFT JOIN summaries s ON s.meeting_id = m.id
@@ -550,7 +555,7 @@ pub fn next_pending(conn: &Connection) -> Result<Option<String>> {
     Ok(conn.query_row(&sql, [], |r| r.get(0)).optional()?)
 }
 
-/// Hält einen Versuch fest, bevor er beginnt: So kostet auch ein Absturz höchstens `MAX_ATTEMPTS` Aufrufe.
+/// Records an attempt before it starts, so that even a crash costs at most `MAX_ATTEMPTS` calls.
 pub fn begin_summary(conn: &Connection, id: &str, version: i64) -> Result<()> {
     conn.execute(
         "INSERT INTO summaries (meeting_id, tried_version, attempts) VALUES (?1, ?2, 1)
@@ -566,8 +571,8 @@ pub fn fail_summary(conn: &Connection, id: &str, error: &str) -> Result<()> {
     Ok(())
 }
 
-/// Übernimmt eine fertige KI-Fassung. Bei `keep_current` bleibt der Text des Nutzers stehen und die neue
-/// Fassung wird die andere; sonst umgekehrt. Verloren geht keine.
+/// Stores a finished AI version. With `keep_current` the user's text stays and the new version becomes
+/// the other one; otherwise the reverse. None is ever lost.
 pub fn finish_summary(
     conn: &mut Connection,
     id: &str,
@@ -594,7 +599,7 @@ pub fn finish_summary(
     Ok(())
 }
 
-/// Speichert den vom Nutzer bearbeiteten Text.
+/// Saves the text edited by the user.
 pub fn save_summary(conn: &mut Connection, id: &str, html: &str) -> Result<()> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     tx.execute(
@@ -607,7 +612,7 @@ pub fn save_summary(conn: &mut Connection, id: &str, html: &str) -> Result<()> {
     Ok(())
 }
 
-/// Tauscht die aktuelle gegen die andere Fassung; nochmals aufgerufen, wieder zurück.
+/// Swaps the current version for the other one; called again, swaps back.
 pub fn swap_summary(conn: &mut Connection, id: &str) -> Result<()> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     tx.execute(
@@ -625,7 +630,7 @@ fn index_summary(tx: &Transaction, id: &str) -> Result<()> {
     index_text(tx, id, "summary", summary::plain(&html.unwrap_or_default()))
 }
 
-/// Zerlegte Umlaute (`u` + U+0308) aus kopiertem Text sollen das Wort nicht trennen.
+/// Decomposed umlauts (`u` + U+0308) from copied text should not split the word.
 pub fn is_combining(c: char) -> bool {
     ('\u{300}'..='\u{36f}').contains(&c)
 }
@@ -634,7 +639,7 @@ pub fn is_combining(c: char) -> bool {
 pub mod tests {
     use super::*;
 
-    /// Meetings, in deren Index die Wörter in einer Zeile stehen.
+    /// Meetings whose index has the words in one line.
     pub fn hits(conn: &Connection, text: &str) -> usize {
         let sql = "SELECT count(DISTINCT meeting_id) FROM search WHERE search MATCH ?1";
         let query: Vec<_> = text.split(' ').map(|w| format!("\"{w}\"")).collect();
@@ -644,10 +649,10 @@ pub mod tests {
     #[test]
     fn day_labels() {
         let label = |d, w| day_label(d, w, "2026-12-22", "2026-12-21");
-        assert_eq!(label("2026-12-22", 2), "Heute");
-        assert_eq!(label("2026-12-21", 1), "Gestern");
-        assert_eq!(label("2026-03-05", 4), "Donnerstag, 5. März");
-        assert_eq!(label("2025-12-31", 3), "Mittwoch, 31. Dezember 2025");
+        assert_eq!(label("2026-12-22", 2), "Today");
+        assert_eq!(label("2026-12-21", 1), "Yesterday");
+        assert_eq!(label("2026-03-05", 4), "Thursday, March 5");
+        assert_eq!(label("2025-12-31", 3), "Wednesday, December 31, 2025");
     }
 
     #[test]
@@ -705,20 +710,41 @@ pub mod tests {
     }
 
     #[test]
+    fn german_defaults_become_english_but_not_the_users_names() {
+        let dir = crate::hex::tests::temp_dir("english");
+        let old = Connection::open(dir.join("meety.db")).unwrap();
+        MIGRATIONS[..4].iter().for_each(|m| old.execute_batch(m).unwrap());
+        old.execute_batch(
+            "INSERT INTO meetings (id, title, started_at_ms, source_stamp) VALUES ('m1', 'x', 1, 'x');
+             INSERT INTO speakers (meeting_id, key, name) VALUES ('m1', 's1', 'Sprecher 1'), ('m1', 's2', 'Sprecherin');
+             INSERT INTO speaker_names (meeting_id, key, name) VALUES ('m1', 's1', 'Sprecher 9');
+             PRAGMA user_version = 4;",
+        )
+        .unwrap();
+        drop(old);
+        let conn = open(&dir).unwrap();
+        let names = |table| {
+            let sql = format!("SELECT group_concat(name) FROM {table}");
+            conn.query_one(&sql, [], |r| r.get::<_, String>(0)).unwrap()
+        };
+        assert_eq!((names("speakers"), names("speaker_names")), ("Speaker 1,Sprecherin".into(), "Sprecher 9".into()));
+    }
+
+    #[test]
     fn titles_from_the_user_beat_the_ai_and_the_ai_beats_hex() {
-        let mut conn = setup("titel");
+        let mut conn = setup("title");
         let title = |c: &Connection| meetings(c).unwrap()[0].title.clone();
         let finish = |c: &mut Connection, title: Option<&str>| {
             begin_summary(c, "m1", 1).unwrap();
             finish_summary(c, "m1", "<p>x</p>", title, "", false).unwrap();
         };
         finish(&mut conn, Some("Beratung"));
-        assert_eq!(title(&conn), "Beratung", "ersetzt den Platzhalter");
+        assert_eq!(title(&conn), "Beratung", "replaces the placeholder");
         assert_eq!(hits(&conn, "Beratung"), 1);
         finish(&mut conn, None);
-        assert_eq!(title(&conn), "Beratung", "ohne neuen Titel bleibt der alte");
+        assert_eq!(title(&conn), "Beratung", "without a new title the old one stays");
         save(&mut conn, &meeting("m1", 1)).unwrap();
-        assert_eq!(title(&conn), "Beratung", "ein Import ändert daran nichts");
+        assert_eq!(title(&conn), "Beratung", "an import does not change that");
         rename_meeting(&mut conn, "m1", " Eigener Titel ").unwrap();
         finish(&mut conn, Some("Anders"));
         save(&mut conn, &meeting("m1", 1)).unwrap();
@@ -726,7 +752,7 @@ pub mod tests {
         assert_eq!(hits(&conn, "Eigener"), 1);
         rename_meeting(&mut conn, "m1", "").unwrap();
         assert_eq!(title(&conn), "Anders");
-        // Der Titel des Termins steht dahinter zurück, bleibt aber sichtbar und auffindbar.
+        // The title of the event steps back behind it but stays visible and searchable.
         save(&mut conn, &NewMeeting { title: "Jour fixe".into(), default_title: false, ..meeting("m1", 1) }).unwrap();
         assert_eq!(title(&conn), "Anders");
         assert_eq!(meetings(&conn).unwrap()[0].planned.as_deref(), Some("Jour fixe"));
@@ -740,25 +766,25 @@ pub mod tests {
         begin_summary(&conn, "m1", 1).unwrap();
         finish_summary(&mut conn, "m1", "<p>KI eins</p>", None, "Rabatt", false).unwrap();
         assert!(!summary(&conn, "m1").unwrap().has_previous);
-        assert_eq!(hits(&conn, "Rabatt"), 1, "Suchbegriffe finden das Meeting");
+        assert_eq!(hits(&conn, "Rabatt"), 1, "search terms find the meeting");
 
         save_summary(&mut conn, "m1", "<p>Meine Fassung</p>").unwrap();
         assert!(summary(&conn, "m1").unwrap().edited);
         assert_eq!(hits(&conn, "Meine Fassung"), 1);
-        assert_eq!(hits(&conn, "eins"), 0, "der alte Text ist aus dem Index");
+        assert_eq!(hits(&conn, "eins"), 0, "the old text is gone from the index");
 
-        // Auf Wunsch neu erzeugt: die eigene Fassung wird die andere.
+        // Regenerated on request: the user's version becomes the other one.
         finish_summary(&mut conn, "m1", "<p>KI zwei</p>", None, "", false).unwrap();
         assert_eq!(html(&conn), "<p>KI zwei</p>");
         assert!(!summary(&conn, "m1").unwrap().edited);
         swap_summary(&mut conn, "m1").unwrap();
         assert_eq!(html(&conn), "<p>Meine Fassung</p>");
-        // Währenddessen bearbeitet: der Text des Nutzers bleibt vorn.
+        // Edited in the meantime: the user's text stays in front.
         finish_summary(&mut conn, "m1", "<p>KI drei</p>", None, "", true).unwrap();
         assert_eq!(html(&conn), "<p>Meine Fassung</p>");
         swap_summary(&mut conn, "m1").unwrap();
         assert_eq!(html(&conn), "<p>KI drei</p>");
-        // Import und Umbenennen lassen alles stehen.
+        // Import and renaming leave everything as it is.
         save(&mut conn, &meeting("m1", 1)).unwrap();
         assert_eq!(html(&conn), "<p>KI drei</p>");
     }
@@ -769,17 +795,17 @@ pub mod tests {
         save(&mut conn, &meeting("m2", 2)).unwrap();
         save(&mut conn, &NewMeeting { segments: vec![], ..meeting("leer", 9) }).unwrap();
         let next = |c: &Connection| next_pending(c).unwrap();
-        assert_eq!(next(&conn).as_deref(), Some("m2"), "neueste zuerst, leere nie");
+        assert_eq!(next(&conn).as_deref(), Some("m2"), "newest first, empty ones never");
         begin_summary(&conn, "m2", 1).unwrap();
         fail_summary(&conn, "m2", "Kein Netz").unwrap();
-        assert_eq!(next(&conn).as_deref(), Some("m1"), "nach einem Fehler kein zweiter Versuch");
+        assert_eq!(next(&conn).as_deref(), Some("m1"), "no second attempt after an error");
         for _ in 0..MAX_ATTEMPTS {
             assert_eq!(next(&conn).as_deref(), Some("m1"));
-            begin_summary(&conn, "m1", 1).unwrap(); // und die App stürzt ab
+            begin_summary(&conn, "m1", 1).unwrap(); // and the app crashes
         }
         assert_eq!(next(&conn), None);
 
-        // Ein geändertes Transkript zählt neu, aber nicht über eine bearbeitete Fassung hinweg.
+        // A changed transcript counts anew, but not over an edited version.
         let changed = |id: &str| {
             let mut m = meeting(id, 1);
             m.segments[0].text += "Neu.";

@@ -1,5 +1,5 @@
-//! Hintergrundarbeit: der Schreiber für alles, was der Nutzer ändert, und die KI, die Meetings
-//! nacheinander zusammenfasst.
+//! Background work: the writer for everything the user changes, and the AI that summarizes meetings
+//! one after another.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -14,8 +14,8 @@ use crate::{ai, summary};
 
 type Job = Box<dyn FnOnce(&mut Connection) + Send>;
 
-/// Führt Aufträge der Oberfläche der Reihe nach auf einer eigenen Verbindung aus. Weil auch das Laden
-/// hier läuft, liest es nie einen Stand von vor dem letzten Speichern.
+/// Runs jobs from the interface in order on a connection of its own. Loading runs here as well, so
+/// it never reads a state from before the last save.
 #[derive(Clone)]
 pub struct Store(Sender<Job>);
 
@@ -30,7 +30,7 @@ impl Store {
         let _ = self.0.send(Box::new(job));
     }
 
-    /// Wartet, bis alles bisher Beauftragte auf der Platte ist, etwa beim Beenden.
+    /// Waits until everything requested so far is on disk, for example when quitting.
     pub fn flush(&self) {
         let (tx, rx) = channel();
         self.run(move |_| {
@@ -40,30 +40,30 @@ impl Store {
     }
 }
 
-/// Ein laufender Auftrag, geteilt zwischen KI und Oberfläche.
+/// A running request, shared between the AI and the interface.
 #[derive(Clone, Default)]
 pub struct Run {
     pub cancel: Arc<AtomicBool>,
-    /// Der Nutzer schreibt gerade selbst an diesem Meeting; sein Text bleibt dann vorn.
+    /// The user is writing in this meeting right now; their text then stays in front.
     pub touched: Arc<AtomicBool>,
 }
 
-#[allow(clippy::large_enum_variant)] // Wird einzeln verschickt, nie gesammelt.
+#[allow(clippy::large_enum_variant)] // Sent one at a time, never collected.
 pub enum Progress {
     Started(Run),
-    /// Bisheriger Text.
+    /// The text so far.
     Text(TextEdit),
-    /// Gespeichert, auch ein Fehler.
+    /// Saved, even if it is an error.
     Done,
 }
 
-/// So viele Fehler hintereinander sprechen gegen das einzelne Meeting als Ursache (kein Netz, Limit).
+/// This many errors in a row suggest the individual meeting is not the cause (no network, limit).
 const FAILURES: u32 = 2;
 const REST: Duration = Duration::from_secs(60 * 60);
 const POLL: Duration = Duration::from_secs(3);
 
-/// Fasst nacheinander zusammen, was ansteht; Aufträge aus `wanted` zuerst. Kehrt zurück, wenn niemand
-/// mehr Aufträge schicken kann.
+/// Summarizes whatever is due, one after another; requests from `wanted` first. Returns once nobody
+/// can send requests anymore.
 pub fn summarize(
     conn: &mut Connection,
     wanted: &Receiver<String>,
@@ -85,9 +85,9 @@ pub fn summarize(
         let Some(id) = id else { continue };
         match generate(conn, &id, &ask, &notify) {
             Ok(ok) => failures = if ok { 0 } else { failures + 1 },
-            // Ohne Datenbank ist nicht festzuhalten, dass es einen Versuch gab. Also Pause.
+            // Without the database there is no record that an attempt was made. So pause.
             Err(e) => {
-                eprintln!("Zusammenfassung {id}: {e}");
+                eprintln!("Summary {id}: {e}");
                 failures = FAILURES;
             }
         }
@@ -96,7 +96,7 @@ pub fn summarize(
     }
 }
 
-/// `false`: Die KI hat nicht geliefert, der Grund steht in der Datenbank.
+/// `false`: the AI did not deliver; the reason is in the database.
 fn generate(
     conn: &mut Connection,
     id: &str,
@@ -104,7 +104,7 @@ fn generate(
     notify: &impl Fn(&str, Progress),
 ) -> Result<bool> {
     let transcript = db::transcript(conn, id)?;
-    let meeting = db::meetings(conn)?.into_iter().find(|m| m.id == id).ok_or("Das Meeting gibt es nicht mehr.")?;
+    let meeting = db::meetings(conn)?.into_iter().find(|m| m.id == id).ok_or("This meeting no longer exists.")?;
     db::begin_summary(conn, id, transcript.version)?;
     let run = Run::default();
     notify(id, Progress::Started(run.clone()));
@@ -118,7 +118,7 @@ fn generate(
     let mut shown = Instant::now();
     let answer = ask(&prompt(&meeting, &transcript.lines), &run.cancel, &mut |delta| {
         so_far += delta;
-        // Flüssig genug zum Mitlesen, ohne den Text für jedes Wortstück neu zu setzen.
+        // Smooth enough to read along without laying out the text again for every fragment.
         if shown.elapsed() > Duration::from_millis(60) {
             shown = Instant::now();
             notify(id, Progress::Text(document(&so_far, false).0));
@@ -134,7 +134,7 @@ fn generate(
         }
         Err(e) => {
             db::fail_summary(conn, id, &e)?;
-            // Selbst abgebrochen ist kein Zeichen für eine Störung.
+            // Cancelling on purpose is no sign of an outage.
             Ok(e == ai::CANCELLED)
         }
     }
@@ -150,34 +150,34 @@ fn prompt(m: &db::Meeting, lines: &[db::Segment]) -> String {
         })
         .collect();
     let transcript = ai::numbered_transcript(lines.iter().map(String::as_str));
-    let planned = m.planned.as_ref().map_or(String::new(), |p| format!("Kalendertitel: {}\n", clean(p)));
-    // Einladungen schreiben andere: nur Namen, nicht beliebig viele und lange.
+    let planned = m.planned.as_ref().map_or(String::new(), |p| format!("Calendar title: {}\n", clean(p)));
+    // Invitations are written by others: names only, and neither too many nor too long.
     let names: Vec<String> = m.attendees.iter().take(30).map(|n| clean(n).chars().take(60).collect()).collect();
-    let invited = if names.is_empty() { String::new() } else { format!("Eingeladen: {}\n", names.join(", ")) };
-    format!("{planned}{invited}Datum: {}\n{}", clean(&m.day), ai::block("transkript", &transcript))
+    let invited = if names.is_empty() { String::new() } else { format!("Invited: {}\n", names.join(", ")) };
+    format!("{planned}{invited}Date: {}\n{}", clean(&m.day), ai::block("transcript", &transcript))
 }
 
-/// Der echte Aufruf.
+/// The real call.
 pub fn ask_claude(
     input: &str,
     cancel: &AtomicBool,
     on_text: &mut dyn FnMut(&str),
 ) -> std::result::Result<String, String> {
-    // Für Bilder und Handversuche ohne KI: streamt den Inhalt einer Datei. Beginnt sie mit „FEHLER“, ist
-    // ihr Rest die Fehlermeldung.
+    // For screenshots and manual tests without AI: streams the content of a file. If it starts with
+    // "ERROR", the rest is the error message.
     #[cfg(debug_assertions)]
-    if let Some(path) = std::env::var_os("MEETY_TEST_ANTWORT") {
+    if let Some(path) = std::env::var_os("MEETY_TEST_ANSWER") {
         let answer = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
         for word in answer.split_inclusive(' ') {
             if cancel.load(Ordering::Relaxed) {
                 return Err(ai::CANCELLED.into());
             }
             std::thread::sleep(Duration::from_millis(8));
-            if !answer.starts_with("FEHLER") {
+            if !answer.starts_with("ERROR") {
                 on_text(word);
             }
         }
-        return answer.strip_prefix("FEHLER").map_or(Ok(answer.clone()), |e| Err(e.trim().into()));
+        return answer.strip_prefix("ERROR").map_or(Ok(answer.clone()), |e| Err(e.trim().into()));
     }
     let request = ai::Request {
         system: include_str!("../prompts/zusammenfassung.md"),
@@ -198,14 +198,14 @@ mod tests {
     use super::*;
     use std::cell::RefCell;
 
-    /// Lässt die Schleife kurz über drei Meetings laufen und gibt die Eingaben aller Aufrufe zurück.
+    /// Runs the loop briefly over three meetings and returns the input of every call.
     fn run(name: &str, answer: std::result::Result<String, String>) -> (Connection, Vec<String>) {
         let mut conn = db::open(&crate::hex::tests::temp_dir(name)).unwrap();
         for i in 1..=3 {
             db::save(&mut conn, &db::tests::meeting(&format!("m{i}"), i)).unwrap();
         }
         let (tx, wanted) = channel();
-        // Reichlich Zeit für unerwünschte weitere Aufrufe, dann endet die Schleife.
+        // Plenty of time for unwanted further calls, then the loop ends.
         std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(300));
             drop(tx);
@@ -225,7 +225,7 @@ mod tests {
         let answer = "TITEL: Beratung\nSUCHE: Rabatt, Angebot\n\n### Preis\n- Nachlass steht ⟦1⟧";
         let (conn, asked) = run("reihe", Ok(answer.into()));
         assert_eq!(asked.len(), 3);
-        assert!(asked[0].contains("<transkript>\n1 [00:00] Andere: Der Preisnachlass"), "{}", asked[0]);
+        assert!(asked[0].contains("<transcript>\n1 [00:00] Others: Der Preisnachlass"), "{}", asked[0]);
         for m in db::meetings(&conn).unwrap() {
             assert_eq!(m.title, "Beratung");
             let html = db::summary(&conn, &m.id).unwrap().html.unwrap();
@@ -240,8 +240,8 @@ mod tests {
     #[test]
     fn repeated_failures_pause_the_queue() {
         let (conn, asked) = run("stoerung", Err("Kein Netz".into()));
-        assert_eq!(asked.len(), 2, "danach Pause statt weiterer Aufrufe");
+        assert_eq!(asked.len(), 2, "then a pause instead of further calls");
         assert_eq!(db::summary(&conn, "m3").unwrap().error.as_deref(), Some("Kein Netz"));
-        assert_eq!(db::next_pending(&conn).unwrap().as_deref(), Some("m1"), "das dritte bleibt vorgemerkt");
+        assert_eq!(db::next_pending(&conn).unwrap().as_deref(), Some("m1"), "the third stays queued");
     }
 }

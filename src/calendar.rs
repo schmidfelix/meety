@@ -1,6 +1,6 @@
-//! Termine aus dem macOS-Kalender (EventKit), nur lesend, und ihre Zuordnung zu Hex-Meetings.
-//! `events` blockiert und gehört deshalb nicht auf den UI-Thread.
-#![allow(unsafe_code)] // Alle EventKit-Aufrufe gelten in objc2 als unsafe.
+//! Reads events from the macOS calendar (EventKit), never writes, and matches them to Hex meetings.
+//! `events` blocks and therefore does not belong on the UI thread.
+#![allow(unsafe_code)] // objc2 marks every EventKit call as unsafe.
 
 use block2::RcBlock;
 use objc2::msg_send;
@@ -20,7 +20,7 @@ const MINUTE: i64 = 60_000;
 pub enum Access {
     NotAsked,
     Granted,
-    /// Abgelehnt, gesperrt oder nur Schreibzugriff. Ändern kann das nur der Nutzer in den Systemeinstellungen.
+    /// Denied, restricted or write-only. Only the user can change that, in System Settings.
     Denied,
 }
 
@@ -45,23 +45,23 @@ pub struct Attendee {
 #[derive(Clone, Debug)]
 #[cfg_attr(debug_assertions, derive(serde::Deserialize))]
 pub struct Event {
-    /// Kennung dieses einen Vorkommens. Bleibt beim Verschieben gleich und ist in allen Kalendern dieselbe.
+    /// Identifies this one occurrence. Survives rescheduling and is the same in every calendar.
     pub id: String,
-    /// Kennung der Serie, `None` bei Einzelterminen. Siehe [`series_key`].
+    /// Identifies the series, `None` for single events. See [`series_key`].
     pub series: Option<String>,
     pub title: String,
     pub start_ms: i64,
     pub end_ms: i64,
-    /// Ganztägige Termine beginnen und enden in der Zeitzone des Macs.
+    /// All-day events start and end in the Mac's time zone.
     pub all_day: bool,
     pub canceled: bool,
-    /// Personen samt Organisator, ohne Räume und Geräte. Leer, wenn niemand eingeladen ist.
+    /// People including the organizer, without rooms and equipment. Empty if nobody is invited.
     pub attendees: Vec<Attendee>,
     pub link: Option<String>,
     pub calendar: String,
 }
 
-/// Was die Zuordnung von einer Hex-Aufnahme wissen muss.
+/// What matching needs to know about a Hex recording.
 #[derive(Clone, Copy)]
 pub struct Recording<'a> {
     pub start_ms: i64,
@@ -73,23 +73,23 @@ pub struct Recording<'a> {
 #[derive(Debug)]
 pub enum Assignment<'a> {
     Sure(&'a Event),
-    /// Nicht eindeutig: Vorschläge für den Nutzer, beste zuerst. Leer heißt, es gibt keinen passenden Termin.
+    /// Ambiguous: suggestions for the user, best first. Empty means no event fits.
     Open(Vec<&'a Event>),
 }
 
-/// Für Bilder und Handversuche: `offen`, `verweigert` oder der Pfad einer JSON-Liste erfundener Termine.
+/// For screenshots and manual tests: `not-asked`, `denied` or the path of a JSON list of made-up events.
 #[cfg(debug_assertions)]
 fn invented() -> Option<String> {
-    std::env::var("MEETY_TEST_KALENDER").ok()
+    std::env::var("MEETY_TEST_CALENDAR").ok()
 }
 
-/// Fragt nur den Stand ab und zeigt nie einen Dialog.
+/// Only reads the current state and never shows a dialog.
 pub fn access() -> Access {
     #[cfg(debug_assertions)]
     if let Some(calendar) = invented() {
         return match calendar.as_str() {
-            "offen" => Access::NotAsked,
-            "verweigert" => Access::Denied,
+            "not-asked" => Access::NotAsked,
+            "denied" => Access::Denied,
             _ => Access::Granted,
         };
     }
@@ -100,8 +100,8 @@ pub fn access() -> Access {
     }
 }
 
-/// Bittet um Lesezugriff und kehrt sofort zurück. Beim ersten Mal zeigt macOS seinen Dialog, deshalb
-/// nur auf einen Klick hin aufrufen. `done` läuft auf einem fremden Thread.
+/// Asks for read access and returns at once. The first time, macOS shows its dialog, so call this
+/// only in response to a click. `done` runs on some other thread.
 pub fn request_access(done: impl Fn(Access) + Send + 'static) {
     #[cfg(debug_assertions)]
     if invented().is_some() {
@@ -119,15 +119,15 @@ pub fn request_access(done: impl Fn(Access) + Send + 'static) {
     unsafe { store.requestFullAccessToEventsWithCompletion(RcBlock::as_ptr(&block)) };
 }
 
-/// Alle Termine, die den Zeitraum berühren, nach Beginn sortiert. Ohne Zugriff ein Fehler, nie ein Dialog.
-// ponytail: öffnet den Kalender bei jedem Aufruf neu und sieht so immer den aktuellen Stand. Wer oft
-// fragt, hält einen EKEventStore und hört auf EKEventStoreChangedNotification.
+/// All events touching the period, sorted by start. Without access an error, never a dialog.
+// ponytail: opens the calendar anew on every call and so always sees the current state. To ask often,
+// keep an EKEventStore and listen for EKEventStoreChangedNotification.
 pub fn events(from_ms: i64, to_ms: i64) -> Result<Vec<Event>> {
     if access() != Access::Granted {
-        return Err("Meety darf den Kalender nicht lesen.".into());
+        return Err("Meety is not allowed to read the calendar.".into());
     }
     if to_ms - from_ms > 4 * 365 * 24 * 60 * MINUTE {
-        return Err("EventKit liefert höchstens vier Jahre auf einmal.".into());
+        return Err("EventKit returns at most four years at once.".into());
     }
     #[cfg(debug_assertions)]
     if let Some(path) = invented() {
@@ -145,8 +145,8 @@ pub fn events(from_ms: i64, to_ms: i64) -> Result<Vec<Event>> {
     Ok(events)
 }
 
-/// `None` nur bei Terminen ohne Zeit. Felder, die laut Apple-Header `null_unspecified` sind oder in der
-/// Praxis fehlen können, werden per `msg_send!` gelesen, weil objc2 bei `nil` sonst abbricht.
+/// `None` only for events without a time. Fields that are `null_unspecified` in Apple's headers or can be
+/// missing in practice are read with `msg_send!`, because objc2 otherwise aborts on `nil`.
 unsafe fn convert(e: &EKEvent) -> Option<Event> {
     let ms = |d: Retained<NSDate>| (d.timeIntervalSince1970() * 1000.0).round() as i64;
     let text = |s: Option<Retained<NSString>>| s.map(|s| s.to_string()).unwrap_or_default();
@@ -166,7 +166,7 @@ unsafe fn convert(e: &EKEvent) -> Option<Event> {
             e.attendees().map(|a| a.iter().filter_map(|p| attendee(&p)).collect()).unwrap_or_default();
         if let Some(mut organizer) = e.organizer().and_then(|p| attendee(&p)) {
             organizer.reply = Reply::Accepted;
-            // Bei Terminen in Zweitkalendern nennt Google den Kalender selbst als Organisator.
+            // For events in secondary calendars, Google names the calendar itself as organizer.
             let is_calendar = organizer.email.as_ref().is_some_and(|m| m.ends_with("calendar.google.com"));
             let known = attendees.iter().any(|a| a.email == organizer.email || a.is_me && organizer.is_me);
             if !is_calendar && !known {
@@ -210,8 +210,8 @@ unsafe fn attendee(p: &EKParticipant) -> Option<Attendee> {
     }
 }
 
-/// Termin- und Serienkennung. `original_ms` ist der ursprünglich geplante Beginn (`occurrenceDate`),
-/// er ändert sich nicht, wenn das Vorkommen verschoben wird.
+/// Event and series identifier. `original_ms` is the originally planned start (`occurrenceDate`);
+/// it does not change when the occurrence is moved.
 fn identify(uid: &str, recurring: bool, original_ms: i64) -> (String, Option<String>) {
     let series = series_key(uid);
     if recurring || series != uid {
@@ -221,11 +221,11 @@ fn identify(uid: &str, recurring: bool, original_ms: i64) -> (String, Option<Str
     }
 }
 
-/// Kürzt die externe Kennung auf den Teil, der über die ganze Serie gleich bleibt:
-/// - Geänderte Einzeltermine tragen bei EventKit teils `/RID=…` oder `<!ExceptionDate!>…` am Ende.
-/// - „Dieser und alle folgenden“ legt bei Google eine neue Serie `<id>_R<Zeitpunkt>@google.com` an.
-// ponytail: beides ist beobachtet, nicht dokumentiert. Ändert Google das Format, zerfällt eine geteilte
-// Serie in zwei, es wird aber nichts falsch zusammengelegt. Bei Outlook-Serien greift es nicht.
+/// Shortens the external identifier to the part that stays the same across the whole series:
+/// - Modified occurrences sometimes end in `/RID=…` or `<!ExceptionDate!>…` in EventKit.
+/// - "This and following events" makes Google create a new series `<id>_R<timestamp>@google.com`.
+// ponytail: both are observed, not documented. If Google changes the format, a split series falls into
+// two, but nothing is merged wrongly. It does not cover Outlook series.
 fn series_key(uid: &str) -> String {
     let uid = uid.split("/RID=").next().unwrap_or(uid);
     let uid = uid.split("<!ExceptionDate!>").next().unwrap_or(uid);
@@ -238,7 +238,7 @@ fn series_key(uid: &str) -> String {
     }
 }
 
-/// Dienst, wie Hex ihn als App nennt, und seine Adresse.
+/// A service as Hex names it as an app, and its address.
 const SERVICES: &[(&str, &str)] = &[
     ("google meet", "meet.google.com"),
     ("teams", "teams.microsoft.com"),
@@ -252,7 +252,7 @@ const SERVICES: &[(&str, &str)] = &[
 fn service_of_link(link: &str) -> Option<&'static str> {
     let host = link.strip_prefix("https://")?.split(['/', '?', '#', ':']).next()?.to_lowercase();
     if host.starts_with("tel.") || host.starts_with("support.") {
-        return None; // Einwahlnummern und Hilfeseiten
+        return None; // Dial-in numbers and help pages
     }
     let fits = |domain: &str| host.strip_suffix(domain).is_some_and(|sub| sub.is_empty() || sub.ends_with('.'));
     SERVICES.iter().find(|(_, domain)| fits(domain)).map(|(name, _)| *name)
@@ -264,10 +264,10 @@ fn meeting_link(text: &str) -> Option<String> {
         .map(|word| word.trim_end_matches(['.', ',', ';']).replace("&amp;", "&"))
 }
 
-/// Ordnet eine Aufnahme ihrem Termin zu. Im Zweifel `Open`, denn eine falsche Zuordnung ist schlimmer als keine.
-/// `events` sollte einen Tag vor und nach der Aufnahme abdecken.
+/// Matches a recording to its event. When in doubt `Open`, because a wrong match is worse than none.
+/// `events` should cover one day before and after the recording.
 pub fn assign<'a>(rec: &Recording, events: &'a [Event]) -> Assignment<'a> {
-    /// So viel früher als geplant darf eine Aufnahme beginnen.
+    /// A recording may start this much earlier than planned.
     const EARLY: i64 = 15 * MINUTE;
     let length = rec.duration_ms.filter(|d| *d > 0).unwrap_or(30 * MINUTE);
     let rec_title = words(rec.title);
@@ -276,11 +276,11 @@ pub fn assign<'a>(rec: &Recording, events: &'a [Event]) -> Assignment<'a> {
 
     struct Rated<'a> {
         event: &'a Event,
-        /// Ein echtes Treffen, das zur Aufnahme passen kann. Alles andere ist höchstens ein Vorschlag.
+        /// A real meeting that can fit the recording. Everything else is at most a suggestion.
         strong: bool,
         titled: bool,
         in_time: bool,
-        /// Anteil der gemeinsamen an der gesamten Zeit von Aufnahme und Termin.
+        /// Share of common time in the total time of recording and event.
         fit: f64,
     }
     let rate = |event: &'a Event| {
@@ -290,14 +290,14 @@ pub fn assign<'a>(rec: &Recording, events: &'a [Event]) -> Assignment<'a> {
             return None;
         }
         let title = words(&event.title);
-        // Einzelne Wörter wie „Meeting“ oder „Call“ belegen nichts.
+        // Single words such as "Meeting" or "Call" prove nothing.
         let telling = title.contains(' ');
         let titled = telling && format!(" {rec_title} ").contains(&format!(" {title} "));
         let service = event.link.as_deref().and_then(service_of_link);
         let other_service = app.is_some() && service.is_some() && app != service;
-        // Eingeladen, aber ohne mich: der Termin aus dem Kalender eines Kollegen.
+        // Has guests, but not me: the event comes from a colleague's calendar.
         let not_mine = !event.attendees.is_empty() && my_reply(event).is_none();
-        // Ohne Gäste und Link ist es meist ein Fokus-Block, außer die Aufnahme heißt genauso.
+        // Without guests and link it is usually a focus block, unless the recording has the same name.
         let is_block = event.link.is_none() && event.attendees.iter().all(|a| a.is_me);
         Some(Rated {
             event,
@@ -325,10 +325,10 @@ pub fn assign<'a>(rec: &Recording, events: &'a [Event]) -> Assignment<'a> {
     Assignment::Open(rated.into_iter().map(|r| r.event).collect())
 }
 
-/// Termine, die überhaupt infrage kommen, jeder nur einmal, auch wenn er in mehreren Kalendern steht.
-// ponytail: quadratisch, gedacht für die Termine weniger Tage.
+/// Events worth considering at all, each only once even if it is in several calendars.
+// ponytail: quadratic, meant for the events of a few days.
 fn distinct(events: &[Event]) -> Vec<&Event> {
-    // Vollste Fassung zuerst: Meine Antwort zählt mehr als die Kopie im Kalender eines Kollegen.
+    // Fullest version first: my reply counts more than the copy in a colleague's calendar.
     let mut sorted: Vec<&Event> = events.iter().filter(|e| !e.all_day && e.end_ms > e.start_ms).collect();
     sorted.sort_by(|a, b| {
         let key = |e: &Event| (my_reply(e), e.attendees.len(), e.link.is_some());
@@ -341,7 +341,7 @@ fn distinct(events: &[Event]) -> Vec<&Event> {
             by_id.push(e);
         }
     }
-    // Von Hand kopierte Termine haben eine eigene Kennung.
+    // Events copied by hand have an identifier of their own.
     let mut result: Vec<&Event> = Vec::new();
     for e in by_id.into_iter().filter(|e| my_reply(e) != Some(Reply::Declined)) {
         if !result.iter().any(|o| is_copy(o, e)) {
@@ -364,21 +364,21 @@ fn my_reply(e: &Event) -> Option<Reply> {
     e.attendees.iter().find(|a| a.is_me).map(|a| a.reply)
 }
 
-/// Nur Wörter, klein geschrieben und mit je einem Leerzeichen getrennt.
+/// Only words, lowercase and separated by one space each.
 fn words(s: &str) -> String {
     let lower = s.to_lowercase();
     lower.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" ")
 }
 
-/// `meety kalender [fragen]`: Stand und Termine von gestern bis in sieben Tagen, ohne Fenster.
-/// Nur mit `fragen` erscheint der Dialog von macOS.
+/// `meety calendar [request]`: access and events from yesterday until seven days from now, without a window.
+/// Only `request` brings up the macOS dialog.
 pub fn diagnose(ask: bool) {
     if ask {
         let (tx, rx) = std::sync::mpsc::channel();
         request_access(move |access| tx.send(access).unwrap_or_default());
         let _ = rx.recv();
     }
-    println!("Kalenderzugriff: {:?}", access());
+    println!("Calendar access: {:?}", access());
     let now = std::time::UNIX_EPOCH.elapsed().unwrap_or_default().as_millis() as i64;
     match events(now - 24 * 60 * MINUTE, now + 7 * 24 * 60 * MINUTE) {
         Ok(events) => println!("{events:#?}"),
@@ -394,7 +394,7 @@ mod tests {
         Attendee { name: None, email: Some(email.into()), is_me, reply }
     }
 
-    /// Termin mit mir und einem Gast, Zeiten in Minuten.
+    /// Event with me and one guest, times in minutes.
     fn event(id: &str, start: i64, end: i64) -> Event {
         Event {
             id: id.into(),
@@ -422,7 +422,7 @@ mod tests {
         Recording { start_ms: start * MINUTE, duration_ms, title: "Meeting — 10:56", app: None }
     }
 
-    /// Sichere Zuordnung als `=a`, sonst die Vorschläge als `a b`.
+    /// A sure match as `=a`, otherwise the suggestions as `a b`.
     fn result(rec: &Recording, events: &[Event]) -> String {
         match assign(rec, events) {
             Assignment::Sure(e) => format!("={}", e.id),
@@ -435,37 +435,37 @@ mod tests {
         let events = [event("a", 60, 120)];
         for (start, end, expected) in [
             (60, 118, "=a"),
-            (46, 115, "=a"), // zu früh begonnen
-            (85, 125, "=a"), // spät dazugekommen
-            (62, 200, "=a"), // stark überzogen
-            (70, 75, "=a"),  // nur ein Stück aufgenommen
-            (30, 110, "a"),  // eine halbe Stunde früher, vermutlich etwas anderes
-            (110, 160, "a"), // streift den Termin nur am Ende
-            (40, 60, ""),    // endet, bevor er beginnt
-            (120, 150, ""),  // beginnt danach
+            (46, 115, "=a"), // started too early
+            (85, 125, "=a"), // joined late
+            (62, 200, "=a"), // ran far over
+            (70, 75, "=a"),  // only part of it recorded
+            (30, 110, "a"),  // half an hour early, probably something else
+            (110, 160, "a"), // only touches the end of the event
+            (40, 60, ""),    // ends before it starts
+            (120, 150, ""),  // starts afterwards
         ] {
-            assert_eq!(result(&rec(start, end), &events), expected, "{start} bis {end}");
+            assert_eq!(result(&rec(start, end), &events), expected, "{start} to {end}");
         }
-        assert_eq!(result(&Recording { duration_ms: None, ..rec(58, 58) }, &events), "=a", "Dauer unbekannt");
+        assert_eq!(result(&Recording { duration_ms: None, ..rec(58, 58) }, &events), "=a", "unknown duration");
     }
 
     #[test]
     fn adjacent_and_overlapping_events() {
         let row = [event("a", 0, 60), event("b", 60, 120)];
-        assert_eq!(result(&rec(56, 115), &row), "=b", "vor dem Ende von a begonnen");
-        assert_eq!(result(&rec(2, 80), &row), "=a", "a überzogen");
-        assert_eq!(result(&rec(0, 120), &row), "a b", "beide in einer Aufnahme");
+        assert_eq!(result(&rec(56, 115), &row), "=b", "started before a ended");
+        assert_eq!(result(&rec(2, 80), &row), "=a", "a ran over");
+        assert_eq!(result(&rec(0, 120), &row), "a b", "both in one recording");
         assert_eq!(result(&rec(50, 70), &row), "a b");
 
         let same = [event("a", 0, 60), event("b", 0, 60)];
         assert_eq!(result(&rec(0, 60), &same), "a b");
         let titled = |title| Recording { title, ..rec(0, 60) };
-        assert_eq!(result(&titled("Meet – TERMIN B"), &same), "=b", "der Titel entscheidet");
-        assert_eq!(result(&titled("Termin Berta"), &same), "a b", "nur ganze Wörter zählen");
+        assert_eq!(result(&titled("Meet – TERMIN B"), &same), "=b", "the title decides");
+        assert_eq!(result(&titled("Termin Berta"), &same), "a b", "only whole words count");
         let vague = same.map(|e| Event { title: if e.id == "a" { "Meeting" } else { "Planung" }.into(), ..e });
-        assert_eq!(result(&rec(0, 60), &vague), "a b", "„Meeting“ ist kein Beleg");
+        assert_eq!(result(&rec(0, 60), &vague), "a b", "\"Meeting\" is no evidence");
         let far = [event("a", 0, 60), event("b", 50, 120)];
-        assert_eq!(result(&titled("Termin b"), &far), "b a", "Titel und Zeit widersprechen sich");
+        assert_eq!(result(&titled("Termin b"), &far), "b a", "title and time disagree");
     }
 
     #[test]
@@ -483,7 +483,7 @@ mod tests {
         assert_eq!(result(&rec(0, 60), &[day, focus, foreign, declined, event("a", 0, 60)]), "=a");
 
         let own = [block("a", 0, 60)];
-        assert_eq!(result(&Recording { title: "Termin a", ..rec(0, 60) }, &own), "=a", "gleicher Titel");
+        assert_eq!(result(&Recording { title: "Termin a", ..rec(0, 60) }, &own), "=a", "same title");
         assert_eq!(result(&Recording { title: "Termin a Angebot", ..rec(0, 60) }, &own), "a");
     }
 
@@ -506,14 +506,14 @@ mod tests {
         }
         let mut declined = mine.clone();
         declined.attendees[0].reply = Reply::Declined;
-        assert_eq!(result(&rec(0, 60), &[colleague.clone(), declined.clone()]), "", "meine Absage gilt");
-        assert_eq!(result(&rec(0, 60), &[declined, mine.clone()]), "=a", "mit anderem Konto zugesagt");
+        assert_eq!(result(&rec(0, 60), &[colleague.clone(), declined.clone()]), "", "my declining counts");
+        assert_eq!(result(&rec(0, 60), &[declined, mine.clone()]), "=a", "accepted with another account");
         let canceled = Event { canceled: true, ..mine.clone() };
         assert_eq!(result(&rec(0, 60), &[mine.clone(), canceled]), "");
 
         let mut other = Event { id: "b".into(), ..mine.clone() };
         other.attendees[1].email = Some("andere@example.org".into());
-        assert_eq!(result(&rec(0, 60), &[mine, other]), "a b", "gleicher Titel, andere Gäste");
+        assert_eq!(result(&rec(0, 60), &[mine, other]), "a b", "same title, other guests");
     }
 
     #[test]
@@ -521,10 +521,10 @@ mod tests {
         let series = Some("0abc123@google.com".to_owned());
         let plain = identify("0abc123@google.com", true, 1_000_000);
         assert_eq!(plain, ("0abc123@google.com/1000".into(), series.clone()));
-        assert_eq!(identify("0abc123@google.com/RID=505299600", true, 1_000_000), plain, "verschoben");
+        assert_eq!(identify("0abc123@google.com/RID=505299600", true, 1_000_000), plain, "moved");
         assert_eq!(identify("0abc123@google.com<!ExceptionDate!>20161205", true, 1_000_000), plain);
         for split in ["0abc123_R20261015T080000@google.com", "0abc123_R20261015@google.com/RID=5"] {
-            assert_eq!(identify(split, true, 1_000_000).1, series, "dieser und alle folgenden");
+            assert_eq!(identify(split, true, 1_000_000).1, series, "this and following events");
         }
         assert_eq!(identify("0abc123@google.com", false, 0), ("0abc123@google.com".into(), None));
         assert_eq!(series_key("ab_Rest@google.com"), "ab_Rest@google.com");
