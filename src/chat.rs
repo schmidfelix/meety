@@ -1017,8 +1017,7 @@ mod tests {
         filing::undo(&mut conn, &undo).unwrap();
         assert_eq!(load(&conn, 1).unwrap().0, garden, "undo brings the folder back to its chat");
         filing::delete_folder(&mut conn, folder).unwrap();
-        assert_eq!(filing::create_folder(&conn, "Other").unwrap(), folder, "the same id again");
-        assert_eq!(load(&conn, 1).unwrap().0, Scope::Folder(None));
+        assert_ne!(filing::create_folder(&conn, "Other").unwrap(), folder, "never the same id again");
         assert!(run(&conn).is_err());
     }
 

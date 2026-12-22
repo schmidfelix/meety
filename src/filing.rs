@@ -113,13 +113,8 @@ pub fn create_folder(conn: &Connection, name: &str) -> Result<i64> {
     if name.is_empty() {
         return Err("The folder needs a name.".into());
     }
-    let new = conn.execute("INSERT OR IGNORE INTO folders (name) VALUES (?1)", [&name])? > 0;
-    let id = conn.query_row("SELECT id FROM folders WHERE name = ?1", [&name], |r| r.get(0))?;
-    if new {
-        // SQLite reuses the ids of deleted folders; chats about those must not end up here.
-        conn.execute("UPDATE chats SET folder_id = NULL WHERE folder_id = ?1", [id])?;
-    }
-    Ok(id)
+    conn.execute("INSERT OR IGNORE INTO folders (name) VALUES (?1)", [&name])?;
+    Ok(conn.query_row("SELECT id FROM folders WHERE name = ?1", [&name], |r| r.get(0))?)
 }
 
 pub fn rename_folder(conn: &mut Connection, id: i64, name: &str) -> Result<()> {

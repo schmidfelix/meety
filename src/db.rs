@@ -2,7 +2,7 @@
 //! Every function blocks and therefore does not belong on the UI thread.
 
 use std::collections::HashMap;
-use std::os::unix::fs::DirBuilderExt;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::Path;
 use std::time::Duration;
 
@@ -172,6 +172,19 @@ const MIGRATIONS: &[&str] = &[
     -- The user changed or chose the text since the AI began its latest attempt.
     ALTER TABLE summaries ADD COLUMN touched INTEGER NOT NULL DEFAULT 0;
 ",
+    "
+    -- AUTOINCREMENT: the id of a deleted folder is never given to another one, or a chat and an MCP server for the
+    -- old folder would show the new one. The tables that refer to folders do so by name and stay as they are;
+    -- `open` turns foreign keys off meanwhile, as dropping a table otherwise clears every reference to it.
+    CREATE TABLE folders_new (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE COLLATE NOCASE);
+    INSERT INTO folders_new SELECT id, name FROM folders;
+    DROP TABLE folders;
+    ALTER TABLE folders_new RENAME TO folders;
+    DELETE FROM sqlite_sequence WHERE name = 'folders';
+    -- Which ids were in use before is only known from chats, hence the distance.
+    INSERT INTO sqlite_sequence (name, seq) SELECT 'folders', 100 + max(
+        (SELECT coalesce(max(id), 0) FROM folders), (SELECT coalesce(max(folder_id), 0) FROM chats));
+",
 ];
 
 /// A meeting as it comes from the source.
@@ -251,9 +264,13 @@ pub struct Segment {
 pub fn open(data_dir: &Path) -> Result<Connection> {
     // Readable only by the user, like Hex's folder.
     std::fs::DirBuilder::new().recursive(true).mode(0o700).create(data_dir)?;
+    // One process at a time backs up and migrates; whoever comes later finds the work done. Released on return.
+    let lock = std::fs::OpenOptions::new().create(true).append(true).mode(0o600).open(data_dir.join("meety.lock"))?;
+    lock.lock()?;
     let mut conn = Connection::open(data_dir.join("meety.db"))?;
     conn.busy_timeout(Duration::from_secs(5))?;
-    conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;")?;
+    // Off for the migration, see there. Has no effect inside a transaction.
+    conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = OFF;")?;
     let version: usize = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     // A new database has nothing to lose yet.
     if (1..MIGRATIONS.len()).contains(&version) {
@@ -269,11 +286,21 @@ pub fn open(data_dir: &Path) -> Result<Connection> {
     if version > MIGRATIONS.len() {
         return Err("The database is from a newer version of Meety.".into());
     }
-    for (i, sql) in MIGRATIONS.iter().enumerate().skip(version) {
-        tx.execute_batch(sql)?;
-        tx.pragma_update(None, "user_version", i + 1)?;
+    if version < MIGRATIONS.len() {
+        let broken = "SELECT count(*) FROM pragma_foreign_key_check";
+        let before: i64 = tx.query_row(broken, [], |r| r.get(0))?;
+        for (i, sql) in MIGRATIONS.iter().enumerate().skip(version) {
+            tx.execute_batch(sql)?;
+            tx.pragma_update(None, "user_version", i + 1)?;
+        }
+        if tx.query_row(broken, [], |r| r.get::<_, i64>(0))? > before {
+            return Err(
+                "Updating the database would have lost connections between its entries. Nothing was changed.".into()
+            );
+        }
     }
     tx.commit()?;
+    conn.pragma_update(None, "foreign_keys", true)?;
     Ok(conn)
 }
 
@@ -284,7 +311,7 @@ fn back_up(conn: &Connection, data_dir: &Path, version: usize) -> Result<()> {
     let dir = data_dir.join("backups");
     std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir)?;
     let now: String = conn.query_row("SELECT strftime('%Y%m%d-%H%M%S', 'now', 'localtime')", [], |r| r.get(0))?;
-    // Under its name only once it is complete.
+    // Under its name only once it is complete. `open` holds the lock, so a file that is there already is a leftover.
     let partial = dir.join("meety-partial.tmp");
     match std::fs::remove_file(&partial) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
@@ -940,6 +967,64 @@ pub mod tests {
         old.execute_batch(content).unwrap();
         old.pragma_update(None, "user_version", version).unwrap();
         dir
+    }
+
+    #[test]
+    fn folders_keep_everything_and_their_ids_are_never_reused() {
+        let dir = at_version(
+            "ordner-ids",
+            7,
+            "INSERT INTO folders VALUES (1, 'A'), (4, 'B'), (9, 'Gone');
+             INSERT INTO meetings (id, title, started_at_ms, source_stamp, folder_id, folder_by_user, series)
+                 VALUES ('m1', 'x', 1, 'x', 1, 1, NULL), ('m2', 'x', 1, 'x', NULL, 0, 's'), ('m3', 'x', 1, 'x', NULL, 0, NULL);
+             INSERT INTO series VALUES ('s', 4);
+             INSERT INTO suggestions (meeting_id, folder_id, name) VALUES ('m3', 4, NULL);
+             INSERT INTO chats (id, scope, folder_id) VALUES (1, 'folder', 4), (2, 'folder', 9);
+             INSERT INTO turns (id, chat_id, question) VALUES (1, 1, 'q'), (2, 2, 'q');
+             DELETE FROM folders WHERE id = 9;",
+        );
+        let conn = open(&dir).unwrap();
+        let all: Vec<_> = meetings(&conn).unwrap().into_iter().map(|m| (m.id, m.folder, m.suggested)).collect();
+        let expected = [("m1", Some(1), None), ("m2", Some(4), None), ("m3", None, Some("B".to_string()))];
+        assert_eq!(all, expected.map(|(id, folder, name)| (id.to_string(), folder, name)));
+        let count = |sql: &str| conn.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap();
+        assert_eq!(count("SELECT count(*) FROM turns JOIN chats ON chats.id = chat_id WHERE folder_id IN (4, 9)"), 2);
+        let new = crate::filing::create_folder(&conn, "New").unwrap();
+        assert!(new > 9, "{new}");
+        // The references still work.
+        assert_eq!(count("PRAGMA foreign_keys"), 1);
+        conn.execute("DELETE FROM folders", []).unwrap();
+        assert_eq!(count("SELECT count(folder_id) FROM meetings"), 0);
+        assert_eq!(count("SELECT count(*) FROM series"), 0);
+        assert_eq!(count("SELECT count(folder_id) FROM suggestions"), 0);
+        assert!(crate::filing::create_folder(&conn, "Next").unwrap() > new);
+        assert!(conn.execute("INSERT INTO series VALUES ('t', 1)", []).is_err());
+    }
+
+    #[test]
+    fn two_processes_can_start_at_once_after_an_update() {
+        for i in 0..20 {
+            let dir = at_version(
+                "zwei",
+                6,
+                "WITH n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 60)
+                 INSERT INTO meetings (id, title, started_at_ms, source_stamp) SELECT 'm' || i, 'x', i, 'x' FROM n;",
+            );
+            let start = |delay| {
+                let dir = dir.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_micros(delay));
+                    open(&dir).map(|_| ()).map_err(|e| e.to_string())
+                })
+            };
+            for started in [start(0), start(i * 100), start(i * 200)] {
+                started.join().unwrap().unwrap();
+            }
+            let backups: Vec<_> = std::fs::read_dir(dir.join("backups")).unwrap().flatten().collect();
+            assert_eq!(backups.len(), 1, "one migration, one backup, no leftovers");
+            let copy = Connection::open(backups[0].path()).unwrap();
+            assert_eq!(copy.query_row("SELECT count(*) FROM meetings", [], |r| r.get::<_, i64>(0)).unwrap(), 60);
+        }
     }
 
     #[test]
