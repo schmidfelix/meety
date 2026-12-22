@@ -14,4 +14,7 @@ if otool -L target/bundle-bin/meety | grep -q "^\s*/nix/store"; then
   echo "Das Programm hängt noch am Nix-Store." >&2
   exit 1
 fi
-target/tools/bin/rune bundle --bin-path target/bundle-bin/meety
+# Mit fester Identität erkennt macOS die App nach jedem Neubau wieder und behält ihre Berechtigungen.
+identity=${APPLE_SIGN_IDENTITY:-$(security find-identity -v -p codesigning | awk '/"Apple Development/ {print $2; exit}')}
+[ -n "$identity" ] || echo "Keine Signaturidentität gefunden, die App wird ad hoc signiert." >&2
+target/tools/bin/rune bundle --sign-identity "${identity:--}" --entitlements entitlements.plist --bin-path target/bundle-bin/meety
