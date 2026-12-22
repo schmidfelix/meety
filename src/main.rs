@@ -12,6 +12,7 @@ mod jobs;
 mod manage;
 mod mcp;
 mod settings;
+mod suggest;
 mod summary;
 mod ui;
 
@@ -98,6 +99,11 @@ fn main() {
                     app.update(move |s, _| s.progress(&id, progress));
                 }),
                 Err(e) => eprintln!("Cannot summarize: {e}"),
+            });
+            let (app, dir) = (handle.clone(), data_dir.clone());
+            std::thread::spawn(move || match db::open(&dir) {
+                Ok(mut conn) => suggest::watch(&mut conn, &jobs::ask_claude, || app.update(|s, _| s.reload())),
+                Err(e) => eprintln!("Cannot suggest folders: {e}"),
             });
             let (handle, hex_dir, data_dir) = (handle.clone(), hex_dir.clone(), data_dir.clone());
             std::thread::spawn(move || {

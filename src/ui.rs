@@ -292,7 +292,7 @@ impl State {
     pub fn floating(&self) -> bool {
         let m = &self.manage;
         let overlay = self.open.as_ref().is_some_and(|o| o.overlay.is_some());
-        overlay || m.picker.is_some() || m.menu.is_some() || m.connecting || m.renaming.is_some()
+        overlay || m.picker.is_some() || m.menu.is_some() || m.connecting || m.reviewing || m.renaming.is_some()
     }
 
     pub fn show_list(&self, tx: &mut Tx) {
@@ -382,7 +382,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     let main = if let Some(error) = &s.fatal {
         message(k, "Meety can’t open its database", error)
     } else if let Some(settings) = &s.settings {
-        settings::page(settings, k)
+        settings::page(s, settings, k)
     } else if let Some(open) = &s.open {
         detail::view(s, open, k, cx.window_width() - sidebar_width, glass, &mut layer)
     } else if let Some(talk) = &s.chat.talk {
@@ -1109,5 +1109,40 @@ pub mod tests {
         assert_eq!((rt.state.floating(), rt.state.manage.marked.len()), (false, 2));
         press(&mut rt, Key::Escape, false);
         assert!(rt.state.manage.marked.is_empty());
+    }
+
+    #[test]
+    fn folders_and_suggestions_in_the_list_work_without_opening_the_meeting() {
+        let (mut rt, dir, _say) = with_ai("vorschlag-liste");
+        let conn = db::open(&dir).unwrap();
+        for id in ["m1", "m2"] {
+            conn.execute("INSERT INTO suggestions (meeting_id, name) VALUES (?1, 'Nordwind')", [id]).unwrap();
+        }
+        rt.update(|s, _| s.reload());
+        wait(&mut rt, |s| s.meetings.iter().all(|m| m.suggested.is_some()));
+        let click = |rt: &mut Runtime<State>, key: &str| {
+            let (x, y) = rt.find(key).unwrap_or_else(|| panic!("{key} is there"));
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            rt.frame(1.0 / 60.0);
+        };
+        let state =
+            |s: &State| s.meetings.iter().map(|m| (m.folder.is_some(), m.suggested.is_some())).collect::<Vec<_>>();
+        // One click files and creates the folder, undo takes both back.
+        click(&mut rt, "folder-of-m1");
+        wait(&mut rt, |s| state(s) == [(true, false), (false, true)] && s.manage.folders.len() == 1);
+        click(&mut rt, "undo");
+        wait(&mut rt, |s| state(s) == [(false, true); 2] && s.manage.folders.is_empty());
+        // Declined, brought back, then everything at once from the overview.
+        click(&mut rt, "decline-m2");
+        wait(&mut rt, |s| state(s) == [(false, true), (false, false)]);
+        click(&mut rt, "undo");
+        wait(&mut rt, |s| state(s) == [(false, true); 2]);
+        click(&mut rt, "review-suggestions");
+        click(&mut rt, "accept-all");
+        wait(&mut rt, |s| state(s) == [(true, false); 2] && !s.floating());
+        // A filed meeting offers the picker in the same place.
+        click(&mut rt, "folder-of-m1");
+        assert!(rt.state.manage.picker.is_some() && rt.state.open.is_none());
     }
 }

@@ -8,6 +8,7 @@ use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, 
 
 use crate::calendar::{self, Access, Assignment, Event, Recording, Reply};
 use crate::db::{self, Meeting, Result};
+use crate::suggest;
 
 const DAY: i64 = 24 * 60 * 60 * 1000;
 
@@ -33,6 +34,8 @@ pub struct Undo {
     meetings: Vec<(String, Option<i64>, bool)>,
     series: Vec<(String, Option<i64>)>,
     folder: Option<Folder>,
+    /// Folders that were created along the way.
+    pub created: Vec<i64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -147,6 +150,7 @@ pub fn delete_folder(conn: &mut Connection, id: i64) -> Result<Undo> {
         meetings: meetings.into_iter().map(|m| (m, Some(id), true)).collect(),
         series: series.into_iter().map(|s| (s, Some(id))).collect(),
         folder: Some(Folder { id, name }),
+        created: Vec::new(),
     })
 }
 
@@ -211,7 +215,37 @@ pub fn undo(conn: &mut Connection, undo: &Undo) -> Result<()> {
             params![id, folder, by_user],
         )?;
     }
+    for id in &undo.created {
+        // Unless something else has been filed there since.
+        tx.execute(
+            "DELETE FROM folders WHERE id = ?1 AND NOT EXISTS (SELECT 1 FROM meetings WHERE folder_id = ?1)
+                 AND NOT EXISTS (SELECT 1 FROM series WHERE folder_id = ?1)",
+            [id],
+        )?;
+    }
     finish(tx)
+}
+
+/// Files meetings where the AI suggests, by folder name. Missing folders are created. Returns what `place` returned
+/// last and that folder.
+pub fn accept(conn: &mut Connection, list: &[(String, String)]) -> Result<(Undo, Placed, i64)> {
+    let mut names: Vec<&String> = list.iter().map(|(_, name)| name).collect();
+    names.sort();
+    names.dedup();
+    let (mut all, mut last) = (Undo::default(), (Placed::Meetings, 0));
+    for name in names {
+        let before = folders(conn)?;
+        let folder = create_folder(conn, name)?;
+        if !before.iter().any(|f| f.id == folder) {
+            all.created.push(folder);
+        }
+        let ids: Vec<String> = list.iter().filter(|(_, n)| n == name).map(|(id, _)| id.clone()).collect();
+        let (undo, placed) = place(conn, &ids, Some(folder), Scope::Auto)?;
+        all.meetings.extend(undo.meetings);
+        all.series.extend(undo.series);
+        last = (placed, folder);
+    }
+    Ok((all, last.0, last.1))
 }
 
 /// Adds or removes a tag. From then on, only the tags in Meety count for these meetings.
@@ -247,10 +281,14 @@ pub fn link(conn: &mut Connection, id: &str, event: Option<&Event>, by_user: boo
         names.filter(|n| !n.is_empty()).take(50).collect::<Vec<_>>().join("\n")
     });
     tx.execute(
-        "UPDATE meetings SET event_id = ?2, event_title = ?3, attendees = ?4, series = ?5, event_by_user = ?6
+        "UPDATE meetings SET event_id = ?2, event_title = ?3, attendees = ?4, series = ?5, event_by_user = ?6,
+             companies = ?7
          WHERE id = ?1 AND (?6 OR NOT event_by_user)",
-        params![id, event.map(|e| &e.id), title, attendees, series, by_user],
+        params![id, event.map(|e| &e.id), title, attendees, series, by_user, event.map(companies)],
     )?;
+    if let Some(own) = event.and_then(|e| e.attendees.iter().find(|a| a.is_me)?.email.as_deref()) {
+        suggest::company(own).map_or(Ok(()), |own| suggest::remember_own_domain(&tx, &own))?;
+    }
     db::index_title(&tx, id)?;
     finish(tx)
 }
@@ -340,6 +378,16 @@ fn move_to_series(conn: &Connection, meeting: &str, series: &str) -> Result<()> 
     Ok(())
 }
 
+/// Domains of the guests' companies, without the user's own.
+fn companies(event: &Event) -> String {
+    let domain = |a: &calendar::Attendee| suggest::company(a.email.as_deref()?);
+    let own: Vec<_> = event.attendees.iter().filter(|a| a.is_me).filter_map(domain).collect();
+    let mut all: Vec<_> = event.attendees.iter().filter_map(domain).filter(|d| !own.contains(d)).collect();
+    all.sort();
+    all.dedup();
+    all.join("\n")
+}
+
 struct Candidate {
     id: String,
     start_ms: i64,
@@ -381,6 +429,15 @@ fn link_sure(conn: &mut Connection, events: impl Fn(i64, i64) -> Result<Vec<Even
     )?;
     let (Some(first), Some(last)) = (first, last) else { return Ok(false) };
     let events = events(first.max(last - SPAN) - DAY, last + DAY)?;
+    // Assigned by an older version that did not know companies yet.
+    let old: Vec<(String, String)> = conn
+        .prepare("SELECT id, event_id FROM meetings WHERE event_id IS NOT NULL AND companies IS NULL")?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    for (id, event) in &old {
+        let found = events.iter().find(|e| e.is(event)).map(companies).unwrap_or_default();
+        conn.execute("UPDATE meetings SET companies = ?2 WHERE id = ?1", [id, &found])?;
+    }
     // Before assigning, so that a new meeting does not pick up the folder of a series about to be joined.
     let mut changed = join_series(conn, &events)?;
     for m in open {

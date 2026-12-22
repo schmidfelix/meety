@@ -7,7 +7,9 @@ use rune::{El, Key, KeyEvent, TextEdit, Tx, col, el, icon, row, text};
 use rune_kit::{Button, ButtonVariant, Callout, ControlSize, Kit, TextArea, glyphs};
 
 use crate::ai::{self, Account, Prompt};
+use crate::calendar::Access;
 use crate::db;
+use crate::manage;
 use crate::ui::{BODY, State, TITLE, scroller};
 
 /// Saves this long after the last keystroke.
@@ -159,7 +161,7 @@ fn mcp_command() -> String {
     format!("claude mcp add --scope user meety{} -- {} mcp", dir.unwrap_or_default(), quoted(exe))
 }
 
-pub fn page(settings: &Settings, k: &Rc<Kit>) -> El {
+pub fn page(s: &State, settings: &Settings, k: &Rc<Kit>) -> El {
     let heading = |s: &str| text(s.to_owned()).font(k.ty.ui_medium).color(k.c.text_base).role("heading").pt(28.0);
     let note = |s: &str| text(s.to_owned()).font(k.ty.ui).color(k.c.text_muted).wrap();
     let button = |label: &str, key: &str| {
@@ -178,7 +180,9 @@ pub fn page(settings: &Settings, k: &Rc<Kit>) -> El {
         prompts = prompts.child(template(settings, i, k).key(format!("prompt-{i}")));
     }
     let line = |content: El, action: Option<El>| {
-        card().child(row().w_full().px(14.0).py(10.0).gap(12.0).center_y().child(content.grow(1.0)).children(action))
+        card().child(
+            row().w_full().px(14.0).py(10.0).gap(12.0).center_y().child(content.grow(1.0).min_w(0.0)).children(action),
+        )
     };
     let (claude, again) = match &settings.account {
         None => ("Checking…".into(), false),
@@ -212,6 +216,22 @@ pub fn page(settings: &Settings, k: &Rc<Kit>) -> El {
         Callout::danger().title("The template isn’t saved").description(e.clone()).build(k).key("error").mt(16.0)
     });
     let mono = TextStyle::new(12.0, 400.0).lh(18.0).family(Family::Mono);
+    let access = s.manage.access;
+    let denied = access == Some(Access::Denied);
+    let calendar = match access {
+        Some(Access::Granted) => line(
+            text("Connected. Which calendars Meety sees is up to the Calendar app.")
+                .font(BODY)
+                .color(k.c.text_base)
+                .wrap(),
+            None,
+        ),
+        _ => {
+            let status = if denied { "Not allowed" } else { "Not connected" };
+            let button = manage::connect_button(denied, s.manage.asking, k);
+            line(text(status).font(BODY).color(k.c.text_base), Some(button))
+        }
+    };
     let page = col()
         .child(text("Settings").font(TITLE).color(k.c.text_base).role("heading"))
         .children(failed)
@@ -221,6 +241,9 @@ pub fn page(settings: &Settings, k: &Rc<Kit>) -> El {
              from the next summary or answer on; what exists stays as it is.",
         ))
         .child(prompts)
+        .child(heading("Calendar"))
+        .children((access != Some(Access::Granted)).then(|| note(manage::connect_text(denied))))
+        .child(calendar)
         .child(heading("Claude"))
         .child(note("Writes the summaries and answers your questions. Transcripts are sent to Anthropic for that."))
         .child(line(text(claude).font(BODY).color(k.c.text_base).wrap(), again.then_some(check)))

@@ -1,6 +1,6 @@
 //! Interface for folders, tags, events and series: sidebar, pickers, menus and notices.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 
 use rune::{El, Icon, Key, KeyEvent, LiveRegion, TextEdit, Tx, col, el, icon, row, text};
@@ -15,11 +15,13 @@ use crate::chat;
 use crate::db::{self, Meeting};
 use crate::detail::{self, Open, Overlay, line_icon};
 use crate::filing::{self, Folder, Placed, Scope, Undo};
+use crate::suggest;
 use crate::ui::{QUICK, State, duration, fold};
 
 const FOLDER_FIELD: &str = "folder-name";
 const PICKER_FIELD: &str = "picker-field";
 const PICKER_LIST: &str = "picker-list";
+const REVIEW: &str = "review-suggestions";
 const CALENDAR_ROW: &str = "calendar";
 /// How long a notice with "Undo" stays.
 const NOTE_SECONDS: f64 = 8.0;
@@ -66,11 +68,13 @@ pub struct Manage {
     /// Folder that dragged meetings are hovering over.
     drop_on: Option<i64>,
     /// `None`: not known yet.
-    access: Option<Access>,
+    pub access: Option<Access>,
     /// The explanation next to "Connect calendar" is open.
     pub connecting: bool,
     /// The macOS dialog is waiting for an answer.
-    asking: bool,
+    pub asking: bool,
+    /// The overview of all suggested folders is open.
+    pub reviewing: bool,
 }
 
 impl Manage {
@@ -117,6 +121,8 @@ enum Revert {
     Filing(Undo),
     /// Brings a deleted chat back.
     Chat(i64),
+    /// Brings declined folder suggestions back.
+    Declined(Vec<String>),
 }
 
 struct Note {
@@ -142,6 +148,7 @@ struct Item {
 #[derive(Clone)]
 enum Act {
     Place(Option<i64>),
+    Accept(String),
     Create(String),
     Tag(String, bool),
     Open(String),
@@ -154,7 +161,8 @@ impl State {
     /// Closes whatever floats above the page. It belongs to the page, so it goes when the page does.
     pub fn dismiss(&mut self) {
         let m = &mut self.manage;
-        (m.picker, m.menu, m.renaming, m.connecting) = (None, None, None, false);
+        (m.picker, m.menu, m.renaming) = (None, None, None);
+        (m.connecting, m.reviewing) = (false, false);
         if let Some(open) = &mut self.open {
             open.overlay = None;
         }
@@ -260,40 +268,114 @@ impl State {
         let targets = ids.clone();
         self.change(
             move |conn| {
-                if let Some(before) = before {
-                    filing::undo(conn, &before)?;
-                }
-                let folders = filing::folders(conn)?;
-                let name = folders.into_iter().find(|f| Some(f.id) == folder).map(|f| f.name);
-                Ok((filing::place(conn, &targets, folder, scope)?, name))
+                // A folder that was created a moment ago is still needed.
+                let mut before = before.unwrap_or_default();
+                let created = std::mem::take(&mut before.created);
+                filing::undo(conn, &before)?;
+                let (mut undo, placed) = filing::place(conn, &targets, folder, scope)?;
+                undo.created = created;
+                Ok((undo, placed, name_of(conn, folder)?))
             },
-            move |s, ((undo, placed), name), tx| {
-                let only = if ids.len() == 1 { "Only this event" } else { "Only these events" };
-                let what = match (placed, ids.len()) {
-                    (Placed::Series, _) => "the whole series".into(),
-                    (Placed::Exception, _) => only.to_lowercase(),
-                    (Placed::Meetings, 1) => "the meeting".into(),
-                    (Placed::Meetings, n) => format!("{n} meetings"),
-                };
-                let future = if placed == Placed::Series { ", including future events" } else { "" };
-                let text = match &name {
-                    Some(name) => format!("Moved {what} to “{name}”{future}."),
-                    None => format!("Removed {what} from the folder{future}."),
-                };
-                let instead = match placed {
-                    Placed::Meetings => None,
-                    Placed::Series => Some((only, ids, folder, Scope::Single)),
-                    Placed::Exception => Some(("Whole series", ids, folder, Scope::Series)),
-                };
-                s.note(Note { text, undo: Some(Revert::Filing(undo)), instead, until: 0.0 }, tx);
+            move |s, (undo, placed, name), tx| s.placed(ids, folder, name, undo, placed, tx),
+        );
+    }
+
+    /// Files meetings where the AI suggests.
+    fn accept(&mut self, list: Vec<(String, String)>) {
+        self.manage.reviewing = false;
+        self.change(
+            move |conn| {
+                let (undo, placed, folder) = filing::accept(conn, &list)?;
+                Ok((list, undo, placed, folder, name_of(conn, Some(folder))?))
+            },
+            move |s, (list, undo, placed, folder, name), tx| {
+                let folders: HashSet<_> = list.iter().map(|(_, name)| name).collect();
+                if folders.len() == 1 {
+                    return s.placed(
+                        list.into_iter().map(|(id, _)| id).collect(),
+                        Some(folder),
+                        name,
+                        undo,
+                        placed,
+                        tx,
+                    );
+                }
+                let text = format!("Moved {} meetings to {} folders.", list.len(), folders.len());
+                s.note(Note { text, undo: Some(Revert::Filing(undo)), instead: None, until: 0.0 }, tx);
             },
         );
+    }
+
+    /// Declines suggestions for good, for a series as a whole, or takes that back.
+    fn decline(&mut self, ids: Vec<String>, declined: bool) {
+        let all: Vec<&Meeting> = ids.iter().filter_map(|id| self.meeting(id)).collect();
+        let whole = self.meetings.iter().filter(|m| all.iter().any(|a| a.series.is_some() && a.series == m.series));
+        let ids: Vec<String> = ids.iter().cloned().chain(whole.map(|m| m.id.clone())).collect();
+        self.change(
+            move |conn| suggest::dismiss(conn, &ids, declined).map(|()| ids),
+            move |s, ids, tx| {
+                if declined {
+                    let undo = Some(Revert::Declined(ids));
+                    s.note(Note { text: "Dismissed the suggestion.".into(), undo, instead: None, until: 0.0 }, tx);
+                }
+            },
+        );
+    }
+
+    /// The home page with all meetings is showing.
+    fn at_all(&self) -> bool {
+        self.open.is_none()
+            && self.settings.is_none()
+            && self.chat.talk.is_none()
+            && self.manage.place == Place::All
+            && !self.searching()
+    }
+
+    /// Meetings with a suggested folder, by its name.
+    fn suggestions(&self) -> BTreeMap<&str, Vec<&Meeting>> {
+        let mut all: BTreeMap<_, Vec<_>> = BTreeMap::new();
+        for m in &self.meetings {
+            if let Some(name) = &m.suggested {
+                all.entry(name.as_str()).or_default().push(m);
+            }
+        }
+        all
+    }
+
+    fn placed(
+        &mut self,
+        ids: Vec<String>,
+        folder: Option<i64>,
+        name: Option<String>,
+        undo: Undo,
+        placed: Placed,
+        tx: &mut Tx,
+    ) {
+        let only = if ids.len() == 1 { "Only this event" } else { "Only these events" };
+        let what = match (placed, ids.len()) {
+            (Placed::Series, _) => "the whole series".into(),
+            (Placed::Exception, _) => only.to_lowercase(),
+            (Placed::Meetings, 1) => "the meeting".into(),
+            (Placed::Meetings, n) => format!("{n} meetings"),
+        };
+        let future = if placed == Placed::Series { ", including future events" } else { "" };
+        let text = match &name {
+            Some(name) => format!("Moved {what} to “{name}”{future}."),
+            None => format!("Removed {what} from the folder{future}."),
+        };
+        let instead = match placed {
+            Placed::Meetings => None,
+            Placed::Series => Some((only, ids, folder, Scope::Single)),
+            Placed::Exception => Some(("Whole series", ids, folder, Scope::Series)),
+        };
+        self.note(Note { text, undo: Some(Revert::Filing(undo)), instead, until: 0.0 }, tx);
     }
 
     fn undo(&mut self) {
         match self.manage.note.take().and_then(|n| n.undo) {
             Some(Revert::Filing(undo)) => self.change(move |conn| filing::undo(conn, &undo), |_, (), _| {}),
             Some(Revert::Chat(id)) => self.delete_chat(id, false),
+            Some(Revert::Declined(ids)) => self.decline(ids, false),
             None => {}
         }
     }
@@ -390,7 +472,18 @@ impl State {
         match p.pick {
             Pick::Folder => {
                 let current: HashSet<_> = p.ids.iter().filter_map(of).map(|m| m.folder).collect();
-                for f in self.manage.folders.iter().filter(|f| fits(&f.name)) {
+                let suggested = p.ids.first().and_then(of).and_then(|m| m.suggested.as_ref());
+                if let Some(name) = suggested.filter(|name| p.ids.len() == 1 && fits(name)) {
+                    items.push(Item {
+                        key: "pick-suggested".into(),
+                        icon: &glyphs::SPARKLE,
+                        label: name.clone(),
+                        detail: "Suggested".into(),
+                        checked: false,
+                        act: Act::Accept(name.clone()),
+                    });
+                }
+                for f in self.manage.folders.iter().filter(|f| fits(&f.name) && Some(&f.name) != suggested) {
                     items.push(Item {
                         key: format!("pick-{}", f.id),
                         icon: &glyphs::FOLDER,
@@ -531,6 +624,7 @@ impl State {
         self.manage.picker = None;
         match act {
             Act::Place(folder) => self.place(ids, folder, Scope::Auto, None),
+            Act::Accept(name) => self.accept(ids.into_iter().map(|id| (id, name.clone())).collect()),
             Act::Create(name) => self.change(
                 move |conn| filing::create_folder(conn, &name),
                 move |s, folder, _| s.place(ids, Some(folder), Scope::Auto, None),
@@ -646,6 +740,10 @@ pub fn on_free_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         return false;
     }
     true
+}
+
+fn name_of(conn: &rusqlite::Connection, folder: Option<i64>) -> db::Result<Option<String>> {
+    Ok(filing::folders(conn)?.into_iter().find(|f| Some(f.id) == folder).map(|f| f.name))
 }
 
 /// Tags by frequency, ties in alphabetical order.
@@ -785,13 +883,23 @@ pub fn home_head(s: &State, title: El, k: &Kit) -> El {
         })
     });
     let mut head = row().w_full().gap(8.0).center_y().child(title.shrink()).children(more);
+    let open: usize = s.suggestions().values().map(Vec::len).sum();
+    let review = (open > 1 && s.at_all()).then(|| {
+        let label = text(format!("{open} suggestions")).font(k.ty.ui).color(k.c.text_muted);
+        let content = row().child(icon(&glyphs::SPARKLE, 14.0).color(k.c.text_accent)).child(label);
+        pressed_chip(content, false, k).key(REVIEW).help("Suggested folders").on_press(|s: &mut State, tx: &mut Tx| {
+            tx.instant();
+            s.manage.reviewing = true;
+        })
+    });
     let here = s.meetings.iter().filter(|m| folder.is_none() || m.folder == folder);
     let mut all: Vec<String> = tags(here).into_iter().map(|(t, _)| t).take(10).collect();
     if let Some(tag) = s.manage.tag.as_ref().filter(|t| !all.contains(t)) {
         all.push(tag.clone());
     }
-    if !s.searching() && !all.is_empty() {
-        let mut line = row().key("filters").grow(1.0).min_w(200.0).flex_wrap().justify_end().gap(2.0).mr(-8.0);
+    if !s.searching() && (!all.is_empty() || review.is_some()) {
+        let mut line =
+            row().key("filters").grow(1.0).min_w(200.0).flex_wrap().justify_end().gap(2.0).mr(-8.0).children(review);
         for tag in all {
             let on = s.manage.tag.as_ref() == Some(&tag);
             let color = if on { k.c.text_accent } else { k.c.text_muted };
@@ -834,9 +942,14 @@ pub fn meta(s: &State, m: &Meeting, open: &Open, width: f32, k: &Kit) -> El {
     let folder = s.folder(m.folder).map(|f| f.name.clone());
     let glyph = if folder.is_some() { &glyphs::FOLDER } else { &glyphs::PLUS };
     let folder = chip(Some(glyph), folder.unwrap_or_else(|| "Add folder".into()), "pick-folder");
-    let folder = folder.max_w(if wide { 230.0 } else { 120.0 }).min_w(0.0).shrink().help("Move to folder  ⌘O");
+    let space = if wide { 230.0 } else { 120.0 };
+    let folder = folder.max_w(space).min_w(0.0).shrink().help("Move to folder  ⌘O");
+    let folder = match &m.suggested {
+        Some(name) => suggestion(m, name, "pick-folder", space, k),
+        None => pick(folder, "pick-folder", Pick::Folder),
+    };
     let mut line = row().key("meta").w_full().gap(2.0).pt(2.0).ml(-8.0).center_y();
-    line = line.child(show(date, || Overlay::Info)).child(pick(folder, "pick-folder", Pick::Folder));
+    line = line.child(show(date, || Overlay::Info)).child(folder);
 
     if let Some((at, count)) = s.place_in_series(m) {
         let step = |icon, help: &str, key: &str, by: isize| {
@@ -975,10 +1088,81 @@ pub fn people(m: &Meeting, open: &Open, k: &Kit) -> El {
     list
 }
 
+/// A folder suggested by the AI, in the place of the folder: one click files the meeting there, another one on the
+/// cross declines. ⌘O offers it along with all other folders.
+fn suggestion(m: &Meeting, name: &str, key: &str, width: f32, k: &Kit) -> El {
+    let (id, list) = (m.id.clone(), vec![(m.id.clone(), name.to_owned())]);
+    let label = text(format!("{name}?")).font(k.ty.ui).color(k.c.text_muted).truncate().shrink();
+    let content = row().child(icon(&glyphs::SPARKLE, 14.0).color(k.c.text_accent)).child(label);
+    let accept = pressed_chip(content, false, k)
+        .key(key.to_owned())
+        .min_w(0.0)
+        .shrink()
+        .help(format!("Suggested folder. Click to move to “{name}”"))
+        .on_press(move |s: &mut State, _: &mut Tx| s.accept(list.clone()));
+    let decline = small(&glyphs::CLOSE, "Dismiss suggestion", &format!("decline-{}", m.id), k)
+        .on_press(move |s: &mut State, _: &mut Tx| s.decline(vec![id.clone()], true));
+    row().max_w(width).min_w(0.0).shrink().center_y().child(accept).child(decline)
+}
+
+/// All suggestions at once, before anything is created.
+fn review_view(s: &State, k: &Rc<Kit>, glass: bool, layer: &mut Vec<El>) {
+    let all = s.suggestions();
+    let mut list = col().w_full().max_h(340.0).scroll(Default::default());
+    for (name, meetings) in &all {
+        let new = !s.manage.folders.iter().any(|f| f.name == **name);
+        let ids: Vec<String> = meetings.iter().map(|m| m.id.clone()).collect();
+        let titles = meetings.iter().take(3).map(|m| m.title.as_str()).collect::<Vec<_>>().join(", ");
+        let more = if meetings.len() > 3 { format!(" and {} more", meetings.len() - 3) } else { String::new() };
+        let head = row()
+            .gap(8.0)
+            .center_y()
+            .child(icon(&glyphs::FOLDER, 14.0).color(k.c.icon_muted))
+            .child(text(name.to_string()).font(k.ty.ui_medium).color(k.c.text_base).truncate().shrink())
+            .children(new.then(|| text("New folder").font(k.ty.ui).color(k.c.text_accent)));
+        let names = col()
+            .grow(1.0)
+            .min_w(0.0)
+            .child(head)
+            .child(text(titles + &more).font(k.ty.ui).color(k.c.text_muted).wrap().pl(22.0));
+        let decline = small(&glyphs::CLOSE, "Dismiss", &format!("review-decline-{name}"), k)
+            .on_press(move |s: &mut State, _: &mut Tx| s.decline(ids.clone(), true));
+        let line = row().key(format!("review-{name}")).w_full().px(10.0).py(6.0).gap(8.0);
+        list = list.child(line.child(names).child(decline));
+    }
+    let every: Vec<(String, String)> =
+        all.iter().flat_map(|(name, list)| list.iter().map(|m| (m.id.clone(), name.to_string()))).collect();
+    let go =
+        Button::new(if every.len() == 1 { "Move 1 meeting".into() } else { format!("Move {} meetings", every.len()) })
+            .variant(ButtonVariant::Contrast)
+            .disabled(every.is_empty())
+            .on_press(move |s: &mut State, tx: &mut Tx| {
+                tx.instant();
+                s.accept(every.clone());
+            })
+            .build(k)
+            .key("accept-all");
+    detail::popover("review", "Suggested folders", k, glass)
+        .on_close_tx(|s: &mut State, tx: &mut Tx| {
+            tx.instant();
+            s.manage.reviewing = false;
+        })
+        .anchor_key(REVIEW)
+        .focus_return_key(REVIEW)
+        .placement(Placement::BottomEnd)
+        .width(380.0)
+        .child(list)
+        .child(row().w_full().justify_end().pt(6.0).child(go))
+        .build_overlay(k, layer);
+}
+
 /// The folder of a meeting in the list, always at the same place so that one can skim it. Without a folder, an
 /// offer that only shows on the row under the pointer or chosen with the keys.
 pub fn folder_of(s: &State, m: &Meeting, chosen: bool, width: f32, k: &Kit) -> El {
     let (id, key) = (m.id.clone(), format!("folder-of-{}", m.id));
+    if let Some(name) = &m.suggested {
+        return row().w(width).child(suggestion(m, name, &key, width, k));
+    }
     let name = s.folder(m.folder).map(|f| f.name.clone());
     let set = name.is_some();
     let (glyph, color) = if set { (&glyphs::FOLDER, k.c.text_muted) } else { (&glyphs::PLUS, k.c.text_faint) };
@@ -1045,6 +1229,9 @@ pub fn overlays(s: &State, k: &Rc<Kit>, left: f32, glass: bool, layer: &mut Vec<
     if let Some(picker) = &m.picker {
         picker_view(s, picker, k, glass, layer);
     }
+    if m.reviewing && s.at_all() {
+        review_view(s, k, glass, layer);
+    }
     if m.connecting {
         connect_view(m.access == Some(Access::Denied), m.asking, k, glass, layer);
     }
@@ -1062,7 +1249,7 @@ fn note_bar(note: &Note, k: &Kit) -> El {
             tx.instant();
             let before = s.manage.note.take().and_then(|n| match n.undo? {
                 Revert::Filing(undo) => Some(undo),
-                Revert::Chat(_) => None,
+                Revert::Chat(_) | Revert::Declined(_) => None,
             });
             s.place(ids.clone(), folder, scope, before);
         }));
@@ -1263,22 +1450,25 @@ fn picker_view(s: &State, p: &Picker, k: &Rc<Kit>, glass: bool, layer: &mut Vec<
     popover.build_overlay(k, layer);
 }
 
-fn connect_view(denied: bool, asking: bool, k: &Rc<Kit>, glass: bool, layer: &mut Vec<El>) {
-    let (body, label) = if denied {
-        (
-            "Meety isn’t allowed to read your calendar. Turn it on in System Settings under Privacy & Security, \
-             Calendars: Full Access.",
-            "Open System Settings",
-        )
+/// What the calendar is good for, or how to allow it after a refusal.
+pub fn connect_text(denied: bool) -> &'static str {
+    if denied {
+        "Meety isn’t allowed to read your calendar. Turn it on in System Settings under Privacy & Security, Calendars: \
+         Full Access."
     } else {
-        (
-            "With your calendar, meetings get the title, guests and series of their event. Meety only reads, changes \
-             nothing, and macOS asks for permission once you click here. Event titles and guest names help the AI \
-             summarize and are sent to Anthropic along with the transcript.",
-            if asking { "Waiting for macOS…" } else { "Connect calendar" },
-        )
+        "With your calendar, meetings get the title, guests and series of their event. Meety only reads, changes \
+         nothing, and macOS asks for permission once you click here. Event titles and guests help the AI summarize and \
+         suggest folders; they are sent to Anthropic along with the transcript."
+    }
+}
+
+pub fn connect_button(denied: bool, asking: bool, k: &Kit) -> El {
+    let label = match (denied, asking) {
+        (true, _) => "Open System Settings",
+        (_, true) => "Waiting for macOS…",
+        _ => "Connect calendar",
     };
-    let go = Button::new(label)
+    Button::new(label)
         .variant(ButtonVariant::Contrast)
         .disabled(asking)
         .on_press(move |s: &mut State, _: &mut Tx| {
@@ -1292,7 +1482,10 @@ fn connect_view(denied: bool, asking: bool, k: &Rc<Kit>, glass: bool, layer: &mu
             }
         })
         .build(k)
-        .key("connect-calendar");
+        .key("connect-calendar")
+}
+
+fn connect_view(denied: bool, asking: bool, k: &Rc<Kit>, glass: bool, layer: &mut Vec<El>) {
     detail::popover("calendar-popover", "Connect calendar", k, glass)
         .on_close_tx(|s: &mut State, tx: &mut Tx| {
             tx.instant();
@@ -1302,8 +1495,8 @@ fn connect_view(denied: bool, asking: bool, k: &Rc<Kit>, glass: bool, layer: &mu
         .focus_return_key(CALENDAR_ROW)
         .placement(Placement::TopStart)
         .width(320.0)
-        .child(text(body).font(k.ty.ui).color(k.c.text_base).wrap().px(8.0).py(6.0))
-        .child(row().w_full().justify_end().pt(6.0).child(go))
+        .child(text(connect_text(denied)).font(k.ty.ui).color(k.c.text_base).wrap().px(8.0).py(6.0))
+        .child(row().w_full().justify_end().pt(6.0).child(connect_button(denied, asking, k)))
         .build_overlay(k, layer);
 }
 

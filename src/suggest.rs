@@ -1,0 +1,459 @@
+//! Folder suggestions by the AI. It only suggests; the user files. One small call for many meetings.
+
+use std::collections::HashSet;
+use std::sync::atomic::AtomicBool;
+use std::time::{Duration, Instant};
+
+use rusqlite::{Connection, params};
+
+use crate::chat::Ask;
+use crate::db::{self, Result, split_lines};
+use crate::filing::{self, Folder};
+use crate::ui::fold;
+use crate::{ai, summary};
+
+/// Meetings per call. A series counts once.
+const BATCH: usize = 40;
+/// The import and the calendar go first, they know more about the meetings.
+const START: Duration = Duration::from_secs(20);
+const POLL: Duration = Duration::from_secs(5);
+/// After an error; nobody is waiting for this.
+const REST: Duration = Duration::from_secs(60 * 60);
+
+struct Due {
+    id: String,
+    series: Option<String>,
+    /// What the AI gets to see.
+    text: String,
+}
+
+/// Runs as long as the app. `done` is called after new suggestions.
+pub fn watch(conn: &mut Connection, ask: &Ask, done: impl Fn()) {
+    let mut next = Instant::now() + START;
+    loop {
+        std::thread::sleep(POLL);
+        // Summaries first: they are what a suggestion is based on.
+        if Instant::now() < next || !matches!(db::next_pending(conn), Ok(None)) {
+            continue;
+        }
+        match suggest(conn, ask) {
+            Ok(false) => {}
+            Ok(true) => done(),
+            Err(e) => {
+                eprintln!("Suggesting folders: {e}");
+                next = Instant::now() + REST;
+            }
+        }
+    }
+}
+
+/// Asks about one batch of meetings. Each is asked about only once, whatever comes out. `false`: nothing to do.
+fn suggest(conn: &mut Connection, ask: &Ask) -> Result<bool> {
+    // One meeting speaks for its series, and what was once said about a series holds for later meetings.
+    let inherited = conn.execute(
+        "INSERT INTO suggestions (meeting_id, folder_id, name, dismissed)
+         SELECT m.id, s.folder_id, s.name, max(s.dismissed) FROM meetings m
+             JOIN meetings o ON o.series = m.series JOIN suggestions s ON s.meeting_id = o.id
+         WHERE m.id NOT IN (SELECT meeting_id FROM suggestions) GROUP BY m.id",
+        [],
+    )? > 0;
+    let due = due(conn)?;
+    let mut seen = HashSet::new();
+    let batch: Vec<&Due> =
+        due.iter().filter(|d| d.series.as_ref().is_none_or(|s| seen.insert(s))).take(BATCH).collect();
+    if batch.is_empty() {
+        return Ok(inherited);
+    }
+    let folders = filing::folders(conn)?;
+    let suggested = suggested(conn)?;
+    let request = ai::Request {
+        system: include_str!("../prompts/folders.md"),
+        input: &(ai::block("own", &list_or_none(&own_domains(conn)?)) + &input(conn, &folders, &suggested, &batch)?),
+        model: "sonnet",
+        effort: "low",
+        mcp: None,
+    };
+    let answer = ask(&request, &AtomicBool::new(false), &mut |_| {})?;
+    let names = parse(&answer, batch.len()).ok_or("The AI did not answer in the agreed form.")?;
+    let tx = conn.transaction()?;
+    let mut known = suggested;
+    for (d, name) in batch.iter().zip(names) {
+        let (folder, name) = match name.and_then(|n| settle(&n, &folders, &mut known)) {
+            Some(Target::Folder(id)) => (Some(id), None),
+            Some(Target::New(name)) => (None, Some(name)),
+            None => (None, None),
+        };
+        for id in due.iter().filter(|o| o.id == d.id || o.series.is_some() && o.series == d.series).map(|o| &o.id) {
+            // The folder may be gone by now.
+            tx.execute(
+                "INSERT OR IGNORE INTO suggestions (meeting_id, folder_id, name)
+                 SELECT ?1, (SELECT id FROM folders WHERE id = ?2), ?3 FROM meetings WHERE id = ?1",
+                params![id, folder, name],
+            )?;
+        }
+    }
+    tx.commit()?;
+    Ok(true)
+}
+
+/// Meetings with a summary that are in no folder and were not asked about yet. A folder of the series and a choice
+/// of the user settle the matter without AI.
+fn due(conn: &Connection) -> Result<Vec<Due>> {
+    let own = own_domains(conn)?;
+    let clean = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ").replace('<', " ");
+    let short = |s: &str, max: usize| clean(s).chars().take(max).collect::<String>();
+    let mut q = conn.prepare(&format!(
+        "SELECT id, series, {}, {}, attendees, companies, tags, html, keywords
+         FROM meetings JOIN summaries ON meeting_id = id
+         WHERE html IS NOT NULL AND {} IS NULL AND NOT folder_by_user AND id NOT IN (SELECT meeting_id FROM suggestions)
+         ORDER BY started_at_ms DESC, id",
+        db::TITLE,
+        db::PLANNED,
+        db::FOLDER
+    ))?;
+    let rows = q.query_map([], |r| {
+        let (title, planned): (String, Option<String>) = (r.get(2)?, r.get(3)?);
+        let mut companies = split_lines(r.get(5)?);
+        companies.retain(|c| !own.contains(c));
+        let list = |l: Vec<String>, max| l.into_iter().take(max).collect::<Vec<_>>().join(", ");
+        let summary = summary::plain(&r.get::<_, String>(7)?);
+        let facts = [
+            ("Title", short(&title, 120)),
+            ("Calendar", short(&planned.filter(|p| *p != title).unwrap_or_default(), 120)),
+            ("Invited", short(&list(split_lines(r.get(4)?), 8), 200)),
+            ("Companies", short(&list(companies, 5), 120)),
+            ("Tags", short(&list(split_lines(r.get(6)?), 5), 80)),
+            ("Search terms", short(&r.get::<_, String>(8)?, 200)),
+            ("Summary", short(&summary, 350)),
+        ];
+        let text = facts.iter().filter(|(_, v)| !v.is_empty()).map(|(k, v)| format!("{k}: {v}\n")).collect();
+        Ok(Due { id: r.get(0)?, series: r.get(1)?, text })
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// Names of new folders that are still waiting for the user.
+fn suggested(conn: &Connection) -> Result<Vec<String>> {
+    let mut q = conn.prepare("SELECT DISTINCT name FROM suggestions WHERE name IS NOT NULL ORDER BY name")?;
+    Ok(q.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?)
+}
+
+fn input(conn: &Connection, folders: &[Folder], suggested: &[String], batch: &[&Due]) -> Result<String> {
+    let meetings = db::meetings(conn)?;
+    let line = |f: &Folder| {
+        let titles: Vec<&str> =
+            meetings.iter().filter(|m| m.folder == Some(f.id)).map(|m| m.title.as_str()).take(5).collect();
+        let titles = if titles.is_empty() { String::new() } else { format!(" (for example: {})", titles.join("; ")) };
+        format!("- {}{titles}", f.name)
+    };
+    let known = folders.iter().map(line).collect::<Vec<_>>().join("\n");
+    let batch: Vec<String> = batch.iter().enumerate().map(|(i, d)| format!("Meeting {}\n{}", i + 1, d.text)).collect();
+    Ok([("folders", known), ("suggested", list_or_none(suggested)), ("meetings", batch.join("\n"))]
+        .iter()
+        .map(|(tag, text)| ai::block(tag, if text.is_empty() { "(none)" } else { text }))
+        .collect())
+}
+
+/// The folder name for each of the `count` meetings. Entries that make no sense count as "no suggestion"; `None` if
+/// the whole answer is unusable.
+fn parse(answer: &str, count: usize) -> Option<Vec<Option<String>>> {
+    let json = answer.get(answer.find('[')?..=answer.rfind(']')?)?;
+    let entries: Vec<serde_json::Value> = serde_json::from_str(json).ok()?;
+    let mut names = vec![None; count];
+    for e in &entries {
+        let i = e["meeting"].as_u64().and_then(|n| usize::try_from(n).ok()?.checked_sub(1));
+        if let Some(slot) = i.and_then(|i| names.get_mut(i)) {
+            *slot = e["folder"].as_str().map(str::to_owned);
+        }
+    }
+    Some(names)
+}
+
+#[derive(Debug, PartialEq)]
+enum Target {
+    Folder(i64),
+    New(String),
+}
+
+/// Matches a name with the existing folders and those already suggested, so that no near duplicates arise.
+fn settle(name: &str, folders: &[Folder], known: &mut Vec<String>) -> Option<Target> {
+    let name = name.split_whitespace().collect::<Vec<_>>().join(" ");
+    let key = key(&name);
+    if key.is_empty() || name.chars().count() > 40 || name.contains(['<', '>', '{', '}', '\\']) {
+        return None;
+    }
+    if let Some(f) = folders.iter().find(|f| self::key(&f.name) == key) {
+        return Some(Target::Folder(f.id));
+    }
+    if let Some(same) = known.iter().find(|k| self::key(k) == key) {
+        return Some(Target::New(same.clone()));
+    }
+    known.push(name.clone());
+    Some(Target::New(name))
+}
+
+/// What a name has in common with its other spellings: "Nord-Wind GmbH & Co. KG" and "Nordwind" are the same.
+fn key(name: &str) -> String {
+    const LEGAL: [&str; 16] =
+        ["gmbh", "mbh", "ag", "kg", "ug", "ohg", "gbr", "se", "ev", "co", "inc", "ltd", "llc", "corp", "sarl", "bv"];
+    let folded = fold(name).replace("e.v.", "ev").replace("e. v.", "ev");
+    let words: Vec<&str> = folded.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
+    let mut rest = &words[..];
+    // Only at the end, and never the whole name.
+    while let [_, .., last] = rest
+        && LEGAL.contains(last)
+    {
+        rest = &rest[..rest.len() - 1];
+    }
+    rest.concat()
+}
+
+/// Key of the setting with the user's own domains, one per line.
+const OWN: &str = "own-domains";
+
+/// Known from the event itself. If the calendar never says who the user is, a domain found in more than half of the
+/// meetings with guests counts, as colleagues are invited most often.
+fn own_domains(conn: &Connection) -> Result<Vec<String>> {
+    let known = split_lines(db::setting(conn, OWN)?);
+    if !known.is_empty() {
+        return Ok(known);
+    }
+    let mut q = conn.prepare("SELECT companies FROM meetings WHERE companies <> ''")?;
+    let all: Vec<Vec<String>> = q.query_map([], |r| Ok(split_lines(r.get(0)?)))?.collect::<rusqlite::Result<_>>()?;
+    let mut domains = all.concat();
+    domains.sort();
+    domains.dedup();
+    domains.retain(|d| all.len() >= 5 && all.iter().filter(|m| m.contains(d)).count() * 2 > all.len());
+    Ok(domains)
+}
+
+fn list_or_none(list: &[String]) -> String {
+    if list.is_empty() { "(none)".into() } else { list.join("\n") }
+}
+
+pub fn remember_own_domain(conn: &Connection, domain: &str) -> Result<()> {
+    let mut own = split_lines(db::setting(conn, OWN)?);
+    if own.iter().any(|d| d == domain) {
+        return Ok(());
+    }
+    own.push(domain.to_owned());
+    db::set_setting(conn, OWN, Some(&own.join("\n")))
+}
+
+/// The company behind an address; `None` for mailboxes anyone can have.
+pub fn company(email: &str) -> Option<String> {
+    const ANYONE: [&str; 24] = [
+        "gmail.com",
+        "googlemail.com",
+        "outlook.com",
+        "outlook.de",
+        "hotmail.com",
+        "hotmail.de",
+        "live.com",
+        "live.de",
+        "msn.com",
+        "icloud.com",
+        "me.com",
+        "mac.com",
+        "yahoo.com",
+        "yahoo.de",
+        "gmx.de",
+        "gmx.net",
+        "gmx.at",
+        "gmx.ch",
+        "web.de",
+        "t-online.de",
+        "freenet.de",
+        "posteo.de",
+        "mailbox.org",
+        "proton.me",
+    ];
+    let domain = email.rsplit_once('@')?.1.trim().to_lowercase();
+    // Calendars that invite themselves as a guest.
+    let machine = domain.ends_with("calendar.google.com");
+    (domain.contains('.') && !machine && !ANYONE.contains(&domain.as_str())).then_some(domain)
+}
+
+/// The user does not want these suggestions, or does after all.
+pub fn dismiss(conn: &Connection, ids: &[String], dismissed: bool) -> Result<()> {
+    for id in ids {
+        conn.execute("UPDATE suggestions SET dismissed = ?2 WHERE meeting_id = ?1", params![id, dismissed])?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::filing::Scope;
+
+    fn setup(name: &str, count: i64) -> Connection {
+        let mut conn = db::open(&crate::hex::tests::temp_dir(name)).unwrap();
+        for i in 1..=count {
+            let id = format!("m{i}");
+            db::save(&mut conn, &db::tests::meeting(&id, i * 1000)).unwrap();
+            db::begin_summary(&conn, &id, 1).unwrap();
+            db::finish_summary(&mut conn, &id, "<p>Text</p>", Some(&format!("Titel {i}")), "", false).unwrap();
+        }
+        conn
+    }
+
+    fn answer(text: &str) -> Box<Ask> {
+        let text = text.to_owned();
+        Box::new(move |_, _, _| Ok(text.clone()))
+    }
+
+    fn open(conn: &Connection) -> Vec<(String, String)> {
+        let all = db::meetings(conn).unwrap().into_iter();
+        let mut open: Vec<_> = all.filter_map(|m| Some((m.id, m.suggested?))).collect();
+        open.sort();
+        open
+    }
+
+    fn pairs(list: &[(&str, &str)]) -> Vec<(String, String)> {
+        list.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect()
+    }
+
+    #[test]
+    fn the_user_and_the_series_come_before_the_ai() {
+        let mut conn = setup("vorschlag-vorrang", 7);
+        let garden = filing::create_folder(&conn, "Garten GmbH").unwrap();
+        // m1 filed by hand, m2 taken out on purpose, m3 through its series, m4 and m5 in a series without a folder.
+        filing::place(&mut conn, &["m1".into(), "m2".into()], Some(garden), Scope::Auto).unwrap();
+        filing::place(&mut conn, &["m2".into()], None, Scope::Auto).unwrap();
+        conn.execute("UPDATE meetings SET folder_by_user = 1 WHERE id = 'm2'", []).unwrap();
+        conn.execute("UPDATE meetings SET series = 'a' WHERE id = 'm3'", []).unwrap();
+        conn.execute("INSERT INTO series VALUES ('a', ?1)", [garden]).unwrap();
+        conn.execute("UPDATE meetings SET series = 'b' WHERE id IN ('m4', 'm5')", []).unwrap();
+        let ids: Vec<_> = due(&conn).unwrap().into_iter().map(|d| d.id).collect();
+        assert_eq!(ids, ["m7", "m6", "m5", "m4"]);
+
+        // m7, m6 and one for the series.
+        let ask = |r: &ai::Request, _: &AtomicBool, _: &mut dyn FnMut(ai::Event)| {
+            assert!(r.input.contains("- Garten GmbH (for example: Titel 3; Titel 1)"), "{}", r.input);
+            assert!(r.input.contains("Meeting 3") && !r.input.contains("Meeting 4"), "{}", r.input);
+            Ok(r#"Sure: [{"meeting":1,"folder":"garten"},{"meeting":2,"folder":null},{"meeting":3,"folder":"Nordwind"}]"#.into())
+        };
+        assert!(suggest(&mut conn, &ask).unwrap());
+        assert_eq!(open(&conn), pairs(&[("m4", "Nordwind"), ("m5", "Nordwind"), ("m7", "Garten GmbH")]));
+        let never = |_: &ai::Request, _: &AtomicBool, _: &mut dyn FnMut(ai::Event)| panic!("asked again");
+        assert!(!suggest(&mut conn, &never).unwrap());
+
+        // Dismissed for good, also for later meetings of the series.
+        dismiss(&conn, &["m4".into(), "m5".into()], true).unwrap();
+        let mut late = db::tests::meeting("m8", 8000);
+        late.title = "Later".into();
+        db::save(&mut conn, &late).unwrap();
+        conn.execute("UPDATE meetings SET series = 'b' WHERE id = 'm8'", []).unwrap();
+        suggest(&mut conn, &never).unwrap();
+        assert_eq!(open(&conn), pairs(&[("m7", "Garten GmbH")]));
+        dismiss(&conn, &["m4".into(), "m5".into()], false).unwrap();
+        assert_eq!(open(&conn).len(), 3);
+    }
+
+    #[test]
+    fn accepting_follows_the_series_rule_and_can_be_undone() {
+        let mut conn = setup("vorschlag-annehmen", 4);
+        conn.execute("UPDATE meetings SET series = 'b' WHERE id IN ('m1', 'm2')", []).unwrap();
+        let names = r#"[{"meeting":1,"folder":"Südwind"},{"meeting":2,"folder":"Süd-Wind AG"},{"meeting":3,"folder":"Nordwind"}]"#;
+        suggest(&mut conn, &*answer(names)).unwrap();
+        let all = open(&conn);
+        assert_eq!(all, pairs(&[("m1", "Nordwind"), ("m2", "Nordwind"), ("m3", "Südwind"), ("m4", "Südwind")]));
+        let undo = filing::accept(&mut conn, &all).unwrap().0;
+        assert!(open(&conn).is_empty());
+        let rule: i64 = conn.query_row("SELECT count(*) FROM series WHERE id = 'b'", [], |r| r.get(0)).unwrap();
+        assert_eq!((rule, filing::folders(&conn).unwrap().len()), (1, 2));
+        filing::undo(&mut conn, &undo).unwrap();
+        assert_eq!((open(&conn), filing::folders(&conn).unwrap().len()), (all, 0), "new folders go again as well");
+        // Once the folder exists, the suggestion means that one.
+        filing::create_folder(&conn, "NORDWIND").unwrap();
+        assert_eq!(open(&conn)[0].1, "NORDWIND");
+    }
+
+    #[test]
+    fn broken_answers_change_nothing() {
+        let mut conn = setup("vorschlag-kaputt", 2);
+        for broken in ["", "Sorry, I can’t.", "[{\"meeting\": 1", "] and [", "[1, 2"] {
+            assert!(suggest(&mut conn, &*answer(broken)).is_err(), "{broken}");
+            assert_eq!(due(&conn).unwrap().len(), 2, "asked again later");
+        }
+        // Single nonsense counts as no suggestion, and nothing is asked twice.
+        let long = "x".repeat(50);
+        let odd = format!(
+            r#"[{{"meeting":0,"folder":"A"}},{{"meeting":9,"folder":"B"}},{{"meeting":1,"folder":"{long}"}},7]"#
+        );
+        suggest(&mut conn, &*answer(&odd)).unwrap();
+        assert!(open(&conn).is_empty() && due(&conn).unwrap().is_empty());
+    }
+
+    #[test]
+    fn names_and_domains_are_matched() {
+        for same in ["Nordwind", "nord-wind", "Nordwind GmbH & Co. KG", "NORDWIND e.V."] {
+            assert_eq!(key(same), "nordwind", "{same}");
+        }
+        assert_ne!(key("Nordwind"), key("Nordwind Logistik"));
+        assert_eq!(key("AG"), "ag");
+        assert_eq!(company("a@Nordwind.example").as_deref(), Some("nordwind.example"));
+        // Without the user's own address, the domain in most meetings is the own company.
+        let conn = setup("domains", 5);
+        for (i, companies) in
+            ["own.example\na.example", "own.example", "own.example\nb.example", "a.example", "own.example"]
+                .iter()
+                .enumerate()
+        {
+            conn.execute("UPDATE meetings SET companies = ?2 WHERE id = ?1", params![format!("m{}", i + 1), companies])
+                .unwrap();
+        }
+        assert_eq!(own_domains(&conn).unwrap(), ["own.example"]);
+        assert!(due(&conn).unwrap().iter().all(|d| !d.text.contains("own.example")));
+        remember_own_domain(&conn, "me.example").unwrap();
+        assert_eq!(own_domains(&conn).unwrap(), ["me.example"]);
+        for nobody in ["a@gmail.com", "x@group.calendar.google.com", "anna", "a@localhost"] {
+            assert_eq!(company(nobody), None, "{nobody}");
+        }
+    }
+
+    /// Asks the real AI once. MEETY_LIVE_FOLDERS holds made-up meetings as JSON:
+    /// {"folders": {"Name": ["title", …]}, "meetings": [{"title", "planned", "invited", "companies", "summary", "want"}]}
+    #[test]
+    #[ignore]
+    fn live_suggestions() {
+        let path = std::env::var_os("MEETY_LIVE_FOLDERS").unwrap();
+        let data: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        let list = data["meetings"].as_array().unwrap();
+        let mut conn = setup("vorschlag-live", list.len() as i64);
+        let text = |m: &serde_json::Value, key: &str| m[key].as_str().unwrap_or_default().replace(", ", "\n");
+        for (i, m) in list.iter().enumerate() {
+            conn.execute(
+                "UPDATE meetings SET ai_title = ?2, event_title = nullif(?3, ''), attendees = ?4, companies = ?5 WHERE id = ?1",
+                params![format!("m{}", i + 1), m["title"].as_str(), m["planned"].as_str().unwrap_or_default(), text(m, "invited"), text(m, "companies")],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE summaries SET html = ?2 WHERE meeting_id = ?1",
+                params![format!("m{}", i + 1), format!("<p>{}</p>", m["summary"].as_str().unwrap())],
+            )
+            .unwrap();
+        }
+        for (f, (name, titles)) in data["folders"].as_object().unwrap().iter().enumerate() {
+            let folder = filing::create_folder(&conn, name).unwrap();
+            for (i, title) in titles.as_array().unwrap().iter().enumerate() {
+                let id = format!("f{f}-{i}");
+                db::save(&mut conn, &db::tests::meeting(&id, 1)).unwrap();
+                db::rename_meeting(&mut conn, &id, title.as_str().unwrap()).unwrap();
+                filing::place(&mut conn, &[id], Some(folder), Scope::Auto).unwrap();
+            }
+        }
+        suggest(&mut conn, &crate::jobs::ask_claude).unwrap();
+        let got = open(&conn);
+        let mut right = 0;
+        for (i, m) in list.iter().enumerate() {
+            let id = format!("m{}", i + 1);
+            let name = got.iter().find(|(g, _)| *g == id).map(|(_, n)| n.as_str());
+            let ok = name == m["want"].as_str();
+            right += ok as usize;
+            println!("{} {:?} -> {name:?}, wanted {}", if ok { "ok " } else { "BAD" }, m["title"], m["want"]);
+        }
+        println!("{right} of {}", list.len());
+    }
+}

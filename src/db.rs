@@ -144,6 +144,18 @@ const MIGRATIONS: &[&str] = &[
     -- What differs from the defaults.
     CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID;
 ",
+    "
+    -- Folder the AI suggests: an existing one, or the name of a new one. Neither: asked, but nothing fits.
+    -- A meeting with a row here is never asked about again.
+    CREATE TABLE suggestions (
+        meeting_id TEXT PRIMARY KEY REFERENCES meetings(id) ON DELETE CASCADE,
+        folder_id  INTEGER REFERENCES folders(id) ON DELETE SET NULL,
+        name       TEXT,
+        dismissed  INTEGER NOT NULL DEFAULT 0
+    );
+    -- Web domains of the guests' companies, one per line. NULL: not read from the event yet.
+    ALTER TABLE meetings ADD COLUMN companies TEXT;
+",
 ];
 
 /// A meeting as it comes from the source.
@@ -193,6 +205,8 @@ pub struct Meeting {
     pub series: Option<String>,
     /// Guests other than me.
     pub attendees: Vec<String>,
+    /// Name of the folder the AI suggests, as long as the meeting is in none and the user has not decided.
+    pub suggested: Option<String>,
 }
 
 /// Speaker key of the user's own microphone.
@@ -416,10 +430,10 @@ fn transcript_differs(tx: &Transaction, m: &NewMeeting) -> Result<bool> {
 }
 
 /// The displayed title: the user's own, else the AI's, else the event's, else the one from Hex.
-const TITLE: &str = "coalesce(user_title, ai_title, event_title, title)";
+pub const TITLE: &str = "coalesce(user_title, ai_title, event_title, title)";
 /// The title of the event, from the calendar or from Hex; placeholders made of app and time are none.
-const PLANNED: &str = "coalesce(event_title, CASE WHEN NOT default_title THEN title END)";
-const FOLDER: &str =
+pub const PLANNED: &str = "coalesce(event_title, CASE WHEN NOT default_title THEN title END)";
+pub const FOLDER: &str =
     "CASE WHEN folder_by_user THEN folder_id ELSE (SELECT folder_id FROM series WHERE id = meetings.series) END";
 
 pub fn split_lines(s: Option<String>) -> Vec<String> {
@@ -479,6 +493,7 @@ fn meeting(r: &Row) -> rusqlite::Result<Meeting> {
         series: r.get(13)?,
         attendees: split_lines(r.get(14)?),
         event_by_user: r.get(15)?,
+        suggested: r.get(16)?,
     })
 }
 
@@ -547,7 +562,11 @@ fn day_label(day: &str, weekday: usize, today: &str, yesterday: &str) -> String 
 /// All meetings, newest first.
 pub fn meetings(conn: &Connection) -> Result<Vec<Meeting>> {
     let mut q = conn.prepare(&format!(
-        "SELECT {MEETING_COLUMNS}, id, {TITLE}, {PLANNED}, {FOLDER}, tags, event_id, series, attendees, event_by_user
+        "SELECT {MEETING_COLUMNS}, id, {TITLE}, {PLANNED}, {FOLDER}, tags, event_id, series, attendees, event_by_user,
+             CASE WHEN {FOLDER} IS NULL AND NOT folder_by_user THEN
+                 (SELECT coalesce(f.name, s.name) FROM suggestions s
+                  LEFT JOIN folders f ON f.id = s.folder_id OR f.name = s.name
+                  WHERE s.meeting_id = meetings.id AND NOT s.dismissed LIMIT 1) END
          FROM meetings ORDER BY started_at_ms DESC, id"
     ))?;
     let rows = q.query_map([], meeting)?;
