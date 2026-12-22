@@ -99,6 +99,8 @@ impl State {
             let c = |s| hex(s).expect("valid color");
             let mut kit = Kit::from_palette(PaletteSeed { bg: c(bg), fg: c(fg), accent: c(accent) });
             kit.radius = Radius { xs: 6.0, sm: 8.0, md: 10.0, lg: 14.0, xl: 18.0 };
+            // Off by default; Escape then only takes the focus from the field in the popover.
+            kit.popover_escape = true;
             Rc::new(kit)
         };
         let mut s = State {
@@ -283,6 +285,13 @@ impl State {
     /// Scrolls the page that shows again to where it was.
     pub fn restore(&self, tx: &mut Tx) {
         if self.open.is_none() && self.chat.talk.is_none() { self.show_list(tx) } else { self.restore_talk(tx) }
+    }
+
+    /// Anything floats above the page: a popover, a picker, a menu or a name being edited.
+    pub fn floating(&self) -> bool {
+        let m = &self.manage;
+        let overlay = self.open.as_ref().is_some_and(|o| o.overlay.is_some());
+        overlay || m.picker.is_some() || m.menu.is_some() || m.connecting || m.renaming.is_some()
     }
 
     pub fn show_list(&self, tx: &mut Tx) {
@@ -989,5 +998,104 @@ pub mod tests {
             .replace("</i>", "</em>")
             .replace("<li>Öl<ul><li>Rapsöl</li></ul></li>", "<li>Öl</li><ul><li>Rapsöl</li></ul>");
         assert_eq!(out, expected);
+    }
+
+    #[test]
+    fn escape_closes_the_topmost_layer_first_and_nothing_stays_open() {
+        let (mut rt, dir, _say) = with_ai("esc");
+        let mut conn = db::open(&dir).unwrap();
+        let garden = filing::create_folder(&conn, "Garden").unwrap();
+        db::begin_summary(&conn, "m1", 1).unwrap();
+        db::finish_summary(&mut conn, "m1", "<p>One</p>", None, "", false).unwrap();
+        conn.execute("UPDATE summaries SET edited = 1", []).unwrap();
+        rt.update(|s, _| s.reload());
+        wait(&mut rt, |s| s.manage.folders.len() == 1);
+        let press = |rt: &mut Runtime<State>, key: Key, shift: bool| {
+            let mods = rune::Mods { cmd: matches!(key, Key::Command(_)), shift, ..Default::default() };
+            rt.key(KeyEvent { key, mods });
+            (0..3).for_each(|_| _ = rt.frame(1.0 / 60.0));
+        };
+        let click = |rt: &mut Runtime<State>, key: &str, right: bool| {
+            let (x, y) = rt.find(key).unwrap_or_else(|| panic!("{key} is there"));
+            if right {
+                rt.secondary_down(x, y);
+                rt.secondary_up(x, y);
+            } else {
+                rt.pointer_down(x, y);
+                rt.pointer_up(x, y);
+            }
+            (0..3).for_each(|_| _ = rt.frame(1.0 / 60.0));
+        };
+        let enter = |rt: &mut Runtime<State>| {
+            (0..20).for_each(|_| _ = rt.frame(1.0 / 60.0));
+            click(rt, "m1", false);
+            wait(rt, |s| s.open.as_ref().is_some_and(|o| matches!(o.summary, Some(Ok(_))) && o.transcript.is_some()));
+        };
+        // How each layer opens in a meeting, by click or key, some with the cursor in a text.
+        type Way<'a> = (&'a str, &'a dyn Fn(&mut Runtime<State>));
+        let ways: &[Way] = &[
+            ("folder", &|rt| click(rt, "pick-folder", false)),
+            ("folder, typed", &|rt| {
+                click(rt, "pick-folder", false);
+                press(rt, Key::Text("Ga".into()), false);
+            }),
+            ("tags", &|rt| press(rt, Key::Command('t'), true)),
+            ("event", &|rt| rt.update(|s, tx| s.pick(manage::Pick::Event, vec!["m1".into()], None, tx))),
+            ("series", &|rt| rt.update(|s, tx| s.pick(manage::Pick::Series, vec!["m1".into()], None, tx))),
+            ("speaker", &|rt| {
+                let line = rt.state.open.as_ref().unwrap().speaker_anchor();
+                if !rt.state.transcript_open {
+                    press(rt, Key::Command('t'), false);
+                }
+                click(rt, &line, false);
+            }),
+            ("again", &|rt| press(rt, Key::Command('r'), false)),
+            ("again, while writing", &|rt| {
+                click(rt, crate::detail::DOC, false);
+                assert!(rt.state.open.as_ref().unwrap().doc.focused);
+                press(rt, Key::Command('r'), false);
+            }),
+            ("again, while asking", &|rt| {
+                press(rt, Key::Command('j'), false);
+                press(rt, Key::Command('r'), false);
+            }),
+            ("menu", &|rt| click(rt, &format!("folder-{garden}"), true)),
+            ("calendar", &|rt| rt.update(|s, _| s.manage.connecting = true)),
+            ("folder name", &|rt| press(rt, Key::Command('n'), true)),
+        ];
+        for (name, way) in ways {
+            enter(&mut rt);
+            assert!(!rt.state.floating(), "{name}: nothing is open at first");
+            way(&mut rt);
+            (0..3).for_each(|_| _ = rt.frame(1.0 / 60.0));
+            assert!(rt.state.floating(), "{name}: opens");
+            press(&mut rt, Key::Escape, false);
+            assert!(!rt.state.floating() && rt.state.open.is_some(), "{name}: closes, the meeting stays");
+            // Whoever was writing is back in the text and leaves that first.
+            let open = rt.state.open.as_ref().unwrap();
+            if open.doc.focused || open.draft.focused {
+                press(&mut rt, Key::Escape, false);
+            }
+            assert!(rt.state.open.is_some(), "{name}: leaving the text does not leave the meeting");
+            press(&mut rt, Key::Escape, false);
+            assert!(rt.state.open.is_none(), "{name}: then the meeting closes");
+
+            // Leaving any other way closes everything as well.
+            enter(&mut rt);
+            way(&mut rt);
+            rt.update(|s, tx| s.go(manage::Place::All, tx));
+            enter(&mut rt);
+            assert!(!rt.state.floating(), "{name}: opened again, nothing is open");
+            rt.update(|s, tx| s.back(tx));
+            rt.frame(1.0 / 60.0);
+        }
+        // On the home page: first the picker, then the selection.
+        press(&mut rt, Key::Down, false);
+        press(&mut rt, Key::Down, true);
+        press(&mut rt, Key::Command('o'), false);
+        press(&mut rt, Key::Escape, false);
+        assert_eq!((rt.state.floating(), rt.state.manage.marked.len()), (false, 2));
+        press(&mut rt, Key::Escape, false);
+        assert!(rt.state.manage.marked.is_empty());
     }
 }

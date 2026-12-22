@@ -41,6 +41,7 @@ impl State {
             return;
         }
         self.settings = Some(Settings::default());
+        self.dismiss();
         self.check_account();
         let Some(back) = &self.back else { return };
         let app = back.app.clone();
@@ -58,6 +59,7 @@ impl State {
         tx.instant();
         self.save_template();
         self.settings = None;
+        self.dismiss();
         self.restore(tx);
     }
 

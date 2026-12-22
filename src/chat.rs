@@ -642,6 +642,7 @@ impl State {
     /// Closes the open chat; it stays among the earlier ones.
     pub fn close_talk(&mut self, tx: &mut Tx) {
         tx.instant();
+        self.dismiss();
         match &mut self.open {
             Some(open) => (open.talk, open.talk_shown, open.to_talk) = (None, false, None),
             None => {
@@ -700,15 +701,13 @@ pub fn on_key(_: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
 }
 
 fn field_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
-    if ev.key != Key::Escape {
-        return false;
-    }
-    // Nothing written: straight back, without a stop to leave the field.
-    tx.blur();
-    if s.draft().text.trim().is_empty() && s.talk().is_some() {
+    // Nothing written: straight back, without a stop to leave the field. A popover above closes first.
+    let back = ev.key == Key::Escape && s.draft().text.trim().is_empty() && s.talk().is_some() && !s.floating();
+    if back {
+        tx.blur();
         s.back(tx);
     }
-    true
+    back
 }
 
 // Views

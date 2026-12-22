@@ -50,17 +50,17 @@ pub struct Manage {
     /// Multiple selection on the home page.
     pub marked: HashSet<String>,
     /// Name being edited: `Some(None)` creates a new folder.
-    renaming: Option<Option<i64>>,
+    pub renaming: Option<Option<i64>>,
     folder_name: TextEdit,
     pub picker: Option<Picker>,
-    menu: Option<(MenuFor, f32, f32)>,
+    pub menu: Option<(MenuFor, f32, f32)>,
     note: Option<Note>,
     /// Folder that dragged meetings are hovering over.
     drop_on: Option<i64>,
     /// `None`: not known yet.
     access: Option<Access>,
     /// The explanation next to "Connect calendar" is open.
-    connecting: bool,
+    pub connecting: bool,
     /// The macOS dialog is waiting for an answer.
     asking: bool,
 }
@@ -100,7 +100,7 @@ pub enum Anchor {
 }
 
 #[derive(Clone)]
-enum MenuFor {
+pub enum MenuFor {
     Meetings(Vec<String>),
     Folder(i64),
 }
@@ -143,6 +143,15 @@ enum Act {
 }
 
 impl State {
+    /// Closes whatever floats above the page. It belongs to the page, so it goes when the page does.
+    pub fn dismiss(&mut self) {
+        let m = &mut self.manage;
+        (m.picker, m.menu, m.renaming, m.connecting) = (None, None, None, false);
+        if let Some(open) = &mut self.open {
+            open.overlay = None;
+        }
+    }
+
     pub fn folder(&self, id: Option<i64>) -> Option<&Folder> {
         self.manage.folders.iter().find(|f| Some(f.id) == id)
     }

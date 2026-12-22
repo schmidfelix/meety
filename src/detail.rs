@@ -7,8 +7,8 @@ use std::rc::Rc;
 use std::sync::atomic::Ordering;
 
 use rune::{
-    Block, Color, El, Icon, InlineImage, Key, KeyEvent, LineLayout, Mark, Pixels, RichStyle, Span, TextEdit, Tx, col,
-    el, row, text, text_input,
+    Block, Color, El, Icon, InlineImage, KeyEvent, LineLayout, Mark, Pixels, RichStyle, Span, TextEdit, Tx, col, el,
+    row, text, text_input,
 };
 use rune_kit::{
     Button, ButtonVariant, Callout, ControlSize, IconButton, IconButtonVariant, Kit, Placement, Popover, Spinner,
@@ -162,6 +162,11 @@ impl Open {
         }
     }
 
+    #[cfg(test)]
+    pub fn speaker_anchor(&self) -> String {
+        format!("speaker-{}", self.lines().iter().find(|l| l.key != db::ME).unwrap().seq)
+    }
+
     fn lines(&self) -> &[Segment] {
         self.transcript.as_ref().and_then(|t| t.as_ref().ok()).map_or(&[], |t| &t.lines)
     }
@@ -192,6 +197,7 @@ impl State {
     /// Leaves the open meeting; unsaved changes are sent off first.
     pub fn close(&mut self) {
         self.save();
+        self.dismiss();
         self.open = None;
     }
 
@@ -465,10 +471,6 @@ fn doc_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         return true;
     }
     let Some(open) = &mut s.open else { return false };
-    if ev.key == Key::Escape {
-        tx.blur();
-        return true;
-    }
     if summary::before_key(&mut open.doc, &mut open.ai, ev) {
         s.doc_edited(tx);
         return true;
