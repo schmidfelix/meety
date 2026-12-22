@@ -47,6 +47,7 @@ const LIST: &str = "home";
 const LINE_STEP: f64 = 66.0;
 /// Duration of the motion with which a view appears after a click.
 const OPEN_SECONDS: f32 = 0.11;
+const CARD_RADIUS: f32 = 12.0;
 /// For color changes such as the selection in the sidebar.
 pub const QUICK: Spring = Spring::new(0.1, 0.0);
 pub const BODY: TextStyle = TextStyle::new(14.0, 400.0).lh(22.0);
@@ -733,6 +734,20 @@ fn meeting_row(m: &Meeting, chosen: bool, folder: Option<El>, k: &Kit) -> El {
     let line = list_row(&glyphs::FILE_TEXT, m.title.clone(), facts, folder, &m.time, chosen, k)
         .on_press(move |s: &mut State, tx: &mut Tx| s.row_pressed(id.clone(), tx));
     col().w_full().child(manage::row_actions(line, m))
+}
+
+/// Frame around rows that lie edge to edge between straight lines.
+pub fn card(k: &Kit) -> El {
+    // A border takes no space of its own, so the padding keeps the rows off it.
+    col().w_full().mt(10.0).radius(CARD_RADIUS).border(1.0, k.c.border_muted).padding(1.0)
+}
+
+/// Clickable row in a `card`. Its surface fills the row; only at the ends of the card does it round, inside the frame.
+pub fn card_row(line: El, first: bool, last: bool, k: &Kit) -> El {
+    let round = |end: bool| if end { CARD_RADIUS - 1.0 } else { 0.0 };
+    let (top, bottom) = (round(first), round(last));
+    // The ring lies inside, or the frame and the next row would cover it.
+    k.focus_ring(k.interactive(line.role("button").focusable(true)), 2.0, -2.0).corners([top, top, bottom, bottom])
 }
 
 pub fn list_row(

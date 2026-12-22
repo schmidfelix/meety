@@ -4,7 +4,7 @@ use rune::{El, Tx, col, el, icon, row, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, Kit, TextArea, TextInput, glyphs};
 use serde::{Deserialize, Serialize};
 
-use crate::ui::{BODY, State};
+use crate::ui::{BODY, State, card, card_row};
 use crate::unsaved::Place;
 
 pub const KEY: &str = "questions";
@@ -104,7 +104,7 @@ impl State {
 
 /// The list in the settings.
 pub fn section(s: &State, editing: Option<&Editing>, k: &Kit) -> El {
-    let mut card = col().w_full().mt(10.0).radius(12.0).border(1.0, k.c.border_muted);
+    let mut card = card(k);
     for (i, q) in s.questions.iter().enumerate() {
         let editing = editing.filter(|(open, ..)| *open == i);
         card = card.child(line(i, q, editing, k).key(format!("question-{i}")));
@@ -133,16 +133,13 @@ fn line(i: usize, q: &Question, editing: Option<&Editing>, k: &Kit) -> El {
         .px(14.0)
         .py(10.0)
         .gap(12.0)
-        .radius(12.0)
         .center_y()
-        .role("button")
         .label(title.to_owned())
-        .focusable(true)
         .child(names)
         .child(icon(arrow, 14.0).color(k.c.icon_muted));
-    let head = k
-        .focus_ring(k.interactive(head), 2.0, 0.0)
-        .on_press(move |s: &mut State, tx: &mut Tx| s.edit_question(Some(i), tx));
+    // Never the last one: the button to add another follows.
+    let head =
+        card_row(head, i == 0, false, k).on_press(move |s: &mut State, tx: &mut Tx| s.edit_question(Some(i), tx));
     let Some((_, name, question)) = editing else { return col().w_full().child(head) };
     let name = TextInput::new(name)
         .label("Name")
@@ -173,7 +170,7 @@ fn line(i: usize, q: &Question, editing: Option<&Editing>, k: &Kit) -> El {
     col()
         .w_full()
         .child(head)
-        .child(col().key("edit").w_full().px(14.0).pb(12.0).gap(8.0).child(name).child(field).child(foot))
+        .child(col().key("edit").w_full().px(14.0).pt(4.0).pb(12.0).gap(8.0).child(name).child(field).child(foot))
 }
 
 #[cfg(test)]

@@ -12,7 +12,7 @@ use crate::connectors::{self, Chosen, SERVICES, Status};
 use crate::db;
 use crate::manage;
 use crate::questions::{self, Editing};
-use crate::ui::{BODY, State, TITLE, scroller};
+use crate::ui::{BODY, State, TITLE, card, card_row, scroller};
 use crate::unsaved::{self, Place};
 
 /// Saves this long after the last keystroke.
@@ -286,8 +286,7 @@ pub fn page(s: &State, settings: &Settings, k: &Rc<Kit>) -> El {
             .build(k)
             .key(key.to_owned())
     };
-    let card = || col().w_full().mt(10.0).radius(12.0).border(1.0, k.c.border_muted);
-    let mut prompts = card();
+    let mut prompts = card(k);
     for i in 0..PROMPTS.len() {
         if i > 0 {
             prompts = prompts.child(el().w_full().h(1.0).fill(k.c.border_muted));
@@ -295,7 +294,7 @@ pub fn page(s: &State, settings: &Settings, k: &Rc<Kit>) -> El {
         prompts = prompts.child(template(settings, i, k).key(format!("prompt-{i}")));
     }
     let line = |content: El, action: Option<El>| {
-        card().child(
+        card(k).child(
             row().w_full().px(14.0).py(10.0).gap(12.0).center_y().child(content.grow(1.0).min_w(0.0)).children(action),
         )
     };
@@ -402,7 +401,7 @@ fn services(settings: &Settings, k: &Kit) -> El {
             .child(text(state.to_owned()).font(k.ty.ui).color(k.c.text_muted).wrap());
         row().w_full().px(14.0).py(10.0).gap(12.0).center_y().child(names).children(button)
     };
-    let mut card = col().w_full().mt(10.0).radius(12.0).border(1.0, k.c.border_muted);
+    let mut card = card(k);
     for (i, service) in SERVICES.iter().enumerate() {
         let on = settings.services.as_ref().is_some_and(|chosen| chosen.contains_key(service.name));
         let found = settings.found.as_ref().and_then(|found| found.as_ref().ok()).map(|found| &found[i]);
@@ -483,15 +482,12 @@ fn template(settings: &Settings, i: usize, k: &Kit) -> El {
         .px(14.0)
         .py(10.0)
         .gap(12.0)
-        .radius(12.0)
         .center_y()
-        .role("button")
         .label(name)
-        .focusable(true)
         .child(names)
         .child(icon(arrow, 14.0).color(k.c.icon_muted));
-    let head =
-        k.focus_ring(k.interactive(head), 2.0, 0.0).on_press(move |s: &mut State, tx: &mut Tx| s.edit_template(i, tx));
+    let head = card_row(head, i == 0, i + 1 == PROMPTS.len() && editing.is_none(), k)
+        .on_press(move |s: &mut State, tx: &mut Tx| s.edit_template(i, tx));
     let Some(edit) = editing else { return col().w_full().child(head) };
     let field = TextArea::new(edit)
         .width(None)
@@ -519,7 +515,7 @@ fn template(settings: &Settings, i: usize, k: &Kit) -> El {
         .build(k)
         .key("reset");
     let foot = row().w_full().gap(12.0).pt(8.0).center_y().child(hint.font(k.ty.ui).wrap().grow(1.0)).child(reset);
-    col().w_full().child(head).child(col().key("edit").w_full().px(14.0).pb(12.0).child(field).child(foot))
+    col().w_full().child(head).child(col().key("edit").w_full().px(14.0).pt(4.0).pb(12.0).child(field).child(foot))
 }
 
 #[cfg(test)]
