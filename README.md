@@ -85,7 +85,7 @@ While Hex records, a small capsule with the time stays above all windows, also w
 
 ### Before a call
 
-One minute before an event with guests or a link to a call, the capsule offers "Join & record", "Join" and "Not now". Joining opens the link in your browser, recording uses the notes and the folder of that event. Under "Before a call" in the settings you can choose five minutes or turn it off.
+One minute before an event with guests or a link to a call, the capsule offers "Join & record", "Join" and "Not now". Joining opens the link in your browser, recording uses the notes and the folder of that event. The same is on the page of the event, and as "Join & record" in "Coming up" from ten minutes before the start. Under "Before a call" in the settings you can choose five minutes or turn it off.
 
 - Nothing starts, stops or opens without a click. The reminder makes no sound, never takes the focus, comes once per event, also after a restart or if the event is in several calendars, and goes five minutes after the start.
 - **While something is being recorded**, it says "Next call" without the name, as your screen may be shared. "Join" leaves the recording alone; "Stop, then record the next" ends it, and the next one begins once Hex has transcribed the last.

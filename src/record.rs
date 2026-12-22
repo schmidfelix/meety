@@ -8,6 +8,7 @@ use rune::{El, Icon, KeyEvent, MenuItem, TextEdit, Tx, WakeKey, col, el, row, te
 use rune_kit::{Button, ButtonVariant, Callout, ControlSize, Kit, Spinner};
 
 use crate::calendar;
+use crate::call;
 use crate::db::{Segment, Transcript};
 use crate::detail::{DOC, NOTES, Open, line_icon};
 use crate::hud;
@@ -430,18 +431,22 @@ fn chip(k: &Kit, content: Vec<El>) -> El {
 /// Always at the same place in the toolbar: what is being recorded, or the button to begin.
 pub fn toolbar(s: &State, k: &Kit) -> Option<El> {
     let small = |label: &str| Button::new(label).variant(ButtonVariant::Neutral).control_size(ControlSize::Small);
+    let page = s.open.as_ref().filter(|o| live::is_event(&o.id) && s.settings.is_none());
+    // Whatever is said now is not the meeting of another day.
+    let event = page.and_then(|o| Some(o.event.as_ref().filter(|u| u.day.is_none())?.event.clone()));
+    let join = event.as_ref().and_then(|e| call::join_button(s, e, k));
+    let beside = |el: El| row().gap(6.0).center_y().children(join).child(el);
     let Some(r) = &s.record.current else {
         // On a page of its own it would only distract; ⌘N works there as well.
         let home = s.open.is_none() && s.settings.is_none();
         let starting = s.record.starting.is_some();
-        let event = s.open.as_ref().filter(|o| live::is_event(&o.id) && s.settings.is_none());
-        // Whatever is said now is not the meeting of another day.
-        let event = event.and_then(|o| Some(o.event.as_ref().filter(|u| u.day.is_none())?.event.clone()));
+        let call = event.as_ref().is_some_and(|e| calendar::join_link(e).is_some());
         return ((home || event.is_some()) && s.back.is_some()).then(|| {
             let due = s.due().filter(|_| !starting && home);
             let label = match due {
                 Some(event) => format!("Record {}", event.title),
-                None => if starting { "Starting…" } else { "Record" }.into(),
+                None if starting => "Starting…".into(),
+                None => if call { "Join & record" } else { "Record" }.into(),
             };
             let label = text(label).font(k.ty.ui_medium).color(k.c.text_base).truncate().shrink();
             let chip = chip(k, vec![dot(k), label]).max_w(240.0).key("record");
@@ -452,6 +457,10 @@ pub fn toolbar(s: &State, k: &Kit) -> Option<El> {
                     .on_press(|s: &mut State, tx: &mut Tx| s.record(tx));
             }
             match event {
+                Some(event) if call => beside(
+                    chip.help("Open the call in your browser and record it")
+                        .on_press(move |s: &mut State, tx: &mut Tx| s.join_and_record(&event, tx)),
+                ),
                 Some(event) => chip
                     .help("Record this meeting")
                     .on_press(move |s: &mut State, tx: &mut Tx| s.record_event(&event, tx)),
@@ -468,7 +477,7 @@ pub fn toolbar(s: &State, k: &Kit) -> Option<El> {
     };
     if !here {
         let line = chip(k, state).key("recording").label("Show the recording").help("Show the recording  ⌘N");
-        return Some(line.on_press(|s: &mut State, tx: &mut Tx| s.record(tx)));
+        return Some(beside(line.on_press(|s: &mut State, tx: &mut Tx| s.record(tx))));
     }
     let line = row().gap(7.0).px(10.0).center_y().key("recording").children(state);
     let stop = s.record.elapsed(&r.id).map(|_| {

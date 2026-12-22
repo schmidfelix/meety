@@ -163,6 +163,17 @@ fn sync(conn: &Connection, hex: &Hex) -> (i64, bool, std::result::Result<bool, S
     (minutes, replace, reminds)
 }
 
+/// Opens the call of an event, wherever it is shown. `None` if it has no link, or one is in it already.
+pub fn join_button(s: &State, event: &Event, k: &Kit) -> Option<El> {
+    calendar::join_link(event).filter(|_| !s.records(event))?;
+    let of = event.clone();
+    let button = Button::new("Join").variant(ButtonVariant::Neutral).control_size(ControlSize::Small);
+    let button = button.on_press(move |s: &mut State, tx: &mut Tx| s.join(&of, tx)).build(k);
+    let button =
+        button.label(format!("Join “{}”", event.title)).help("Open the call in your browser, without recording");
+    Some(button.key(format!("join-{}", event.id)))
+}
+
 impl State {
     pub fn remind(&mut self, due: Vec<Event>) {
         self.calls.answered.retain(|(id, start)| due.iter().any(|e| e.is(id) && e.start_ms == *start));
@@ -245,18 +256,21 @@ impl State {
         self.record.current.as_ref().filter(|r| r.status != Status::Transcribing)
     }
 
+    /// What is being recorded is this event.
+    fn records(&self, e: &Event) -> bool {
+        self.recording().is_some_and(|r| {
+            let titled = r.title.as_ref().is_some_and(|t| calendar::names(t, &e.title));
+            titled || self.today.recorded.iter().any(|(id, of)| e.is(id) && *of == r.id)
+        })
+    }
+
     pub fn call_prompt(&self) -> Option<Prompt> {
         let recording = self.recording();
         if self.calls.waiting.is_some() && recording.is_none() {
             return Some(Prompt::Waiting { starting: self.record.starting.is_some() });
         }
-        let is_it = |e: &Event| {
-            let titled = |r: &live::Recording| r.title.as_ref().is_some_and(|t| calendar::names(t, &e.title));
-            let made_for = |r: &live::Recording| self.today.recorded.iter().any(|(id, of)| e.is(id) && *of == r.id);
-            recording.is_some_and(|r| titled(r) || made_for(r))
-        };
         let open = |e: &&Event| !self.calls.answered.iter().any(|(id, start)| e.is(id) && *start == e.start_ms);
-        let event = self.calls.due.iter().filter(open).find(|e| !is_it(e))?;
+        let event = self.calls.due.iter().filter(open).find(|e| !self.records(e))?;
         Some(Prompt::Call { event: event.clone(), recording: recording.is_some() })
     }
 
@@ -504,6 +518,54 @@ mod tests {
         assert!(asked(&hex).contains("record|--json|--title=Beet a planen|"));
         assert!(rt.state.calls.waiting.is_none() && rt.state.call_prompt().is_none());
         assert_eq!(rt.state.today.recorded.get("a").map(String::as_str), Some("7-2"));
+    }
+
+    #[test]
+    fn a_call_can_be_joined_where_its_event_is_shown() {
+        let (mut rt, _dir, _ai) = opened("anruf-zeile", "Beet");
+        let hex = fake("anruf-zeile-hex");
+        answer(&hex, 0, r#"{"version":6,"status":"done","changed":true,"id":"7-2"}"#);
+        rt.state.back.as_mut().unwrap().hex = hex.clone();
+        let soon = |id: &str, minutes, link: bool| {
+            let mut u = crate::today::tests::upcoming(id, "");
+            u.event = Event { link: link.then(|| MEET.into()), ..event(id, minutes) };
+            u.near = minutes < 10;
+            u
+        };
+        rt.set_viewport((1080.0, 720.0), 1.0);
+        let show = |rt: &mut Runtime<State>, list: Vec<crate::briefing::Upcoming>| {
+            rt.update(|s, tx| {
+                s.today.list = list;
+                s.back(tx);
+            });
+            rt.frame(1.0 / 60.0);
+        };
+        let has = |rt: &Runtime<State>, key: &str| rt.find(key).is_some();
+        show(&mut rt, vec![soon("a", 60, true), soon("b", 90, true)]);
+        assert!(!has(&rt, "join-record-a") && !has(&rt, "join-a") && has(&rt, "record-a"), "not yet");
+        show(&mut rt, vec![soon("a", 1, false)]);
+        assert!(!has(&rt, "join-record-a") && has(&rt, "record-a"), "no link");
+        show(&mut rt, vec![soon("a", 1, true), soon("b", 2, true)]);
+        assert!(has(&rt, "join-record-a") && !has(&rt, "record-a") && !has(&rt, "join-record-b"));
+
+        // Its page has both. During another recording one can only join.
+        let next = soon("a", 1, true);
+        rt.update(|s, tx| s.open_event(&next.event, tx));
+        rt.frame(1.0 / 60.0);
+        assert!(has(&rt, "join-a") && has(&rt, "record"));
+        recorded(&mut rt, "7-1", "Etwas anderes", Status::Recording);
+        rt.frame(1.0 / 60.0);
+        assert!(has(&rt, "join-a") && !has(&rt, "record"));
+        show(&mut rt, vec![next]);
+        assert!(has(&rt, "join-a") && !has(&rt, "join-record-a"));
+        recorded(&mut rt, "7-1", "Etwas anderes", Status::Finished);
+        rt.frame(1.0 / 60.0);
+        crate::steps::tests::click(&mut rt, "join-record-a");
+        wait(&mut rt, |s| s.record.is_current("7-2"));
+        assert!(asked(&hex).contains("record|--json|--title=Beet a planen|"));
+        rt.update(|s, tx| s.back(tx));
+        rt.frame(1.0 / 60.0);
+        assert!(!has(&rt, "join-a"), "one is in it");
     }
 
     #[test]

@@ -3,12 +3,13 @@
 use std::collections::HashMap;
 
 use rune::{El, TextStyle, Tx, col, icon, row, text};
-use rune_kit::{Kit, glyphs};
+use rune_kit::{Button, ButtonVariant, ControlSize, Kit, glyphs};
 
 use crate::briefing::{Point, Upcoming};
+use crate::calendar::{self, Event};
 use crate::detail::NOTES;
 use crate::ui::{BODY, State, clock};
-use crate::{manage, record, summary};
+use crate::{call, manage, record, summary};
 
 /// A window this low has no room for lists above what matters.
 pub const LOW: f32 = 520.0;
@@ -156,13 +157,32 @@ fn event(s: &State, u: &Upcoming, open: bool, now: bool, width: f32, k: &Kit) ->
             s.today.unfolded.insert(key.clone(), !open);
         })
     });
+    // One that is on or about to begin has a call to join, all others only the circle.
+    let call = now && (u.running || u.near) && calendar::join_link(&u.event).is_some();
     let of = u.event.clone();
+    let join = |s: &mut State, of: &Event, tx: &mut Tx| s.join_and_record(of, tx);
+    let what = format!("Join and record “{}”", u.event.title);
     let record = (s.record.idle() && u.day.is_none()).then(|| {
+        if call && width >= ROOMY {
+            return Button::new("Join & record")
+                .variant(ButtonVariant::Neutral)
+                .control_size(ControlSize::Small)
+                .on_press(move |s: &mut State, tx: &mut Tx| join(s, &of, tx))
+                .build(k)
+                .label(what)
+                .help("Open the call in your browser and record it")
+                .key(format!("join-record-{id}"));
+        } else if call {
+            return manage::small(&record::RECORD, "Join and record this meeting", &format!("join-record-{id}"), k)
+                .label(what)
+                .on_press(move |s: &mut State, tx: &mut Tx| join(s, &of, tx));
+        }
         manage::small(&record::RECORD, "Record this meeting", &format!("record-{id}"), k)
             .label(format!("Record “{}”", u.event.title))
             .on_press(move |s: &mut State, tx: &mut Tx| s.record_event(&of, tx))
     });
     let record = record.map(|r| if now { r } else { r.group_opacity(0.0, 1.0) });
+    let record = record.or_else(|| call.then(|| call::join_button(s, &u.event, k)).flatten());
     let line = row().hover_group().w_full().gap(4.0).center_y().child(line).children(fold).children(record);
     let points = points(u).iter().enumerate().filter(|_| open);
     let points = points.map(|(i, p)| point(s, u, i, p, width, k).pl(HOURS));
@@ -219,7 +239,7 @@ pub fn point(s: &State, u: &Upcoming, i: usize, p: &Point, width: f32, k: &Kit) 
 pub mod tests {
     use super::*;
     use crate::briefing::Source;
-    use crate::calendar::Event;
+
     use crate::detail::Open;
     use crate::ui::tests::{opened, wait};
     use crate::{db, manage::Place};
