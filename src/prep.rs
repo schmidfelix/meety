@@ -171,13 +171,15 @@ impl State {
         let Some(open) = &mut self.open else { return };
         let doc = &mut open.doc;
         doc.set_caret(doc.text.len());
-        if !doc.text.is_empty() && !doc.text.ends_with('\n') {
+        // Always a line of its own below what is written, wherever the caret was; the next words get their own as well.
+        if !doc.text.rsplit('\n').next().unwrap_or_default().trim().is_empty() {
             doc.insert("\n");
         }
         if !matches!(doc.current_block(), Block::Bullet(_)) {
             doc.toggle_block(Block::Bullet(0));
         }
         doc.insert(point);
+        doc.insert("\n");
         self.doc_edited(tx);
         tx.focus(DOC, false);
     }
@@ -383,14 +385,14 @@ mod tests {
         tap(&mut rt, "event-a");
         wait(&mut rt, |s| page(s).1 == "Ask for the price");
         tap(&mut rt, "take-0");
-        assert_eq!(page(&rt.state).1, "Ask for the price\nOne thing");
+        assert_eq!(page(&rt.state).1, "Ask for the price\nOne thing\n");
         // The briefing changes, the notes do not.
         rt.update(|s, _| {
             let mut list = events();
             list[0].points[0].text = "Another thing".into();
             s.set_today(list);
         });
-        assert_eq!(page(&rt.state).1, "Ask for the price\nOne thing");
+        assert_eq!(page(&rt.state).1, "Ask for the price\nOne thing\n");
         assert_eq!(rt.state.open.as_ref().unwrap().event.as_ref().unwrap().points[0].text, "Another thing");
 
         rt.update(|s, tx| _ = s.ask_for("What was open?".into(), tx));
@@ -402,7 +404,9 @@ mod tests {
         rt.state.back.as_ref().unwrap().store.flush();
         let rows = rows(&dir);
         assert_eq!((rows.len(), &*rows[0].0), (1, "r1"));
-        assert!(rows[0].1.contains("One thing!") && rows[0].2.as_ref().unwrap().contains("One thing<"), "{rows:?}");
+        let words = |html: &str| crate::summary::plain(html).split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(words(&rows[0].1).ends_with("One thing !"), "{rows:?}");
+        assert!(words(rows[0].2.as_ref().unwrap()).ends_with("One thing"), "{rows:?}");
         let conn = db::open(&dir).unwrap();
         let chat: String = conn.query_row("SELECT meeting_id FROM chats", [], |r| r.get(0)).unwrap();
         assert_eq!(chat, "r1");
@@ -410,6 +414,49 @@ mod tests {
         rt.frame(1.0 / 60.0);
         tap(&mut rt, "event-a");
         assert_eq!(page(&rt.state).0, "r1", "the event leads to its recording");
+    }
+
+    #[test]
+    fn a_point_never_sticks_to_what_the_user_writes() {
+        let (mut rt, _dir) = start("prep-point");
+        tap(&mut rt, "event-a");
+        let bullets = |s: &State| {
+            let doc = &s.open.as_ref().unwrap().doc;
+            doc.paragraphs().iter().map(|p| matches!(p.block, Block::Bullet(_))).collect::<Vec<_>>()
+        };
+        let mut take = |text: &str, list: bool, caret: usize| {
+            rt.update(|s, tx| {
+                let mut doc = crate::summary::load("");
+                doc.set_selection(0, 0);
+                doc.insert(text);
+                doc.set_selection(0, text.len());
+                if list {
+                    doc.set_block(Block::Bullet(0));
+                }
+                doc.toggle_mark(rune::Mark::Bold);
+                doc.set_caret(caret);
+                s.open.as_mut().unwrap().doc = doc;
+                s.take_point("One thing", tx);
+            });
+            write(&mut rt, "mine");
+            rt.update(|s, tx| s.take_point("Another", tx));
+            write(&mut rt, "x");
+            let doc = &rt.state.open.as_ref().unwrap().doc;
+            assert!(!doc.has_mark(&rune::Mark::Bold), "{text:?}");
+            (page(&rt.state).1.to_owned(), bullets(&rt.state))
+        };
+        let end = "One thing\nmine\nAnother\nx";
+        assert_eq!(take("", false, 0), (end.into(), vec![true, false, true, false]));
+        // In the middle of a word, of a list, and on an empty line at the end of one.
+        assert_eq!(
+            take("Preis klären", false, 3),
+            (format!("Preis klären\n{end}"), vec![false, true, false, true, false])
+        );
+        assert_eq!(
+            take("a word\nb", true, 4),
+            (format!("a word\nb\n{end}"), vec![true, true, true, false, true, false])
+        );
+        assert_eq!(take("a\n", true, 2), (format!("a\n{end}"), vec![true, true, false, true, false]));
     }
 
     #[test]
