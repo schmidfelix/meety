@@ -101,8 +101,10 @@ pub struct Open {
     /// The heading is scrolled out of view; the title then shows in the toolbar.
     title_hidden: bool,
     pub transcript: Option<Answer<Transcript>>,
-    /// Its lines and gaps.
-    rows: Vec<passage::Row>,
+    /// Its lines, gaps and marked moments.
+    pub rows: Vec<passage::Row>,
+    /// When it was recorded, as last known.
+    pub recorded: Option<moment::Recorded>,
     /// Selected in the transcript.
     pub selected: Option<passage::Selected>,
     /// What still has a removed passage.
@@ -221,6 +223,7 @@ impl Open {
             title_hidden: false,
             transcript: None,
             rows: Vec::new(),
+            recorded: None,
             selected: None,
             leftovers: None,
             no_ai: false,
@@ -409,8 +412,8 @@ impl State {
                 open.people.push((line.key.clone(), line.speaker.clone()));
             }
         }
-        open.rows = transcript.as_ref().map(passage::rows).unwrap_or_default();
         open.transcript = Some(transcript);
+        self.show_moments();
         self.load_offers();
         self.find_again();
         self.arrive(false, tx);
@@ -527,6 +530,7 @@ impl State {
         if early {
             self.edited(tx);
         }
+        self.show_moments();
         self.arrive(true, tx);
     }
 
@@ -605,6 +609,9 @@ impl State {
         open.wrote |= open.notes && !self.record.is_open(&open.id);
         if let Some(live) = self.live.as_ref().filter(|l| l.id == open.id && !open.notes) {
             live.run.touched.store(true, Ordering::SeqCst);
+        }
+        if open.notes {
+            self.show_moments();
         }
         self.edited(tx);
     }
@@ -1755,11 +1762,13 @@ fn transcript(s: &State, open: &Open, k: &Rc<Kit>) -> El {
                 |s, i| {
                     Cow::Owned(match s.open.as_ref().and_then(|o| o.rows.get(i)) {
                         Some(passage::Row::Gap(from, _)) => format!("gap-{from}"),
+                        Some(passage::Row::Mark(ms)) => format!("mark-{ms}"),
                         _ => line(s, i).map_or_else(String::new, |(_, l, _)| line_key(l.seq)),
                     })
                 },
                 move |s, i| match s.open.as_ref().and_then(|o| o.rows.get(i)) {
                     Some(passage::Row::Gap(from, to)) => passage::gap(*from, *to, &kit),
+                    Some(passage::Row::Mark(ms)) => moment::mark_row(*ms, &kit),
                     _ => line(s, i).map_or_else(col, |(open, l, first)| line_row(s, open, l, first, &kit)),
                 },
             )
@@ -1772,12 +1781,14 @@ fn transcript(s: &State, open: &Open, k: &Rc<Kit>) -> El {
 /// Transcript line `i` and whether a new turn starts with it.
 fn line(s: &State, i: usize) -> Option<(&Open, &Segment, bool)> {
     let open = s.open.as_ref()?;
-    let at = |i: usize| match open.rows.get(i)? {
+    let at = |row: &passage::Row| match row {
         passage::Row::Line(line) => open.lines().get(*line),
-        passage::Row::Gap(..) => None,
+        _ => None,
     };
-    let l = at(i)?;
-    Some((open, l, i.checked_sub(1).and_then(at).is_none_or(|before| before.speaker != l.speaker)))
+    let l = at(open.rows.get(i)?)?;
+    // A mark does not interrupt who is speaking.
+    let before = open.rows[..i].iter().rfind(|row| !matches!(row, passage::Row::Mark(_)));
+    Some((open, l, before.and_then(at).is_none_or(|before| before.speaker != l.speaker)))
 }
 
 fn line_row(s: &State, open: &Open, l: &Segment, first: bool, k: &Kit) -> El {

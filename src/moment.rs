@@ -3,15 +3,16 @@
 
 use std::ops::Range;
 
-use rune::{Block, Icon, KeyEvent, TextEdit, Tx};
+use rune::{Block, El, Icon, KeyEvent, TextEdit, Tx, icon, row, text};
+use rune_kit::Kit;
 
 use crate::db::Segment;
 use crate::detail::line_icon;
 use crate::live::{self, Status};
 use crate::record::now;
-use crate::ui::{State, clock};
+use crate::ui::{State, TIME, clock};
 use crate::unsaved::Place;
-use crate::{ai, summary};
+use crate::{ai, passage, summary};
 
 /// Nobody marks a moment before it is over, so it is about what was said this long before.
 const BEFORE: i64 = 60_000;
@@ -20,6 +21,9 @@ const LATE: i64 = 10_000;
 /// A second click is no second moment.
 const SAME: i64 = 2_000;
 const LABEL: &str = "Marked at ";
+
+/// When a recording began, and how long it was, once that is known.
+pub type Recorded = (i64, Option<i64>);
 
 pub static FLAG: Icon = line_icon(
     "mark",
@@ -77,6 +81,16 @@ fn add(edit: &mut TextEdit, at: i64, ms: i64) {
             e.set_selection(anchor, focus);
         }
     });
+}
+
+/// How far into the recording the marks in the notes are, by time and without those set in another one.
+fn times(edit: &TextEdit, (start_ms, length): Recorded) -> Vec<i64> {
+    // One set while the recording was stopping is still about it.
+    let end = length.filter(|l| *l > 0).map_or(i64::MAX, |l| l + BEFORE);
+    let mut times: Vec<_> = marks(edit).map(|(_, at)| at - start_ms).filter(|ms| (0..end).contains(ms)).collect();
+    times.sort_unstable();
+    times.dedup();
+    times
 }
 
 /// The transcript lines each mark in the notes is about. `start_ms`: when the recording began.
@@ -147,12 +161,29 @@ impl State {
         }
     }
 
+    fn recorded_when(&self, id: &str) -> Option<Recorded> {
+        let current = self.record.current.as_ref().filter(|r| r.id == id).map(|r| (r.started_at_ms, None));
+        current.or_else(|| self.meetings.iter().find(|m| m.id == id).map(|m| (m.started_at_ms, m.duration_ms)))
+    }
+
+    /// Puts the marks in the notes of the open page between the lines of its transcript. After every change to one of
+    /// the two, so that nothing has to be worked out while drawing.
+    pub fn show_moments(&mut self) {
+        let recorded = self.open.as_ref().and_then(|o| self.recorded_when(&o.id));
+        let Some(open) = &mut self.open else { return };
+        // Between the end of a recording and its import, neither list has it.
+        open.recorded = recorded.or(open.recorded);
+        let Some(Ok(transcript)) = &open.transcript else { return };
+        // While the summary is on the page, the notes are as they were saved.
+        let saved = (!open.notes).then(|| summary::load(open.written.as_ref().map_or("", |n| &n.html)));
+        let times = open.recorded.map(|r| times(saved.as_ref().unwrap_or(&open.doc), r)).unwrap_or_default();
+        open.rows = passage::rows(transcript, &times);
+    }
+
     /// Shows in the transcript of the open page what was said when this mark was set.
     pub fn go_to_moment(&mut self, at: i64, tx: &mut Tx) {
         let Some(open) = &self.open else { return };
-        let recorded = self.record.current.as_ref().filter(|r| r.id == open.id).map(|r| r.started_at_ms);
-        let start = recorded.or_else(|| Some(self.meetings.iter().find(|m| m.id == open.id)?.started_at_ms));
-        let ms = start.map(|start| at - start).filter(|ms| *ms >= 0);
+        let ms = self.recorded_when(&open.id).map(|(start, _)| at - start).filter(|ms| *ms >= 0);
         let line = ms.and_then(|ms| {
             let lines = open.lines();
             lines.get(lines.partition_point(|l| l.start_ms <= ms - LATE).saturating_sub(1))
@@ -162,6 +193,18 @@ impl State {
             None => self.failed("There is no transcript of this moment.".into(), tx),
         }
     }
+}
+
+/// Where a mark was set, between the lines of the transcript.
+pub fn mark_row(ms: i64, k: &Kit) -> El {
+    row()
+        .gap(5.0)
+        .py(5.0)
+        .center_y()
+        .role("note")
+        .label(label(ms))
+        .child(icon(&FLAG, 13.0).color(k.c.text_accent))
+        .child(text(clock(ms)).font(TIME).color(k.c.text_accent).nowrap())
 }
 
 pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
@@ -226,6 +269,14 @@ mod tests {
     }
 
     #[test]
+    fn a_mark_of_another_recording_is_not_shown() {
+        let mark = |at: i64| format!("<p><span data-pill=\"m{at}\">\u{2060}</span>Marked at 0:01</p>");
+        let notes = summary::load(&[700_000, 4_999, 5_000, 130_000, 5_000].map(mark).concat());
+        assert_eq!(times(&notes, (5_000, Some(100_000))), [0, 125_000], "the last one while it was stopping");
+        assert_eq!(times(&notes, (5_000, None)), [0, 125_000, 695_000]);
+    }
+
+    #[test]
     fn marks_without_the_page_and_finds_the_way_back() {
         let (mut rt, dir, _ai) = opened("marke", "Beet");
         let conn = db::open(&dir).unwrap();
@@ -257,6 +308,8 @@ mod tests {
         assert!(rt.state.transcript_open);
         // Into the open page, next to what the user has just typed.
         crate::ui::tests::wait(&mut rt, |s| s.open.as_ref().unwrap().doc.text.contains("Marked at"));
+        let row = rt.state.open.as_ref().unwrap().rows.last();
+        assert!(matches!(row, Some(passage::Row::Mark(_))), "in the transcript while it grows");
         rt.state.open.as_mut().unwrap().doc = summary::load("<p>Mine</p>");
         rt.update(|s, tx| s.mark_moment(tx));
         let html = saved(&rt);

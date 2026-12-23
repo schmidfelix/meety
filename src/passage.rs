@@ -30,6 +30,8 @@ pub enum Row {
     Line(usize),
     /// Removed, from and to.
     Gap(i64, i64),
+    /// The user marked this moment, see `moment.rs`.
+    Mark(i64),
 }
 
 /// The word that is being corrected.
@@ -54,8 +56,8 @@ impl Correcting {
     }
 }
 
-/// Lines and, between them, the gaps.
-pub fn rows(t: &Transcript) -> Vec<Row> {
+/// Lines and, between them, the gaps and the `marks`, both by time.
+pub fn rows(t: &Transcript, marks: &[i64]) -> Vec<Row> {
     let mut rows = Vec::new();
     let mut removed = t.removed.iter().peekable();
     for i in 0..=t.lines.len() {
@@ -69,6 +71,14 @@ pub fn rows(t: &Transcript) -> Vec<Row> {
         if i < t.lines.len() {
             rows.push(Row::Line(i));
         }
+    }
+    for ms in marks {
+        let start = |row: &Row| match row {
+            Row::Line(i) => t.lines[*i].start_ms,
+            Row::Gap(at, _) | Row::Mark(at) => *at,
+        };
+        // Below what was being said.
+        rows.insert(rows.partition_point(|row| start(row) <= *ms), Row::Mark(*ms));
     }
     rows
 }
@@ -577,7 +587,60 @@ mod tests {
             removed: vec![gone(0, 5), gone(20, 45), gone(30, 40), gone(60, 70)],
             has_sound: false,
         };
-        assert_eq!(rows(&t), [Row::Gap(0, 5), Row::Line(0), Row::Gap(20, 45), Row::Line(1), Row::Gap(60, 70)]);
+        assert_eq!(rows(&t, &[]), [Row::Gap(0, 5), Row::Line(0), Row::Gap(20, 45), Row::Line(1), Row::Gap(60, 70)]);
+        // Below the line that was being said, also before the first and after the last one.
+        let (gap, line, mark) = (Row::Gap, Row::Line, Row::Mark);
+        assert_eq!(
+            rows(&t, &[3, 10, 49, 99]),
+            [gap(0, 5), mark(3), line(0), mark(10), gap(20, 45), mark(49), line(1), gap(60, 70), mark(99)]
+        );
+        let t = Transcript { removed: vec![], ..t };
+        assert_eq!(rows(&t, &[3, 4]), [mark(3), mark(4), line(0), line(1)]);
+    }
+
+    #[test]
+    fn marks_from_the_notes_stand_in_the_transcript() {
+        let (mut rt, dir, _say) = setup("marks");
+        let conn = db::open(&dir).unwrap();
+        let start = 1_767_260_000_000;
+        let mark = |ms: i64| {
+            let label = crate::moment::label(ms);
+            format!("<p><span data-pill=\"m{}\">\u{2060}</span>{label}</p>", start + ms)
+        };
+        // One of them from an earlier recording, as notes can move on to another one.
+        let html = mark(-5_000) + &mark(12_000) + &mark(45_000);
+        crate::live::save_notes(&conn, "m1", &html).unwrap();
+        rt.update(|s, _| s.reload());
+        let shown = |s: &State| -> Vec<i64> {
+            let rows = s.open.as_ref().unwrap().rows.iter();
+            rows.filter_map(|r| if let Row::Mark(ms) = r { Some(*ms) } else { None }).collect()
+        };
+        wait(&mut rt, |s| shown(s) == [12_000, 45_000]);
+        assert!(!rt.state.open.as_ref().unwrap().notes, "also while the summary is on the page");
+        assert_eq!(rt.state.open.as_ref().unwrap().rows[2], Row::Mark(12_000));
+        assert!(rt.find("mark-12000").is_some());
+
+        // They are only drawn: nothing is copied or stored.
+        let board = rune::clipboard::memory();
+        rt.use_clipboard(&board);
+        select(&mut rt, 1, 0..5);
+        press(&mut rt, Key::Text("a".into()), true);
+        wait(&mut rt, |s| s.open.as_ref().unwrap().selected.as_ref().is_some_and(|s| s.seqs.len() == 4));
+        press(&mut rt, Key::Text("c".into()), true);
+        let copied = board.text().unwrap().to_string();
+        assert!(copied.contains("doctor") && copied.contains("garden") && !copied.contains("0:"), "{copied}");
+        rt.update(|_, tx| tx.clear_text_selection());
+        assert_eq!(crate::live::notes(&conn, "m1").unwrap().unwrap().html, html);
+        assert_eq!(db::summary(&conn, "m1").unwrap().html.unwrap(), "<p>The doctor</p>");
+
+        // Gone with its line, at once.
+        rt.update(|s, tx| s.toggle_notes(tx));
+        wait(&mut rt, |s| s.open.as_ref().unwrap().notes);
+        rt.update(|s, tx| {
+            s.open.as_mut().unwrap().doc = crate::summary::load(&mark(45_000));
+            s.doc_edited(tx);
+        });
+        assert_eq!(shown(&rt.state), [45_000]);
     }
 
     #[test]
