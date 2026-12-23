@@ -90,9 +90,9 @@ While Hex records, a small capsule with the time stays above all windows, also w
 
 ### Telling your guests
 
-Meety can't know whether your guests agree, so tell them. It has two notices to copy, and you paste them yourself; Meety sends nothing. "Copy notice for invitation" (three sentences) and "Copy notice for chat" (one) are behind "…" on the page of an event, the latter also on the page of a running recording and in the overlay.
+Meety can't know whether your guests agree, so tell them. It has two notices to copy, and you paste them yourself; Meety sends nothing. "Copy notice for invitation" (three sentences) and "Copy notice for chat" (one or two) are behind "…" on the page of an event, the latter also on the page of a running recording and in the overlay.
 
-- **What they say**: that you record on your Mac and have it transcribed, that the transcript goes to Anthropic for the summary, and that whoever minds should say so. The one for the invitation adds after which time Hex moves the audio to the Trash. Meety reads that from Hex and leaves it out if Hex doesn't say. For a meeting set to "Never send to Claude", Anthropic is not mentioned. If Hex itself sends transcripts to an AI service, they say that.
+- **What they say**: that you record on your Mac and have it transcribed, that the transcript goes to Anthropic for the summary, and that whoever minds should say so. The one for the invitation adds after which time Hex moves the audio to the Trash. Meety reads that from Hex and leaves it out if Hex doesn't say. For a meeting set to "Never send to Claude", Anthropic is not mentioned. If Hex itself sends transcripts to an AI service, they say that. If "Names from Google Meet" is on and the call is in Google Meet, they also say that you note who speaks.
 - **Language**: German or English, going by the title of the event and the country in the guests' addresses, in doubt that of your Mac. This is worked out on the Mac.
 - **Your own words**: under "Notice for guests" in the settings. They are copied as they are, for every meeting, so check that they are true. Empty the field to go back to those of Meety.
 

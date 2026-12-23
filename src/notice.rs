@@ -5,10 +5,11 @@
 use rune::{ClipboardContent, El, TextEdit, Tx, col, text};
 use rune_kit::{Kit, TextArea};
 
-use crate::calendar::Attendee;
+use crate::calendar::{self, Attendee};
 use crate::db;
 use crate::language;
 use crate::live::{self, Hex, Kept};
+use crate::meet;
 use crate::ui::State;
 use crate::unsaved::Place;
 
@@ -29,15 +30,17 @@ pub struct Facts {
     claude: bool,
     /// Hex sends it to a service of its own.
     hex: bool,
+    /// The browser says who speaks.
+    names: bool,
 }
 
 impl Facts {
     /// As long as Hex has not answered.
-    pub const UNKNOWN: Facts = Facts { sound: None, claude: true, hex: false };
+    pub const UNKNOWN: Facts = Facts { sound: None, claude: true, hex: false, names: false };
 
     /// Runs the CLI, so not for the UI thread.
-    pub fn of(hex: &Hex, claude: bool) -> Self {
-        Facts { sound: hex.keeps_sound(), claude, hex: hex.sends_elsewhere().is_some() }
+    pub fn of(hex: &Hex, claude: bool, names: bool) -> Self {
+        Facts { sound: hex.keeps_sound(), claude, hex: hex.sends_elsewhere().is_some(), names }
     }
 }
 
@@ -73,10 +76,13 @@ impl Notice {
                     (true, false) => " Mein Aufnahmeprogramm Hex schickt es an einen KI-Dienst.",
                     _ => "",
                 };
+                let record = match facts.names {
+                    true => "aufzeichnen, automatisch mitschreiben lassen und festhalten, wer spricht",
+                    false => "aufzeichnen und automatisch mitschreiben lassen",
+                };
                 format!(
-                    "Ich möchte dieses Gespräch auf meinem Mac aufzeichnen und automatisch mitschreiben lassen. {sound} \
-                     Transkript behalte ich{claude}.{hex} Wer das nicht möchte, sagt mir bitte vorher oder im Gespräch \
-                     Bescheid, dann zeichne ich nicht auf."
+                    "Ich möchte dieses Gespräch auf meinem Mac {record}. {sound} Transkript behalte ich{claude}.{hex} \
+                     Wer das nicht möchte, sagt mir bitte vorher oder im Gespräch Bescheid, dann zeichne ich nicht auf."
                 )
             }
             (Notice::Invitation, false) => {
@@ -93,43 +99,60 @@ impl Notice {
                     (true, false) => " Hex, the app I record with, sends it to an AI service.",
                     _ => "",
                 };
+                let record = match facts.names {
+                    true => "on my Mac, have it transcribed automatically and note who speaks",
+                    false => "on my Mac and have it transcribed automatically",
+                };
                 format!(
-                    "I would like to record this meeting on my Mac and have it transcribed automatically. {sound} the \
+                    "I would like to record this meeting {record}. {sound} the \
                      transcript{claude}.{hex} If you would rather not be recorded, please tell me beforehand or during \
                      the meeting, and I will not record."
                 )
             }
             (Notice::Chat, true) => {
+                let record = match facts.names {
+                    true => "auf, lasse es automatisch mitschreiben und halte fest, wer spricht",
+                    false => "auf und lasse es automatisch mitschreiben",
+                };
                 let sent = match (facts.claude, facts.hex) {
                     (true, true) => {
-                        ", das Transkript geht zur Zusammenfassung an Anthropic (Claude) und über Hex an einen \
-                         weiteren KI-Dienst"
+                        "das Transkript geht zur Zusammenfassung an Anthropic (Claude) und über Hex an einen weiteren \
+                         KI-Dienst"
                     }
-                    (true, false) => ", das Transkript geht zur Zusammenfassung an Anthropic (Claude)",
-                    (false, true) => ", das Transkript geht über mein Aufnahmeprogramm Hex an einen KI-Dienst",
+                    (true, false) => "das Transkript geht zur Zusammenfassung an Anthropic (Claude)",
+                    (false, true) => "das Transkript geht über mein Aufnahmeprogramm Hex an einen KI-Dienst",
                     (false, false) => "",
                 };
-                format!(
-                    "Ich zeichne dieses Gespräch auf meinem Mac auf und lasse es automatisch mitschreiben{sent}; wer \
-                     das nicht möchte, sagt bitte kurz Bescheid."
-                )
+                let first = format!("Ich zeichne dieses Gespräch auf meinem Mac {record}");
+                chat(facts, first, ", ", sent, "wer das nicht möchte, sagt bitte kurz Bescheid.")
             }
             (Notice::Chat, false) => {
+                let record = match facts.names {
+                    true => "on my Mac, having it transcribed automatically and noting who speaks",
+                    false => "on my Mac and having it transcribed automatically",
+                };
                 let sent = match (facts.claude, facts.hex) {
                     (true, true) => {
-                        ", and the transcript goes to Anthropic (Claude) for a summary and through Hex to another AI \
-                         service"
+                        "the transcript goes to Anthropic (Claude) for a summary and through Hex to another AI service"
                     }
-                    (true, false) => ", and the transcript goes to Anthropic (Claude) for a summary",
-                    (false, true) => ", and Hex, the app I record with, sends the transcript to an AI service",
+                    (true, false) => "the transcript goes to Anthropic (Claude) for a summary",
+                    (false, true) => "Hex, the app I record with, sends the transcript to an AI service",
                     (false, false) => "",
                 };
-                format!(
-                    "I am recording this meeting on my Mac and having it transcribed automatically{sent}; if you would \
-                     rather not be recorded, please say so."
-                )
+                let first = format!("I am recording this meeting {record}");
+                chat(facts, first, ", and ", sent, "if you would rather not be recorded, please say so.")
             }
         }
+    }
+}
+
+/// One sentence, or two if it also says that the names are noted: that would be too long for one.
+fn chat(facts: Facts, first: String, and: &str, sent: &str, end: &str) -> String {
+    let rest = if sent.is_empty() { end.to_owned() } else { format!("{sent}; {end}") };
+    match (facts.names, sent.is_empty()) {
+        (true, _) => format!("{first}. {}{}", rest[..1].to_uppercase(), &rest[1..]),
+        (false, true) => format!("{first}; {rest}"),
+        (false, false) => format!("{first}{and}{rest}"),
     }
 }
 
@@ -165,16 +188,21 @@ impl State {
     pub fn copy_notice(&mut self, which: Notice, page: &str, tx: &mut Tx) {
         tx.instant();
         let event = self.event_of(page).map(|u| &u.event);
-        let (title, guests) = event.map(|e| (e.title.clone(), e.attendees.clone())).unwrap_or_default();
+        let (title, guests, link) =
+            event.map(|e| (e.title.clone(), e.attendees.clone(), e.link.clone())).unwrap_or_default();
+        let recording = self.record.is_current(page).then(|| page.to_owned());
         let (claude, Some(back)) = (!self.no_ai(page), &self.back) else { return };
         let (app, hex) = (back.app.clone(), back.hex.clone());
         // On the writer, so that what was just typed in the settings counts.
         back.store.run(move |conn| {
-            let own = db::setting(conn, which.key()).map_err(|e| e.to_string());
+            let read = || db::Result::Ok((db::setting(conn, which.key())?, db::setting(conn, meet::ON)?.is_some()));
+            let read = read().map_err(|e| e.to_string());
             std::thread::spawn(move || {
-                let ready = own.map(|own| {
+                let ready = read.map(|(own, names)| {
                     own.map(|own| (own, None)).unwrap_or_else(|| {
-                        let facts = Facts::of(&hex, claude);
+                        let app = recording.and_then(|id| hex.app(&id)).flatten();
+                        let names = names && calendar::in_meet(app.as_deref(), link.as_deref());
+                        let facts = Facts::of(&hex, claude, names);
                         let words = which.standard(facts, german(&title, &guests, language::mac_is_german()));
                         (words, Some(facts))
                     })
@@ -205,7 +233,7 @@ impl State {
         let Some(back) = &self.back else { return };
         let (app, hex) = (back.app.clone(), back.hex.clone());
         std::thread::spawn(move || {
-            let facts = Facts::of(&hex, true);
+            let facts = Facts::of(&hex, true, false);
             app.update(move |s: &mut State, _: &mut Tx| {
                 if let Some(settings) = &mut s.settings {
                     settings.facts = Some(facts);
@@ -247,7 +275,7 @@ mod tests {
     use super::*;
     use crate::live::tests::{answer, fake};
 
-    const FACTS: Facts = Facts { sound: Some(Kept::Days(7)), claude: true, hex: false };
+    const FACTS: Facts = Facts { sound: Some(Kept::Days(7)), claude: true, hex: false, names: false };
 
     #[test]
     fn says_only_what_is_true() {
@@ -262,6 +290,17 @@ mod tests {
             }
             assert_eq!(words(Notice::Invitation, FACTS).matches(". ").count(), 2, "three sentences");
             assert_eq!(words(Notice::Chat, FACTS).matches(". ").count(), 0, "one");
+            for (which, sentences) in [(Notice::Invitation, 2), (Notice::Chat, 1)] {
+                for (claude, hex) in [(true, false), (true, true), (false, true), (false, false)] {
+                    let plain = Facts { claude, hex, ..FACTS };
+                    let names = words(which, Facts { names: true, ..plain });
+                    let noted = |words: &str| words.contains("wer spricht") || words.contains("who speaks");
+                    assert!(noted(&names) && !noted(&words(which, plain)), "{names}");
+                    let extra = usize::from(which == Notice::Invitation && hex);
+                    assert_eq!(names.matches(". ").count(), sentences + extra, "{names}");
+                    assert!(names.split(". ").all(|s| s.starts_with(char::is_uppercase)), "{names}");
+                }
+            }
             let unknown = words(Notice::Invitation, Facts { sound: None, ..FACTS });
             assert!(!["Ton", "audio", "Trash"].iter().any(|w| unknown.contains(w)), "{unknown}");
         }
@@ -319,7 +358,17 @@ mod tests {
                 board.content().unwrap().text().to_owned()
             }
         };
-        assert!(copied(&mut rt, Notice::Chat).contains("Anthropic"));
+        let noted = |words: String| words.contains("wer spricht") || words.contains("who speaks");
+        let chat = copied(&mut rt, Notice::Chat);
+        assert!(chat.contains("Anthropic") && !noted(chat), "a call in Meet, but the names are off");
+        rt.update(|s, _| s.keep(Place::Setting(meet::ON), Some("on".into())));
+        assert!(noted(copied(&mut rt, Notice::Chat)) && noted(copied(&mut rt, Notice::Invitation)));
+        let link = |rt: &mut rune::Runtime<State>, to: &str| {
+            let to = Some(to.to_owned());
+            rt.update(move |s, _| s.today.list.iter_mut().for_each(|u| u.event.link = to.clone()));
+        };
+        link(&mut rt, "https://zoom.us/j/1");
+        assert!(!noted(copied(&mut rt, Notice::Chat)) && !noted(copied(&mut rt, Notice::Invitation)));
         rt.update(|s, _| s.keep_notice(Notice::Chat, "My own words"));
         assert_eq!(copied(&mut rt, Notice::Chat), "My own words");
         crate::gate::set_meeting(&db::open(&dir).unwrap(), "event-a", true).unwrap();

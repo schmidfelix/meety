@@ -288,19 +288,23 @@ impl Hex {
         }
     }
 
-    /// Whether Hex ends this recording by itself once the call is over. In doubt it does.
-    pub fn ends(&self, id: &str) -> ending::Hex {
+    /// The app of the call this recording is of, `Some(None)` if Hex names none.
+    pub fn app(&self, id: &str) -> Option<Option<String>> {
         #[derive(Deserialize)]
         struct Started {
             app: Option<String>,
         }
-        let manifest = fs::read(self.dir.join(id).join("manifest.json")).ok();
-        let started = manifest.and_then(|m| serde_json::from_slice::<Started>(&m).ok());
-        let (Some(started), Ok(any), Ok(own)) = (started, self.setting(STOP_ANY), self.setting(STOP_OWN)) else {
+        let manifest = fs::read(self.dir.join(id).join("manifest.json")).ok()?;
+        serde_json::from_slice::<Started>(&manifest).ok().map(|s| s.app)
+    }
+
+    /// Whether Hex ends this recording by itself once the call is over. In doubt it does.
+    pub fn ends(&self, id: &str) -> ending::Hex {
+        let (Some(app), Ok(any), Ok(own)) = (self.app(id), self.setting(STOP_ANY), self.setting(STOP_OWN)) else {
             return ending::Hex::Any;
         };
         // It names the app of a call only if it found the call itself, and then it follows the app.
-        match started.app {
+        match app {
             Some(_) if any || own => ending::Hex::Any,
             None if any => ending::Hex::Native,
             _ => ending::Hex::Never,
