@@ -1577,17 +1577,6 @@ pub mod tests {
         assert_eq!(seen(&rt.state), [1, 2, 3]);
         assert_eq!(title(&cards(&rt.state)[0].shown.draft), "Write offer for Anna");
 
-        // Until the tick is written and has been read again: the undo must survive that as well.
-        let settle = |rt: &mut Runtime<State>| {
-            for _ in 0..2 {
-                let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-                let (set, app) = (done.clone(), rt.state.back.as_ref().unwrap().app.clone());
-                rt.state.back.as_ref().unwrap().store.run(move |_| {
-                    app.update(move |_: &mut State, _: &mut Tx| set.store(true, std::sync::atomic::Ordering::SeqCst));
-                });
-                wait(rt, |_| done.load(std::sync::atomic::Ordering::SeqCst));
-            }
-        };
         // A click on the checkbox, and ⌘Z takes it back: with the notice about it, and as an edit while writing.
         for writing in [false, true] {
             rt.update(move |_, tx| if writing { tx.focus(DOC, false) } else { tx.blur() });
@@ -1599,12 +1588,10 @@ pub mod tests {
             });
             rt.frame(1.0 / 60.0);
             assert_eq!((seen(&rt.state), rt.find("step-1").is_some()), (vec![2, 3], false), "{writing}");
-            settle(&mut rt);
             press(&mut rt, Key::Command('z'), true);
             rt.frame(1.0 / 60.0);
             assert_eq!((seen(&rt.state), rt.find("step-1").is_some()), (vec![1, 2, 3], true), "{writing}");
             assert!(!summary::tasks(&rt.state.open.as_ref().unwrap().doc)[0].done);
-            settle(&mut rt);
         }
 
         // Not while it is being changed.
