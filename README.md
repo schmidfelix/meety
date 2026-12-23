@@ -63,7 +63,7 @@ With nix-darwin and `homebrew.onActivation.cleanup = "zap"`, declare the tap and
 
 Record (⌘N) starts a recording in Hex and opens a page for notes; from a folder, the meeting ends up in that folder. Up to ten minutes before and after the start of an event, the recording belongs to it, and unless the event has a link to join, the button names it. A recording started in Hex shows up by itself, as a red ring with the time that leads to it. During the meeting the transcript runs along in a column (⌘T), a few seconds behind, and ⌘J asks about what was said so far. Once Hex has transcribed a recording, the meeting is in the list. Until then Hex takes no other one, which can be half a minute after a long meeting: Record then says "Not recording yet", in the window and in the overlay, and begins by itself as soon as Hex is done, unless you click "Don't record". If you are on another page by then, you stay there. If another recording begins in Hex before that, yours doesn't start, and Meety asks whether the notes you have written belong to it. If that takes longer than ten minutes, nothing starts by itself anymore, and the overlay says "Not recording" until you click "Record now" or "Don't record".
 
-Stop (⇧⌘S) ends the recording, and the summary builds on your notes: your lines stay word for word, the AI adds to them in gray. The notes themselves remain (⇧⌘M) and can be changed to summarize again. If nothing comes of a recording, its notes stay in the list.
+Stop (⇧⌘S) ends the recording, and the summary builds on your notes: your lines stay word for word and keep a coral bar in the margin, the AI adds its own with a gray dot. The notes themselves remain (⇧⌘M) and can be changed to summarize again. If nothing comes of a recording, its notes stay in the list.
 
 For a call nobody records, such as one on the phone, "Notes only" in the menu next to "Record" opens an empty page (⌥⌘N, also in the File menu); from a folder, it belongs there. "Make it a meeting" below your notes turns them into a meeting with a summary, tasks and next steps like any other, marked "From your notes" and without a transcript. The button shows as soon as something is written, for an event once it has begun, and Undo turns the meeting back into notes.
 
@@ -124,10 +124,10 @@ One minute before an event with guests or a link to a call, the capsule offers "
 
 ### Summaries
 
-Every meeting with more than a few sentences gets a summary, a title and a list of tasks. All of it can be changed in the app, and so can the names of the speakers. Text by the AI is gray, your own and what you changed is black (white in dark mode).
+Every meeting with more than a few sentences gets a summary, a title and a list of tasks. All of it can be changed in the app, and so can the names of the speakers. A gray dot in the margin marks a line by the AI, a coral bar one of your own or one you changed.
 
 - **Summarize again** (⌘R) writes a new version. "Summarize again, but…" in the "…" menu asks what should be different, such as "shorter", "more on the budget" or "in German", for this meeting only. A line below the summary says which wish it came of and what of it could not be done; a click on it changes the wish. If the transcript changes, the new version follows the same wish, and the next "Summarize again" without one is as usual. If you cancel, the wish is dropped; after an error, the next attempt still has it. The version before stays, with its own wish.
-- **References**: the symbol at the end of a line shows who said what it rests on, and when (⌘E for the line with the cursor).
+- **References**: with the pointer on a line, the time left of it says when it was said. A click on it unfolds who said what, right below the line (⌘E for the line with the cursor). That is only shown there and never part of your text.
 - **Tasks** can be ticked, and a tick stays when the summary is written again.
 - **Listen**: with the pointer on a line of the transcript or on a reference, a small triangle plays what was said there, with two seconds before and after. "Keep playing" goes on from there, Esc or the square stops. It plays the recording Hex keeps, a week by default, so older meetings have no triangle; nor does anything play while Hex records, or what you removed from the transcript.
 - **Copy** (⇧⌘C) takes the summary along, formatted for mail and documents and as Markdown for the rest, without references. A selection and the answers in a chat can be copied the same way.
@@ -135,11 +135,11 @@ Every meeting with more than a few sentences gets a summary, a title and a list 
 
 ### Next steps
 
-Below the summary, "Next steps" suggests at most three things to do, such as time for the offer you promised, a reminder or a mail. Where nothing is worth suggesting, there is nothing to see. A card says all there is to it: click a value to change only that one, then "Add" does exactly what the card shows. A mail opens for review first. As long as there are any, the line below the title says how many; a click on it or ⇧⌘A goes to the cards.
+Meety suggests at most three things to do, such as time for the offer you promised, a reminder or a mail: right below the task they are clearly about, else under "Next steps" below the summary. Where nothing is worth suggesting, there is nothing to see. A card says all there is to it: click a value to change only that one, then "Add" does exactly what the card shows. A mail opens for review first. As long as there are any, the line below the title says how many; a click on it or ⇧⌘A goes to the first.
 
 Suggestions come by themselves for meetings of the last 24 hours; for older ones, "Suggest next steps" is behind "…". Free time is looked up within your working hours. These are in the settings under "Calendar & next steps", along with the calendar for blocks and the list for reminders. On "Automatic", blocks go to the calendar you added one to last, else to the one macOS uses for new events, and reminders to the default list of macOS. Another calendar chosen on a card is only for that card.
 
-If a card is clearly about a task in the summary, a small symbol at the end of that task leads to it. Once you tick the task off, its card goes, and it comes back as you left it when you take the tick back. What you already added to the calendar or your reminders stays either way, and adding a card does not tick the task.
+Once you tick a task off, the card below it goes, and it comes back as you left it when you take the tick back. What you already added to the calendar or your reminders stays either way, and adding a card does not tick the task.
 
 ### Coming up and preparing a meeting
 
@@ -449,7 +449,7 @@ Real meeting content does not belong in the repository, not even as a screenshot
 - `src/find.rs`: search in the transcript of the open meeting
 - `src/passage.rs`: what one can do with selected text in the transcript, and cleaning up after a removed passage
 - `src/actions.rs`: suggestions for what to do after a meeting. `live_actions` checks them with the real AI, only on request
-- `src/steps.rs`: these suggestions as cards below the summary
+- `src/steps.rs`: these suggestions, at their task or below the summary
 - `src/unsaved.rs`: what the user wrote and the database does not have yet; retries, and quitting waits for it
 - `src/chat.rs`: questions and answers, references to meetings
 - `src/questions.rs`: saved questions, their defaults are in `prompts/questions.json`
@@ -461,6 +461,7 @@ Real meeting content does not belong in the repository, not even as a screenshot
 - `src/quality.rs`, `test/quality/`: measures the summaries of made-up meetings with the real AI, only on request
 - `src/ui.rs`: state, list, search, keys
 - `src/detail.rs`: page of a meeting
+- `src/lines.rs`: its text with the signs and times in the margin, and what unfolds between the lines
 - `src/manage.rs`: sidebar folders, pickers, menus and notices for filing
 - `src/settings.rs`: settings, divided into areas
 - `src/calendar.rs`: read events from macOS and match meetings, add blocks and reminders. With `MEETY_TEST_CALENDAR`, a debug build reads made-up events from that file and writes to `….created.json` next to it; `MEETY_TEST_REMINDERS` is `not-asked` or `denied`
