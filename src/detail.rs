@@ -827,10 +827,7 @@ impl State {
         let Some(open) = &mut self.open else { return };
         let Some((_, id)) = summary::sources_at(&open.doc, byte).into_iter().next() else { return };
         tx.instant();
-        let line = open.doc.paragraphs().partition_point(|p| p.range.end < byte);
-        // What is under the pointer stays there. So the other passages stay open as well: with one gone from above, the
-        // line would move up.
-        tx.keep_on_screen(format!("cite-{line}"));
+        // The other passages stay open: with one gone from above, the line under the pointer would move up.
         if !open.quoted.remove(&id) {
             open.quoted.insert(id);
         }

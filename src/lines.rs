@@ -286,7 +286,7 @@ fn laid_out(
         let below = s.and_then(|s| {
             let quoted = shown(line).then(|| {
                 let id = format!("quoted-{i}");
-                // Not at the click itself, and only if it has to: a scroll wins over the line staying where it is.
+                // Only if it has to: the line that was clicked stays where it is.
                 quotes(s, open, line.range.start, axis, k).key(id.clone()).on_mount(move |_: &mut State, tx| {
                     let id = id.clone();
                     tx.read_layout(id.clone(), move |_: &mut State, quoted, tx| {
@@ -316,7 +316,6 @@ fn laid_out(
         space += if shown(line) { 4.0 } else { 0.0 };
         if let Some(next) = lines.get(i + 1) {
             space += if matches!(next.block, Block::Heading(_)) { above_heading(axis) - 4.0 } else { 0.0 };
-            space += if shown(next) { 8.0 } else { 0.0 };
         }
         // A click in it belongs to the text.
         input = input.line_widget(line.range.end, space, el().inert().key(format!("{key}-after-{i}")));
@@ -374,8 +373,8 @@ fn signs(s: Option<&State>, open: &Open, lines: &[Line], key: &str, axis: Axis, 
             if quoted {
                 let end = place(format!("quoted-{i}")).map_or(after.0, |q| q.1);
                 let (left, right) = (if axis.narrow { 62.0 } else { 70.0 }, 12.0);
-                let back = el().radius(12.0).fill(k.c.layer_02).inert().absolute(-left, top - GAP);
-                let back = back.w(left + page.2 + right).h(end - top + GAP + 4.0);
+                let back = el().radius(12.0).fill(k.c.layer_02).inert().absolute(-left, top - 6.0);
+                let back = back.w(left + page.2 + right).h(end - top + 10.0);
                 surfaces = surfaces.child(back.key(format!("surface-{i}")));
                 let close = small(&glyphs::CLOSE, "Close", &format!("quoted-close-{i}"), k);
                 let byte = line.range.start;
@@ -629,7 +628,8 @@ mod tests {
             (0..30).for_each(|_| _ = rt.frame(1.0 / 60.0));
             assert!((y(rt, i) - before).abs() < 1.0, "line {i} went from {before} to {}", y(rt, i));
         };
-        // At the top, where nothing can be scrolled to make up for it.
+        click(&mut rt, 0);
+        click(&mut rt, 0);
         click(&mut rt, 0);
         click(&mut rt, 3);
         // And further down.
