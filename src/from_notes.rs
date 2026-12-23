@@ -124,6 +124,7 @@ pub fn unmake(conn: &mut Connection, id: &str, notes: &str) -> Result<()> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let sql = "SELECT from_notes AND NOT EXISTS (SELECT 1 FROM summaries WHERE meeting_id = ?1 AND edited)
                    AND NOT EXISTS (SELECT 1 FROM versions WHERE meeting_id = ?1 AND by_user)
+                   AND NOT EXISTS (SELECT 1 FROM actions WHERE meeting_id = ?1 AND edited IS NOT NULL)
                    AND (?1 = ?2 OR NOT EXISTS (SELECT 1 FROM notes WHERE id = ?2))
                FROM meetings WHERE id = ?1";
     if tx.query_row(sql, [id, notes], |r| r.get(0)).optional()? != Some(true) {
@@ -164,6 +165,7 @@ fn state(conn: &Connection, id: &str) -> Result<Option<String>> {
                    (SELECT group_concat(heard || correct) FROM corrections WHERE meeting_id = m.id),
                    (SELECT count(*) FROM turns WHERE chat_id IN (SELECT id FROM chats WHERE meeting_id = m.id)),
                    (SELECT group_concat(id || status) FROM actions WHERE meeting_id = m.id AND status <> 'open'),
+                   (SELECT group_concat(id || edited) FROM actions WHERE meeting_id = m.id),
                    (SELECT group_concat(source || start_ms || '-' || end_ms) FROM removed WHERE meeting_id = m.id),
                    (SELECT group_concat(voice || name) FROM meet_lines WHERE meeting_id = m.id AND taken),
                    EXISTS (SELECT 1 FROM no_ai WHERE id = m.id))
@@ -987,5 +989,23 @@ mod tests {
             assert_eq!(db::transcript(&conn, "7-1").unwrap().lines.len(), lines);
             assert_eq!(gate::is_off(&conn, "7-1").unwrap(), name != "passage");
         }
+    }
+
+    #[test]
+    fn undo_never_takes_a_next_step_the_user_has_worked_on() {
+        let mine = r#"[null,{"kind":"mail","to":[],"subject":"Offer","body":"Two hours of work"}]"#;
+        let mut conn = noted("from-notes-join-step", true);
+        db::save(&mut conn, &meeting("7-1", START)).unwrap();
+        filing::link(&mut conn, "7-1", Some(&event("e")), false).unwrap();
+        let mail = actions::add_mail(&conn, "7-1", "Offer", "Hello Anna").unwrap();
+        let joined = join(&mut conn, "notes-1", "7-1", 1).unwrap();
+        actions::save_edited(&conn, mail, mine).unwrap();
+        assert!(separate(&mut conn, &joined).is_err());
+
+        let mut conn = noted("from-notes-unmake-step", true);
+        summarize(&mut conn, ANSWER);
+        let mail = actions::add_mail(&conn, "notes-1", "Offer", "Hello Anna").unwrap();
+        actions::save_edited(&conn, mail, mine).unwrap();
+        assert!(unmake(&mut conn, "notes-1", "event-e").is_err());
     }
 }
