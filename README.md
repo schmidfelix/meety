@@ -13,7 +13,7 @@ Meety is a Mac app that turns the meetings [Hex](https://anoma.ly/hex) records i
 - **Notes** you write during a meeting, kept word for word and completed by the AI
 - **Questions** about one meeting, a folder or all meetings, answered with links to where it was said
 - **Next steps** after a meeting: time in the calendar, a reminder or a mail, added with one click
-- **Coming up**: your next events, today and tomorrow, with what is still open from earlier meetings
+- **Your next events**, today and tomorrow, on top of the list, with what is still open from earlier meetings
 - **Search** across titles, summaries, notes and transcripts
 - **Folders**, tags and series, with suggestions where a meeting belongs
 - **Recording overlay** with the time, a microphone switch and Stop above all windows
@@ -61,7 +61,7 @@ With nix-darwin and `homebrew.onActivation.cleanup = "zap"`, declare the tap and
 
 ### Recording and notes
 
-Record (⌘N) starts a recording in Hex and opens a page for notes; from a folder, the meeting ends up in that folder. Up to ten minutes before and after the start of an event, the recording belongs to it, and unless the event has a link to join, the button names it. A recording started in Hex shows up by itself, as a red dot with the time that leads to it. During the meeting the transcript runs along in a column (⌘T), a few seconds behind, and ⌘J asks about what was said so far. Once Hex has transcribed a recording, the meeting is in the list. Until then Hex takes no other one, which can be half a minute after a long meeting: Record then says "Not recording yet", in the window and in the overlay, and begins by itself as soon as Hex is done, unless you click "Don't record". If you are on another page by then, you stay there. If another recording begins in Hex before that, yours doesn't start, and Meety asks whether the notes you have written belong to it. If that takes longer than ten minutes, nothing starts by itself anymore, and the overlay says "Not recording" until you click "Record now" or "Don't record".
+Record (⌘N) starts a recording in Hex and opens a page for notes; from a folder, the meeting ends up in that folder. Up to ten minutes before and after the start of an event, the recording belongs to it, and unless the event has a link to join, the button names it. A recording started in Hex shows up by itself, as a red ring with the time that leads to it. During the meeting the transcript runs along in a column (⌘T), a few seconds behind, and ⌘J asks about what was said so far. Once Hex has transcribed a recording, the meeting is in the list. Until then Hex takes no other one, which can be half a minute after a long meeting: Record then says "Not recording yet", in the window and in the overlay, and begins by itself as soon as Hex is done, unless you click "Don't record". If you are on another page by then, you stay there. If another recording begins in Hex before that, yours doesn't start, and Meety asks whether the notes you have written belong to it. If that takes longer than ten minutes, nothing starts by itself anymore, and the overlay says "Not recording" until you click "Record now" or "Don't record".
 
 Stop (⇧⌘S) ends the recording, and the summary builds on your notes: your lines stay word for word, the AI adds to them in gray. The notes themselves remain (⇧⌘M) and can be changed to summarize again. If nothing comes of a recording, its notes stay in the list.
 
@@ -113,7 +113,7 @@ People choose their names in Meet themselves, so a name can be wrong. Several pe
 
 ### Before a call
 
-One minute before an event with guests or a link to a call, the capsule offers "Join & record", "Join" and "Not now". Joining opens the link in your browser, recording uses the notes and the folder of that event. The same is on the page of the event, and as "Join & record" in "Coming up" from ten minutes before the start. In the settings under "Recording" you can choose five minutes or turn it off.
+One minute before an event with guests or a link to a call, the capsule offers "Join & record", "Join" and "Not now". Joining opens the link in your browser, recording uses the notes and the folder of that event. The same is on the page of the event, and as "Join & record" on the home page from ten minutes before the start. In the settings under "Recording" you can choose five minutes or turn it off.
 
 - Nothing starts, stops or opens without a click. The reminder makes no sound, never takes the focus, comes once per event, also after a restart or if the event is in several calendars, and goes five minutes after the start.
 - **While something is being recorded**, it says "Next call" without the name, as your screen may be shared. "Join" leaves the recording alone; "Stop, then record the next" ends it, and the next one begins once Hex has transcribed the last.
@@ -156,7 +156,7 @@ If Hex begins to record by itself, the notes only join on their own if the recor
 
 Ask about one meeting, a folder or all meetings, for example "What is still open from the last call with Northwind, and how high was the offer?". Answers name the meetings and times they rest on, and a click opens them there. A chat about a folder never sees other meetings. If a single transcript is longer than about six hours of talking, the chat about it leaves out the middle.
 
-The chat floats above the page: ⇧⌘J makes it large and small again, Esc hides it, ⌘J brings it back. "/" in the empty field offers saved questions such as "Follow-up email"; they are answered in the language of the meeting and can be changed in the settings under "Chat". Two of them are about several meetings and only offered in the chat about a folder or all meetings: "What did I promise today?" and "Where did I leave off?", with one sentence for every client on the last two weeks that had meetings. Nothing asks them for you. Once you have changed the questions, yours stay as they are and new ones of Meety do not appear. The answer to "Follow-up email" has a button "Review as email": it becomes a card under "Next steps" with the guests as recipients, to check and open in your mail program. If you edited the summary, the draft says so: Claude does not get your changes for an email, so a corrected date or number may be missing. Your own questions can do that as well, with the check mark below their text.
+The chat floats above the page: ⇧⌘J makes it large and small again, Esc hides it, ⌘J brings it back. The bookmark in the field, or "/" while it is empty, offers saved questions such as "Follow-up email"; they are answered in the language of the meeting and can be changed in the settings under "Chat". Two of them are about several meetings and only offered in the chat about a folder or all meetings: "What did I promise today?" and "Where did I leave off?", with one sentence for every client on the last two weeks that had meetings. Nothing asks them for you. Once you have changed the questions, yours stay as they are and new ones of Meety do not appear. The answer to "Follow-up email" has a button "Review as email": it becomes a card under "Next steps" with the guests as recipients, to check and open in your mail program. If you edited the summary, the draft says so: Claude does not get your changes for an email, so a corrected date or number may be missing. Your own questions can do that as well, with the check mark below their text.
 
 If you turn it on, the chat also looks things up in Missive, Gmail, Google Calendar, Google Drive, Notion and Asana, as far as they are connected to your Claude account; the settings list those and keep the rest behind "More". For example: "What did the client write after the call?" It can only read there, see [Other services in the chat](#other-services-in-the-chat).
 
@@ -166,7 +166,7 @@ A meeting is in one folder at most and can have several tags; the home page offe
 
 ### Search
 
-⌘K finds meetings by title as you type. In a narrow window, the field is on the page instead of in the sidebar. From three letters on, "In meetings" below them lists others in which the words occur in the summary, your notes or the transcript, each with the best line and, for the transcript, who said it and when. Return or a click opens that very place. All words have to occur in the meeting; "quotes" keep words together, parts of words count, and case and accents do not matter. The search always covers all folders and stays on this Mac. If you type a whole question and nothing matches, "Ask Claude" takes it to the chat.
+⌘K finds meetings by title as you type. In a narrow window, the field is above the list instead of in the sidebar. From three letters on, "In meetings" below them lists others in which the words occur in the summary, your notes or the transcript, each with the best line and, for the transcript, who said it and when. Return or a click opens that very place. All words have to occur in the meeting; "quotes" keep words together, parts of words count, and case and accents do not matter. The search always covers all folders and stays on this Mac. If you type a whole question and nothing matches, "Ask Claude" takes it to the chat.
 
 Guests of the event and speakers you gave a name count as well, together with other words or alone: "anna price" finds the meeting Anna was invited to in which the price came up, and the row says who matches. Names match from the start of a word.
 
@@ -442,7 +442,7 @@ Real meeting content does not belong in the repository, not even as a screenshot
 - `src/folder.rs`: emoji and color of a folder, its context for the AI and its template
 - `src/suggest.rs`: folder suggestions by the AI. `live_suggestions` checks them with the real AI, only on request
 - `src/briefing.rs`: what to know before an event, from its earlier meetings. `live_briefing` checks it with the real AI, only on request
-- `src/today.rs`: "Coming up", the next events above the list, with their briefing
+- `src/today.rs`: the next events above the list, with their briefing
 - `src/prep.rs`: the page of an event before its recording, and which recording its notes belong to
 - `src/trash.rs`: deleting meetings and passages of a transcript, undo, and erasing them for good
 - `src/search.rs`: search inside summaries, notes and transcripts for the field in the sidebar. `search_times` measures it with 1000 made-up meetings, only on request
