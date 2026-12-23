@@ -1421,7 +1421,8 @@ pub fn pressed_chip(chip: El, on: bool, k: &Kit) -> El {
 /// The one line below the title: date, folder, event and people. It never wraps; if there is little space, parts
 /// go or get shorter. Everything else is one click away behind the date and the people.
 pub fn meta(s: &State, m: &Meeting, open: &Open, width: f32, k: &Kit) -> El {
-    let wide = width >= 420.0;
+    // Below that, the words would leave nothing of the name of the folder.
+    let wide = width >= 500.0;
     let chip = |glyph: Option<&'static Icon>, label: String, key: &str| {
         let label = (!label.is_empty()).then(|| text(label).font(k.ty.ui).color(k.c.text_muted).truncate().shrink());
         let glyph = glyph.map(|g| icon(g, 14.0).color(k.c.icon_muted));
