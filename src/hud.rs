@@ -558,6 +558,10 @@ impl Hud {
 
     fn keep_recording(&mut self, tx: &mut Tx) {
         if self.settled(tx) {
+            // That it is quiet is no news to whoever has just answered.
+            if let Some((Missing::Everyone, _)) = self.heard.missing(self.left_out) {
+                self.hinted.push(Missing::Everyone);
+            }
             self.ending.keep();
             self.turn(tx);
         }
@@ -661,13 +665,10 @@ impl Hud {
         self.look_for_end(ms, tx);
         let missing = heard.missing(self.left_out).map(|(who, _)| who);
         self.hint.take_if(|who| Some(*who) != missing);
-        let ends = self.ending.stops_at.is_some();
-        let new = |who: &Missing| !self.hinted.contains(who) && (!ends || *who == Missing::Everyone);
+        // The question about the end says it already. If that goes by itself, it is still to be said.
+        let new = |who: &Missing| !self.hinted.contains(who) && self.ending.stops_at.is_none();
         if let Some(who) = missing.filter(new) {
             self.hinted.push(who);
-            if ends {
-                return;
-            }
             self.hint = Some(who);
             let (what, next) = self.missing(who);
             tx.announce(format!("{what}. {next}"), LiveRegion::Polite);
@@ -1294,11 +1295,32 @@ pub mod tests {
             h.listen("7-1", silent, tx);
         });
         assert_eq!((rt.state.hint, rt.state.ending.stops_at.is_some()), (None, true));
+        rt.frame(1.0);
         rt.update(|h, tx| {
-            h.ending.keep();
+            h.keep_recording(tx);
             h.listen("7-1", silent, tx);
         });
-        assert_eq!(rt.state.hint, None, "the user has just said that it goes on");
+        assert_eq!((rt.state.hint, rt.state.ending.stops_at), (None, None), "the user has just said that it goes on");
+    }
+
+    #[test]
+    fn silence_is_told_once_the_end_was_taken_back() {
+        let mut rt = hud();
+        let silent = Heard { until: 1_200_000, me: 500_000, others: 400_000, waits: 0, dead_mic: false };
+        rt.update(|h, tx| {
+            let shown = h.shown.as_mut().unwrap();
+            (shown.started_at_ms, shown.event_end) = (now() - 1_210_000, Some(now() - 600_000));
+            h.ending.hex = crate::ending::Hex::Never;
+            h.ending.look(now(), 1_210_000, Some(vec![]));
+            h.listen("7-1", silent, tx);
+        });
+        assert!(rt.state.ending.stops_at.is_some());
+        rt.update(|h, tx| {
+            let zoom = audio::Process { app: "us.zoom.xos".into(), input: true, output: true };
+            h.ending.look(now(), 1_210_000, Some(vec![zoom]));
+            h.listen("7-1", silent, tx);
+        });
+        assert_eq!((rt.state.hint, rt.state.ending.stops_at), (Some(Missing::Everyone), None), "nobody answered");
     }
 
     #[test]
