@@ -400,13 +400,22 @@ struct Handled {
 /// Also what the user is working on: it stays, so it is not suggested again.
 fn handled(conn: &Connection, meeting: &str) -> Result<Vec<Handled>> {
     let mut q = conn.prepare(
-        "SELECT kind, content, sources FROM actions WHERE meeting_id = ?1 AND (status <> 'open' OR edited IS NOT NULL)",
+        // Nothing from before a passage was removed goes to the AI again.
+        &format!(
+            "SELECT kind, CASE WHEN {} THEN content END, sources FROM actions
+             WHERE meeting_id = ?1 AND (status <> 'open' OR edited IS NOT NULL)",
+            db::untouched()
+        ),
     )?;
     let rows = q.query_map([meeting], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
     let rows: Vec<(String, Option<String>, String)> = rows.collect::<rusqlite::Result<_>>()?;
     let read = |(kind, content, sources): (String, Option<String>, String)| {
         let draft: Option<Draft> = content.map(|c| serde_json::from_str(&c)).transpose()?;
-        Ok(Handled { kind, title: draft.map(|d| d.title().to_owned()), sources: serde_json::from_str(&sources)? })
+        Ok(Handled {
+            kind,
+            title: draft.map(|d| d.title().to_owned()).filter(|t| !t.is_empty()),
+            sources: serde_json::from_str(&sources)?,
+        })
     };
     rows.into_iter().map(read).collect()
 }

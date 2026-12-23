@@ -277,7 +277,7 @@ impl State {
 
     /// `current`: even if the current summary is not new.
     pub fn clean(&mut self, id: String, own: bool, current: bool) {
-        self.change(move |conn| trash::clean(conn, &id, own, current), |_, _, _| {});
+        self.change(move |conn| trash::clean(conn, &id, own, current), |s, _, _| s.load_steps());
         if let Some(back) = &self.back {
             back.store.tidy();
         }
@@ -405,7 +405,8 @@ pub fn correct_view(c: &Correcting, k: &Kit, glass: bool, layer: &mut Vec<El>) {
 pub fn offer(left: &Leftovers, k: &Kit) -> (String, El) {
     let label = match left.summary {
         Some(_) => "Written before you removed a passage.",
-        None => "Earlier versions still have the removed passage.",
+        None if left.versions + left.own_versions > 0 => "Earlier versions still have the removed passage.",
+        None => "You changed a next step before you removed a passage.",
     };
     let button = Button::new("Clean up…").variant(ButtonVariant::Neutral).control_size(ControlSize::Regular);
     let button = button
@@ -439,14 +440,24 @@ pub fn leftovers_view(
     if old > 0 {
         what.push(format!("{} by the AI {} removed.", versions(old), if old == 1 { "is" } else { "are" }));
     }
-    let mine = left.own_versions + usize::from(left.summary == Some(true));
-    let mine = (mine > 0).then(|| {
-        let label = if mine == 1 { "Also remove the version".into() } else { format!("Also remove {mine} versions") };
-        checkbox(format!("{label} with your own changes"), own, "clean-own", k).on_press(|s: &mut State, _: &mut Tx| {
-            if let Some(Overlay::Leftovers { own, .. }) = s.open.as_mut().and_then(|o| o.overlay.as_mut()) {
-                *own = !*own;
-            }
-        })
+    let count = |n: usize, what: &str| match n {
+        0 => None,
+        1 => Some(format!("the {what}")),
+        n => Some(format!("{n} {what}s")),
+    };
+    let mine = [
+        count(left.own_versions + usize::from(left.summary == Some(true)), "version"),
+        count(left.own_steps, "next step"),
+    ];
+    let mine: Vec<String> = mine.into_iter().flatten().collect();
+    let mine = (!mine.is_empty()).then(|| {
+        checkbox(format!("Also remove {} with your own changes", mine.join(" and ")), own, "clean-own", k).on_press(
+            |s: &mut State, _: &mut Tx| {
+                if let Some(Overlay::Leftovers { own, .. }) = s.open.as_mut().and_then(|o| o.overlay.as_mut()) {
+                    *own = !*own;
+                }
+            },
+        )
     });
     let what_goes = !what.is_empty();
     let chats = match left.chats {
@@ -659,6 +670,31 @@ mod tests {
         rt.frame(1.0 / 60.0);
         rt.click("clean-go");
         wait(&mut rt, |s| s.open.as_ref().is_some_and(|o| o.leftovers.is_none() && o.is_blank()));
+    }
+
+    #[test]
+    fn a_next_step_of_the_user_only_goes_with_a_passage_if_they_say_so() {
+        let (mut rt, dir, say) = setup("remove-own-step");
+        let conn = db::open(&dir).unwrap();
+        let mail = r#"{"kind":"mail","to":[],"subject":"Offer","body":"Mine"}"#;
+        let sql = format!(
+            "INSERT INTO actions (meeting_id, state, kind, content, sources, edited)
+             SELECT meeting_id, {}, 'mail', ?1, '[[1, 0]]', json_array(NULL, json(?1)) FROM (SELECT 'm1' AS meeting_id)",
+            db::TRANSCRIPT_STATE
+        );
+        conn.execute(&sql, [mail]).unwrap();
+        select(&mut rt, 1, 2..5);
+        press(&mut rt, Key::Backspace, true);
+        wait(&mut rt, |s| s.open.as_ref().unwrap().leftovers.is_some_and(|l| l.own_steps == 1) && s.open_steps() == 1);
+        rt.frame(1.0 / 60.0);
+        rt.click("clean-up");
+        rt.frame(1.0 / 60.0);
+        rt.click("clean-own");
+        rt.frame(1.0 / 60.0);
+        rt.click("clean-go");
+        say.send("TITLE: Garden\n\n- The garden ⟦1⟧").unwrap();
+        wait(&mut rt, |s| s.cleaning.is_empty() && s.asked.is_empty() && s.open_steps() == 0);
+        wait(&mut rt, |s| s.open.as_ref().unwrap().leftovers.is_none());
     }
 
     fn select_all(rt: &mut Runtime<State>, lines: usize) {

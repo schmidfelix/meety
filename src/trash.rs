@@ -180,9 +180,7 @@ pub fn remove_lines(conn: &mut Connection, id: &str, version: i64, seqs: &[i64],
     }
     let which = json!({ "id": id, "seqs": seqs }).to_string();
     keep(&tx, "segments", LINES, &which, batch)?;
-    let sql = "SELECT EXISTS (SELECT 1 FROM summaries WHERE meeting_id = ?1 AND stale)
-                   OR EXISTS (SELECT 1 FROM versions WHERE meeting_id = ?1 AND stale)";
-    let stale: bool = tx.query_row(sql, [id], |r| r.get(0))?;
+    let stale = leftovers(&tx, id)?.is_some();
     tx.execute(
         "INSERT INTO trash VALUES (?1, 'passage', json_object('id', ?2, 'version', ?3, 'stale', ?4))",
         params![batch, id, version, stale],
@@ -209,9 +207,6 @@ pub fn restore_lines(conn: &mut Connection, batch: i64) -> Result<Option<String>
                FROM trash WHERE batch = ?1 AND tbl = 'passage'";
     let passage = tx.query_row(sql, [batch], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional()?;
     let Some((id, version, stale)): Option<(String, i64, bool)> = passage else { return Ok(None) };
-    if !stale {
-        keep_leftovers(&tx, &id)?;
-    }
     tx.execute(
         "DELETE FROM removed WHERE meeting_id = ?2 AND (source, start_ms, end_ms) IN
              (SELECT json_extract(row, '$.source'), json_extract(row, '$.start_ms'), json_extract(row, '$.end_ms')
@@ -226,6 +221,9 @@ pub fn restore_lines(conn: &mut Connection, batch: i64) -> Result<Option<String>
         // import reads it again, now with the passage.
         tx.execute("UPDATE meetings SET source_stamp = '' WHERE id = ?1", [&id])?;
     }
+    if !stale {
+        keep_leftovers(&tx, &id)?;
+    }
     tx.execute("DELETE FROM trash WHERE batch = ?1", [batch])?;
     tx.commit()?;
     Ok(Some(id))
@@ -239,35 +237,49 @@ pub struct Leftovers {
     /// Earlier versions of the summary from before, by the AI and with text of the user.
     pub versions: usize,
     pub own_versions: usize,
+    /// Suggestions from before that the user has changed.
+    pub own_steps: usize,
     pub notes: bool,
     /// Chats about the meeting, and others with an answer that names it.
     pub chats: usize,
 }
 
-/// `None`: nothing was removed from this meeting, or the summary and its versions are settled.
+/// `None`: nothing was removed from this meeting, or the summary, its versions and the suggestions are settled.
 pub fn leftovers(conn: &Connection, id: &str) -> Result<Option<Leftovers>> {
-    let sql = "SELECT (SELECT edited FROM summaries WHERE meeting_id = ?1 AND stale),
+    let sql = format!(
+        "SELECT (SELECT edited FROM summaries WHERE meeting_id = ?1 AND stale),
                    (SELECT count(*) FROM versions WHERE meeting_id = ?1 AND stale AND NOT by_user),
                    (SELECT count(*) FROM versions WHERE meeting_id = ?1 AND stale AND by_user),
                    EXISTS (SELECT 1 FROM notes WHERE id = ?1 AND html <> ''),
                    (SELECT count(*) FROM chats c WHERE NOT deleted AND EXISTS (SELECT 1 FROM turns WHERE chat_id = c.id
-                        AND (c.meeting_id IS ?1 OR instr(answer, ?1))))";
-    let found = conn.query_row(sql, [id], |r| {
+                        AND (c.meeting_id IS ?1 OR instr(answer, ?1)))),
+                   (SELECT count(*) FROM actions WHERE {})",
+        old_steps()
+    );
+    let found = conn.query_row(&sql, [id], |r| {
         let (summary, versions, own_versions) = (r.get(0)?, r.get(1)?, r.get(2)?);
-        Ok(Leftovers { summary, versions, own_versions, notes: r.get(3)?, chats: r.get(4)? })
+        Ok(Leftovers { summary, versions, own_versions, notes: r.get(3)?, chats: r.get(4)?, own_steps: r.get(5)? })
     })?;
-    Ok(Some(found).filter(|l| l.summary.is_some() || l.versions + l.own_versions > 0))
+    Ok(Some(found).filter(|l| l.summary.is_some() || l.versions + l.own_versions + l.own_steps > 0))
 }
 
-/// The summary and its versions from before a passage was removed stay as they are.
+/// SQL: what the user has changed in the suggestions of meeting `?1` and is from before a passage was removed.
+fn old_steps() -> String {
+    format!("meeting_id = ?1 AND {} AND NOT {}", db::WORKED_ON, db::untouched())
+}
+
+/// Whatever is from before a passage was removed stays as it is.
 pub fn keep_leftovers(conn: &Connection, id: &str) -> Result<()> {
     conn.execute("UPDATE summaries SET stale = 0 WHERE meeting_id = ?1", [id])?;
     conn.execute("UPDATE versions SET stale = 0 WHERE meeting_id = ?1", [id])?;
+    // Without the lines, as some are gone.
+    let sql = format!("UPDATE actions SET state = {}, sources = '[]' WHERE {}", db::TRANSCRIPT_STATE, old_steps());
+    conn.execute(&sql, [id])?;
     Ok(())
 }
 
-/// Removes the versions of the summary from before a passage was removed, for good; those with text of the user only
-/// with `own`. The current one has to be new by then, or it goes as well (`current`), with title and search keywords.
+/// Removes the versions of the summary from before a passage was removed, for good; those with text of the user, and
+/// suggestions they changed, only with `own`. The current one has to be new by then, or it goes as well (`current`), with title and search keywords.
 /// `false`: it is not new, so nothing was changed.
 pub fn clean(conn: &mut Connection, id: &str, own: bool, current: bool) -> Result<bool> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -277,6 +289,9 @@ pub fn clean(conn: &mut Connection, id: &str, own: bool, current: bool) -> Resul
         return Ok(false);
     }
     tx.execute("DELETE FROM versions WHERE meeting_id = ?1 AND stale AND (?2 OR NOT by_user)", params![id, own])?;
+    if own {
+        tx.execute(&format!("DELETE FROM actions WHERE {}", old_steps()), [id])?;
+    }
     if old.is_some_and(|edited| own || !edited) {
         let sql = "UPDATE summaries SET html = NULL, edited = 0, keywords = '' WHERE meeting_id = ?1";
         tx.execute(sql, [id])?;
@@ -360,9 +375,14 @@ pub fn purge(conn: &mut Connection, batch: Option<i64>) -> Result<()> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let gone = tx.execute("DELETE FROM trash WHERE batch = coalesce(?1, batch)", [batch])?;
     // Suggestions rest on the whole transcript, so they go with every part of it, unless another part may come back.
-    let differs = format!(
-        "NOT {} AND meeting_id NOT IN (SELECT json_extract(row, '$.id') FROM trash WHERE tbl = 'passage')",
-        db::holds()
+    let settled = "meeting_id NOT IN (SELECT json_extract(row, '$.id') FROM trash WHERE tbl = 'passage')";
+    let differs = format!("NOT {} AND {settled}", db::holds());
+    // Of what the user works on only the words of the AI go, nobody sees them anyway.
+    let blank = "json_replace(content, '$.title', '', '$.subject', '', '$.body', '')";
+    let blank = format!(
+        "UPDATE actions SET content = {blank} WHERE {} AND NOT {} AND {settled} AND content IS NOT {blank}",
+        db::WORKED_ON,
+        db::untouched()
     );
     let unsaid = "DELETE FROM name_offers WHERE kind = 'word' AND meeting_id IN (SELECT meeting_id FROM removed)
          AND meeting_id NOT IN (SELECT json_extract(row, '$.id') FROM trash WHERE tbl = 'passage')
@@ -375,6 +395,7 @@ pub fn purge(conn: &mut Connection, batch: Option<i64>) -> Result<()> {
             &format!("UPDATE actions SET content = NULL, edited = NULL WHERE content IS NOT NULL AND {differs}"),
             [],
         )?
+        + tx.execute(&blank, [])?
         + tx.execute(unsaid, [])?
         + tx.execute(unheard, [])?;
     voices::forget_old(&tx)?;
@@ -762,7 +783,7 @@ mod tests {
         assert!(!clean(&mut conn, "m1", true, false).unwrap(), "not before there is a new one");
         assert_eq!(leftovers(&conn, "m1").unwrap(), Some(old));
         summary_of(&mut conn, "Neu", true);
-        let new = Leftovers { summary: None, versions: 1, own_versions: 1, chats: 1, notes: false };
+        let new = Leftovers { summary: None, versions: 1, own_versions: 1, chats: 1, ..Default::default() };
         assert_eq!(leftovers(&conn, "m1").unwrap(), Some(new));
         db::swap_summary(&mut conn, "m1").unwrap();
         assert_eq!(leftovers(&conn, "m1").unwrap().unwrap().summary, Some(false), "each version knows its age");
@@ -803,5 +824,51 @@ mod tests {
         assert_eq!(count(&conn), (2, 2), "the passage may still come back");
         purge(&mut conn, None).unwrap();
         assert_eq!(count(&conn), (1, 0), "a handled one without its text");
+    }
+
+    /// The mail may have nothing to do with the passage, or repeat it. Only the user knows.
+    #[test]
+    fn a_removed_passage_takes_nothing_the_user_wrote_on_a_card() {
+        let mut conn = db::open(&crate::hex::tests::temp_dir("trash-own-card")).unwrap();
+        let mut m = meeting("m1", 1);
+        let source = m.segments[0].source;
+        m.segments = ["Hello", "Nice weather"]
+            .iter()
+            .zip([0, 60_000])
+            .map(|(t, at)| db::NewSegment { source, speaker: None, start_ms: at, end_ms: at + 1000, text: (*t).into() })
+            .collect();
+        db::save(&mut conn, &m).unwrap();
+        let sql = format!(
+            "INSERT INTO actions (meeting_id, state, kind, content, sources) SELECT meeting_id, {}, 'mail',
+                 '{{\"kind\":\"mail\",\"to\":[],\"subject\":\"ǂ\",\"body\":\"ǂ\"}}', '[[0, 0]]'
+             FROM (SELECT 'm1' AS meeting_id)",
+            db::TRANSCRIPT_STATE
+        );
+        conn.execute(&sql, []).unwrap();
+        let mine = r#"[null,{"kind":"mail","to":[],"subject":"Offer","body":"My long mail"}]"#;
+        crate::actions::save_edited(&conn, 1, mine).unwrap();
+        let version = db::transcript(&conn, "m1").unwrap().version;
+        let shown = |conn: &Connection| -> i64 {
+            let sql = format!("SELECT count(*) FROM actions WHERE {} AND edited IS NOT NULL", db::holds());
+            conn.query_row(&sql, [], |r| r.get(0)).unwrap()
+        };
+        let before = dump(&conn);
+        remove_lines(&mut conn, "m1", version, &[1], 1).unwrap();
+        let old = Some(Leftovers { own_steps: 1, ..Default::default() });
+        assert_eq!((shown(&conn), leftovers(&conn, "m1").unwrap()), (1, old));
+        restore_lines(&mut conn, 1).unwrap();
+        assert_eq!(leftovers(&conn, "m1").unwrap(), None);
+        assert_eq!(dump(&conn), before);
+
+        remove_lines(&mut conn, "m1", version, &[1], 2).unwrap();
+        purge(&mut conn, None).unwrap();
+        assert_eq!((shown(&conn), leftovers(&conn, "m1").unwrap()), (1, old));
+        assert!(!dump(&conn).iter().any(|r| r.contains("ǂ")), "the words of the AI");
+        // Kept, then once more without the user wanting it.
+        assert!(clean(&mut conn, "m1", false, true).unwrap());
+        assert_eq!((shown(&conn), leftovers(&conn, "m1").unwrap()), (1, None));
+        remove_lines(&mut conn, "m1", version, &[0], 3).unwrap();
+        assert!(clean(&mut conn, "m1", true, true).unwrap());
+        assert_eq!((shown(&conn), leftovers(&conn, "m1").unwrap()), (0, None));
     }
 }

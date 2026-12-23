@@ -922,15 +922,23 @@ pub const SPOKEN: &str = "(SELECT s.meeting_id, s.seq, s.source, s.start_ms, s.t
         AND l.start_ms = s.start_ms AND l.end_ms = s.end_ms)";
 
 /// The suggestions that still hold. What rests on another transcript may be about something the user removed. One without
-/// a source is from a chat and was asked for, and one the user has worked on is theirs, so these only go with a removed
-/// passage, which a state names after a space.
+/// a source is from a chat and was asked for, so it only goes with a removed passage. One the user is working on is
+/// theirs and never goes without asking, see `trash::Leftovers`.
 pub fn holds() -> String {
-    let removed = |state: &str| format!("substr({state}, instr({state} || ' ', ' '))");
     format!(
-        "(CASE WHEN sources = '[]' OR actions.edited IS NOT NULL THEN {} IS {} ELSE state IS {TRANSCRIPT_STATE} END)",
-        removed("state"),
-        removed(TRANSCRIPT_STATE)
+        "(CASE WHEN {WORKED_ON} THEN 1 WHEN sources = '[]' OR actions.edited IS NOT NULL THEN {}
+              ELSE state IS {TRANSCRIPT_STATE} END)",
+        untouched()
     )
+}
+
+/// SQL: a suggestion the user has changed and not decided about yet.
+pub const WORKED_ON: &str = "(actions.edited IS NOT NULL AND status = 'open' AND content IS NOT NULL)";
+
+/// SQL: no passage was removed since this suggestion. A state names them after a space.
+pub fn untouched() -> String {
+    let removed = |state: &str| format!("substr({state}, instr({state} || ' ', ' '))");
+    format!("{} IS {}", removed("state"), removed(TRANSCRIPT_STATE))
 }
 
 pub fn split_lines(s: Option<String>) -> Vec<String> {
