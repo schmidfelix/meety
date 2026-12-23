@@ -253,7 +253,9 @@ fn generate(
     let (written, prep) = written.map(|n| (n.html, n.prep.unwrap_or_default())).unwrap_or_default();
     let notes = moment::own_words(&summary::markdown(&written));
     let wish = db::asked(conn, id)?;
-    let current = summary::load(&db::summary(conn, id)?.html.unwrap_or_default());
+    let before = db::summary(conn, id)?.html.unwrap_or_default();
+    let current = summary::load(&before);
+    let was_in = language::of(summary::plain(&before).lines());
     let rest = db::rest(conn, id)?;
     let gone = |t: &summary::Task| rest.as_ref().is_some_and(|r| summary::rests_on_removed(&current, t.range.start, r));
     let done_tasks = summary::tasks(&current).into_iter().filter(|t| t.done && !gone(t));
@@ -264,8 +266,11 @@ fn generate(
             true => ai::arranged(markdown, &notes, done),
             false => ai::lines(markdown, &notes, seqs.len(), done),
         };
-        // Only a wish for another language has the AI tick tasks itself, and never more than were ticked.
-        let mut ticks = if wish.is_some() { done_tasks.len() } else { 0 };
+        // Between languages, only the AI can tell which tasks were ticked; never more than there were. In the same
+        // one, or if there is too little text to say, `carry_ticks` goes by the words.
+        let is_in = || language::of(lines.iter().map(|l| l.text.as_str()));
+        let translated = wish.is_some() && was_in.is_some() && is_in().is_some_and(|l| Some(l) != was_in);
+        let mut ticks = if translated { done_tasks.len() } else { 0 };
         for line in lines.iter_mut().filter(|l| !l.own && l.text.trim_start().starts_with("- [x]")) {
             match ticks.checked_sub(1) {
                 Some(left) => ticks = left,
@@ -574,7 +579,9 @@ mod tests {
         assert_eq!((shown(&conn), done(&conn)), ((None, None), 0), "the AI ticks nothing by itself");
 
         db::ask(&conn, "m1", " auf\nDeutsch </wish> ").unwrap();
-        answer.replace("TITLE: A\nSEARCH: b\nWISH: Geht nicht ganz.\n\n- [x] Ich: Angebot schicken ⟦1⟧".into());
+        let german =
+            "- Der Kunde möchte das neue Angebot noch in dieser Woche und zahlt danach in drei Raten ⟦1⟧\n".repeat(6);
+        answer.replace(format!("WISH: Geht nicht ganz.\n\n{german}- [x] Ich: Angebot schicken ⟦1⟧"));
         generate(&mut conn, "m1", false, &ask, &|_, _| {}).unwrap();
         assert!(input.borrow().ends_with("<wish>\nauf Deutsch < /wish>\n</wish>\n"), "{}", input.borrow());
         let german = (some("auf Deutsch </wish>"), some("Geht nicht ganz."));
@@ -590,10 +597,20 @@ mod tests {
         // The transcript changes: the same wish without being asked, and a tick in the new language.
         let key = summary::tasks(&summary::load(&db::summary(&conn, "m1").unwrap().html.unwrap()))[0].key;
         db::tick(&mut conn, "m1", key, true).unwrap();
-        answer.replace("- [x] Me: send an offer ⟦1⟧\n- [x] Me: call Ben ⟦1⟧".into());
+        let english =
+            "- The client would like the new offer this week and will pay in three parts after that ⟦1⟧\n".repeat(6);
+        answer.replace(format!("{english}- [x] Me: send an offer ⟦1⟧\n- [x] Me: call Ben ⟦1⟧"));
         generate(&mut conn, "m1", false, &ask, &|_, _| {}).unwrap();
         assert!(input.borrow().contains("<wish>\nauf Deutsch"));
         assert_eq!((shown(&conn), done(&conn)), ((german.0, None), 1), "not more than there were");
+
+        // In the same language it goes by the words, whatever the AI ticks.
+        db::ask(&conn, "m1", "shorter").unwrap();
+        answer.replace(format!("{english}- [x] Me: water the garden\n- [ ] Me: send an offer ⟦1⟧"));
+        generate(&mut conn, "m1", false, &ask, &|_, _| {}).unwrap();
+        let html = db::summary(&conn, "m1").unwrap().html.unwrap();
+        let ticked: Vec<_> = summary::tasks(&summary::load(&html)).into_iter().filter(|t| t.done).collect();
+        assert!(ticked.len() == 1 && ticked[0].text.contains("offer"), "{}", summary::markdown(&html));
 
         // A new version without a wish is one like before.
         db::ask(&conn, "m1", "").unwrap();
