@@ -32,25 +32,26 @@ pub struct Today {
     pub recorded: HashMap<String, String>,
 }
 
-impl Today {
-    /// Of the events of today and those of the next day, how many show at first. 0: that day is folded.
-    fn few(&self) -> (usize, usize) {
-        let now = self.list.iter().filter(|u| u.day.is_none()).count();
-        let day = self.list.iter().find_map(|u| u.day.as_ref());
-        // Today comes first. The next day only takes room once today has little left to say, or on request.
-        let unfolded = self.ahead.as_ref().filter(|(of, _)| Some(of) == day);
-        let unfolded = unfolded.map_or(now == 0 || self.over, |(_, open)| *open);
-        (SHOWN, if unfolded { SHOWN.saturating_sub(now).max(1) } else { 0 })
-    }
-}
-
 impl State {
+    /// Of the events of today and those of the next day, how many show at first. 0: that day is folded.
+    fn few_events(&self) -> (usize, usize) {
+        let today = &self.today;
+        let now = today.list.iter().filter(|u| u.day.is_none()).count();
+        let day = today.list.iter().find_map(|u| u.day.as_ref());
+        // Today comes first. The next day only takes room once today has little left to say, or on request.
+        let unfolded = today.ahead.as_ref().filter(|(of, _)| Some(of) == day);
+        let unfolded = unfolded.map_or(now == 0 || today.over, |(_, open)| *open);
+        // Together with a notice, more of them would leave a low window nothing of the list.
+        let shown = if self.height.get() < LOW && ui::asks(self) { 1 } else { SHOWN };
+        (shown, if unfolded { shown.saturating_sub(now).max(1) } else { 0 })
+    }
+
     /// The events in the block, from top to bottom.
     pub fn shown_events(&self) -> Vec<&Upcoming> {
         if !self.at_all() {
             return Vec::new();
         }
-        let (few, ahead) = self.today.few();
+        let (few, ahead) = self.few_events();
         let shown = |few: usize| if self.today.all && few > 0 { usize::MAX } else { few };
         let of = |ahead: bool| self.today.list.iter().filter(move |u| u.day.is_some() == ahead);
         of(false).take(shown(few)).chain(of(true).take(shown(ahead))).collect()
@@ -103,7 +104,7 @@ pub fn block(s: &State, axis: Axis, k: &Kit) -> Option<El> {
         return None;
     }
     let (zone, k) = (tones(k), &zone_kit(k, false));
-    let (few, ahead_few) = today.few();
+    let (few, ahead_few) = s.few_events();
     let unfolded = ahead_few > 0;
     // Only the next one that has something to say, and not where the list would go out of view.
     let (now, ahead): (Vec<&Upcoming>, Vec<&Upcoming>) = today.list.iter().partition(|u| u.day.is_none());
@@ -149,7 +150,11 @@ pub fn block(s: &State, axis: Axis, k: &Kit) -> Option<El> {
     let (before, after) = if unfolded { (None, more) } else { (more, None) };
     let rows =
         col().w_full().items_start().children(events).children(before).children(next).children(later).children(after);
-    let zoned = axis.column(rows).pt(2.0).pb(14.0).border_sides([0.0, 0.0, 1.0, 0.0], zone.zone_line);
+    let zoned = axis
+        .column(rows)
+        .pt(2.0)
+        .pb(if axis.low { 8.0 } else { 14.0 })
+        .border_sides([0.0, 0.0, 1.0, 0.0], zone.zone_line);
     // Goes on above, for when the list is pulled down past its beginning.
     let above = el().absolute(0.0, -400.0).w_full().h(400.0).fill(zone.zone);
     Some(zoned.fill(zone.zone).role("group").label("Coming up").child(above).key("today"))
@@ -164,7 +169,8 @@ fn event(s: &State, u: &Upcoming, open: bool, now: bool, axis: Axis, k: &Kit) ->
     let id = &u.event.id;
     let foldable = !points(u).is_empty();
     let hours = if u.running {
-        format!("until {}", &u.when[u.when.len() - 5..])
+        // Its room is that of one time.
+        format!("{}{}", if axis.narrow { "–" } else { "until " }, &u.when[u.when.len() - 5..])
     } else if axis.narrow {
         u.when.chars().take(5).collect()
     } else {
@@ -327,12 +333,6 @@ pub mod tests {
         }
     }
 
-    #[test]
-    fn arrows_reach_the_coming_events_first() {
-        let (mut rt, _dir, _say) = opened("today-keys", "Text");
-        rt.update(|s, tx| {
-            s.go(Place::All, tx);
-            s.set_today(vec![upcoming("a", ""), upcoming("b", "")]);
     /// The list with a tag to filter by and an event above.
     fn tagged(name: &str) -> (rune::Runtime<State>, std::path::PathBuf) {
         let (mut rt, dir, _say) = opened(name, "Text");
@@ -392,6 +392,12 @@ pub mod tests {
         }
     }
 
+    #[test]
+    fn arrows_reach_the_coming_events_first() {
+        let (mut rt, _dir, _say) = opened("today-keys", "Text");
+        rt.update(|s, tx| {
+            s.go(Place::All, tx);
+            s.set_today(vec![upcoming("a", ""), upcoming("b", "")]);
         });
         let mut press = |key: Key, shift: bool| {
             rt.key(KeyEvent { key, mods: Mods { shift, ..Mods::default() } });

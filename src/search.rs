@@ -730,7 +730,7 @@ pub fn result(s: &State, found: &Found, chosen: bool, axis: Axis, k: &Kit) -> El
     let day = if axis.narrow { short_day(day, false) } else { short_day(day, true) };
     let (when, facts) = if axis.narrow {
         let day = text(format!("{day} ·")).font(FACTS).color(k.c.text_muted).nowrap().key("day");
-        ("", row().w_full().min_w(0.0).gap(4.0).child(day).child(facts.shrink()))
+        ("", row().w_full().min_w(0.0).gap(4.0).center_y().child(day).child(facts.shrink()))
     } else {
         (&*day, facts)
     };

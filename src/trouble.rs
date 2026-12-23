@@ -69,7 +69,7 @@ pub struct Trouble {
 
 impl Trouble {
     /// Hidden is all of it until a summary gets through, except for something else that only the user can solve.
-    fn is_hidden(&self) -> bool {
+    pub fn is_hidden(&self) -> bool {
         let users = matches!(self.outage, Outage::Missing | Outage::SignedOut | Outage::Account);
         self.hidden.is_some_and(|hidden| !users || hidden == self.outage)
     }

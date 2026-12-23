@@ -138,8 +138,12 @@ impl State {
 }
 
 /// On the home page, once, and only if Meety really is the one to remind of calls.
+pub fn offers(s: &State) -> bool {
+    !s.login.offered && s.login.status == Some(Status::Disabled) && s.calls.is_mine()
+}
+
 pub fn offer(s: &State, k: &Kit) -> Option<El> {
-    if s.login.offered || s.login.status != Some(Status::Disabled) || !s.calls.is_mine() {
+    if !offers(s) {
         return None;
     }
     let button = |label: &str, key: &str, variant| {

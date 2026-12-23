@@ -1160,7 +1160,9 @@ pub fn message(k: &Kit, axis: Axis, title: &str, body: &str, figure: bool, more:
     let title = text(title.to_owned()).font(if axis.narrow { TITLE_NARROW } else { TITLE }).color(k.c.text_base).wrap();
     let body = text(body.to_owned()).font(BODY).color(k.c.text_muted).wrap().max_w(430.0);
     let words = col().w_full().h_full().justify_center().items_start().gap(6.0).pb(40.0);
-    let figure = figure.then(|| icon(&FIGURE, 41.0).mb(10.0).a11y_hidden());
+    let more: Vec<El> = more.into_iter().collect();
+    // With something to do below, a low window has no room for it.
+    let figure = (figure && (more.is_empty() || !axis.low)).then(|| icon(&FIGURE, 41.0).mb(10.0).a11y_hidden());
     axis.column(words.children(figure).child(title.role("heading")).child(body).children(more)).h_full()
 }
 
@@ -1291,8 +1293,6 @@ fn home(s: &State, k: &Rc<Kit>, (width, height): (f32, f32), glass: bool) -> El 
         .children((s.home.is_empty() && !s.searching() && !empty).then(|| manage::empty_folder(s, k)));
     let talk = s.floating_talk();
     let page = page.pb(if talk.is_some() { 64.0 + chat::panel_height(height) } else { 64.0 });
-    let offset = s.list_offset.clone();
-    let zone = s.zone.clone();
     // With few rows left, a list that was scrolled would slide down again, and the tags from under the pointer.
     let scrolled = s.list_offset.get().min(s.zone.get() + 60.0);
     let page = if s.manage.tag.is_some() && scrolled > 0.0 {
@@ -1300,6 +1300,8 @@ fn home(s: &State, k: &Rc<Kit>, (width, height): (f32, f32), glass: bool) -> El 
     } else {
         page
     };
+    let offset = s.list_offset.clone();
+    let zone = s.zone.clone();
     let block = block.map(|b| {
         b.on_layout_any(move |[_, _, _, height], tx: &mut Tx| {
             zone.set(height);
@@ -1347,6 +1349,11 @@ fn ask(s: &State, empty: bool, k: &Kit) -> Option<El> {
         .or_else(|| trouble::notice(s, k))
         .or_else(|| (s.no_hex && !empty).then(no_hex))
         .or_else(|| login::offer(s, k).filter(|_| !empty))
+}
+
+/// Whether `ask` has something to say once there are meetings.
+pub fn asks(s: &State) -> bool {
+    s.unasked > 0 || s.trouble.as_ref().is_some_and(|t| !t.is_hidden()) || s.no_hex || login::offers(s)
 }
 
 /// What the page says as long as there is no meeting.

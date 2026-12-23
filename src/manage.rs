@@ -1416,8 +1416,9 @@ pub fn home_head(s: &State, title: El, axis: Axis, k: &Kit) -> El {
         all.push(tag.clone());
     }
     if !s.searching() && (!all.is_empty() || review.is_some()) {
-        let mut line =
-            row().key("filters").min_w(0.0).shrink().gap(2.0).scroll_x().scroll_edge_fade(20.0).children(review);
+        let line = row().key("filters").min_w(0.0).shrink().gap(2.0).scroll_x().scroll_edge_fade(20.0);
+        // It cuts off what is outside, so the ring of the one with the focus needs room inside.
+        let mut line = line.padding(3.0).mx(-3.0).my(-3.0).children(review);
         for tag in all {
             let on = s.manage.tag.as_ref() == Some(&tag);
             let color = if on { k.c.text_accent } else { k.c.text_muted };
@@ -1602,7 +1603,7 @@ pub fn info(s: &State, m: &Meeting, k: &Kit) -> El {
 /// Behind the people: who spoke, with names to correct, and who was invited.
 pub fn people(s: &State, m: &Meeting, open: &Open, k: &Kit) -> El {
     let heading = |s: &str| text(s.to_owned()).font(k.ty.ui).color(k.c.text_muted).px(10.0).pt(6.0).pb(2.0);
-    let mut list = col().w_full().max_h(380.0).scroll(Default::default());
+    let mut list = col().w_full().max_h(380.0).min_h(0.0).shrink().scroll(Default::default());
     if !open.people.is_empty() {
         list = list.child(heading("Speakers"));
     }
@@ -1670,7 +1671,7 @@ fn suggestion(m: &Meeting, name: &str, key: &str, width: f32, k: &Kit) -> El {
 /// All suggestions at once, before anything is created.
 fn review_view(s: &State, k: &Rc<Kit>, glass: bool, layer: &mut Vec<El>) {
     let all = s.suggestions();
-    let mut list = col().w_full().max_h(340.0).scroll(Default::default());
+    let mut list = col().w_full().max_h(340.0).min_h(0.0).shrink().scroll(Default::default()).scroll_edge_fade(20.0);
     for (name, meetings) in &all {
         let new = !s.manage.folders.iter().any(|f| f.name == **name);
         let ids: Vec<String> = meetings.iter().map(|m| m.id.clone()).collect();
@@ -2123,7 +2124,8 @@ fn picker_view(s: &State, p: &Picker, k: &Rc<Kit>, glass: bool, layer: &mut Vec<
         .build(k)
         .key(PICKER_FIELD);
     let cursor = p.cursor.min(items.len().saturating_sub(1));
-    let mut list = col().key(PICKER_LIST).w_full().max_h(280.0).scroll(Default::default()).role("listbox");
+    let mut list =
+        col().key(PICKER_LIST).w_full().max_h(280.0).min_h(0.0).shrink().scroll(Default::default()).role("listbox");
     if items.is_empty() {
         let hint = match p.pick {
             Pick::Folder => "No folders yet. Type a name to create one.",
