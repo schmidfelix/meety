@@ -2,6 +2,9 @@
 name = "meety"
 version = "0.2.0"
 description = "Searchable meeting notes from Hex transcripts"
+license = "MIT"
+repository = "https://github.com/schmidfelix/meety"
+publish = false
 edition = "2024"
 rust-version = "1.99"
 
@@ -35,6 +38,7 @@ id = "de.felix-schmid.meety"
 min_macos = "14.0"
 formats = ["app"]
 sign_identity = "-"
+resources = ["THIRD_PARTY_NOTICES.txt"]
 
 [package.metadata.rune.bundle.usage]
 NSCalendarsFullAccessUsageDescription = "Meety reads your events to match recordings to the right event with its title, guests and series. It only adds a block of time when you click to add one, and never changes your other events."

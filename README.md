@@ -31,10 +31,10 @@ Transcripts are stored on your Mac, but the AI is Claude: summaries and answers 
 
 ## Install
 
-This repository is private and doubles as the Homebrew tap, so it takes SSH access to GitHub and a logged-in `gh`:
+This repository doubles as the Homebrew tap:
 
 ```sh
-brew tap schmidfelix/meety git@github.com:schmidfelix/meety.git
+brew tap schmidfelix/meety https://github.com/schmidfelix/meety
 brew trust --cask schmidfelix/meety/meety             # Homebrew 7 asks for this once
 brew install --cask schmidfelix/meety/meety
 ```
@@ -331,6 +331,14 @@ In Notion, Claude can search and read comments but not open whole pages: the too
 
 What remains: text in a mail or transcript can still mislead the AI into a wrong answer or into searching for something, and search terms are visible to that service. A folder limits the meetings, not the services.
 
+## About this project
+
+Meety is a personal project, made for one Mac and shared as it is. Bugs and ideas are welcome as [issues](https://github.com/schmidfelix/meety/issues); please leave real meetings, names and transcripts out of them. There is no promise of support, and a pull request may stay unmerged, so ask in an issue before a larger one. Report a security problem [privately](https://github.com/schmidfelix/meety/security/advisories/new).
+
+Meety is not affiliated with Hex, Anthropic or Google. It runs the unmodified `claude` command you installed, with your own account and under your agreement with Anthropic, and stores no login.
+
+[MIT License](LICENSE). What the app contains besides is in [THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt), which is also in the app. The look of the recording overlay follows the capsule of Hex.
+
 ## Development
 
 Meety is written in Rust with [Rune](https://github.com/anomalyco/rune). [DESIGN.md](DESIGN.md) has the rules for the interface.
@@ -457,6 +465,7 @@ Real meeting content does not belong in the repository, not even as a screenshot
 - `src/settings.rs`: settings, divided into areas
 - `src/calendar.rs`: read events from macOS and match meetings, add blocks and reminders. With `MEETY_TEST_CALENDAR`, a debug build reads made-up events from that file and writes to `….created.json` next to it; `MEETY_TEST_REMINDERS` is `not-asked` or `denied`
 - `DESIGN.md`: design rules
+- `notices.py`: writes `THIRD_PARTY_NOTICES.txt`, to be run after changing dependencies
 - `Meety.icon`: the app icon, opens in Icon Composer (part of Xcode)
 - `docs/`: the icon and the pictures in this file, made without a window from made-up meetings
 

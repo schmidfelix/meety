@@ -1,39 +1,11 @@
 # frozen_string_literal: true
 
-# The repository is private, so the release file needs a login. `gh` brings its own; no token passes through here.
-# Homebrew loads the installed copy of this file on its own, so the class has to live in it.
-class MeetyReleaseDownload < CurlDownloadStrategy
-  def fetch(timeout: nil)
-    return if cached_location.exist?
-
-    # nix-darwin runs Homebrew without the user's profile in PATH.
-    profile = "/etc/profiles/per-user/#{ENV.fetch("USER")}/bin"
-    gh = which("gh", PATH.new(ORIGINAL_PATHS, HOMEBREW_PREFIX/"bin", profile))
-    raise "Meety is downloaded with the GitHub CLI: install `gh` and run `gh auth login`." unless gh
-
-    ohai "Downloading #{url}"
-    cached_location.dirname.mkpath
-    repo, tag, file = url.match(%r{\Ahttps://github\.com/([^/]+/[^/]+)/releases/download/([^/]+)/([^/]+)\z}).captures
-    system_command!(gh, args:    ["release", "download", tag, "--repo", repo, "--pattern", file,
-                                  "--output", temporary_path, "--clobber"],
-                        timeout:)
-    temporary_path.rename(cached_location)
-    create_symlink_to_cached_download(cached_location)
-  end
-
-  private
-
-  # The default asks GitHub for the file name, which fails without a login.
-  def resolved_basename = parse_basename(url)
-end
-
 cask "meety" do
   # release.sh writes these two lines. 0.0.0 means: nothing released yet.
   version "0.2.0"
   sha256 "2804cec3402a7fba54bd8d560800fe4ef19819f41daba763ea8a0bc553fb8898"
 
-  url "https://github.com/schmidfelix/meety/releases/download/v#{version}/Meety.zip",
-      using: MeetyReleaseDownload
+  url "https://github.com/schmidfelix/meety/releases/download/v#{version}/Meety.zip"
   name "Meety"
   desc "Searchable meeting notes from Hex transcripts"
   homepage "https://github.com/schmidfelix/meety"
