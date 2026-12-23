@@ -135,10 +135,12 @@ impl State {
                 let problem = hud::indicator(&conn, &hex).err();
                 let calls = call::sync(&conn, &hex);
                 let list = changed(&conn, &hex);
+                let dictation = hex.dictation();
                 app.update(move |s: &mut State, _| {
                     s.record.hud.problem = problem;
                     s.calls.synced(calls);
                     s.changed.list = list;
+                    s.record.hotkey.dictation = dictation;
                 });
             }
             Err(e) => eprintln!("Cannot read what to change in Hex: {e}"),

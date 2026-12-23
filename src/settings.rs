@@ -16,6 +16,7 @@ use crate::call;
 use crate::connectors::{self, Chosen, SERVICES, Status};
 use crate::db;
 use crate::detail::{QUOTE, line_icon};
+use crate::hotkey;
 use crate::hud;
 use crate::login;
 use crate::manage;
@@ -548,6 +549,8 @@ pub fn page(s: &State, settings: &Settings, sidebar: bool, k: &Rc<Kit>, layer: &
             col().w_full().children(settings.about.as_ref().map(|(_, edit)| about(edit, k))),
             heading("Recording overlay"),
             hud::setting(s, k),
+            heading("Mark a moment from any app"),
+            hotkey::setting(s, k),
             heading("Before a call"),
             call::setting(s, k),
             heading("Notice for guests"),

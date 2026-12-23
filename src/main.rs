@@ -19,6 +19,7 @@ mod folder;
 mod from_notes;
 mod gate;
 mod hex;
+mod hotkey;
 mod hud;
 mod jobs;
 mod language;
@@ -148,9 +149,12 @@ fn main() {
     });
     let overlay = back.as_ref().map(|back| hud::Overlay::new(&mut app, back)).unwrap_or_default();
     let app = record::menu(false).into_iter().fold(app, |app, item| app.menu_item(item));
+    let hotkey = db::open(&data_dir).ok().and_then(|conn| db::setting(&conn, hotkey::KEY).ok().flatten());
+    let hotkey = hotkey::Hotkey::new(hotkey.as_deref());
     let init = move || {
         let mut s = ui::State::new(reader, back, force_dark);
         s.record.hud = overlay;
+        s.record.hotkey = hotkey;
         s
     };
     let shown = handle.clone();

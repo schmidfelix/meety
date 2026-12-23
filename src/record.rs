@@ -12,6 +12,7 @@ use crate::call;
 use crate::db::{Segment, Transcript};
 use crate::detail::{DOC, NOTES, Open, line_icon};
 use crate::gate;
+use crate::hotkey;
 use crate::hud;
 use crate::live::{self, Event, Loose, Recording, Status};
 use crate::manage::{self, MenuFor};
@@ -49,6 +50,8 @@ pub struct Recorder {
     pub loose: Vec<Loose>,
     /// The capsule that shows the recording above all windows.
     pub hud: hud::Overlay,
+    /// Marks a moment from any app.
+    pub hotkey: hotkey::Hotkey,
     /// The menu offers to stop.
     in_menu: bool,
     /// The time last shown, in seconds.
@@ -385,6 +388,7 @@ impl State {
         }
         self.record_waiting(false, tx);
         self.refresh_hud();
+        self.sync_hotkey();
         self.record_tick(tx);
     }
 

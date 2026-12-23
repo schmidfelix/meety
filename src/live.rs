@@ -266,6 +266,12 @@ impl Hex {
         Some(if sound < all { sound } else { all })
     }
 
+    /// The shortcut Hex dictates with, such as "option" or "control+space".
+    pub fn dictation(&self) -> Option<String> {
+        let reply = self.call(&["settings", "get", "dictation_hotkey", "--json"]).ok()?;
+        reply["settings"][0]["value"].as_str().map(str::to_owned)
+    }
+
     /// Where Hex sends every transcript for notes of its own, if that leaves this Mac: a sentence for where the user keeps
     /// something from Claude, as Meety can't prevent it for a single meeting. Runs the CLI, so not for the UI thread.
     pub fn sends_elsewhere(&self) -> Option<&'static str> {

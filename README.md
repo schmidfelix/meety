@@ -80,6 +80,7 @@ While Hex records, a small capsule with the time stays above all windows, also w
 
 - **Leave me out** keeps your own microphone out of the recording, for a word with someone in the room. It does not mute you in the call; the others still hear you. The button needs a version of Hex with `hex meetings mute`. The first time, Meety turns on "Mute the microphone while recording" in Hex, under Labs.
 - **Mark this moment** (also ⌘D in the window) puts a line with a flag and the time into your notes, also if the page is not open or there are no notes yet. The summary then takes care to cover what was said in the minute before it, without making more of it than was said. A click on the flag leads to that place in the transcript. Delete the line and the mark is gone; what you write next to it is a note like any other.
+  In a call, the browser is in front and ⌘D goes there. For that you can choose a shortcut of your own that works in every app, in the settings under "Mark a moment from any app". It is off at first and needs no permission. The capsule confirms the mark, Meety stays in the background. Meety only takes the shortcut while Hex records; before and after, it belongs to your other apps. If macOS reports it as taken, Meety says so, and it warns you if Hex dictates with it. It can't notice every app that listens for the same keys.
 - **Copy notice for chat** copies a sentence that tells your guests about the recording, see [Telling your guests](#telling-your-guests).
 - **If someone is missing**, the capsule says so once and calmly, instead of the summary after the call: the others for five minutes although you keep waiting for an answer, you for fifteen minutes (ten if you never said a word) or at once if Hex reports a silent microphone, or nobody for ten. It goes by what Hex has transcribed so far, so a late transcript or a microphone you left out raises nothing, and it goes away by itself as soon as they are heard, or with a click. Around one table, where only your microphone hears everyone, it can be wrong.
 - **When the call is over** and the recording is not, the capsule says "Call seems over" and stops it a minute later. "Keep recording" settles it for the rest of this recording, and it takes the question back by itself as soon as somebody speaks or the call goes on. It never goes by one sign alone: the app or browser of the call has let go of microphone and sound for one and a half minutes (three while the event is still planned to go on) and nobody has spoken for one, or, around a table, nobody has spoken for ten minutes and the event ended five minutes ago. A page like that of Google Meet can keep the microphone after you have left; then it takes fifteen minutes in which nobody speaks, and either no sound from the browser all that time or an event that ended five minutes ago. In doubt it keeps recording, for example while another app uses the microphone. macOS tells which apps use the microphone without asking you, and nothing is listened to. Recordings Hex stops by itself are left to Hex. You can turn this off in the settings; without the capsule it does nothing.
@@ -193,6 +194,7 @@ The six to remember:
 | ⌘N | everywhere | record, or show the running recording |
 | ⇧⌘S | everywhere | stop the recording |
 | ⌘D | everywhere | mark this moment of the recording |
+| your choice, off at first | in every app, while Hex records | mark this moment of the recording |
 | ⌘T | meeting | show or hide the transcript |
 
 All others:
@@ -404,6 +406,7 @@ Real meeting content does not belong in the repository, not even as a screenshot
 - `src/ready.rs`: "Summary ready" after a call
 - `src/login.rs`: opening Meety at login, in the background. With `MEETY_TEST_LOGIN`, a debug build reads and writes "on", "off" or "denied" in that file; it never touches the real login items
 - `src/takeover.rs`: the settings of Hex that Meety changes, and putting them back
+- `src/hotkey.rs`: the shortcut that marks a moment from any app, registered only while Hex records
 - `src/moment.rs`: moments marked during the recording, as lines in the notes. `live_marked` in `src/jobs.rs` checks them with the real AI, only on request
 - `src/spelling.rs`: teaches misheard names to Hex and corrects them in existing meetings; the database keeps what Hex wrote
 - `src/notice.rs`: the notices for guests that a call is recorded, to copy
