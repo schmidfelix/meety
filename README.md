@@ -6,7 +6,7 @@ Meety is a Mac app that turns the meetings [Hex](https://anoma.ly/hex) records i
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/meeting-dark.webp">
-  <img src="docs/meeting-light.webp" alt="A meeting in Meety: the summary with its tasks, and below it three next steps, each with a button to add it">
+  <img src="docs/meeting-light.webp" alt="A meeting in Meety: the summary with its tasks, and three next steps, two of them right below the task they are about, each with a button">
 </picture>
 
 - **Summaries** of every meeting, with a reference to the transcript for each point
