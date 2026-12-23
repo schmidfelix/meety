@@ -344,24 +344,44 @@ impl<'a> Links<'a> {
     /// The text as the AI wrote it, without references that no longer lead anywhere: it would repeat them.
     fn without_outdated(&mut self, text: &str) -> String {
         let old = format!("/{OLD}");
-        self.without(text, |marks| marks.iter().any(|m| m.contains(&old) || m == DELETED))
+        self.without(text, |links, inside| {
+            links.marks(inside)?.iter().any(|m| m.contains(&old) || m == DELETED).then(String::new)
+        })
     }
 
     /// Without invented references. They do not show now, and once there is another transcript nobody could tell them
     /// from those that were right.
     fn without_invented(&mut self, text: &str) -> String {
-        self.without(text, |marks| marks.is_empty())
+        self.without(text, |links, inside| {
+            let (refs, words) = links.references(inside)?;
+            let all = refs.len();
+            // Always with the meeting: a time alone would belong to the one before it.
+            let write = |(id, second): Reference| {
+                Some(id? + &second.map(|s| format!("@{}", clock(s * 1000))).unwrap_or_default())
+            };
+            let mut kept: Vec<String> = refs.into_iter().filter_map(write).collect();
+            kept.retain(|r| links.marks(r).is_some_and(|marks| !marks.is_empty()));
+            if all > 0 && kept.len() == all {
+                return None;
+            }
+            let words = Some(words).filter(|w| !w.is_empty()).map(|w| format!("({w})"));
+            let kept = Some(kept).filter(|k| !k.is_empty()).map(|k| format!("[{}]", k.join(", ")));
+            Some(words.into_iter().chain(kept).collect::<Vec<_>>().join(" "))
+        })
     }
 
-    fn without(&mut self, text: &str, drop: impl Fn(&[String]) -> bool) -> String {
+    /// `change`: what takes the place of a pair of brackets with this inside, `None` to leave it.
+    fn without(&mut self, text: &str, change: impl Fn(&mut Self, &str) -> Option<String>) -> String {
         let (mut out, mut rest) = (String::new(), text);
         while let Some((before, body)) = rest.split_once('[') {
             out += before;
             let inside = body.find(['[', ']', '\n']).filter(|e| body[*e..].starts_with(']')).map(|e| &body[..e]);
-            let marks = inside.and_then(|inside| self.marks(inside));
-            rest = match inside.filter(|_| marks.is_some_and(|marks| drop(&marks))) {
-                Some(inside) => {
-                    out.truncate(out.trim_end_matches(' ').len());
+            rest = match inside.and_then(|inside| Some((inside, change(self, inside)?))) {
+                Some((inside, new)) => {
+                    if new.is_empty() {
+                        out.truncate(out.trim_end_matches(' ').len());
+                    }
+                    out += &new;
                     &body[inside.len() + 1..]
                 }
                 None => {
@@ -2470,6 +2490,18 @@ mod tests {
         }
         assert!(shown("again-once", &once, &[(9_000, yes), (31_000, "Good.")]).contains("r1/0>"));
         assert!(shown("again-there", &twice, &[(10_300, yes), (31_000, yes)]).contains("r1/0>"), "the very second");
+    }
+
+    #[test]
+    fn next_to_a_right_reference_an_invented_one_goes_as_well() {
+        let answer = "a [00:10] b [] c [x] d [1] e [10:30 Uhr] f [note: 5] g [00:10, 00:50] h [ ] i [r1@00:50, r1@00:10, roughly].";
+        // In the end, a line does begin in the invented second.
+        let text = after_recording("ref-mixed", &[(10_000, "One.")], answer, &[(10_000, "One."), (50_000, "Two.")]);
+        assert_eq!(text.matches("r1/0>").count(), 3, "{text}");
+        assert!(!text.contains("0:50"), "{text}");
+        for part in ["b [] c [x] d [1] e [10:30 Uhr] f [note: 5] g ", " h [ ] i", "(roughly)"] {
+            assert!(text.contains(part), "{part}: {text}");
+        }
     }
 
     #[test]
