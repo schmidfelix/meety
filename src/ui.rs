@@ -512,7 +512,7 @@ impl State {
             // The current recording is in the toolbar, and notes for an event in the block above are with it.
             let in_today = all
                 && live::is_event(&l.id)
-                && l.event.as_ref().is_some_and(|e| self.today.list.iter().any(|u| u.event.is(&e.id)));
+                && l.event.as_ref().is_some_and(|e| self.today.near().any(|u| u.event.is(&e.id)));
             fits && !self.record.is_open(&l.id) && !in_today
         });
         let mut loose = loose.peekable();

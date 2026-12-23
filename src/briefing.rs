@@ -47,6 +47,8 @@ pub struct Upcoming {
     pub when: String,
     /// "Tomorrow, December 23" or "Monday, January 4". `None`: today. Only then a recording may join by itself.
     pub day: Option<String>,
+    /// After tomorrow. Its page works, but the home page does not show it yet.
+    pub later: bool,
     /// It has begun.
     pub running: bool,
     /// It begins within `NEAR`, or began no longer ago: what is recorded now is most likely this.
@@ -261,6 +263,7 @@ pub fn gather(conn: &Connection, events: &[Event], now: i64) -> Result<Vec<(Upco
         // Never the evening before, unless the user asks for it.
         let soon = day.is_none() && event.start_ms > now && event.start_ms - now <= AHEAD;
         let tomorrow = event.start_ms < midnight(conn, tonight)?;
+        let later = day.is_some() && !tomorrow;
         let day = day.map(|day| match day.split_once(", ") {
             Some((_, date)) if tomorrow => format!("Tomorrow, {date}"),
             _ => day,
@@ -273,6 +276,7 @@ pub fn gather(conn: &Connection, events: &[Event], now: i64) -> Result<Vec<(Upco
             running: event.start_ms <= now,
             near: day.is_none() && (event.start_ms - now).abs() <= NEAR,
             day,
+            later,
             folder: history.folder,
             meetings: history.meetings.clone(),
             pending: soon && history.open,
@@ -902,6 +906,25 @@ mod tests {
         db::save_summary(&mut conn, "m1", "<p>Changed</p>").unwrap();
         for _ in 0..3 {
             assert!(!writer.round(&mut conn, &never, &night, late).unwrap());
+        }
+    }
+
+    #[test]
+    fn tomorrow_ends_at_midnight_on_every_day_of_the_year() {
+        let conn = setup("briefing-later");
+        let e = event("e", None, "Weekly", &[]);
+        let clock = |day: i64, minutes: i64| actions::at(&conn, "2026-01-01", day * 24 * 60 + minutes).unwrap();
+        // Two of these days have 23 and 25 hours where the clocks change.
+        for day in 0..366 {
+            for now in [clock(day, 1), clock(day, 23 * 60 + 59)] {
+                let later = |from: i64| {
+                    let event = Event { start_ms: from, end_ms: from + HOUR, ..e.clone() };
+                    gather(&conn, &[event], now).unwrap().remove(0).0.later
+                };
+                let is = [clock(day + 1, 0), clock(day + 1, 23 * 60 + 59), clock(day + 2, 0), clock(day + 8, 600)];
+                assert_eq!(is.map(later), [false, false, true, true], "day {day}");
+                assert!(!later(now + 1), "today");
+            }
         }
     }
 

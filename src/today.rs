@@ -1,4 +1,4 @@
-//! The next events of today and the next day of work above the list of meetings, with what there is to know before them. See `briefing.rs`.
+//! The next events of today and those of tomorrow above the list of meetings, with what there is to know before them. See `briefing.rs`.
 
 use std::collections::HashMap;
 
@@ -32,12 +32,19 @@ pub struct Today {
     pub recorded: HashMap<String, String>,
 }
 
+impl Today {
+    /// The events of today and tomorrow. Those after that are only known for their pages.
+    pub fn near(&self) -> impl Iterator<Item = &Upcoming> {
+        self.list.iter().filter(|u| !u.later)
+    }
+}
+
 impl State {
     /// Of the events of today and those of the next day, how many show at first. 0: that day is folded.
     fn few_events(&self) -> (usize, usize) {
         let today = &self.today;
-        let now = today.list.iter().filter(|u| u.day.is_none()).count();
-        let day = today.list.iter().find_map(|u| u.day.as_ref());
+        let now = today.near().filter(|u| u.day.is_none()).count();
+        let day = today.near().find_map(|u| u.day.as_ref());
         // Today comes first. The next day only takes room once today has little left to say, or on request.
         let unfolded = today.ahead.as_ref().filter(|(of, _)| Some(of) == day);
         let unfolded = unfolded.map_or(now == 0 || today.over, |(_, open)| *open);
@@ -53,7 +60,7 @@ impl State {
         }
         let (few, ahead) = self.few_events();
         let shown = |few: usize| if self.today.all && few > 0 { usize::MAX } else { few };
-        let of = |ahead: bool| self.today.list.iter().filter(move |u| u.day.is_some() == ahead);
+        let of = |ahead: bool| self.today.near().filter(move |u| u.day.is_some() == ahead);
         of(false).take(shown(few)).chain(of(true).take(shown(ahead))).collect()
     }
 
@@ -94,7 +101,7 @@ impl State {
 
 /// There is something ahead, and this is where it belongs.
 pub fn is_shown(s: &State) -> bool {
-    !s.today.list.is_empty() && s.at_all()
+    s.today.near().next().is_some() && s.at_all()
 }
 
 /// What is still to come, on a surface of its own from edge to edge of the card. The list of what has been begins below.
@@ -107,7 +114,7 @@ pub fn block(s: &State, axis: Axis, k: &Kit) -> Option<El> {
     let (few, ahead_few) = s.few_events();
     let unfolded = ahead_few > 0;
     // Only the next one that has something to say, and not where the list would go out of view.
-    let (now, ahead): (Vec<&Upcoming>, Vec<&Upcoming>) = today.list.iter().partition(|u| u.day.is_none());
+    let (now, ahead): (Vec<&Upcoming>, Vec<&Upcoming>) = today.near().partition(|u| u.day.is_none());
     let visible = now.iter().take(few).chain(ahead.iter().take(ahead_few));
     let first = visible.copied().find(|u| !points(u).is_empty()).filter(|_| !axis.low);
     let next_up = now.first().filter(|u| !u.running).map(|u| &u.event.id);
@@ -323,6 +330,7 @@ pub mod tests {
             event,
             when: "14:00–14:30".into(),
             day: None,
+            later: false,
             running: false,
             near: false,
             folder: None,
@@ -466,6 +474,43 @@ pub mod tests {
         rt.frame(1.0 / 60.0);
         assert_eq!(asks.try_iter().flatten().collect::<Vec<_>>(), ["x"]);
         assert!(rt.find("record").is_none(), "what is said now is not the meeting of tomorrow");
+    }
+
+    #[test]
+    fn what_is_after_tomorrow_only_shows_its_notes() {
+        let (mut rt, dir, _say) = opened("today-later", "Text");
+        let event = upcoming("x", "Point").event;
+        rt.update(|s, tx| {
+            s.go(Place::All, tx);
+            s.set_today(vec![Upcoming {
+                day: Some("Thursday, December 31".into()),
+                later: true,
+                ..upcoming("x", "Point")
+            }]);
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(["today", "today-next", "event-x"].iter().all(|key| rt.find(key).is_none()));
+        assert!(rt.state.shown_events().is_empty());
+        // Prepared earlier: the notes are in the list, and their page still knows the event.
+        let page = crate::live::event_notes("x");
+        let conn = db::open(&dir).unwrap();
+        crate::live::save_notes(&conn, &page, "<p>Bring the plan</p>").unwrap();
+        crate::live::plan(&conn, &page, &event).unwrap();
+        rt.update(|s, _| s.reload());
+        let row = format!("notes/{page}");
+        wait(&mut rt, |s| s.record.loose.len() == 1);
+        (0..3).for_each(|_| _ = rt.frame(1.0 / 60.0));
+        assert!(rt.find(&row).is_some());
+        rt.update(move |s, tx| s.open(page.clone(), None, tx));
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.open.as_ref().unwrap().event.as_ref().is_some_and(|u| u.event.id == "x"));
+        rt.update(|s, tx| s.back(tx));
+        // From the day before on.
+        rt.update(|s, _| {
+            s.set_today(vec![Upcoming { day: Some("Tomorrow, December 31".into()), ..upcoming("x", "Point") }]);
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("event-x").is_some() && rt.find(&row).is_none());
     }
 
     #[test]

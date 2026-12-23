@@ -148,7 +148,7 @@ Once you tick a task off, the card below it goes, and it comes back as you left 
   <img src="docs/home-light.webp" alt="The home page: the next events with open tasks from earlier meetings, a line for those of tomorrow, and below them the list of meetings with their folders">
 </picture>
 
-With a calendar, the next three events of today are above the list, the rest behind "more", with what is still open from the earlier meetings that belong to them. The next day of work with events, up to a week ahead, is one line below and unfolds by itself once nothing is left today or your working hours are over. A click opens the page of an event before it begins, with room for notes to prepare it; ⌘J asks about those meetings. On the day itself, Record on this page keeps the notes, and the summary sets apart what you had noted but nobody brought up.
+With a calendar, the next three events of today are above the list, the rest behind "more", with what is still open from the earlier meetings that belong to them. Tomorrow is one line below and unfolds by itself once nothing is left today or your working hours are over. A click opens the page of an event before it begins, with room for notes to prepare it; ⌘J asks about those meetings. On the day itself, Record on this page keeps the notes, and the summary sets apart what you had noted but nobody brought up.
 
 If Hex begins to record by itself, the notes only join on their own if the recording carries the name of an event of today at its time; otherwise Meety asks. Notes for an event that was never recorded stay in the list, under its title and date.
 
