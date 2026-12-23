@@ -185,11 +185,18 @@ fn load(conn: &Connection, hex_dir: &Path, chat: i64) -> Result<(Scope, Vec<Turn
     let mut q = conn
         .prepare("SELECT id, question, answer, error, versions, as_of_ms FROM turns WHERE chat_id = ?1 ORDER BY id")?;
     let mut links = Links::new(conn, hex_dir, &scope);
+    let mut found = Vec::new();
     let turns = q.query_map([chat], |r| {
         let reply = match (r.get::<_, Option<String>>(2)?, r.get(3)?) {
             (Some(answer), _) => {
-                links.read = read_versions(r.get(4)?);
-                Reply::Answer(with_breaks(&links.resolve(&answer, true)).into())
+                let versions: Option<String> = r.get(4)?;
+                links.read = read_versions(versions.clone());
+                let before = links.read.clone();
+                let text = with_breaks(&links.resolve(&answer, true));
+                if links.read != before {
+                    found.push((r.get::<_, i64>(0)?, versions, json!(links.read).to_string()));
+                }
+                Reply::Answer(text.into())
             }
             (None, Some(error)) => Reply::Failed(error),
             (None, None) => Reply::None,
@@ -197,10 +204,28 @@ fn load(conn: &Connection, hex_dir: &Path, chat: i64) -> Result<(Scope, Vec<Turn
         Ok(Turn { id: r.get(0)?, question: r.get(1)?, reply, as_of: r.get(5)? })
     })?;
     let turns = turns.collect::<rusqlite::Result<_>>()?;
+    for (id, before, now) in found {
+        // Unless it was asked again meanwhile. The chat can be read without.
+        let sql = "UPDATE turns SET versions = ?3 WHERE id = ?1 AND versions = ?2";
+        if let Err(e) = conn.execute(sql, params![id, before, now]) {
+            eprintln!("References from the recording: {e}");
+        }
+    }
     Ok((scope, turns))
 }
 
-/// Transcript versions an answer rests on; `None` for answers from before they were recorded.
+/// Finds what was cited during the recording in the transcript that was just imported, and keeps where it is: Hex
+/// may let go of the recording before anybody opens the chat again.
+pub fn settle(conn: &Connection, hex_dir: &Path, id: &str) -> Result<()> {
+    let chats: Vec<i64> = conn
+        .prepare("SELECT id FROM chats WHERE meeting_id = ?1")?
+        .query_map([id], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    chats.into_iter().try_for_each(|chat| load(conn, hex_dir, chat).map(drop))
+}
+
+/// Transcript versions an answer rests on; `None` for answers from before they were recorded. For one from during the
+/// recording (version 0) also the lines of version 1 that `found_again` found, each as `ID@SECOND`.
 type Versions = Option<HashMap<String, i64>>;
 
 fn read_versions(json: Option<String>) -> Versions {
@@ -499,7 +524,8 @@ impl<'a> Links<'a> {
     }
 
     /// Where the final transcript has the line that began at `second` during the recording, by its words: its
-    /// second and its number. Hex keeps what it wrote meanwhile for as long as it keeps the recording.
+    /// second and its number. Hex keeps what it wrote meanwhile only for as long as it keeps the recording, so what
+    /// was found is noted in `read`.
     fn found_again(&mut self, id: &str, second: i64) -> Option<(i64, i64)> {
         const NEAR: i64 = 30;
         let (conn, hex_dir) = (self.conn, self.hex_dir);
@@ -508,6 +534,11 @@ impl<'a> Links<'a> {
         // Only the meeting this chat is about can have been asked about while it was recorded.
         let (live, last) = self.recorded.get_or_insert_with(read);
         let at = |l: &Segment| l.start_ms.max(0) / 1000;
+        let key = format!("{id}@{second}");
+        if let Some(seq) = self.read.as_ref().and_then(|read| read.get(&key)) {
+            // Gone if the passage was removed.
+            return last.iter().find(|l| l.seq == *seq).map(|l| (at(l), l.seq));
+        }
         let old = live.iter().find(|l| at(l) == second)?;
         let likeness = |l: &Segment| summary::shared(&l.text, &old.text);
         // It may have been put in one with what followed.
@@ -522,6 +553,7 @@ impl<'a> Links<'a> {
             (near.next().is_none() && live.iter().filter(fits).count() == 1).then_some(found)
         };
         let found = here.max_by(|a, b| likeness(a).total_cmp(&likeness(b))).or_else(only)?;
+        self.read.get_or_insert_default().insert(key, found.seq);
         Some((at(found), found.seq))
     }
 
@@ -756,6 +788,10 @@ pub fn answer(
         Reply::Answer(with_breaks(&resolved).into())
     };
     tx.commit()?;
+    if let (true, Some(id)) = (live, only_meeting(&scope)) {
+        // The import may have come in between. The answer is there either way, and opening the chat tries again.
+        settle(conn, hex_dir, id).ok();
+    }
     Ok(reply)
 }
 
@@ -2472,6 +2508,55 @@ mod tests {
         ] {
             assert!(shown(name, &[(10_200, last)]).contains("r1/0>"), "{last}");
         }
+    }
+
+    #[test]
+    fn references_from_the_recording_outlive_it() {
+        let (name, budget) = ("ref-outlive", "The budget is 500 euros for now.");
+        let shown = |conn: &Connection, hex_dir: &Path| {
+            let (_, turns) = load(conn, hex_dir, 1).unwrap();
+            let Reply::Answer(text) = &turns[0].reply else { panic!() };
+            text.to_string()
+        };
+        let (dir, mut conn, _) = setup(name);
+        let hex_dir = dir.join("hex");
+        let folder = hex_dir.join("r1");
+        std::fs::create_dir_all(&folder).unwrap();
+        let line = |at: i64, text: &str| {
+            format!("{{\"source\":\"system\",\"start_ms\":{at},\"end_ms\":{at},\"text\":\"{text}\"}}\n")
+        };
+        let live = line(10_000, budget) + &line(20_000, "See you on Monday.");
+        std::fs::write(folder.join("transcript.rolling.ndjson"), live).unwrap();
+        live::save_notes(&conn, "r1", "<p>x</p>").unwrap();
+        let question = Turn { as_of: Some(200_000), ..new_turn(1, "Now?") };
+        save_question(&mut conn, 1, &Scope::Meeting("r1".into()), &question).unwrap();
+        let ask = |_: &Checked, _: &AtomicBool, _: &mut dyn FnMut(ai::Event)| Ok("500 [00:10], bye [00:20].".into());
+        super::answer(&conn, (&dir, &hex_dir), (1, 1), &ask, &AtomicBool::new(false), |_, _| {}).unwrap();
+
+        // Hex finishes the recording and lets go of it before the chat is opened again. The line is the second one
+        // in its second now, and the other reference has no line anymore.
+        let last = line(10_100, "Nice weather today.") + &line(10_900, budget);
+        std::fs::write(folder.join("transcript.ndjson"), last).unwrap();
+        let manifest = r#"{"status":"complete","title":"T","created_at_ms":5,"duration_ms":30000}"#;
+        std::fs::write(folder.join("manifest.json"), manifest).unwrap();
+        let report = crate::hex::scan(&hex_dir, &mut conn);
+        assert!(report.changed && report.problems.is_empty(), "{report:?}");
+        std::fs::remove_dir_all(&folder).unwrap();
+        let text = shown(&conn, &hex_dir);
+        assert!(text.contains("r1/1>") && text.contains("r1/old-20>") && !text.contains("r1/0>"), "{text}");
+        let kept: String = conn.query_row("SELECT versions FROM turns", [], |r| r.get(0)).unwrap();
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&kept).unwrap(), json!({ "r1": 0, "r1@10": 1 }));
+
+        // Without the passage it leads nowhere, and with it back to the same line.
+        trash::remove_lines(&mut conn, "r1", 1, &[1], 7).unwrap();
+        assert!(shown(&conn, &hex_dir).contains("r1/old-10>"));
+        trash::restore_lines(&mut conn, 7).unwrap();
+        assert_eq!(shown(&conn, &hex_dir), text);
+
+        // Another transcript counts its lines anew.
+        conn.execute("UPDATE meetings SET transcript_version = 2", []).unwrap();
+        let text = shown(&conn, &hex_dir);
+        assert!(text.contains("r1/old-10>") && !text.contains("r1/1>"), "{text}");
     }
 
     #[test]

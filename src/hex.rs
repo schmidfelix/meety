@@ -12,7 +12,7 @@ use serde::Deserialize;
 
 use crate::db::{self, NewMeeting, NewSegment, Result};
 use crate::filing::Linker;
-use crate::{trash, voices};
+use crate::{chat, trash, voices};
 
 const POLL: Duration = Duration::from_secs(3);
 /// Held while a pass is running.
@@ -159,6 +159,9 @@ fn import(dir: &Path, id: &str, known: &HashMap<String, String>, conn: &mut Conn
     // The meeting is there, with or without names.
     if let Err(e) = voices::settle(conn, id, start_ms) {
         eprintln!("Names from Meet: {e}");
+    }
+    if let Err(e) = chat::settle(conn, dir.parent().unwrap_or(dir), id) {
+        eprintln!("References in its chats: {e}");
     }
     Ok(true)
 }
