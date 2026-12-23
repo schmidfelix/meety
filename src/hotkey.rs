@@ -116,8 +116,7 @@ impl State {
 pub fn setting(s: &State, k: &Rc<Kit>) -> El {
     let hotkey = &s.record.hotkey;
     let muted = |s: &str| text(s.to_owned()).font(k.ty.ui).color(k.c.text_muted).wrap();
-    let about = "Marks a moment while another app is in front, such as the browser with your call. Meety stays in the \
-                 background, and outside a recording the shortcut belongs to your other apps.";
+    let about = "Works while another app is in front, and takes the shortcut only while Hex records.";
     let owner = hotkey.recorder.refused().and_then(|chord| s.hotkey_owner(chord));
     let recorder =
         ShortcutRecorder::new("mark-hotkey", &hotkey.recorder, |s: &mut State| &mut s.record.hotkey.recorder)

@@ -482,15 +482,12 @@ fn report(meet: &Meet) -> String {
 pub fn setting(meet: &Meet, data_dir: Option<&Path>, k: &Rc<Kit>) -> El {
     let muted = |s: String| text(s).font(k.ty.ui).color(k.c.text_muted).wrap();
     let button = |label: &str| Button::new(label).variant(ButtonVariant::Neutral).control_size(ControlSize::Regular);
-    let about = "An extension in your browser tells Meety who speaks when in a Google Meet call, only while Hex \
-                 records. Meety gets names and times on this Mac, no sound and no text. The others don’t see \
-                 it, so tell them that you record and note who said what.";
+    let about = "A browser extension tells Meety who speaks when while Hex records: names and times, no sound. The others don’t see it, so tell them.";
     let on = meet.on == Some(true);
     let error = meet.error.as_ref().map(|e| text(e.clone()).font(k.ty.ui).color(k.c.danger.fg).wrap());
     let words = col().gap(2.0).child(text(if on { "On" } else { "Off" }).font(BODY).color(k.c.text_base));
     // Once it has reported, it is in the browser, and Meety can't take it out there.
-    let still = "If you no longer need the extension, remove it in the browser. Until then it asks for Meety every five \
-                 minutes during a call, without passing anything on.";
+    let still = "If you no longer need the extension, remove it in the browser.";
     let state = if on { Some(said(meet)) } else { meet.status.as_ref().map(|_| still.to_owned()) };
     let words = words.children(state.map(|s| muted(s).key("meet-said"))).children(error);
     let switch = button(if on { "Turn off" } else { "Turn on" })
@@ -506,8 +503,7 @@ pub fn setting(meet: &Meet, data_dir: Option<&Path>, k: &Rc<Kit>) -> El {
             "1. Open the Extensions page of the browser and turn on “Developer mode” there.",
             "2. Choose “Load unpacked”, press ⇧⌘G, paste the path and choose the folder. Or drag the folder onto the \
              page.",
-            "3. Reload the tab with Google Meet. While Hex records, “Meety notes who speaks” stands in the upper left \
-             corner of the call, for you and whoever you share that tab with.",
+            "3. Reload the tab with Google Meet. While Hex records, it says “Meety notes who speaks”.",
         ];
         let (path, status) = (dir.display().to_string(), report(meet));
         let show = button("Show folder").on_press(move |_: &mut State, _: &mut Tx| {

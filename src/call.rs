@@ -534,8 +534,7 @@ pub fn setting(s: &State, k: &Rc<Kit>) -> El {
     let calls = &s.calls;
     let minutes = calls.minutes.unwrap_or(DEFAULT_LEAD);
     let muted = |s: String| text(s).font(k.ty.ui).color(k.c.text_muted).wrap();
-    let about = "Shortly before an event with guests or a link, the overlay offers to open the call in your browser and \
-                 to record it. Nothing starts without a click, and during a recording it never names the event.";
+    let about = "The overlay offers to open the call and to record it. Nothing starts without a click.";
     let chips = LEADS.map(|lead| {
         let on = lead == minutes;
         let label = if lead == 0 { "Off".to_owned() } else { format!("{lead} min before") };
@@ -550,12 +549,10 @@ pub fn setting(s: &State, k: &Rc<Kit>) -> El {
     let mut button = None;
     let words = match &calls.who {
         _ if minutes == 0 => None,
-        Some(Who::Meety) => {
-            Some("In place of Hex’s reminder. While Meety is not running, nobody reminds you.".to_owned())
-        }
+        Some(Who::Meety) => Some("In place of Hex’s reminder, as long as Meety is running.".to_owned()),
         Some(Who::Hex) => {
             button = Some(Button::new("Use Meety’s reminder instead of Hex’s"));
-            Some("Hex reminds you already, so Meety stays quiet. Two reminders would be one too many.".into())
+            Some("Hex reminds you already, so Meety stays quiet.".into())
         }
         Some(Who::NoAccess) => Some("Meety can only remind you once the calendar is connected.".into()),
         Some(Who::NoOverlay) => Some("Meety can only remind you while the recording overlay is on.".into()),

@@ -23,6 +23,7 @@ use crate::manage;
 use crate::meet::{self, Meet};
 use crate::notice;
 use crate::questions::{self, Editing};
+use crate::record::RECORD;
 use crate::steps;
 use crate::takeover;
 use crate::ui::{BODY, State, TITLE, card, card_row, scroller};
@@ -49,6 +50,7 @@ static SLIDERS: Icon = line_icon(
 pub enum Area {
     #[default]
     General,
+    Recording,
     Calendar,
     Templates,
     Chat,
@@ -56,13 +58,14 @@ pub enum Area {
 }
 
 impl Area {
-    const ALL: [Area; 5] = [Area::General, Area::Calendar, Area::Templates, Area::Chat, Area::Claude];
+    const ALL: [Area; 6] = [Area::General, Area::Recording, Area::Calendar, Area::Templates, Area::Chat, Area::Claude];
 
     fn name(self) -> &'static str {
         match self {
             Area::General => "General",
+            Area::Recording => "Recording",
             Area::Calendar => "Calendar & next steps",
-            Area::Templates => "Prompt templates",
+            Area::Templates => "Templates",
             Area::Chat => "Chat",
             Area::Claude => "Claude",
         }
@@ -71,6 +74,7 @@ impl Area {
     fn icon(self) -> &'static Icon {
         match self {
             Area::General => &SLIDERS,
+            Area::Recording => &RECORD,
             Area::Calendar => &glyphs::CALENDAR,
             Area::Templates => &glyphs::FILE_TEXT,
             Area::Chat => &QUOTE,
@@ -542,11 +546,16 @@ pub fn page(s: &State, settings: &Settings, sidebar: bool, k: &Rc<Kit>, layer: &
     let sections = match settings.area {
         Area::General => vec![
             heading("About you"),
-            note(
-                "Your name, role and company, important terms and how names are spelled. Claude gets this as \
-                 background for summaries, answers and folder suggestions.",
-            ),
+            note("Your name, role, company and how names are spelled, as background for Claude."),
             col().w_full().children(settings.about.as_ref().map(|(_, edit)| about(edit, k))),
+        ]
+        .into_iter()
+        .chain(login::setting(s, k).into_iter().flat_map(|(words, button)| {
+            let about = "Without its window, to remind you of calls and show the overlay.";
+            [heading("Open at login"), note(about), line(words, Some(button))]
+        }))
+        .collect(),
+        Area::Recording => vec![
             heading("Recording overlay"),
             hud::setting(s, k),
             heading("Mark a moment from any app"),
@@ -554,24 +563,17 @@ pub fn page(s: &State, settings: &Settings, sidebar: bool, k: &Rc<Kit>, layer: &
             heading("Before a call"),
             call::setting(s, k),
             heading("Notice for guests"),
-            note(
-                "Tells them that you record, in the invitation or the chat of the call. Copy it from “…” on the page of \
-                 the event or the recording, or from the overlay; Meety sends nothing. Left empty, Meety picks German \
-                 or English and says what it knows: how long Hex keeps the audio and who gets the transcript. Your \
-                 own words are copied as they are. This is no legal advice, and a notice may not be enough.",
+            note("To copy from “…” on the page or from the overlay. Meety sends nothing, and this is no legal advice."),
+            el().key("notices").w_full().children(
+                settings
+                    .notices
+                    .as_ref()
+                    .map(|n| notice::setting(n, settings.facts.unwrap_or(notice::Facts::UNKNOWN), k)),
             ),
-            el().key("notices")
-                .w_full()
-                .children(settings.notices.as_ref().map(|n| notice::setting(n, settings.facts.unwrap_or(notice::Facts::UNKNOWN), k))),
             heading("Names from Google Meet"),
             meet::setting(&settings.meet, s.back.as_ref().map(|b| b.dir.as_path()), k),
         ]
         .into_iter()
-        .chain(login::setting(s, k).into_iter().flat_map(|(words, button)| {
-            let about = "In the background, without a window. Only while Meety is running does it remind you of calls, \
-                         show the overlay and stop a recording after its call.";
-            [heading("Open at login"), note(about), line(words, Some(button))]
-        }))
         .chain(takeover::setting(s, k).into_iter().flat_map(|changed| [heading("Changed in Hex"), changed]))
         .collect(),
         Area::Calendar => {
@@ -584,41 +586,25 @@ pub fn page(s: &State, settings: &Settings, sidebar: bool, k: &Rc<Kit>, layer: &
                 .chain([
                     calendar,
                     heading("Working hours"),
-                    note(
-                        "Next steps after a meeting only suggest time within them. Once work is over, the list shows \
-                         what is coming up on the next day of work.",
-                    ),
+                    note("Next steps only suggest time within them."),
                     el().key("hours").w_full().children(hours),
                     heading("Where next steps go"),
-                    note(
-                        "On the card you can still choose another one, just for that step. Automatic is the calendar \
-                         you added something to last, else the one macOS uses for new events. Reminders go to the \
-                         list macOS uses.",
-                    ),
+                    note("Automatic is the calendar you added something to last, else the one of macOS."),
                     el().key("places").w_full().children(places),
                 ])
                 .collect()
         }
         Area::Templates => failed
             .into_iter()
-            .chain([
-                note(
-                    "Your instructions to the AI. Meety adds the format, references and safety rules itself. Changes \
-                     apply from the next summary or answer on; what exists stays as it is.",
-                )
-                .pt(12.0),
-                prompts,
-            ])
+            .chain([note("Your instructions to Claude, from the next summary or answer on.").pt(12.0), prompts])
             .collect(),
         Area::Chat => vec![
             heading("Saved questions"),
-            note("Type / in a chat to pick one. Claude answers in the language of the meeting."),
+            note("Type / in a chat to pick one."),
             questions::section(s, settings.question.as_ref(), k),
             heading("Other services in the chat"),
             note(
-                "From your Claude account, off until you turn them on. Claude can then look things up there to answer \
-                 a question, but can’t send, create, change or delete anything. What it finds is sent to Anthropic, \
-                 and its search terms go to the service. Chats about a folder can also search all of the service.",
+                "From your Claude account. Claude can only look things up there, and what it finds is sent to Anthropic.",
             ),
             services(settings, k),
         ],
@@ -627,7 +613,7 @@ pub fn page(s: &State, settings: &Settings, sidebar: bool, k: &Rc<Kit>, layer: &
             note("Writes the summaries and answers your questions. Transcripts are sent to Anthropic for that."),
             line(text(claude).font(BODY).color(k.c.text_base).wrap(), again.then_some(check)),
             heading("Meetings in Claude Code"),
-            note("Run this once in Terminal so that Claude Code can read your meetings. It can’t change them."),
+            note("Run this once in Terminal, and Claude Code can read your meetings but not change them."),
             line(
                 text(command)
                     .font(mono)
