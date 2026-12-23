@@ -282,8 +282,29 @@ fn mask(text: &str, terms: &[Vec<(char, Range<usize>)>]) -> u16 {
     terms.iter().enumerate().map(|(i, t)| u16::from(has(t)) << i).sum()
 }
 
-/// Where a term is in a name: at the start of a word, as "Anna" is not Johanna, and as all of it if it is short.
+/// Where a term is in a name. The address "anna.berg@nordwind.example" is Anna Berg, also as "Berg, Anna": the calendar
+/// mostly has the name alone, so the domain can't be compared.
 fn in_name(name: &str, term: &[(char, Range<usize>)]) -> Option<Range<usize>> {
+    if let Some(at) = word_in_name(name, term) {
+        return Some(at);
+    }
+    let term: String = term.iter().map(|c| c.0).collect();
+    if term.contains(char::is_whitespace) || !term.contains(['.', '_', '@']) {
+        return None;
+    }
+    let words = term.split('@').next()?.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty());
+    let mut all: Option<Range<usize>> = None;
+    for word in words {
+        // Addresses have no umlauts.
+        let plain = word.replace("ae", "a").replace("oe", "o").replace("ue", "u");
+        let at = [word, &plain].iter().find_map(|w| word_in_name(name, &find::folded(w)))?;
+        all = Some(all.map_or(at.clone(), |a| a.start.min(at.start)..a.end.max(at.end)));
+    }
+    all
+}
+
+/// At the start of a word, as "Anna" is not Johanna, and as all of it if it is short.
+fn word_in_name(name: &str, term: &[(char, Range<usize>)]) -> Option<Range<usize>> {
     let name = find::folded(name);
     let ends = |at: usize| name.get(at).is_none_or(|c| !c.0.is_alphanumeric());
     let at = name.windows(term.len().max(1)).enumerate().position(|(at, part)| {
@@ -897,6 +918,16 @@ mod tests {
             assert_eq!((&*found[0].id, &found[0].spot, found.len()), ("guest", &Spot::People, 1), "{query}");
         }
         assert_eq!(ids(&conn, "berg ki"), ["guest"]);
+        // By address, however the calendar writes the name.
+        guests(&conn, "said", "Müller, Lena");
+        for query in ["lena.mueller", "lena.mueller@nordwind.example", "Lena.Müller", "lena.", "mueller_lena"] {
+            let found = look(query);
+            assert_eq!((found.len(), &*found[0].id, &*found[0].people), (1, "said", &["Müller, Lena".to_owned()][..]));
+        }
+        for query in ["lena.berg", "ena.mueller", "@nordwind.example", "."] {
+            assert!(ids(&conn, query).is_empty(), "{query}");
+        }
+        guests(&conn, "said", "");
         assert!(ids(&conn, "berg jo").is_empty(), "short ones only as a whole name");
         assert!(ids(&conn, "nordwind").is_empty() && ids(&conn, "others preis").is_empty());
 
