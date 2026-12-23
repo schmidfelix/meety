@@ -378,6 +378,16 @@ nix develop -c cargo build && cd test/meet && npm ci --ignore-scripts && node ru
 
 It can't tell whether the real Meet still works the same way.
 
+### A whole day of work
+
+`test/day/` plays a day from 07:10 to the next morning in the finished app: calls back to back and around a table, Hex still busy with the last one, a crash, no network, sleep, a meeting that never goes to Claude. The clock runs faster than the real one, everything is made up and in a temporary folder, there is no window, and Hex, Claude, calendar and sound are stand-ins. It needs the debug build, macOS and about 25 minutes, and stops at the first thing that is wrong.
+
+```sh
+nix develop -c cargo build && python3 test/day/day.py
+```
+
+It prints when what happened, with everything the overlay said. It can't tell whether the real Hex and macOS behave like the stand-ins, and it does not cover starting at login without a window.
+
 ### Check in the background
 
 Do not open windows while developing, they steal the focus. Debug builds draw into a file without a window and report frame times:
