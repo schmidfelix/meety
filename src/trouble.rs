@@ -62,13 +62,22 @@ pub struct Trouble {
     /// A meeting that waits.
     id: String,
     outage: Outage,
-    hidden: bool,
+    /// The one that was there when the user hid the line.
+    hidden: Option<Outage>,
     trying: bool,
+}
+
+impl Trouble {
+    /// Hidden is all of it until a summary gets through, except for something else that only the user can solve.
+    fn is_hidden(&self) -> bool {
+        let users = matches!(self.outage, Outage::Missing | Outage::SignedOut | Outage::Account);
+        self.hidden.is_some_and(|hidden| !users || hidden == self.outage)
+    }
 }
 
 impl State {
     pub fn trouble(&mut self, id: &str, outage: Option<Outage>) {
-        let hidden = self.trouble.as_ref().is_some_and(|t| t.hidden);
+        let hidden = self.trouble.as_ref().and_then(|t| t.hidden);
         self.trouble = outage.map(|outage| Trouble { id: id.to_owned(), outage, hidden, trying: false });
     }
 
@@ -99,7 +108,7 @@ impl State {
 }
 
 pub fn notice(s: &State, k: &Kit) -> Option<El> {
-    let trouble = s.trouble.as_ref().filter(|t| !t.hidden)?;
+    let trouble = s.trouble.as_ref().filter(|t| !t.is_hidden())?;
     let words = match trouble.outage {
         Outage::Missing => "Summaries are waiting: Meety needs Claude Code for them.",
         Outage::SignedOut => {
@@ -122,7 +131,7 @@ pub fn notice(s: &State, k: &Kit) -> Option<El> {
     let hide = manage::small(&glyphs::CLOSE, "Hide", "trouble-hide", k).on_press(|s: &mut State, tx: &mut Tx| {
         tx.instant();
         if let Some(trouble) = &mut s.trouble {
-            trouble.hidden = true;
+            trouble.hidden = Some(trouble.outage);
         }
     });
     let words = text(words).font(k.ty.ui).color(k.c.text_muted).wrap().grow(1.0).min_w(0.0);
@@ -211,11 +220,29 @@ mod tests {
         assert!(rt.state.trouble.as_ref().unwrap().trying);
         rt.update(|s, _| s.progress("m1", Progress::Done));
         assert!(!rt.state.trouble.as_ref().unwrap().trying);
-        rt.update(|s, _| s.trouble.as_mut().unwrap().hidden = true);
+        rt.update(|s, _| s.trouble.as_mut().unwrap().hidden = Some(Outage::Limit));
         rt.update(|s, _| s.progress("m2", Progress::Trouble(Some(Outage::Offline))));
         assert!(!there(&mut rt), "still the same trouble");
         rt.update(|s, _| s.progress("m2", Progress::Trouble(None)));
         rt.update(|s, _| s.progress("m2", Progress::Trouble(Some(Outage::Offline))));
         assert!(there(&mut rt), "a new one");
+    }
+
+    #[test]
+    fn hiding_one_does_not_hide_what_only_the_user_can_solve() {
+        let (mut rt, _dir, _say) = with_ai("trouble-hidden");
+        let mut shown = |outage: Outage| {
+            rt.update(|s, _| s.progress("m1", Progress::Trouble(Some(outage))));
+            rt.frame(1.0 / 60.0);
+            let shown = rt.find("trouble-help").is_some();
+            if shown {
+                crate::prep::tests::tap(&mut rt, "trouble-hide");
+            }
+            shown
+        };
+        assert!(shown(Outage::Limit) && !shown(Outage::Limit) && !shown(Outage::Offline));
+        assert!(shown(Outage::SignedOut), "never told that they have to sign in");
+        assert!(!shown(Outage::SignedOut) && !shown(Outage::Limit) && !shown(Outage::SignedOut), "said already");
+        assert!(shown(Outage::Missing));
     }
 }
