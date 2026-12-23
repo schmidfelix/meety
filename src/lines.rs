@@ -3,6 +3,7 @@
 //! so it can't be saved, copied or sent anywhere.
 
 use std::cell::RefCell;
+use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::ops::Range;
 
@@ -14,7 +15,7 @@ use rune_kit::{Kit, glyphs};
 
 use crate::db::Segment;
 use crate::detail::{self, DOC, LIT, Open, QUOTE, doc_key, line_icon};
-use crate::manage::small;
+use crate::manage::{pressed_chip, small};
 use crate::summary::{self, Source};
 use crate::ui::{Axis, BODY, COLUMN, HEADING, State, TIME, clock};
 use crate::{listen, live, moment, steps};
@@ -458,7 +459,9 @@ fn quotes(s: &State, open: &Open, byte: usize, axis: Axis, k: &Kit) -> El {
     let sources: Vec<_> = summary::sources_at(&open.doc, byte).iter().filter_map(|(_, id)| Source::parse(id)).collect();
     let current = |source: &&Source| matches!(&open.transcript, Some(Ok(t)) if t.version == source.version);
     let seqs = sources.iter().filter(current).flat_map(|source| &source.seqs);
-    let said: Vec<&Segment> = seqs.filter_map(|seq| open.lines().iter().find(|l| l.seq == *seq)).collect();
+    let mut said: Vec<&Segment> = seqs.filter_map(|seq| open.lines().iter().find(|l| l.seq == *seq)).collect();
+    said.sort_by_key(|l| l.seq);
+    said.dedup_by_key(|l| l.seq);
     if !sources.iter().any(|source| current(&source)) {
         return list.child(note(
             "This reference is outdated: the transcript has been recreated since, so the lines can no longer be \
@@ -470,14 +473,34 @@ fn quotes(s: &State, open: &Open, byte: usize, axis: Axis, k: &Kit) -> El {
     }
     let longest = said.iter().map(|l| l.speaker.chars().count()).max().unwrap_or(0);
     let names = (longest as f32 * 7.5 + 12.0).clamp(52.0, 120.0);
+    let (most, high) = if axis.low { (2, 2) } else { (3, 3) };
+    let (said, left) = telling(said, most, s.listening.as_ref().map(|l| l.seq));
     for l in said {
-        list = list.child(quote(s, open, l, names, axis, k)).children(listen::below(s, l.seq, k).map(|b| b.pl(names)));
+        let quote = quote(s, open, l, (names, high), axis, k);
+        list = list.child(quote).children(listen::below(s, l.seq, k).map(|b| b.pl(names)));
     }
-    list
+    let more = left.first().map(|first| {
+        let (id, seq) = (open.id.clone(), first.seq);
+        let label = text(format!("{} more in the transcript", left.len())).font(k.ty.ui).color(k.c.text_muted);
+        pressed_chip(row().child(label), false, k)
+            .key(format!("quoted-more-{seq}"))
+            .ml(-8.0)
+            .on_press(move |s: &mut State, tx: &mut Tx| s.open(id.clone(), Some(seq), tx))
+    });
+    list.items_start().children(more)
 }
 
-/// A quoted statement; a click jumps to the transcript.
-fn quote(s: &State, open: &Open, l: &Segment, names: f32, axis: Axis, k: &Kit) -> El {
+/// What to quote and what is left, both in the order it was said. A line may rest on dozens of statements, which must
+/// never bury the summary; the longest say the most, and `playing` always has its button to stop.
+fn telling(said: Vec<&Segment>, most: usize, playing: Option<i64>) -> (Vec<&Segment>, Vec<&Segment>) {
+    let mut by_length: Vec<_> = said.iter().map(|l| (playing != Some(l.seq), Reverse(l.text.len()), l.seq)).collect();
+    by_length.sort_unstable();
+    by_length.truncate(most);
+    said.into_iter().partition(|l| by_length.iter().any(|(.., seq)| *seq == l.seq))
+}
+
+/// A quoted statement of at most `high` lines; a click jumps to the transcript.
+fn quote(s: &State, open: &Open, l: &Segment, (names, high): (f32, usize), axis: Axis, k: &Kit) -> El {
     let (id, seq) = (open.id.clone(), l.seq);
     let name =
         text(l.speaker.clone()).font(TextStyle { weight: 600.0, ..SAID }).color(detail::speaker_color(&l.key, k));
@@ -495,7 +518,7 @@ fn quote(s: &State, open: &Open, l: &Segment, names: f32, axis: Axis, k: &Kit) -
         .grow(1.0)
         .min_w(0.0)
         .child(name.truncate().w(names))
-        .child(text(l.text.clone()).font(SAID).color(k.c.text_base).wrap().grow(1.0).min_w(0.0))
+        .child(text(l.text.clone()).font(SAID).color(k.c.text_base).wrap().max_lines(high).grow(1.0).min_w(0.0))
         .on_press(move |s: &mut State, tx: &mut Tx| s.open(id.clone(), Some(seq), tx));
     let play = row().w(28.0).pt(3.0).justify_end().children(listen::shown(s, seq, k));
     row().w_full().items_start().child(time).child(line).child(play)
@@ -712,6 +735,79 @@ mod tests {
         rt.click(&format!("cite-{last}"));
         (0..30).for_each(|_| _ = rt.frame(1.0 / 60.0));
         assert!(rt.find(&format!("quoted-{last}")).is_some_and(|q| q.1 + 20.0 < height));
+    }
+
+    #[test]
+    fn a_line_that_rests_on_a_lot_never_buries_the_text() {
+        let (mut rt, dir) = setup("lines-many");
+        let mut m = db::tests::meeting("m1", 1_767_260_000_000);
+        // Every other one says nothing, and three say the most.
+        let said = |i: usize| match i {
+            5 | 20 | 33 => "This is a long statement about the kitchen. ".repeat(40),
+            _ if i.is_multiple_of(2) => "Yes, right.".into(),
+            _ => "This is a long statement about the kitchen. ".repeat(20),
+        };
+        let line = |i: usize| db::NewSegment {
+            source: db::ME,
+            speaker: None,
+            start_ms: i as i64 * 10_000,
+            end_ms: i as i64 * 10_000 + 9_000,
+            text: said(i),
+        };
+        m.segments = (0..40).map(line).collect();
+        m.source_stamp = "many".into();
+        let mut conn = db::open(&dir).unwrap();
+        db::save(&mut conn, &m).unwrap();
+        let version = db::transcript(&conn, "m1").unwrap().version;
+        let all: Vec<_> = (0..40).map(|i| i.to_string()).collect();
+        let pill =
+            format!("<span data-pill=\"q{version}:{:x}:{}\">\u{2060}</span>", summary::hash("First"), all.join(","));
+        let html = format!("<ul><li>First{pill}</li><li>Second</li></ul><!--ki:-->");
+        conn.execute("UPDATE summaries SET html = ?1 WHERE meeting_id = 'm1'", [html]).unwrap();
+        rt.update(|s, tx| {
+            s.close();
+            s.open("m1".into(), None, tx);
+        });
+        wait(&mut rt, |s| s.open.as_ref().is_some_and(|o| o.lines().len() == 40 && o.doc.text.contains("Second")));
+        let shown = |rt: &Runtime<State>| -> Vec<usize> {
+            (0..40).filter(|i| rt.find(&format!("reference-{i}")).is_some()).collect()
+        };
+        for (size, expected) in [((1080.0, 720.0), vec![5, 20, 33]), ((480.0, 400.0), vec![5, 20])] {
+            rt.set_viewport(size, 1.0);
+            rt.update(|s, tx| {
+                s.close_sources(tx);
+                s.toggle_sources(0, tx);
+            });
+            frames(&mut rt);
+            assert_eq!(shown(&rt), expected, "the longest, in their order");
+            let (tell, told) = std::sync::mpsc::channel();
+            rt.update(move |_, tx| {
+                tx.read_layout("quoted-0", move |_: &mut State, at, _| tell.send(at.unwrap()[3]).unwrap());
+            });
+            frames(&mut rt);
+            let height: f32 = told.recv().unwrap();
+            assert!(height < size.1 / 2.0, "{height} of {}", size.1);
+        }
+        // The rest is where it was said.
+        assert!(!rt.state.transcript_open);
+        rt.click("quoted-more-0");
+        wait(&mut rt, |s| s.transcript_open && s.open.as_ref().is_some_and(|o| o.marked.is_some_and(|m| m.0 == 0)));
+    }
+
+    #[test]
+    fn what_plays_is_always_quoted() {
+        let said: Vec<_> = ["Yes", "A longer one", "Longer than that", "Hm"].iter().zip(0..).collect();
+        let said: Vec<_> = said
+            .into_iter()
+            .map(|(t, seq)| Segment { seq, key: "me".into(), speaker: "Me".into(), start_ms: seq, text: t.to_string() })
+            .collect();
+        let of = |playing| {
+            let (shown, left) = telling(said.iter().collect(), 2, playing);
+            [shown, left].map(|l| l.iter().map(|l| l.seq).collect::<Vec<_>>())
+        };
+        assert_eq!(of(None), [[1, 2], [0, 3]]);
+        assert_eq!(of(Some(3)), [[2, 3], [0, 1]]);
+        assert_eq!(of(Some(9)), [[1, 2], [0, 3]], "of another line");
     }
 
     #[test]
