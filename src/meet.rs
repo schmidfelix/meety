@@ -523,7 +523,8 @@ pub fn setting(meet: &Meet, data_dir: Option<&Path>, k: &Rc<Kit>) -> El {
         let buttons = row().gap(8.0).pt(4.0).flex_wrap();
         let buttons = buttons.child(show.build(k).key("meet-folder")).child(copy.build(k).key("meet-path"));
         let buttons = buttons.child(tell.build(k).key("meet-status").help("What arrived, in numbers, without names"));
-        let steps = steps.map(|s| muted(s.into()));
+        // Once it has reported, they are done. The README has them for another browser.
+        let steps = steps.map(|s| muted(s.into())).into_iter().filter(|_| meet.status.is_none());
         card = card
             .child(el().w_full().h(1.0).fill(k.c.border_muted))
             .child(col().w_full().px(14.0).py(10.0).gap(6.0).children(steps).child(buttons));

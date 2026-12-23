@@ -596,7 +596,7 @@ pub fn page(s: &State, settings: &Settings, sidebar: bool, k: &Rc<Kit>, layer: &
         }
         Area::Templates => failed
             .into_iter()
-            .chain([note("Your instructions to Claude, from the next summary or answer on.").pt(12.0), prompts])
+            .chain([note("Your instructions to Claude. Existing summaries stay.").pt(12.0), prompts])
             .collect(),
         Area::Chat => vec![
             heading("Saved questions"),
@@ -632,9 +632,12 @@ pub fn page(s: &State, settings: &Settings, sidebar: bool, k: &Rc<Kit>, layer: &
             let name = area.name().split(" & ").next().unwrap_or_default();
             let color = if on { k.c.text_base } else { k.c.text_muted };
             let chip = manage::pressed_chip(row().child(text(name).font(k.ty.ui).color(color)), on, k);
-            chip.key(format!("{}-top", area.key())).on_press(move |s: &mut State, tx: &mut Tx| s.show_area(area, tx))
+            // In one line in the narrowest window.
+            chip.px(6.0)
+                .key(format!("{}-top", area.key()))
+                .on_press(move |s: &mut State, tx: &mut Tx| s.show_area(area, tx))
         });
-        row().key("areas").w_full().ml(-8.0).gap(2.0).flex_wrap().pb(10.0).children(chips)
+        row().key("areas").w_full().ml(-6.0).flex_wrap().pb(10.0).children(chips)
     });
     let page = col()
         .children(areas)
