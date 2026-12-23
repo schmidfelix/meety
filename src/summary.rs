@@ -452,47 +452,168 @@ pub struct Step {
     pub seqs: Vec<i64>,
 }
 
-/// The task a next step is about, with the id of its reference. Without a reference there is no place to show it, and
-/// when in doubt there is none either: then both just stand there.
+/// Tasks with the id of their reference. Without one there is no place to show anything at.
+fn placed(edit: &TextEdit) -> impl Iterator<Item = (Task, String)> {
+    tasks(edit).into_iter().filter_map(|t| {
+        let (_, id) = sources_at(edit, t.range.start).into_iter().next()?;
+        Some((t, id))
+    })
+}
+
+impl Step {
+    fn same_place(&self, id: &str) -> bool {
+        Source::parse(id).is_some_and(|s| s.version == self.version && s.seqs.iter().any(|seq| self.seqs.contains(seq)))
+    }
+}
+
+/// Short words say little about what to do.
+fn telling(text: &str) -> HashSet<String> {
+    let words = text.split(|c: char| !c.is_alphanumeric()).filter(|w| w.chars().count() > 3);
+    words.map(str::to_lowercase).collect()
+}
+
+/// A task without its owner and its deadline.
+fn bare(task: &str) -> &str {
+    let text = task.split_once(": ").map_or(task, |(_, task)| task).trim_end();
+    text.strip_suffix(')').and_then(|s| s.rsplit_once('(')).map_or(text, |(s, _)| s)
+}
+
+/// The task a next step is about, with the id of its reference. When in doubt there is none: then both just stand
+/// there.
 ///
 /// `translated`: the summary is in another language than the step, so the words say nothing. Then only a single task of
 /// the user at the same place will do.
 pub fn task_for(edit: &TextEdit, step: &Step, translated: bool) -> Option<(Task, String)> {
-    let same_place = |id: &str| {
-        Source::parse(id).is_some_and(|s| s.version == step.version && s.seqs.iter().any(|seq| step.seqs.contains(seq)))
-    };
-    let all = tasks(edit).into_iter().filter_map(|t| {
-        let (_, id) = sources_at(edit, t.range.start).into_iter().next()?;
-        Some((t, id))
-    });
     if translated {
-        let mut found = all.filter(|(t, id)| owner(&t.text) == "me" && same_place(id));
+        let mut found = placed(edit).filter(|(t, id)| owner(&t.text) == "me" && step.same_place(id));
         return found.next().filter(|_| found.next().is_none());
     }
-    // Short words say little about what to do.
-    let words = |s: &str| -> HashSet<String> {
-        let words = s.split(|c: char| !c.is_alphanumeric()).filter(|w| w.chars().count() > 3);
-        words.map(str::to_lowercase).collect()
-    };
-    let wanted = words(&step.title);
-    let all: Vec<_> = all.collect();
-    let here = all.iter().filter(|(_, id)| same_place(id)).count();
+    let wanted = telling(&step.title);
     let likeness = |t: &Task, id: &str| {
-        // Without the owner and the deadline.
-        let text = t.text.split_once(": ").map_or(&*t.text, |(_, task)| task);
-        let task = words(text.trim_end().strip_suffix(')').and_then(|s| s.rsplit_once('(')).map_or(text, |(s, _)| s));
+        let task = telling(bare(&t.text));
         let shared = task.intersection(&wanted).count();
         let of = |n: usize| shared as f32 / n.max(1) as f32;
-        let same_place = same_place(id);
+        let same_place = step.same_place(id);
         // At the same place, the longer one may have more to say.
         let sure = if same_place { of(task.len().min(wanted.len())) } else { of(task.len().max(wanted.len())) };
-        // The only task there: half of the words will do.
-        let enough = if same_place && here == 1 { 0.5 } else { 0.75 };
-        if shared > 1 && sure >= enough { sure + same_place as u8 as f32 } else { 0.0 }
+        if shared > 1 && sure >= 0.75 { sure + same_place as u8 as f32 } else { 0.0 }
     };
-    let all = all.into_iter().map(|(t, id)| (likeness(&t, &id), t, id));
+    let all = placed(edit).map(|(t, id)| (likeness(&t, &id), t, id));
     let best = all.filter(|(likeness, ..)| *likeness > 0.0).reduce(|a, b| if b.0 > a.0 { b } else { a });
     best.map(|(_, task, id)| (task, id))
+}
+
+/// Words that say nothing about what a task is about, in the languages most meetings are in.
+const COMMON: &[&str] = &[
+    "about",
+    "again",
+    "also",
+    "before",
+    "book",
+    "bring",
+    "call",
+    "change",
+    "check",
+    "clarify",
+    "create",
+    "discuss",
+    "draft",
+    "email",
+    "ensure",
+    "find",
+    "finish",
+    "follow",
+    "from",
+    "have",
+    "into",
+    "mail",
+    "make",
+    "meeting",
+    "new",
+    "next",
+    "please",
+    "prepare",
+    "remind",
+    "reminder",
+    "review",
+    "schedule",
+    "send",
+    "share",
+    "show",
+    "talk",
+    "tell",
+    "that",
+    "their",
+    "this",
+    "time",
+    "today",
+    "tomorrow",
+    "update",
+    "week",
+    "with",
+    "write",
+    "your", //
+    "abstimmen",
+    "anrufen",
+    "besprechen",
+    "bitte",
+    "eine",
+    "einen",
+    "einer",
+    "erinnern",
+    "erstellen",
+    "fragen",
+    "heute",
+    "klären",
+    "machen",
+    "mail",
+    "mehr",
+    "morgen",
+    "nach",
+    "neue",
+    "neuen",
+    "neues",
+    "noch",
+    "nächste",
+    "nächsten",
+    "oder",
+    "planen",
+    "prüfen",
+    "schicken",
+    "schreiben",
+    "senden",
+    "termin",
+    "treffen",
+    "vorbereiten",
+    "woche",
+    "über",
+];
+
+/// The task a next step is shown at. Half of the words will do here, for the only task at the same place: at worst it
+/// stands at a neighbor. Never at what somebody else has to do, unless it names them. `people`: names in the meeting,
+/// which say as little about what it is about as common words.
+pub fn shown_at(edit: &TextEdit, step: &Step, translated: bool, people: &[&str]) -> Option<(Task, String)> {
+    let words = |s: &str| s.to_lowercase().split(|c: char| !c.is_alphanumeric()).map(str::to_owned).collect::<Vec<_>>();
+    let for_user = |(task, _): &(Task, String)| {
+        let owner = owner(&task.text);
+        let title = words(&step.title);
+        owner == "me" || words(&owner).iter().any(|name| !name.is_empty() && title.contains(name))
+    };
+    let sure = task_for(edit, step, translated);
+    if sure.is_some() || translated {
+        return sure.filter(|found| owner(&found.0.text).is_empty() || for_user(found));
+    }
+    let mut here = placed(edit).filter(|(_, id)| step.same_place(id));
+    let (task, id) = here.next().filter(|_| here.next().is_none()).filter(for_user)?;
+    let owner = owner(&task.text);
+    let names: HashSet<String> = people.iter().copied().chain([&*owner]).flat_map(words).collect();
+    let about = |s: &str| {
+        let words = telling(s).into_iter().filter(|w| !COMMON.contains(&&**w) && !names.contains(w));
+        words.collect::<HashSet<_>>()
+    };
+    let (a, b) = (about(bare(&task.text)), about(&step.title));
+    let shared = a.intersection(&b).count();
+    (shared > 1 && 2 * shared >= a.len().min(b.len())).then_some((task, id))
 }
 
 /// Runs before every key in the editor and keeps references at the end of their line. `true`: handled.
@@ -606,6 +727,42 @@ mod tests {
     }
 
     #[test]
+    fn a_next_step_stands_at_its_task_but_not_at_another_one() {
+        let task = |text: &str, seqs: &str| {
+            format!(
+                "<p><span data-pill=\"todo\">\u{2060}</span>{text}<span data-pill=\"q2:1:{seqs}\">\u{2060}</span></p>"
+            )
+        };
+        let at = |html: &str, title: &str| {
+            let (edit, step) = (load(html), Step { title: title.into(), version: 2, seqs: vec![8] });
+            let shown = shown_at(&edit, &step, false, &["Nadia Brandt", "Tom", "Me"]).is_some();
+            (shown, task_for(&edit, &step, false).is_some())
+        };
+        let texts = "Me: Send the corrected panel texts (by Friday)";
+        // Half of the words are enough to stand there, never to go when that is ticked off.
+        assert_eq!(at(&task(texts, "8"), "Correct the panel texts for Tidewater"), (true, false));
+        assert_eq!(at(&task("Tom: Print the test panel in blue", "8"), "Ask Tom about the test panel"), (true, false));
+        assert_eq!(at(&task(texts, "8"), "Send corrected panel texts"), (true, true));
+        for (text, title) in [
+            // Two common words, a name in full, one word: about something else.
+            ("Me: Send Nadia the new guest list", "Send Nadia the new price table"),
+            ("Me: Call Nadia Brandt about seating", "Email Nadia Brandt the invoice"),
+            ("Me: Schicken neue Preisliste an Oakline", "Neue Einladung schicken"),
+            ("Me: Share the budget with Tom", "Share the photos with Tom"),
+            // Somebody else does it, and it does not name them.
+            ("Tom: Print the test panel in blue", "Pay for the test panel"),
+            ("Nadia: Correct the panel texts", "Compare panel texts with Oakline"),
+            ("Print the test panel in blue", "Invoice Oakline for the test panel"),
+        ] {
+            assert!(!at(&task(text, "8"), title).0, "{title}");
+        }
+        // Another place, and one of two.
+        assert!(!at(&task(texts, "9"), "Correct the panel texts for Tidewater").0);
+        let two = task(texts, "8") + &task("Me: Print the panel texts", "8");
+        assert!(!at(&two, "Correct the panel texts for Tidewater").0);
+    }
+
+    #[test]
     fn a_next_step_finds_its_task_only_if_that_is_certain() {
         let pill = |seqs: &str| format!("<span data-pill=\"q2:1:{seqs}\">\u{2060}</span>");
         let task = |text: &str, seqs| format!("<p><span data-pill=\"todo\">\u{2060}</span>{text}{}</p>", pill(seqs));
@@ -620,14 +777,6 @@ mod tests {
         assert_eq!(find("Set up the test environment for Northwind", 2, &[8]).as_deref(), Some("Me"));
         assert_eq!(find("Angebot schreiben", 2, &[9]).as_deref(), Some("Mia"));
         assert_eq!(find("Send certificates", 2, &[]).as_deref(), Some("Omar"), "the very same words");
-        // Half of the words, but at the place of a single task.
-        let texts = task("Me: Send the corrected panel texts (by Friday)", "8");
-        let find_in = |html: &str| {
-            let step = Step { title: "Correct the panel texts for Tidewater".into(), version: 2, seqs: vec![8] };
-            task_for(&load(html), &step, false).map(|(t, _)| t.text)
-        };
-        assert!(find_in(&texts).is_some());
-        assert_eq!(find_in(&(texts.clone() + &task("Mia: Print the texts", "8"))), None);
         for (title, version, seqs) in [
             ("Set up the test environment for Northwind", 1, &[8][..]),
             ("Set up the test environment for Northwind", 2, &[3]),

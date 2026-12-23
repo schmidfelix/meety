@@ -344,7 +344,10 @@ impl Open {
             Line::Card(c) => &c.about,
             Line::Done(d) => &d.about,
         };
-        self.task_for(about).filter(|_| !self.notes).map(|(task, id)| (task.range.start, id))
+        let translated = matches!(&self.summary, Some(Ok(s)) if s.translated);
+        let people: Vec<_> = self.people.iter().map(|(_, name)| &**name).collect();
+        let at = summary::shown_at(&self.doc, about, translated, &people).filter(|_| !self.notes);
+        at.map(|(task, id)| (task.range.start, id))
     }
 
     /// The suggestions from top to bottom of the page.
@@ -1407,6 +1410,7 @@ pub fn mail_view(s: &State, open: &Open, m: &Mail, k: &Kit, glass: bool, layer: 
 #[cfg(test)]
 pub mod tests {
     use super::*;
+    use crate::detail::DOC;
     use crate::ui::tests::{opened, wait};
     use rune::{Mods, Runtime};
     use std::path::PathBuf;
@@ -1572,6 +1576,23 @@ pub mod tests {
         wait(&mut rt, |s| s.meetings[0].steps == 3);
         assert_eq!(seen(&rt.state), [1, 2, 3]);
         assert_eq!(title(&cards(&rt.state)[0].shown.draft), "Write offer for Anna");
+
+        // A click on the checkbox, and ⌘Z takes it back: with the notice about it, and as an edit while writing.
+        for writing in [false, true] {
+            rt.update(move |_, tx| if writing { tx.focus(DOC, false) } else { tx.blur() });
+            rt.frame(1.0 / 60.0);
+            assert_eq!(rt.state.open.as_ref().unwrap().doc.focused, writing);
+            rt.update(|s, tx| {
+                let task = summary::tasks(&s.open.as_ref().unwrap().doc).remove(0);
+                s.click_task(task, tx);
+            });
+            rt.frame(1.0 / 60.0);
+            assert_eq!((seen(&rt.state), rt.find("step-1").is_some()), (vec![2, 3], false), "{writing}");
+            press(&mut rt, Key::Command('z'), true);
+            rt.frame(1.0 / 60.0);
+            assert_eq!((seen(&rt.state), rt.find("step-1").is_some()), (vec![1, 2, 3], true), "{writing}");
+            assert!(!summary::tasks(&rt.state.open.as_ref().unwrap().doc)[0].done);
+        }
 
         // Not while it is being changed.
         click(&mut rt, "step-1-minutes");
