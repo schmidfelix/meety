@@ -13,13 +13,12 @@ use rune_kit::{Kit, glyphs};
 use rusqlite::Connection;
 
 use crate::db::{self, Result};
-use crate::detail::{NOTES, QUOTE};
 use crate::find;
 use crate::manage::{self, pressed_chip, short_day};
 use crate::names;
 use crate::record;
 use crate::summary;
-use crate::ui::{Answer, State, clock, list_row, pressable};
+use crate::ui::{Answer, Axis, FACTS, State, clock, list_row, pressable, tones};
 
 /// Meetings shown before "Show all".
 pub const SHOWN: usize = 5;
@@ -662,10 +661,10 @@ fn excerpt(line: &str, terms: &[String]) -> String {
 }
 
 /// A meeting in which something was found: title, date and the line.
-pub fn result(s: &State, found: &Found, chosen: bool, k: &Kit) -> El {
+pub fn result(s: &State, found: &Found, chosen: bool, axis: Axis, k: &Kit) -> El {
     let terms = &s.inside.now.terms;
     let line = excerpt(&found.line, terms);
-    let color = k.c.text_accent.alpha(0.22);
+    let color = tones(k).hit;
     let marked = marks(&line, terms).into_iter().map(|r| TextHighlight::new(r, color));
     let folded: Vec<_> = terms.iter().map(|t| find::folded(t)).collect();
     let speaker = match &found.spot {
@@ -699,13 +698,7 @@ pub fn result(s: &State, found: &Found, chosen: bool, k: &Kit) -> El {
         Spot::Said { speaker, start_ms, .. } => Some(format!("{speaker} {}", clock(*start_ms))),
         _ => None,
     };
-    let glyph = match found.spot {
-        Spot::Said { .. } => &QUOTE,
-        Spot::Summary => &glyphs::FILE_TEXT,
-        Spot::Notes => &NOTES,
-        Spot::People => &manage::PEOPLE,
-    };
-    let said = text(line).font(k.ty.ui).color(k.c.text_muted).truncate().shrink();
+    let said = text(line).font(FACTS).color(k.c.text_muted).truncate().shrink();
     let more = (found.count > 1).then(|| {
         text(format!("+{}", found.count - 1))
             .font(k.ty.small)
@@ -728,12 +721,26 @@ pub fn result(s: &State, found: &Found, chosen: bool, k: &Kit) -> El {
         .children(more);
     let id = found.id.clone();
     let press = move |s: &mut State, tx: &mut Tx| s.row_pressed(id.clone(), tx);
-    if let Some(m) = s.meetings.iter().find(|m| m.id == found.id) {
-        let line = list_row(glyph, m.title.clone(), Some(facts), None, &short_day(&m.day, false), chosen, k);
-        return manage::row_actions(line.on_press(press), m);
+    let m = s.meetings.iter().find(|m| m.id == found.id);
+    let l = s.record.loose.iter().find(|l| l.id == found.id);
+    let Some(day) = m.map(|m| &m.day).or(l.map(|l| &l.day)) else { return row() };
+    // Narrow, there is no room for it left of the axis.
+    let day = if axis.narrow { short_day(day, false) } else { short_day(day, true) };
+    let (when, facts) = if axis.narrow {
+        let day = text(format!("{day} ·")).font(FACTS).color(k.c.text_muted).nowrap().key("day");
+        ("", row().w_full().min_w(0.0).gap(4.0).child(day).child(facts.shrink()))
+    } else {
+        (&*day, facts)
+    };
+    match (m, l) {
+        (Some(m), _) => {
+            let folder = manage::folder_of(s, m, chosen, axis, k);
+            let line = list_row(when, m.title.clone(), Some(facts), Some(folder), chosen, axis, k);
+            manage::row_actions(line.on_press(press), m)
+        }
+        (_, Some(l)) => list_row(when, record::loose_title(l), Some(facts), None, chosen, axis, k).on_press(press),
+        _ => row(),
     }
-    let Some(l) = s.record.loose.iter().find(|l| l.id == found.id) else { return row() };
-    list_row(glyph, record::loose_title(l), Some(facts), None, &short_day(&l.day, false), chosen, k).on_press(press)
 }
 
 /// The time the field stands for; a click makes the words for it ordinary ones. If they are, but could be a time, the

@@ -275,7 +275,7 @@ pub fn briefing(s: &State, open: &Open, width: f32, k: &Rc<Kit>) -> Option<El> {
             true => add.focusable(false),
             false => add.on_press(move |s: &mut State, tx: &mut Tx| s.take_point(&words, tx)),
         };
-        let line = today::point(s, u, i, p, width, k).grow(1.0).min_w(0.0);
+        let line = today::point(s, u, i, p, width < 420.0, k).grow(1.0).min_w(0.0);
         row().w_full().gap(6.0).items_start().child(line).child(add).key(format!("known-{i}"))
     });
     let mut points: Vec<El> = points.collect();

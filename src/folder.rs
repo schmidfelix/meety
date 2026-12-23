@@ -57,6 +57,12 @@ fn tone(hue: f32, k: &Kit) -> Color {
     rune::oklch(lightness, chroma, hue)
 }
 
+/// The same as a surface behind an emoji.
+fn soft(name: Option<&str>, k: &Kit) -> Color {
+    let hue = COLORS.iter().find(|(n, _)| Some(*n) == name).map_or(0.0, |(_, hue)| *hue);
+    if k.dark { rune::oklch(0.39, 0.055, hue) } else { rune::oklch(0.92, 0.042, hue) }
+}
+
 /// The last whole emoji in the text; one can consist of many characters.
 fn emoji(text: &str) -> Option<String> {
     let whole = |g: &&str| {
@@ -81,9 +87,9 @@ pub fn mark(f: &Folder, size: f32, open: bool, plain: Color, k: &Kit) -> El {
     let tile = row().size(size, size).center().a11y_hidden();
     match tint {
         // The tile extends beyond the space of the symbol so that the emoji keeps its size.
-        Some(tint) => {
+        Some(_) => {
             let back = row().absolute(-2.0, -2.0).size(size + 4.0, size + 4.0).radius((size + 4.0) * 0.28);
-            tile.child(back.fill(tint.alpha(if k.dark { 0.32 } else { 0.24 }))).child(emoji)
+            tile.child(back.fill(soft(f.color.as_deref(), k))).child(emoji)
         }
         None => tile.child(emoji),
     }

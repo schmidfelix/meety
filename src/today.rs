@@ -2,22 +2,19 @@
 
 use std::collections::HashMap;
 
-use rune::{El, TextStyle, Tx, col, icon, row, text};
+use rune::{El, TextStyle, Tx, col, el, icon, row, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, Kit, glyphs};
 
 use crate::briefing::{Point, Upcoming};
 use crate::calendar::{self, Event};
 use crate::detail::NOTES;
-use crate::ui::{BODY, State, TIME, clock};
+use crate::ui::{Axis, BODY, EVENT, EVENT_NARROW, State, TIME, clock, tones, zone_kit};
 use crate::{call, manage, record, summary};
 
 /// A window this low has no room for lists above what matters.
 pub const LOW: f32 = 520.0;
 /// Events shown before "more".
 const SHOWN: usize = 3;
-/// In a lower window, the points only show on request, so that the list stays in view.
-const ROOMY: f32 = 640.0;
-const HOURS: f32 = 92.0;
 
 #[derive(Default)]
 pub struct Today {
@@ -96,37 +93,42 @@ impl State {
     }
 }
 
-/// `None` where it does not belong, or if nothing is ahead.
-pub fn block(s: &State, width: f32, height: f32, k: &Kit) -> Option<El> {
+/// There is something ahead, and this is where it belongs.
+pub fn is_shown(s: &State) -> bool {
+    !s.today.list.is_empty() && s.at_all() && s.manage.tag.is_none()
+}
+
+/// What is still to come, on a surface of its own from edge to edge of the card. The list of what has been begins below.
+pub fn block(s: &State, axis: Axis, height: f32, k: &Kit) -> Option<El> {
     let today = &s.today;
-    if today.list.is_empty() || !s.at_all() || s.manage.tag.is_some() {
+    if !is_shown(s) {
         return None;
     }
+    let (zone, k) = (tones(k), &zone_kit(k, false));
     let (few, ahead_few) = today.few(height);
     let unfolded = ahead_few > 0;
-    // Only the next one that has something to say.
+    // Only the next one that has something to say, and not where the list would go out of view.
     let (now, ahead): (Vec<&Upcoming>, Vec<&Upcoming>) = today.list.iter().partition(|u| u.day.is_none());
     let visible = now.iter().take(few).chain(ahead.iter().take(ahead_few));
-    let first = visible.copied().find(|u| !points(u).is_empty()).filter(|_| height >= ROOMY);
+    let first = visible.copied().find(|u| !points(u).is_empty()).filter(|_| !axis.low);
     let next_up = now.first().filter(|u| !u.running).map(|u| &u.event.id);
     let line = |u: &&Upcoming| {
         let open = today.unfolded.get(&u.event.id).copied().unwrap_or(first.is_some_and(|f| f.event.id == u.event.id));
-        // One circle for the meeting to record now, the others show their own on demand.
-        event(s, u, open, u.running || next_up == Some(&u.event.id), width, k)
+        // One button for the meeting to record now, the others show their own on demand.
+        event(s, u, open, u.running || next_up == Some(&u.event.id), axis, k)
     };
     let shown = |few: usize| if today.all { usize::MAX } else { few };
     let events: Vec<El> = now.iter().take(shown(few)).map(line).collect();
     let more = now.len().saturating_sub(few) + if unfolded { ahead.len() - ahead_few.min(ahead.len()) } else { 0 };
+    let chip = |line: El| manage::pressed_chip(line, false, k).ml(-8.0).min_h(if axis.low { 28.0 } else { 32.0 });
     let more = (more > 0).then(|| {
         let label = if today.all { "Show less".into() } else { format!("{more} more") };
         let line = row().child(text(label).font(k.ty.ui).color(k.c.text_muted));
-        manage::pressed_chip(line, false, k).key("today-more").on_press(|s: &mut State, tx: &mut Tx| {
+        chip(line).key("today-more").on_press(|s: &mut State, tx: &mut Tx| {
             tx.instant();
             s.today.all = !s.today.all;
         })
     });
-    let head = |label: &str| text(label.to_owned()).font(k.ty.ui_medium).color(k.c.text_muted).role("heading");
-    let today_head = (!now.is_empty()).then(|| head("Coming up").pb(4.0));
     let next = ahead.first().and_then(|u| u.day.as_ref()).map(|day| {
         let count = match ahead.len() {
             1 => "1 event".into(),
@@ -134,49 +136,58 @@ pub fn block(s: &State, width: f32, height: f32, k: &Kit) -> Option<El> {
         };
         let count = (!unfolded).then(|| text(count).font(k.ty.ui).color(k.c.text_muted));
         let noted = !unfolded && ahead.iter().any(|u| s.notes_for(&u.event).is_some());
-        let noted = noted.then(|| icon(&NOTES, 13.0).color(k.c.icon_muted).label("With your notes"));
+        let noted = noted.then(|| icon(&NOTES, 14.0).color(k.c.icon_muted).label("With your notes"));
         let arrow = if unfolded { &glyphs::CHEVRON_DOWN } else { &glyphs::CHEVRON_RIGHT };
+        let name = text(day.clone()).font(k.ty.ui_medium).color(k.c.text_muted).role("heading");
         let line =
-            row().child(head(day)).children(count).children(noted).child(icon(arrow, 12.0).color(k.c.icon_muted));
+            row().child(name).children(count).children(noted).child(icon(arrow, 16.0).color(k.c.icon_muted)).gap(8.0);
         let day = day.clone();
-        let line = manage::pressed_chip(line, false, k).key("today-next").expanded(unfolded).on_press(
-            move |s: &mut State, tx: &mut Tx| {
-                tx.instant();
-                s.today.ahead = Some((day.clone(), !unfolded));
-            },
-        );
-        row().w_full().ml(-8.0).pt(if now.is_empty() { 0.0 } else { 4.0 }).child(line)
+        chip(line).key("today-next").expanded(unfolded).on_press(move |s: &mut State, tx: &mut Tx| {
+            tx.instant();
+            s.today.ahead = Some((day.clone(), !unfolded));
+        })
     });
     let later: Vec<El> = ahead.iter().take(if unfolded { shown(ahead_few) } else { 0 }).map(line).collect();
-    let more = more.map(|m| row().w_full().pl(HOURS - 8.0).child(m));
-    // Its text aligns with the rest of the column.
-    let block = col().mt(14.0).px(14.0).py(10.0).mx(-14.0).radius(14.0).fill(k.c.layer_01);
     let (before, after) = if unfolded { (None, more) } else { (more, None) };
-    let block = block.children(today_head).children(events).children(before);
-    Some(block.children(next).children(later).children(after).key("today"))
+    let rows =
+        col().w_full().items_start().children(events).children(before).children(next).children(later).children(after);
+    let zoned = axis.column(rows).pt(2.0).pb(14.0).border_sides([0.0, 0.0, 1.0, 0.0], zone.zone_line);
+    // Goes on above, for when the list is pulled down past its beginning.
+    let above = el().absolute(0.0, -400.0).w_full().h(400.0).fill(zone.zone);
+    Some(zoned.fill(zone.zone).role("group").label("Coming up").child(above).key("today"))
 }
 
 pub fn points(u: &Upcoming) -> &[Point] {
     if u.points.is_empty() { &u.todos } else { &u.points }
 }
 
-fn event(s: &State, u: &Upcoming, open: bool, now: bool, width: f32, k: &Kit) -> El {
+/// `now`: it is on, or the next one.
+fn event(s: &State, u: &Upcoming, open: bool, now: bool, axis: Axis, k: &Kit) -> El {
     let id = &u.event.id;
     let foldable = !points(u).is_empty();
-    let hours = if u.running { format!("until {}", &u.when[u.when.len() - 5..]) } else { u.when.clone() };
-    let hours = text(hours).font(TIME).color(if u.running { k.c.text_accent } else { k.c.text_muted });
-    let title = text(u.event.title.clone()).font(TextStyle::new(14.0, 500.0).lh(20.0)).color(k.c.text_base).truncate();
+    let hours = if u.running {
+        format!("until {}", &u.when[u.when.len() - 5..])
+    } else if axis.narrow {
+        u.when.chars().take(5).collect()
+    } else {
+        u.when.clone()
+    };
+    let (style, color) = match (u.running, now) {
+        (true, _) => (k.ty.ui_medium.features(TIME.features), k.c.text_accent),
+        (_, true) => (k.ty.ui_medium.features(TIME.features), k.c.text_base),
+        _ => (TIME, k.c.text_muted),
+    };
+    let time = text(hours).font(style).color(color).nowrap().pt(if now { 3.0 } else { 1.0 });
+    let title = text(u.event.title.clone()).color(k.c.text_base).grow(1.0).min_w(0.0);
+    let title = match (now, axis.narrow) {
+        (true, false) => title.font(EVENT).wrap().max_lines(2),
+        (true, true) => title.font(EVENT_NARROW).wrap().max_lines(2),
+        _ => title.font(TextStyle { weight: 500.0, ..BODY }).truncate(),
+    };
     let noted = s.notes_for(&u.event).is_some();
-    let noted = noted.then(|| icon(&NOTES, 13.0).color(k.c.icon_muted).ml(6.0).label("With your notes"));
-    let line = row().grow(1.0).min_w(0.0).min_h(30.0).center_y().radius(8.0).px(8.0).ml(-8.0);
+    let noted = noted
+        .then(|| icon(&NOTES, 14.0).color(k.c.icon_muted).label("With your notes").mt(if now { 6.0 } else { 4.0 }));
     let chosen = s.chosen_event().is_some_and(|e| e.id == *id);
-    let line = if chosen { line.fill(k.c.pressed) } else { line };
-    let line = line.child(row().w(HOURS).child(hours)).child(title.shrink()).children(noted);
-    let of = u.event.clone();
-    let line = k
-        .focus_ring(k.interactive(line.role("button").focusable(true)), 2.0, 0.0)
-        .key(format!("event-{id}"))
-        .on_press(move |s: &mut State, tx: &mut Tx| s.open_event(&of, tx));
     let fold = foldable.then(|| {
         let arrow = if open { &glyphs::CHEVRON_DOWN } else { &glyphs::CHEVRON_RIGHT };
         let key = id.clone();
@@ -193,19 +204,15 @@ fn event(s: &State, u: &Upcoming, open: bool, now: bool, width: f32, k: &Kit) ->
     let join = |s: &mut State, of: &Event, tx: &mut Tx| s.join_and_record(of, tx);
     let what = format!("Join and record “{}”", u.event.title);
     let record = (s.record.idle() && u.day.is_none()).then(|| {
-        if call && width >= ROOMY {
+        if call {
             return Button::new("Join & record")
-                .variant(ButtonVariant::Neutral)
-                .control_size(ControlSize::Small)
+                .variant(ButtonVariant::Contrast)
+                .control_size(ControlSize::Regular)
                 .on_press(move |s: &mut State, tx: &mut Tx| join(s, &of, tx))
                 .build(k)
                 .label(what)
                 .help("Open the call in your browser and record it")
                 .key(format!("join-record-{id}"));
-        } else if call {
-            return manage::small(&record::RECORD, "Join and record this meeting", &format!("join-record-{id}"), k)
-                .label(what)
-                .on_press(move |s: &mut State, tx: &mut Tx| join(s, &of, tx));
         }
         manage::small(&record::RECORD, "Record this meeting", &format!("record-{id}"), k)
             .label(format!("Record “{}”", u.event.title))
@@ -213,10 +220,29 @@ fn event(s: &State, u: &Upcoming, open: bool, now: bool, width: f32, k: &Kit) ->
     });
     let record = record.map(|r| if now { r } else { r.group_opacity(0.0, 1.0) });
     let record = record.or_else(|| call.then(|| call::join_button(s, &u.event, k)).flatten());
-    let line = row().hover_group().w_full().gap(4.0).center_y().child(line).children(fold).children(record);
-    let points = points(u).iter().enumerate().filter(|_| open);
-    let points = points.map(|(i, p)| point(s, u, i, p, width, k).pl(HOURS));
-    col().w_full().child(line).children(points).key(format!("today-{id}"))
+    let buttons = row().h(if now { 26.0 } else { 22.0 }).gap(6.0).center_y();
+    // The one that only shows under the pointer leaves no gap at the edge.
+    let buttons =
+        if now { buttons.children(fold).children(record) } else { buttons.mr(-3.0).children(record).children(fold) };
+    let (py, least) = if axis.low {
+        (4.0, 30.0)
+    } else if now {
+        (6.0, 38.0)
+    } else {
+        (5.0, 32.0)
+    };
+    let of = u.event.clone();
+    let line = axis.row(Some(time), if axis.narrow { 58.0 } else { 118.0 }).hover_group().min_h(least).py(py);
+    let line = line.child(title).children(noted.map(|n| n.ml(8.0))).child(buttons.ml(12.0));
+    let line = k.focus_ring(k.interactive(line.role("button").focusable(true)), 2.0, -2.0);
+    let line = if chosen { line.fill(k.c.pressed) } else { line };
+    let line = line.key(format!("event-{id}")).on_press(move |s: &mut State, tx: &mut Tx| s.open_event(&of, tx));
+    let points = points(u).iter().enumerate().map(|(i, p)| point(s, u, i, p, axis.narrow, k));
+    let quiet = k.c.text_muted.alpha(0.45);
+    // Clearly part of the event: farther in, smaller, at a line that begins at its title.
+    let points =
+        open.then(|| col().ml(3.0).pl(13.0).mb(8.0).border_sides([0.0, 0.0, 0.0, 1.0], quiet).children(points));
+    col().w_full().child(line).children(points.filter(|_| foldable)).key(format!("today-{id}"))
 }
 
 /// An own to-do needs no name.
@@ -224,45 +250,43 @@ pub fn wording(p: &Point) -> &str {
     p.text.split_once(':').filter(|_| summary::owner(&p.text) == "me").map_or(&*p.text, |(_, task)| task.trim())
 }
 
-/// The text leads to where it was said; next to it is when that was.
-pub fn point(s: &State, u: &Upcoming, i: usize, p: &Point, width: f32, k: &Kit) -> El {
+/// The text leads to where it was said; right behind it is when that was.
+pub fn point(s: &State, u: &Upcoming, i: usize, p: &Point, narrow: bool, k: &Kit) -> El {
     let key = format!("point-{}-{i}", u.event.id);
-    let sources = p.sources.iter().take(if width < ROOMY { 1 } else { 3 }).enumerate().map(|(n, source)| {
-        let day = s.meetings.iter().find(|m| m.id == source.meeting).map(|m| manage::short_day(&m.day, false));
+    let sources = p.sources.iter().take(if narrow { 1 } else { 3 }).enumerate().map(|(n, source)| {
+        let day = s.meetings.iter().find(|m| m.id == source.meeting).map(|m| near_day(&m.day, m.started_at_ms));
+        // The day once per meeting, then the places in it.
         let same = n > 0 && p.sources[n - 1].meeting == source.meeting;
-        let small = |label: String| text(label).font(k.ty.small).color(k.c.text_muted).nowrap();
-        let day = day.filter(|_| !same);
+        let place = source.line.map(|(_, ms)| clock(ms));
+        let label = day.filter(|_| !same).into_iter().chain(place).collect::<Vec<_>>().join(" · ");
         let link = source.link();
-        let chip = |label: El| {
-            manage::pressed_chip(label, false, k)
-                .gap(3.0)
-                .px(5.0)
-                .key(format!("{key}-{n}"))
-                .help("Show where this was said")
-                .on_press(move |s: &mut State, tx: &mut Tx| s.open_reference(&link, tx))
-        };
-        // The day once per meeting, then the places in it: marked, or they would read like a time of that day.
-        let (day, place) = match source.line {
-            Some((_, ms)) => {
-                let mark = icon(&crate::detail::QUOTE, 11.0).color(k.c.icon_muted);
-                (day.map(|day| small(day).px(5.0)), Some(chip(row().child(mark).child(small(clock(ms))))))
-            }
-            None => (None, day.map(|day| chip(row().child(small(day))))),
-        };
-        row().center_y().children(day).children(place)
+        let label = text(label).font(k.ty.small).color(k.c.text_muted).nowrap();
+        manage::pressed_chip(row().child(label), false, k)
+            .px(5.0)
+            .py(1.0)
+            .radius(6.0)
+            .key(format!("{key}-{n}"))
+            .help("Show where this was said")
+            .on_press(move |s: &mut State, tx: &mut Tx| s.open_reference(&link, tx))
     });
     let said = row().center_y().children(sources.collect::<Vec<_>>());
     let link = p.sources.first().map(|source| source.link());
-    let content = text(wording(p).to_owned()).font(BODY).color(k.c.text_base).wrap().max_lines(2);
-    let line = col().grow(1.0).min_w(0.0).radius(8.0).child(content);
-    let line = k.focus_ring(line.role("button").focusable(true), 2.0, 0.0).key(key).on_press(
-        move |s: &mut State, tx: &mut Tx| {
-            if let Some(link) = &link {
-                s.open_reference(link, tx);
-            }
-        },
-    );
-    row().w_full().py(3.0).gap(8.0).items_start().child(line).child(said)
+    let content = text(wording(p).to_owned()).font(TIME).color(k.c.text_muted).group_color(k.c.text_base);
+    let content = content.wrap().max_lines(2).trailing_on_last_line(5.0, said);
+    let dot = el().size(4.0, 4.0).radius(2.0).fill(k.c.text_muted).mt(8.0).a11y_hidden();
+    let line = row().w_full().min_w(0.0).py(4.0).gap(9.0).radius(7.0).items_start().hover_group();
+    let line = line.child(dot).child(content.shrink().min_w(0.0));
+    k.focus_ring(line.role("button").focusable(true), 2.0, 0.0).key(key).on_press(move |s: &mut State, tx: &mut Tx| {
+        if let Some(link) = &link {
+            s.open_reference(link, tx);
+        }
+    })
+}
+
+/// "Tuesday" for the days one still knows by that name, else "Mar 2".
+fn near_day(day: &str, at_ms: i64) -> String {
+    let name = day.split_once(", ").map(|(name, _)| name).filter(|_| crate::briefing::now() - at_ms < 6 * 86_400_000);
+    name.map_or_else(|| manage::short_day(day, false), str::to_owned)
 }
 
 #[cfg(test)]

@@ -67,6 +67,9 @@ pub const TITLE: TextStyle = TextStyle::new(24.0, 730.0).family(ROUND).lh(30.0).
 pub const TITLE_NARROW: TextStyle = TextStyle::new(20.0, 730.0).family(ROUND).lh(26.0).tracking(-0.24);
 /// Heading inside a page, and the title of a page that is a list (then in `text_muted`).
 pub const HEADING: TextStyle = TextStyle::new(16.0, 720.0).family(ROUND).lh(24.0).tracking(-0.06);
+/// The next event.
+pub const EVENT: TextStyle = TextStyle::new(20.0, 750.0).family(ROUND).lh(26.0).tracking(-0.16);
+pub const EVENT_NARROW: TextStyle = TextStyle::new(17.0, 750.0).family(ROUND).lh(24.0).tracking(-0.14);
 /// Running time and the time of now.
 pub const NUMBER: TextStyle = TextStyle::new(15.0, 780.0).family(ROUND).lh(20.0).features("\"tnum\"");
 /// Key of the meeting list on the home page.
@@ -75,6 +78,8 @@ const LIST: &str = "home";
 const MAIN_MIN: f32 = 420.0;
 /// Points per arrow key press in the transcript.
 const LINE_STEP: f64 = 66.0;
+/// The column a page has in the middle of its card. See `Axis`.
+const COLUMN: f32 = 832.0;
 /// Duration of the motion with which a view appears after a click.
 const OPEN_SECONDS: f32 = 0.11;
 const CARD_RADIUS: f32 = 12.0;
@@ -82,6 +87,19 @@ const CARD_RADIUS: f32 = 12.0;
 pub const QUICK: Spring = Spring::new(0.1, 0.0);
 pub const BODY: TextStyle = TextStyle::new(14.0, 400.0).lh(22.0);
 pub const TIME: TextStyle = TextStyle::new(13.0, 400.0).lh(20.0).features("\"tnum\"");
+/// The line below a title in a list.
+pub const FACTS: TextStyle = TextStyle::new(12.5, 400.0).lh(18.0).features("\"tnum\"");
+
+static ALL: rune::Icon = detail::line_icon(
+    "all-meetings",
+    r#"<path d="M2.5 4H13.5 M2.5 8H13.5 M2.5 12H9.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>"#,
+);
+/// The creature of the app icon.
+static FIGURE: rune::Icon = rune::Icon {
+    name: "figure",
+    view: 40.0,
+    body: r##"<defs><linearGradient id="fg" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#ff8a66"/><stop offset="1" stop-color="#f2553d"/></linearGradient></defs><g transform="scale(0.0602) translate(-188 -208)"><path fill="url(#fg)" d="M188 800 V300 C188 210 268 176 330 240 L446 360 C482 396 542 396 578 360 L694 240 C756 176 836 210 836 300 V800 C836 850 800 872 760 872 H700 C664 872 640 850 640 812 C640 742 584 700 512 700 C440 700 384 742 384 812 C384 850 360 872 324 872 H264 C224 872 188 850 188 800 Z"/><ellipse cx="386" cy="536" rx="56" ry="68" fill="#3a1410"/><ellipse cx="638" cy="536" rx="56" ry="68" fill="#3a1410"/></g>"##,
+};
 
 /// Connection to the background jobs. Missing if the database does not open.
 pub struct Back {
@@ -146,14 +164,15 @@ pub struct State {
     pub settings: Option<Settings>,
     /// Scroll position of the list, for the way back from a meeting.
     list_offset: Rc<Cell<f32>>,
+    /// Height of what is still to come, on top of the list, and whether it is scrolled out of view.
+    zone: Rc<Cell<f32>>,
+    past_zone: bool,
     /// Height of the window as last drawn.
     pub height: Cell<f32>,
     /// It has room for the sidebar.
     pub wide: Cell<bool>,
     /// The transcript has room next to the summary; else it takes its place.
     pub beside: Cell<bool>,
-    /// The search field is on the page, as the sidebar has no room.
-    search_here: bool,
     pub inside: Inside,
     transcripts: Latest<(String, Answer<Transcript>)>,
     pub sidebar: PaneState,
@@ -283,6 +302,7 @@ fn kit(colors: Colors) -> Rc<Kit> {
     kit.ty.ui_medium = TextStyle { weight: 600.0, ..kit.ty.ui };
     kit.ty.small = TextStyle::new(12.0, 400.0).lh(16.0).features("\"tnum\"");
     kit.ty.small_medium = TextStyle { weight: 600.0, ..kit.ty.small };
+    kit.ty.text_xsmall_medium = kit.ty.small_medium;
     (kit.elevation.button_neutral, kit.elevation.button_contrast) = (vec![], vec![]);
     let ring = Shadow { spread: 1.0, inset: true, color: kit.c.border_base, ..Shadow::default() };
     kit.elevation = kit.elevation.clone().with_input(vec![ring]);
@@ -380,7 +400,8 @@ impl State {
             height: Cell::new(f32::MAX),
             wide: Cell::new(true),
             beside: Cell::new(true),
-            search_here: false,
+            zone: Rc::default(),
+            past_zone: false,
             inside: Inside::default(),
             transcripts: Latest::default(),
             sidebar: PaneState::new(248.0).range(200.0, 380.0),
@@ -451,9 +472,14 @@ impl State {
         self.cursor = cursor.and_then(|at| Some(at.min(self.ids().count().checked_sub(1)?)));
     }
 
-    /// The search field is on the page. It stays as long as there is something in it.
+    /// No meeting, event, chat or setting covers the list.
+    pub fn at_list(&self) -> bool {
+        self.open.is_none() && self.settings.is_none() && self.full_talk().is_none()
+    }
+
+    /// The search field is in the toolbar, as the sidebar has no room.
     fn searches_here(&self) -> bool {
-        !self.wide.get() && (self.search_here || self.searching()) && self.open.is_none() && self.settings.is_none()
+        !self.wide.get() && self.at_list()
     }
 
     pub fn searching(&self) -> bool {
@@ -608,7 +634,6 @@ impl State {
 
     pub fn go_home(&mut self, tx: &mut Tx) {
         self.query = TextEdit::new("");
-        self.search_here = false;
         self.query_changed(tx);
     }
 
@@ -644,7 +669,6 @@ impl State {
             self.sidebar.set_open(true);
             tx.focus_when_shown(SEARCH_FIELD, false);
         } else {
-            self.search_here = true;
             tx.focus_when_shown(SEARCH_HERE, false);
         }
     }
@@ -860,7 +884,7 @@ fn list_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
                 tx.blur();
             }
         }
-        Key::Escape if !s.query.text.is_empty() || s.search_here => {
+        Key::Escape if !s.query.text.is_empty() => {
             tx.instant();
             s.go_home(tx);
         }
@@ -881,22 +905,32 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     let docked = s.sidebar.is_open() && s.wide.get();
     let sidebar_width = if docked { s.sidebar.width() } else { 0.0 };
     let main = if let Some(error) = &s.fatal {
-        message(k, "Meety can’t open its database", error)
+        message(
+            k,
+            Axis::of(cx.window_width() - sidebar_width, cx.window_height()),
+            "Meety can’t open its database",
+            error,
+            false,
+            None,
+        )
     } else if let Some(settings) = &s.settings {
         settings::page(s, settings, docked, k, &mut layer)
     } else if let Some(talk) = s.full_talk() {
-        chat::moves_in(chat::page(s, talk, k))
+        chat::moves_in(chat::page(s, talk, Axis::text(cx.window_width() - sidebar_width, cx.window_height()), k))
     } else if let Some(open) = &s.open {
         detail::view(s, open, k, (cx.window_width() - sidebar_width, cx.window_height()), glass, &mut layer)
     } else {
         home(s, k, (cx.window_width() - sidebar_width, cx.window_height()), glass)
     };
+    // What is still to come reaches up to the edge of the card, behind the toolbar.
+    let toned = s.at_list() && s.fatal.is_none() && today::is_shown(s) && !s.past_zone;
+    let bar = &if toned { zone_kit(k, true) } else { (**k).clone() };
     let mut toolbar = Toolbar::new();
     let trailing = |rest: Option<El>| {
         row()
             .gap(6.0)
             .center_y()
-            .children([rest.map(|r| r.key("page-actions")), record::toolbar(s, k)].into_iter().flatten())
+            .children([rest.map(|r| r.key("page-actions")), record::toolbar(s, bar)].into_iter().flatten())
             .key("trailing")
     };
     if s.settings.is_some() {
@@ -927,6 +961,9 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 )
                 .key("back"),
         );
+    } else if s.searches_here() {
+        let room = (cx.window_width() - 300.0).clamp(140.0, 360.0);
+        toolbar = toolbar.leading(col().w(room).child(search_field(s, k).key(SEARCH_HERE)).key("field"));
     } else {
         // Keeps the space of the back arrow so that the bar does not grow when opening.
         toolbar = toolbar.leading(el().size(28.0, 28.0).mount_whole().key("spacer"));
@@ -954,7 +991,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         .grip_labels("Sidebar width", "")
         .region_labels("Sidebar", "")
         .reduced_motion(cx.is_reduced_motion())
-        .build(k);
+        .build(bar);
     // The window itself is the glass surface, the content card lies opaque on top. The native glass
     // replaces the fill of its element; the veil above it keeps text readable.
     let window = el().w_full().h_full();
@@ -991,17 +1028,19 @@ fn sidebar(s: &State, k: &Rc<Kit>) -> El {
     // Only one field at a time can have the text and the focus.
     let search = if s.searches_here() { el() } else { search_field(s, k).key(SEARCH_FIELD) };
     let at_home = s.open.is_none() && !s.searching() && s.manage.place == Place::All;
-    let bar = Sidebar::new().label("Navigation").header_gap(8.0).header(search);
+    let bar = Sidebar::new().label("Navigation").inset(10.0).row_gap(1.0).header_gap(8.0).header(search);
     if let Some(settings) = &s.settings {
         return settings::sidebar(settings, bar, k).build(k);
     }
     let start = SidebarRow::new("All meetings")
-        .icon(&glyphs::FILE_TEXT)
+        .icon(&ALL)
         .selected(at_home)
+        .title_style(row_label(at_home))
         .height(32.0)
         .on_select(|s: &mut State, tx: &mut Tx| s.go(Place::All, tx))
-        .build(k)
-        .radius(16.0)
+        .build(&row_kit(k))
+        .gap(9.0)
+        .px(10.0)
         .motion(QUICK)
         .key("all");
     let start = k.focus_ring(start, 2.0, 0.0);
@@ -1017,8 +1056,85 @@ fn slide_in(page: El) -> El {
         .enter_in_instant()
 }
 
+/// The label of a row in the sidebar.
+pub fn row_label(chosen: bool) -> TextStyle {
+    TextStyle::new(13.0, if chosen { 600.0 } else { 400.0 }).lh(20.0)
+}
+
+/// For the rows of the sidebar: their names are as dark as those in the list, only what goes with them is quiet.
+pub fn row_kit(k: &Kit) -> Kit {
+    let mut k = k.clone();
+    k.c.pressed = k.c.layer_03;
+    k.c.hover = k.c.layer_03.alpha(0.5);
+    (k.c.text_muted, k.c.text_faint) = (k.c.text_base, k.c.text_muted);
+    k
+}
+
+/// On the surface of what is still to come. `bar`: in the toolbar above it, where only the words of a button show.
+pub fn zone_kit(k: &Kit, bar: bool) -> Kit {
+    let mut kit = k.clone();
+    let Tones { zone, zone_hover, zone_button, .. } = tones(k);
+    kit.c.bg_base = zone;
+    kit.c.hover = zone_hover;
+    kit.c.layer_02 = if bar { zone.alpha(0.0) } else { zone_hover };
+    (kit.c.bg_contrast, kit.c.white) = (zone_button, zone_button);
+    kit
+}
+
+/// Every page has one line that all its text begins at. Times end left of it, titles, rows and the question field start
+/// at it.
+#[derive(Clone, Copy)]
+pub struct Axis {
+    /// From the edge of the column.
+    pub at: f32,
+    /// Between a time and it.
+    pub gap: f32,
+    pub right: f32,
+    pub narrow: bool,
+    /// The window has no height to give away.
+    pub low: bool,
+}
+
+impl Axis {
+    /// `width` is that of the content card, `height` that of the window.
+    pub fn of(width: f32, height: f32) -> Self {
+        let narrow = width <= 560.0;
+        let (at, gap, right) = if narrow { (70.0, 18.0, 20.0) } else { (132.0, 22.0, 44.0) };
+        Axis { at, gap, right, narrow, low: height <= 480.0 }
+    }
+
+    /// For a page of text, which needs less room for its times.
+    pub fn text(width: f32, height: f32) -> Self {
+        let axis = Axis::of(width, height);
+        let (at, gap, right) = if axis.narrow { (68.0, 6.0, 20.0) } else { (92.0, 12.0, 72.0) };
+        Axis { at, gap, right, ..axis }
+    }
+
+    /// In the middle of the card, between the axis and the right margin.
+    pub fn column(&self, content: El) -> El {
+        let content = content.w_full().max_w(COLUMN).pl(self.at).pr(self.right);
+        col().w_full().items_center().child(content)
+    }
+
+    /// A row whose surface takes in its time, `reach` left of the axis. What is added stands at the axis.
+    pub fn row(&self, time: Option<El>, reach: f32) -> El {
+        let time = row().w(reach - self.gap).min_w(0.0).justify_end().children(time).key("time");
+        let row = row().self_stretch().ml(-reach).mr(if self.narrow { -8.0 } else { -12.0 }).pr(if self.narrow {
+            8.0
+        } else {
+            12.0
+        });
+        row.radius(10.0).items_start().child(time.mr(self.gap))
+    }
+}
+
 /// Scrolling area with a centered reading column.
 pub fn scroller(key: String, content: El) -> El {
+    scrolls(key).child(content.w_full().max_w(760.0).px(40.0))
+}
+
+/// The same with whatever content.
+fn scrolls(key: String) -> El {
     col()
         .key(key)
         .w_full()
@@ -1028,7 +1144,6 @@ pub fn scroller(key: String, content: El) -> El {
         .scroll_edge_fade(20.0)
         // What is reached with Tab stops clear of that.
         .scroll_margin(28.0)
-        .child(content.w_full().max_w(760.0).px(40.0))
 }
 
 pub fn rows(
@@ -1040,15 +1155,13 @@ pub fn rows(
     col().key("rows").w_full().growth(GrowthSpec::default()).virtual_rows(count, height, key, build)
 }
 
-pub fn message(k: &Kit, title: &str, body: &str) -> El {
-    col()
-        .w_full()
-        .h_full()
-        .center()
-        .gap(8.0)
-        .padding(40.0)
-        .child(text(title.to_owned()).font(TextStyle::new(20.0, 500.0).family(TITLE.family)).color(k.c.text_base))
-        .child(text(body.to_owned()).font(BODY).color(k.c.text_muted).align(rune::Align::Center).wrap().max_w(420.0))
+/// A page that only says something, at the axis like all others.
+pub fn message(k: &Kit, axis: Axis, title: &str, body: &str, figure: bool, more: impl IntoIterator<Item = El>) -> El {
+    let title = text(title.to_owned()).font(if axis.narrow { TITLE_NARROW } else { TITLE }).color(k.c.text_base).wrap();
+    let body = text(body.to_owned()).font(BODY).color(k.c.text_muted).wrap().max_w(430.0);
+    let words = col().w_full().h_full().justify_center().items_start().gap(6.0).pb(40.0);
+    let figure = figure.then(|| icon(&FIGURE, 41.0).mb(10.0).a11y_hidden());
+    axis.column(words.children(figure).child(title.role("heading")).child(body).children(more)).h_full()
 }
 
 fn problems(s: &State, k: &Kit) -> Option<El> {
@@ -1064,13 +1177,14 @@ fn problems(s: &State, k: &Kit) -> Option<El> {
     Some(Callout::warning().title(title).description(lines.join("\n")).build(k).key("problems"))
 }
 
-/// `width` and `height` are those of the content card.
+/// `width` is that of the content card, `height` that of the window.
 fn home(s: &State, k: &Rc<Kit>, (width, height): (f32, f32), glass: bool) -> El {
+    let axis = Axis::of(width, height);
     let mut nothing = None;
-    let block = today::block(s, width, height, k);
+    let block = today::block(s, axis, height, k);
     let empty = s.meetings.is_empty() && s.home.is_empty() && s.at_all();
     if empty {
-        let first = first_steps(s, k);
+        let first = first_steps(s, axis, k);
         if s.problems.is_empty() && block.is_none() {
             return first;
         }
@@ -1087,25 +1201,26 @@ fn home(s: &State, k: &Rc<Kit>, (width, height): (f32, f32), glass: bool) -> El 
         } else {
             format!("No title{from} matches “{query}”. From three letters on, Meety also looks inside the meetings.")
         };
-        let message = message(k, "No meetings found", &body);
         // Typed as a question, which this search can't answer.
         let asks = s.query.text.split_whitespace().nth(2).is_some() && s.back.is_some();
-        let message = message.children(asks.then(|| {
+        let ask = asks.then(|| {
             let ask = Button::new("Ask Claude").variant(ButtonVariant::Neutral).control_size(ControlSize::Regular);
-            let ask = ask.help("Asks about all your meetings, in the chat").build(k).key("ask-instead").mt(4.0);
+            let ask = ask.help("Asks about all your meetings, in the chat").build(k).key("ask-instead").mt(8.0);
             ask.on_press(|s: &mut State, tx: &mut Tx| s.ask_instead(tx))
-        }));
+        });
+        let message = message(k, axis, "No meetings found", &body, false, ask);
         // The time has to stay in reach.
-        if !s.searches_here() && period.is_none() {
+        if period.is_none() {
             return message;
         }
         nothing = Some(message.key("nothing"));
     }
     let kit = k.clone();
     let chosen = s.chosen_id();
+    let zoned = block.is_some();
     let list = rows(
         s.home.len(),
-        58.0,
+        if axis.low { 48.0 } else { 53.0 },
         |s, i| match &s.home[i] {
             HomeRow::Day(day) => Cow::Owned(format!("day/{day}")),
             HomeRow::Meeting(id) => Cow::Borrowed(&**id),
@@ -1114,31 +1229,39 @@ fn home(s: &State, k: &Rc<Kit>, (width, height): (f32, f32), glass: bool) -> El 
             HomeRow::Found(id) => s.row_key(id),
             HomeRow::All(_) => Cow::Borrowed(search::ALL),
         },
-        move |s, i| match &s.home[i] {
-            HomeRow::Day(day) => {
-                text(day.clone()).font(kit.ty.ui_medium).color(kit.c.text_muted).pt(22.0).pb(6.0).role("heading")
+        move |s, i| {
+            let heading = |label: &str| {
+                let above = match i {
+                    0 if axis.low => 6.0,
+                    0 if zoned => 11.0,
+                    0 => 20.0,
+                    _ => 12.0,
+                };
+                text(label.to_owned()).font(kit.ty.ui_medium).color(kit.c.text_muted).pt(above).pb(2.0).role("heading")
+            };
+            let is = |id: &str| chosen.as_deref() == Some(id);
+            match &s.home[i] {
+                HomeRow::Day(day) => heading(day),
+                HomeRow::Meeting(id) => {
+                    let Some(m) = s.meetings.iter().find(|m| m.id == *id) else { return row() };
+                    let chosen = is(&m.id) || s.manage.marked.contains(&m.id);
+                    // Goes without saying in the folder itself.
+                    let folder = (s.searching() || s.manage.place == Place::All)
+                        .then(|| manage::folder_of(s, m, chosen, axis, &kit));
+                    meeting_row(m, chosen, folder, axis, &kit)
+                }
+                HomeRow::Loose(id) => {
+                    let Some(l) = s.record.loose.iter().find(|l| l.id == *id) else { return row() };
+                    record::loose_row(l, is(&l.id), axis, &kit)
+                }
+                HomeRow::Inside => heading("In meetings"),
+                HomeRow::Found(id) => {
+                    let Some(found) = s.inside.found.iter().find(|f| f.id == *id) else { return row() };
+                    let chosen = is(&found.id) || s.manage.marked.contains(&found.id);
+                    search::result(s, found, chosen, axis, &kit)
+                }
+                HomeRow::All(count) => search::all_row(*count, is(search::ALL), &kit),
             }
-            HomeRow::Meeting(id) => {
-                let Some(m) = s.meetings.iter().find(|m| m.id == *id) else { return row() };
-                let chosen = chosen.as_deref() == Some(&m.id) || s.manage.marked.contains(&m.id);
-                // Goes without saying in the folder itself.
-                let folder = (s.searching() || s.manage.place == Place::All)
-                    .then(|| manage::folder_of(s, m, chosen, if width < 640.0 { 96.0 } else { 160.0 }, &kit));
-                meeting_row(m, chosen, folder, &kit)
-            }
-            HomeRow::Loose(id) => {
-                let Some(l) = s.record.loose.iter().find(|l| l.id == *id) else { return row() };
-                record::loose_row(l, chosen.as_deref() == Some(&l.id), &kit)
-            }
-            HomeRow::Inside => {
-                text("In meetings").font(kit.ty.ui_medium).color(kit.c.text_muted).pt(22.0).pb(6.0).role("heading")
-            }
-            HomeRow::Found(id) => {
-                let Some(found) = s.inside.found.iter().find(|f| f.id == *id) else { return row() };
-                let chosen = chosen.as_deref() == Some(&found.id) || s.manage.marked.contains(&found.id);
-                search::result(s, found, chosen, &kit)
-            }
-            HomeRow::All(count) => search::all_row(*count, chosen.as_deref() == Some(search::ALL), &kit),
         },
     );
     let title = match s.manage.place {
@@ -1146,33 +1269,48 @@ fn home(s: &State, k: &Rc<Kit>, (width, height): (f32, f32), glass: bool) -> El 
         Place::Folder(id) => s.folder(Some(id)).map_or_else(String::new, |f| f.name.clone()),
         Place::All => "Meetings".to_owned(),
     };
-    let head = if s.searches_here() {
-        let field = col().grow(1.0).min_w(0.0).child(search_field(s, k).key(SEARCH_HERE)).key("field");
-        row().w_full().h(32.0).gap(8.0).center_y().child(field).children(search::chip(s, k)).key("search")
-    } else {
-        let name = text(title.clone()).font(TITLE).color(k.c.text_base).truncate().role("heading");
-        let name = match search::chip(s, k) {
-            Some(chip) => row().gap(12.0).center_y().child(name).child(chip),
-            None => name,
-        };
-        manage::home_head(s, name, width >= 640.0, k)
+    let name = text(title).font(HEADING).color(k.c.text_muted).truncate().role("heading");
+    let name = match search::chip(s, k) {
+        Some(chip) => row().gap(12.0).center_y().child(name).child(chip),
+        None => name,
     };
-    let content = col()
+    let head = manage::home_head(s, name, axis, k);
+    let notices = [unsaved::notice(s, k), problems(s, k)].into_iter().flatten().map(|p| p.mb(16.0));
+    let page = col()
+        .pt(if zoned { 22.0 } else { 0.0 })
+        .children(notices)
+        .children(ask(s, empty, k).map(|a| a.pb(20.0)))
         .child(head)
-        .children([unsaved::notice(s, k), problems(s, k)].into_iter().flatten().map(|p| p.mt(16.0)))
-        .children(ask(s, empty, k))
-        .children(block)
         .children(nothing)
         .child(list)
         .children((s.home.is_empty() && !s.searching() && !empty).then(|| manage::empty_folder(s, k)));
     let talk = s.floating_talk();
-    let content = content.pb(if talk.is_some() { 64.0 + chat::panel_height(height) } else { 64.0 });
+    let page = page.pb(if talk.is_some() { 64.0 + chat::panel_height(height) } else { 64.0 });
     let offset = s.list_offset.clone();
-    let list = k.scroll_bar(scroller(LIST.into(), content).on_scroll_offset(move |p| offset.set(p.offset[1])));
-    let list = col().key("list").w_full().grow(1.0).min_h(0.0).child(list);
+    let zone = s.zone.clone();
+    let block = block.map(|b| {
+        b.on_layout_any(move |[_, _, _, height], tx: &mut Tx| {
+            zone.set(height);
+            tx.live_only();
+        })
+    });
+    let list = scrolls(LIST.into())
+        .children(block)
+        .child(axis.column(page))
+        .on_scroll_offset(move |p| offset.set(p.offset[1]))
+        .on_scroll_offset_state(|s: &mut State, p, tx| {
+            let past = p.offset[1] > s.zone.get();
+            // Only the tone of the toolbar depends on it.
+            if past == s.past_zone { tx.live_only() } else { s.past_zone = past }
+        });
+    // The toolbar takes its tone from the card, so the list brings its own.
+    let tone =
+        (zoned && !s.past_zone).then(|| el().absolute(0.0, 0.0).w_full().h(24.0).fill(tones(k).zone).key("tone"));
+    let list = col().key("list").w_full().grow(1.0).min_h(0.0).children(tone).child(k.scroll_bar(list));
+    let page = col().w_full().h_full().fill(k.c.bg_base);
     // Without a meeting there is nothing to ask about.
     if s.searching() || empty {
-        return col().w_full().h_full().child(list);
+        return page.child(list);
     }
     let hint = match s.manage.place {
         Place::Folder(_) => "Ask about this folder…",
@@ -1180,7 +1318,7 @@ fn home(s: &State, k: &Rc<Kit>, (width, height): (f32, f32), glass: bool) -> El 
     };
     let panel = talk.map(|talk| chat::panel(s, talk, height, 40.0, glass, k));
     let field = if s.is_silent() { gate::instead_of_chat(s, k) } else { chat::field(s, hint, k) };
-    col().w_full().h_full().child(list.children(panel)).child(chat::docked(field, 40.0))
+    page.child(list.children(panel)).child(chat::docked(field, None, axis, k))
 }
 
 /// The one thing the home page asks for above the list. The next one waits until that is settled.
@@ -1193,7 +1331,6 @@ fn ask(s: &State, empty: bool, k: &Kit) -> Option<El> {
         row().w_full().gap(8.0).pt(10.0).center_y().child(line).children(hex_buttons(false, k)).key("no-hex")
     };
     first::question(s, k)
-        .map(|q| q.mt(14.0))
         // Before Hex, which may stay away for good and can't be hidden: nothing would ever come after it.
         .or_else(|| trouble::notice(s, k))
         .or_else(|| (s.no_hex && !empty).then(no_hex))
@@ -1201,22 +1338,21 @@ fn ask(s: &State, empty: bool, k: &Kit) -> Option<El> {
 }
 
 /// What the page says as long as there is no meeting.
-fn first_steps(s: &State, k: &Kit) -> El {
+fn first_steps(s: &State, axis: Axis, k: &Kit) -> El {
+    let say = |title: &str, body: &str, more: Option<El>| message(k, axis, title, body, true, more);
     if !s.scanned {
-        return message(k, "Importing meetings", "This only takes a moment.");
+        return say("Importing meetings", "This only takes a moment.", None);
     }
-    let page = if s.no_hex {
+    if s.no_hex {
         let body = "Hex records and transcribes your meetings. Meety has Claude summarize them, so their transcripts are sent \
                     to Anthropic. It asks before the first time.";
         let buttons = row().gap(8.0).pt(8.0).children(hex_buttons(true, k)).key("no-hex");
         // One step at a time.
-        return message(k, "Meety needs Hex to record", body).child(buttons);
-    } else {
-        let body = "Record one with ⌘N. Meetings from Hex appear here too. Claude summarizes them, so their \
-                    transcripts are sent to Anthropic. Meety asks before the first time.";
-        message(k, "No meetings yet", body)
-    };
-    page.children(manage::connect_offer(s, k))
+        return say("Meety needs Hex to record", body, Some(buttons));
+    }
+    let body = "Record one with ⌘N. Meetings from Hex appear here too. Claude summarizes them, so their \
+                transcripts are sent to Anthropic. Meety asks before the first time.";
+    say("No meetings yet", body, manage::connect_offer(s, k))
 }
 
 /// `alone` on the first page, where getting Hex is all there is to do.
@@ -1248,11 +1384,11 @@ fn hex_buttons(alone: bool, k: &Kit) -> [El; 2] {
 /// Clickable row. Its surface extends sideways beyond the reading column, its content aligns with it.
 pub fn pressable(line: El, chosen: bool, k: &Kit) -> El {
     let line =
-        k.focus_ring(k.interactive(line.role("button").focusable(true)), 2.0, 0.0).radius(12.0).px(10.0).mx(-10.0);
+        k.focus_ring(k.interactive(line.role("button").focusable(true)), 2.0, 0.0).radius(10.0).px(10.0).mx(-10.0);
     if chosen { line.fill(k.c.pressed) } else { line }
 }
 
-fn meeting_row(m: &Meeting, chosen: bool, folder: Option<El>, k: &Kit) -> El {
+fn meeting_row(m: &Meeting, chosen: bool, folder: Option<El>, axis: Axis, k: &Kit) -> El {
     let id = m.id.clone();
     // Only while it is fresh, or the list fills up with things to do.
     let fresh = m.has_fresh_steps();
@@ -1262,8 +1398,8 @@ fn meeting_row(m: &Meeting, chosen: bool, folder: Option<El>, k: &Kit) -> El {
         .flatten()
         .collect::<Vec<_>>()
         .join(" · ");
-    let facts = (!facts.is_empty()).then(|| text(facts).font(k.ty.ui).color(k.c.text_muted).truncate());
-    let line = list_row(&glyphs::FILE_TEXT, m.title.clone(), facts, folder, &m.time, chosen, k)
+    let facts = (!facts.is_empty()).then(|| text(facts).font(FACTS).color(k.c.text_muted).truncate());
+    let line = list_row(&m.time, m.title.clone(), facts, folder, chosen, axis, k)
         .on_press(move |s: &mut State, tx: &mut Tx| s.row_pressed(id.clone(), tx));
     col().w_full().child(manage::row_actions(line, m))
 }
@@ -1282,39 +1418,27 @@ pub fn card_row(line: El, first: bool, last: bool, k: &Kit) -> El {
     k.focus_ring(k.interactive(line.role("button").focusable(true)), 2.0, -2.0).corners([top, top, bottom, bottom])
 }
 
+/// Row of the list. `when` stands left of the axis: the time below the heading of its day, or the day.
 pub fn list_row(
-    glyph: &'static rune::Icon,
+    when: &str,
     title: String,
     facts: Option<El>,
     folder: Option<El>,
-    time: &str,
     chosen: bool,
+    axis: Axis,
     k: &Kit,
 ) -> El {
-    let tile = row()
-        .size(36.0, 36.0)
-        .radius(10.0)
-        .center()
-        .fill(if chosen { k.c.bg_base } else { k.c.layer_02 })
-        // On the fill of the hovered row it would vanish.
-        .group_fill(k.c.bg_base)
-        .child(icon(glyph, 16.0).color(k.c.icon_muted));
     let names = col()
         .grow(1.0)
         .min_w(0.0)
-        .gap(1.0)
-        .child(text(title).font(TextStyle::new(14.0, 500.0).lh(20.0)).color(k.c.text_base).truncate())
+        .child(text(title).font(TextStyle { weight: 600.0, ..BODY }).color(k.c.text_base).truncate())
         .children(facts);
-    pressable(row(), chosen, k)
-        .hover_group()
-        .py(9.0)
-        .gap(12.0)
-        .center_y()
-        .child(tile)
-        .child(names)
-        .children(folder)
-        // Keyed, or it would be taken for the folder that is missing on the page of a folder.
-        .child(text(time.to_owned()).font(TIME).color(k.c.text_muted).nowrap().key("time"))
+    let time = text(when.to_owned()).font(TIME).color(k.c.text_muted).nowrap().pt(1.0);
+    let line = axis.row(Some(time), if axis.narrow { 58.0 } else { 98.0 }).hover_group().gap(0.0);
+    let line = if axis.low { line.py(4.0) } else { line.pt(6.0).pb(7.0) };
+    let line = line.child(names).children(folder.map(|f| f.ml(14.0)));
+    let line = k.focus_ring(k.interactive(line.role("button").focusable(true)), 2.0, -2.0);
+    if chosen { line.fill(k.c.layer_03.alpha(0.8)) } else { line }
 }
 
 /// For the title search: case and umlauts do not matter.

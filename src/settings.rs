@@ -26,7 +26,7 @@ use crate::questions::{self, Editing};
 use crate::record::RECORD;
 use crate::steps;
 use crate::takeover;
-use crate::ui::{BODY, State, TITLE, card, card_row, scroller};
+use crate::ui::{BODY, State, TITLE, card, card_row, row_kit, row_label, scroller};
 use crate::unsaved::{self, Place};
 
 /// Saves this long after the last keystroke.
@@ -649,14 +649,15 @@ pub fn page(s: &State, settings: &Settings, sidebar: bool, k: &Rc<Kit>, layer: &
 
 /// The areas, in place of the folders.
 pub fn sidebar(settings: &Settings, mut bar: Sidebar, k: &Kit) -> Sidebar {
-    bar = bar.child(SidebarHeader::new("Settings").build(k).key("areas"));
+    bar = bar.child(SidebarHeader::new("Settings").build(k).px(10.0).key("areas"));
     for area in Area::ALL {
         let line = SidebarRow::new(area.name())
             .icon(area.icon())
             .height(32.0)
+            .title_style(row_label(area == settings.area))
             .selected(area == settings.area)
             .on_select(move |s: &mut State, tx: &mut Tx| s.show_area(area, tx));
-        bar = bar.child(k.focus_ring(line.build(k), 2.0, 0.0).radius(16.0).key(area.key()));
+        bar = bar.child(k.focus_ring(line.build(&row_kit(k)).gap(9.0).px(10.0), 2.0, 0.0).key(area.key()));
     }
     bar
 }

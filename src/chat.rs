@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
 use rune::{
-    Anim, Curve, Easing, El, Icon, Key, KeyEvent, PillStyle, ScrollSpec, TextEdit, Transition, Tx, col, el, row, text,
+    Anim, Curve, Easing, El, Icon, Key, KeyEvent, PillStyle, ScrollSpec, TextEdit, Transition, Tx, col, icon, row, text,
 };
 use rune_kit::{
     Button, ButtonVariant, Callout, ControlSize, IconButton, IconButtonVariant, Kit, Markdown, MarkdownStyle, Spinner,
@@ -25,8 +25,8 @@ use crate::db::{self, Result, Segment};
 use crate::detail::line_icon;
 use crate::gate::{self, About, Checked};
 use crate::jobs::{planned, spoken};
-use crate::manage::{Pick, Place, small};
-use crate::ui::{BODY, State, clock};
+use crate::manage::{Pick, Place};
+use crate::ui::{Axis, BODY, State, clock};
 use crate::{connectors, copy, filing, folder, live, mcp, prep, questions, summary, trash};
 
 /// Key of the field for questions; every view has one at most.
@@ -56,11 +56,15 @@ const TRANSCRIPT_CHARS: usize = 400_000;
 
 static SEND: Icon = line_icon(
     "send",
-    r#"<path d="M8 12.5V3.5 M4 7.5L8 3.5L12 7.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>"#,
+    r#"<path d="M8 13V3 M4.3 6.7L8 3L11.7 6.7" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>"#,
 );
-static SLASH: Icon = line_icon(
+static SAVED: Icon = line_icon(
     "saved-questions",
-    r#"<rect x="2.5" y="2.5" width="11" height="11" rx="3.25" stroke="currentColor"/><path d="M9.25 5.25L6.75 10.75" stroke="currentColor" stroke-linecap="round"/>"#,
+    r#"<path d="M4.3 2.3H11.7V13.7L8 10.9L4.3 13.7Z" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/>"#,
+);
+static SAY: Icon = line_icon(
+    "question",
+    r#"<path d="M2 4.7C2 3.5 2.9 2.5 4.2 2.5H11.8C13.1 2.5 14 3.5 14 4.7V9.3C14 10.6 13.1 11.5 11.8 11.5H7.5L4.2 14.2V11.5C2.9 11.5 2 10.6 2 9.3Z" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/>"#,
 );
 static STOP: Icon =
     line_icon("stop", r#"<rect x="4.5" y="4.5" width="7" height="7" rx="1.5" fill="currentColor" stroke="none"/>"#);
@@ -1473,7 +1477,7 @@ fn field_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
 
 // Views
 
-/// The field for questions. `hint` says what about.
+/// The field for questions, for `docked`. `hint` says what about.
 pub fn field(s: &State, hint: &str, k: &Kit) -> El {
     // Also while the chat is hidden: the next question continues it.
     let hint = if s.any_talk().is_some() { "Ask a follow-up question…" } else { hint };
@@ -1487,11 +1491,8 @@ pub fn field(s: &State, hint: &str, k: &Kit) -> El {
     };
     let send = send
         .variant(if ready || running { IconButtonVariant::Contrast } else { IconButtonVariant::GhostMuted })
-        .control_size(ControlSize::Regular)
+        .control_size(ControlSize::Large)
         .build(k)
-        .size(28.0, 28.0)
-        .radius(14.0)
-        .mb(2.5)
         .key("send");
     let input = TextArea::new(draft)
         .plain()
@@ -1504,31 +1505,24 @@ pub fn field(s: &State, hint: &str, k: &Kit) -> El {
         .on_key(field_key)
         .build(k)
         .key(FIELD);
-    let saved = small(&SLASH, "Saved questions  /", "saved", k).size(28.0, 28.0).radius(14.0).mb(2.5);
+    let saved = button(&SAVED, "Saved questions  /", "saved", k);
     let mut line = row()
         .key("ask-box")
         .w_full()
         .items_end()
         .gap(2.0)
-        .pl(8.0)
-        .pr(7.0)
-        .py(3.0)
-        .radius(18.0)
-        .fill(k.c.bg_base)
-        .border(1.0, if draft.focused { k.c.text_accent.alpha(0.6) } else { k.c.border_base })
-        .child(input.grow(1.0).min_w(0.0))
-        .child(saved.on_press(|s: &mut State, tx: &mut Tx| s.pick_question(tx)));
+        // What is typed begins at the axis, not the box around it.
+        .child(input.grow(1.0).min_w(0.0).ml(-8.0))
+        .child(saved.mb(1.5).on_press(|s: &mut State, tx: &mut Tx| s.pick_question(tx)));
     if s.chats().next().is_some() {
-        line = line.child(
-            small(&glyphs::CLOCK, "Earlier chats", HISTORY, k).size(28.0, 28.0).radius(14.0).mb(2.5).on_press(
-                |s: &mut State, tx: &mut Tx| {
-                    let ids = vec![s.open.as_ref().map_or_else(String::new, |o| o.id.clone())];
-                    s.pick(Pick::Chats, ids, None, tx);
-                },
-            ),
-        );
+        line = line.child(button(&glyphs::CLOCK, "Earlier chats", HISTORY, k).mb(1.5).on_press(
+            |s: &mut State, tx: &mut Tx| {
+                let ids = vec![s.open.as_ref().map_or_else(String::new, |o| o.id.clone())];
+                s.pick(Pick::Chats, ids, None, tx);
+            },
+        ));
     }
-    line.child(send)
+    line.child(send.mb(1.5).mr(-8.0))
 }
 
 /// During a meeting: questions one has no time to type.
@@ -1540,18 +1534,21 @@ pub fn quick(s: &State, k: &Kit) -> Option<El> {
     let ask = |question: &'static str| {
         Button::new(question)
             .variant(ButtonVariant::Neutral)
-            .control_size(ControlSize::Small)
+            .control_size(ControlSize::Regular)
             .on_press(move |s: &mut State, tx: &mut Tx| _ = s.ask_for(question.into(), tx))
             .build(k)
-            .radius(12.0)
             .key(question)
     };
-    Some(row().key("quick").w_full().gap(6.0).pb(8.0).scroll_x().children(QUICK.map(ask)))
+    Some(row().key("quick").w_full().gap(6.0).pb(12.0).scroll_x().children(QUICK.map(ask)))
 }
 
 /// The field at the bottom of a page or column; it has its own space and covers nothing.
-pub fn docked(field: El, margin: f32) -> El {
-    col().key("dock").w_full().items_center().child(el().w_full().max_w(760.0).px(margin).pt(6.0).pb(16.0).child(field))
+pub fn docked(field: El, above: Option<El>, axis: Axis, k: &Kit) -> El {
+    let sign = icon(&SAY, 16.0).color(k.c.icon_muted).a11y_hidden();
+    let sign = row().absolute(axis.at - axis.gap - 16.0, if axis.low { 13.0 } else { 16.0 }).child(sign);
+    let foot = axis.column(field).py(if axis.low { 4.5 } else { 7.0 }).child(sign);
+    let foot = foot.fill(k.c.bg_base).border_sides([1.0, 0.0, 0.0, 0.0], k.c.border_muted);
+    col().key("dock").w_full().children(above.map(|a| axis.column(a))).child(foot)
 }
 
 fn button(icon: &'static Icon, label: &str, key: &str, k: &Kit) -> El {
@@ -1578,13 +1575,13 @@ pub fn actions(full: bool, k: &Kit) -> El {
 }
 
 /// A chat that fills the page.
-pub fn page(s: &State, talk: &Talk, k: &Rc<Kit>) -> El {
+pub fn page(s: &State, talk: &Talk, axis: Axis, k: &Rc<Kit>) -> El {
     col()
         .key(talk.key() + "-page")
         .w_full()
         .h_full()
-        .child(thread(s, talk, 40.0, None, k))
-        .child(foot(s, talk, 40.0, k))
+        .child(thread(s, talk, axis, None, k))
+        .child(foot(s, talk, axis, k))
 }
 
 /// Name of what the chat is about, for the toolbar.
@@ -1621,12 +1618,18 @@ pub fn panel(s: &State, talk: &Talk, height: f32, margin: f32, glass: bool, k: &
         .key("chat-panel")
         .label("Chat")
         .w_full()
-        .max_w(760.0 - 2.0 * margin)
-        .radius(18.0)
+        .max_w(752.0)
+        .radius(14.0)
         .border(1.0, k.c.border_base)
         .shadow(8.0, 28.0, rune::Color::BLACK.alpha(if k.dark { 0.45 } else { 0.16 }))
         .child(head)
-        .child(thread(s, talk, 16.0, Some(panel_height(height) - PANEL_HEAD), k));
+        .child(thread(
+            s,
+            talk,
+            Axis { at: 16.0, right: 16.0, ..Axis::of(0.0, height) },
+            Some(panel_height(height) - PANEL_HEAD),
+            k,
+        ));
     let surface = if glass {
         // Denser than a menu: this is text to read.
         surface.backdrop_blur(28.0).fill(k.c.layer_01.alpha(if k.dark { 0.86 } else { 0.88 }))
@@ -1644,20 +1647,20 @@ pub fn moves_in(chat: El) -> El {
         .enter_in_instant()
 }
 
-fn foot(s: &State, talk: &Talk, margin: f32, k: &Kit) -> El {
+fn foot(s: &State, talk: &Talk, axis: Axis, k: &Kit) -> El {
     if matches!(talk.scope, Scope::Folder(id) if s.folder(id).is_none()) {
         let note = text("The folder of this chat was deleted. You can still read it.");
-        return docked(note.font(k.ty.ui).color(k.c.text_muted).wrap(), margin);
+        return docked(note.font(k.ty.ui).color(k.c.text_muted).wrap(), None, axis, k);
     }
     if s.is_silent() {
-        return docked(gate::instead_of_chat(s, k), margin);
+        return docked(gate::instead_of_chat(s, k), None, axis, k);
     }
-    docked(col().w_full().children(quick(s, k)).child(field(s, "Ask a follow-up question…", k)), margin)
+    docked(field(s, "Ask a follow-up question…", k), quick(s, k), axis, k)
 }
 
 /// `up_to`: only as high as its content, but no higher than this.
-fn thread(s: &State, talk: &Talk, margin: f32, up_to: Option<f32>, k: &Rc<Kit>) -> El {
-    let mut turns = col().w_full().max_w(760.0).px(margin).pt(12.0).pb(12.0).gap(18.0);
+fn thread(s: &State, talk: &Talk, axis: Axis, up_to: Option<f32>, k: &Rc<Kit>) -> El {
+    let mut turns = col().w_full().max_w(832.0).pl(axis.at).pr(axis.right).pt(12.0).pb(12.0).gap(18.0);
     for (i, turn) in talk.turns.iter().enumerate() {
         // A saved question goes by its name, as in the menu it was picked from.
         let saved = s.questions.iter().find(|q| q.text == turn.question);
@@ -1669,7 +1672,7 @@ fn thread(s: &State, talk: &Talk, margin: f32, up_to: Option<f32>, k: &Rc<Kit>) 
             .selectable(true)
             .selection_color(k.selection());
         let bubble =
-            col().max_w(560.0).min_w(0.0).shrink().px(14.0).py(8.0).radius(16.0).fill(k.c.layer_02).child(question);
+            col().max_w(560.0).min_w(0.0).shrink().px(14.0).py(8.0).radius(14.0).fill(k.c.layer_02).child(question);
         let bubble = if saved.is_some() { bubble.help(turn.question.clone()) } else { bubble };
         let asked = row().key(format!("question-{}", turn.id)).w_full().justify_end().pl(40.0).child(bubble);
         let last = i + 1 == talk.turns.len();

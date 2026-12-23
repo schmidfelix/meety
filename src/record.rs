@@ -10,7 +10,7 @@ use rune_kit::{Button, ButtonVariant, Callout, ControlSize, Kit, Spinner, glyphs
 use crate::calendar;
 use crate::call;
 use crate::db::{Segment, Transcript};
-use crate::detail::{DOC, NOTES, Open, line_icon};
+use crate::detail::{DOC, Open, line_icon};
 use crate::gate;
 use crate::hotkey;
 use crate::hud;
@@ -18,13 +18,11 @@ use crate::live::{self, Event, Loose, Recording, Status};
 use crate::manage::{self, MenuFor};
 use crate::moment;
 use crate::ready::Ready;
-use crate::ui::{BODY, State, TIME, clock, list_row};
+use crate::ui::{Axis, BODY, FACTS, NUMBER, State, clock, list_row};
 use crate::unsaved::Place;
 
-pub static RECORD: Icon = line_icon(
-    "record",
-    r#"<circle cx="8" cy="8" r="5.5" stroke="currentColor"/><circle cx="8" cy="8" r="2.5" fill="currentColor"/>"#,
-);
+pub static RECORD: Icon =
+    line_icon("record", r#"<circle cx="8" cy="8" r="6.2" stroke="currentColor" stroke-width="1.6"/>"#);
 
 const CLOCK: WakeKey = WakeKey::new(1);
 
@@ -457,16 +455,31 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
 
 // Views
 
-pub fn dot(k: &Kit) -> El {
-    el().size(8.0, 8.0).radius(4.0).fill(k.c.danger.fg)
+/// The sign for recording: an empty ring, filled red while it goes on, dashed while it waits.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Ring {
+    Off,
+    On,
+    Waiting,
+}
+
+pub fn ring(state: Ring, k: &Kit) -> El {
+    let on = state == Ring::On;
+    let color = if on { k.c.danger.fg } else { k.c.icon_muted };
+    let ring = row().size(14.0, 14.0).radius(7.0).center().border(1.6, color).a11y_hidden();
+    match state {
+        Ring::Off => ring,
+        Ring::On => ring.child(el().size(6.4, 6.4).radius(3.2).fill(color)),
+        Ring::Waiting => ring.border_dash(2.6, 2.0),
+    }
 }
 
 pub fn time(ms: i64, k: &Kit) -> El {
-    text(clock(ms)).font(TIME).color(k.c.text_base)
+    text(clock(ms)).font(NUMBER).color(k.c.text_base)
 }
 
 fn chip(k: &Kit, content: Vec<El>) -> El {
-    let chip = row().gap(7.0).px(11.0).py(3.0).radius(14.0).center_y().fill(k.c.layer_02).children(content);
+    let chip = row().h(30.0).gap(8.0).px(12.0).radius(9.0).center_y().fill(k.c.layer_02).children(content);
     k.focus_ring(k.interactive(chip.role("button").focusable(true)), 2.0, 0.0)
 }
 
@@ -474,9 +487,7 @@ fn chip(k: &Kit, content: Vec<El>) -> El {
 fn more(k: &Kit) -> El {
     const KEY: &str = "record-more";
     let arrow = icon(&glyphs::CHEVRON_DOWN, 12.0).color(k.c.icon_muted);
-    // As high as its neighbor with a line of text.
-    let arrow = row().h(k.ty.ui_medium.line_height).center_y().child(arrow);
-    let chip = chip(k, vec![arrow]).px(7.0).corners([4.0, 14.0, 14.0, 4.0]).key(KEY);
+    let chip = chip(k, vec![arrow]).px(7.0).corners([3.0, 9.0, 9.0, 3.0]).key(KEY);
     chip.label("More ways to begin")
         .help("Notes without a recording")
         .on_press(|_: &mut State, tx: &mut Tx| manage::open_below(KEY, manage::MenuFor::Record, tx))
@@ -505,7 +516,9 @@ pub fn toolbar(s: &State, k: &Kit) -> Option<El> {
             return Some(beside(transcribing(last)));
         }
         let words = text("Not recording yet").font(k.ty.ui_medium).color(k.c.text_base);
-        let chip = chip(k, vec![words]).key("next").label("Not recording yet. Show the next recording");
+        let chip = chip(k, vec![ring(Ring::Waiting, k), words])
+            .key("next")
+            .label("Not recording yet. Show the next recording");
         let chip = chip.help("Starts when Hex is done with the last recording");
         return Some(beside(chip.on_press(|s: &mut State, tx: &mut Tx| _ = s.record_next(None, None, tx))));
     }
@@ -528,7 +541,9 @@ pub fn toolbar(s: &State, k: &Kit) -> Option<El> {
                 _ => if call { "Join & record" } else { "Record" }.into(),
             };
             let label = text(label).font(k.ty.ui_medium).color(k.c.text_base).truncate().shrink();
-            let chip = chip(k, vec![dot(k), label]).max_w(240.0).key("record");
+            let chip = chip(k, vec![ring(if starting { Ring::Waiting } else { Ring::Off }, k), label])
+                .max_w(240.0)
+                .key("record");
             if home {
                 let chip = match due {
                     Some(event) => {
@@ -537,7 +552,7 @@ pub fn toolbar(s: &State, k: &Kit) -> Option<El> {
                     None => chip.help("Record a meeting and take notes  ⌘N"),
                 };
                 let chip = chip.on_press(|s: &mut State, tx: &mut Tx| s.record(tx));
-                return row().gap(1.0).center_y().child(chip.corners([14.0, 4.0, 4.0, 14.0])).child(more(k));
+                return row().gap(1.0).center_y().child(chip.corners([9.0, 3.0, 3.0, 9.0])).child(more(k));
             }
             match event {
                 Some(event) if call => beside(
@@ -566,7 +581,7 @@ pub fn toolbar(s: &State, k: &Kit) -> Option<El> {
     };
     let here = here(&r.id);
     let state = match s.record.elapsed(&r.id) {
-        Some(ms) => vec![dot(k), time(ms, k)],
+        Some(ms) => vec![ring(Ring::On, k), time(ms, k)],
         None => vec![text("Transcribing…").font(k.ty.ui).color(k.c.text_muted)],
     };
     if !here {
@@ -579,7 +594,6 @@ pub fn toolbar(s: &State, k: &Kit) -> Option<El> {
         small(label)
             .on_press(|s: &mut State, tx: &mut Tx| s.stop(tx))
             .build(k)
-            .radius(14.0)
             .key("stop-recording")
             .help("Stop the recording  ⇧⌘S")
     });
@@ -661,10 +675,10 @@ pub fn status(s: &State, open: &Open, k: &Kit) -> Option<El> {
 }
 
 /// Notes without a meeting, in the list of meetings.
-pub fn loose_row(l: &Loose, chosen: bool, k: &Kit) -> El {
+pub fn loose_row(l: &Loose, chosen: bool, axis: Axis, k: &Kit) -> El {
     let (id, of) = (l.id.clone(), l.id.clone());
-    let facts = text("Only notes, no recording").font(k.ty.ui).color(k.c.text_muted).truncate();
-    list_row(&NOTES, loose_title(l), Some(facts), None, &l.time, chosen, k)
+    let facts = text("Only notes, no recording").font(FACTS).color(k.c.text_muted).truncate();
+    list_row(&l.time, loose_title(l), Some(facts), None, chosen, axis, k)
         .on_press(move |s: &mut State, tx: &mut Tx| s.open(id.clone(), None, tx))
         .on_secondary_press(move |s: &mut State, at, tx: &mut Tx| {
             tx.instant();

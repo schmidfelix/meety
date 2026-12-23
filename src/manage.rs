@@ -21,7 +21,7 @@ use crate::gate::{self, What};
 use crate::questions::Question;
 use crate::settings::Area;
 use crate::summary::TaskKey;
-use crate::ui::{BODY, QUICK, State, duration, fold, pressable};
+use crate::ui::{Axis, BODY, QUICK, State, duration, fold, pressable, row_kit, row_label};
 use crate::{from_notes, live, names, notice, prep, record, search, spelling, steps, suggest, trash, unsaved, voices};
 
 const FOLDER_FIELD: &str = "folder-name";
@@ -41,6 +41,8 @@ static TAG: Icon = line_icon(
     "tag",
     r#"<path d="M2.75 3.75C2.75 3.2 3.2 2.75 3.75 2.75H7.9C8.2 2.75 8.45 2.85 8.65 3.05L12.95 7.35C13.35 7.75 13.35 8.35 12.95 8.75L8.75 12.95C8.35 13.35 7.75 13.35 7.35 12.95L3.05 8.65C2.85 8.45 2.75 8.2 2.75 7.9V3.75Z M5.75 5.75H5.76" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/>"#,
 );
+/// The column of the folders in the list.
+const FOLDER: f32 = 158.0;
 /// Wide enough for everything in a menu, so that it stays where it opens.
 const MENU: f32 = 224.0;
 static MORE: Icon = line_icon(
@@ -1261,9 +1263,10 @@ pub fn small(icon: &'static Icon, label: &str, key: &str, k: &Kit) -> El {
 /// Folders and the calendar offer in the sidebar.
 pub fn sidebar(s: &State, mut bar: Sidebar, k: &Rc<Kit>) -> Sidebar {
     let m = &s.manage;
+    let rows = &row_kit(k);
     let plus = small(&glyphs::PLUS, "New folder  ⇧⌘N", "new-folder", k)
         .on_press(|s: &mut State, tx: &mut Tx| s.start_rename(None, tx));
-    bar = bar.child(SidebarHeader::new("Folders").action(plus).build(k).key("folders"));
+    bar = bar.child(SidebarHeader::new("Folders").action(plus).build(k).px(10.0).mt(10.0).key("folders"));
     let shown = match &s.open {
         Some(open) => s.meeting(&open.id).and_then(|m| m.folder),
         None if s.searching() => None,
@@ -1289,15 +1292,16 @@ pub fn sidebar(s: &State, mut bar: Sidebar, k: &Rc<Kit>) -> Sidebar {
         let selected = shown == Some(id);
         let color = if selected { k.c.icon_base } else { k.c.icon_muted };
         let mark = folder::mark(f, 16.0, selected, color, k);
-        let mut line = SidebarRow::new(&f.name).avatar(mark).height(32.0).selected(selected);
+        let mut line =
+            SidebarRow::new(&f.name).avatar(mark).height(32.0).title_style(row_label(selected)).selected(selected);
         if m.renaming == Some(Some(id)) {
-            bar = bar.child(editing(line).build(k).radius(16.0).key(format!("folder-{id}")));
+            bar = bar.child(editing(line).build(rows).gap(9.0).px(10.0).key(format!("folder-{id}")));
             continue;
         }
         let count = count.get(&id).map(usize::to_string);
         if f.no_ai {
             // In front of the number, so that the numbers stay below each other.
-            let count = count.map(|n| text(n).font(k.ty.small).color(k.c.text_faint));
+            let count = count.map(|n| text(n).font(k.ty.small).color(k.c.text_muted));
             line = line.trailing(row().gap(6.0).center_y().child(gate::sign(k)).children(count));
         } else if let Some(n) = count {
             line = line.detail(n);
@@ -1305,8 +1309,9 @@ pub fn sidebar(s: &State, mut bar: Sidebar, k: &Rc<Kit>) -> Sidebar {
         let mut line = line
             .on_select(move |s: &mut State, tx: &mut Tx| s.go(Place::Folder(id), tx))
             .on_double_click(move |s: &mut State, tx: &mut Tx| s.start_rename(Some(id), tx))
-            .build(k)
-            .radius(16.0)
+            .build(rows)
+            .gap(9.0)
+            .px(10.0)
             .motion(QUICK)
             .key(format!("folder-{id}"))
             .on_secondary_press(move |s: &mut State, at, tx: &mut Tx| {
@@ -1331,7 +1336,11 @@ pub fn sidebar(s: &State, mut bar: Sidebar, k: &Rc<Kit>) -> Sidebar {
     }
     if m.renaming == Some(None) {
         bar = bar.child(
-            editing(SidebarRow::new("").icon(&glyphs::FOLDER).height(32.0)).build(k).radius(16.0).key("folder-new"),
+            editing(SidebarRow::new("").icon(&glyphs::FOLDER).height(32.0))
+                .build(rows)
+                .gap(9.0)
+                .px(10.0)
+                .key("folder-new"),
         );
     } else if m.folders.is_empty() && !s.meetings.is_empty() {
         bar = bar.child(
@@ -1355,8 +1364,9 @@ pub fn sidebar(s: &State, mut bar: Sidebar, k: &Rc<Kit>) -> Sidebar {
                     tx.instant();
                     s.manage.connecting = true;
                 })
-                .build(k)
-                .radius(16.0)
+                .build(rows)
+                .gap(9.0)
+                .px(10.0)
                 .key(CALENDAR_ROW),
         );
     }
@@ -1364,7 +1374,7 @@ pub fn sidebar(s: &State, mut bar: Sidebar, k: &Rc<Kit>) -> Sidebar {
 }
 
 /// Head of the home page: title and tags to filter by.
-pub fn home_head(s: &State, title: El, wide: bool, k: &Kit) -> El {
+pub fn home_head(s: &State, title: El, axis: Axis, k: &Kit) -> El {
     let folder = match s.manage.place {
         Place::Folder(id) if !s.searching() => Some(id),
         _ => None,
@@ -1377,6 +1387,8 @@ pub fn home_head(s: &State, title: El, wide: bool, k: &Kit) -> El {
     let about = folder.map(|id| folder::context_button(id, k));
     let sign = s.folder(folder).filter(|f| f.no_ai).map(|_| gate::sign(k));
     let mark = s.folder(folder).and_then(|f| folder::head_mark(f, k));
+    // Left of the axis, or the name would begin elsewhere than all others.
+    let mark = mark.map(|m| row().absolute(6.0 - axis.gap - 28.0, -2.0).child(m));
     let mut head = row()
         .w_full()
         .gap(8.0)
@@ -1417,13 +1429,14 @@ pub fn home_head(s: &State, title: El, wide: bool, k: &Kit) -> El {
                 s.query_changed(tx);
             }));
         }
-        head = head.child(row().grow(1.0).min_w(if wide { 140.0 } else { 96.0 }).justify_end().mr(-8.0).child(line));
+        head = head
+            .child(row().grow(1.0).min_w(if axis.narrow { 96.0 } else { 140.0 }).justify_end().mr(-8.0).child(line));
     }
     head
 }
 
 pub fn pressed_chip(chip: El, on: bool, k: &Kit) -> El {
-    let chip = chip.gap(6.0).px(8.0).py(3.0).radius(10.0).center_y().max_w(320.0).role("button").focusable(true);
+    let chip = chip.gap(6.0).px(8.0).py(3.0).radius(8.0).center_y().max_w(320.0).role("button").focusable(true);
     let chip = k.focus_ring(k.interactive(chip), 2.0, 0.0);
     if on { chip.fill(k.c.pressed) } else { chip }
 }
@@ -1637,8 +1650,13 @@ pub fn people(s: &State, m: &Meeting, open: &Open, k: &Kit) -> El {
 fn suggestion(m: &Meeting, name: &str, key: &str, width: f32, k: &Kit) -> El {
     let (id, list) = (m.id.clone(), vec![(m.id.clone(), name.to_owned())]);
     let label = text(format!("{name}?")).font(k.ty.ui).color(k.c.text_muted).truncate().shrink();
-    let content = row().child(icon(&glyphs::SPARKLE, 14.0).color(k.c.text_accent)).child(label);
-    let accept = pressed_chip(content, false, k)
+    // The dashes say that it is not settled.
+    let accept = pressed_chip(row().child(label), false, k)
+        .px(7.0)
+        .py(1.0)
+        .radius(7.0)
+        .border(1.0, k.c.text_muted.alpha(0.7))
+        .border_dash(3.0, 2.5)
         .key(key.to_owned())
         .min_w(0.0)
         .shrink()
@@ -1648,7 +1666,7 @@ fn suggestion(m: &Meeting, name: &str, key: &str, width: f32, k: &Kit) -> El {
     let decline = small(&glyphs::CLOSE, "Dismiss suggestion", &format!("decline-{}", m.id), k)
         .label(format!("Dismiss the folder “{name}” for “{}”", m.title))
         .on_press(move |s: &mut State, _: &mut Tx| s.decline(vec![id.clone()], true));
-    row().max_w(width).min_w(0.0).shrink().center_y().child(accept).child(decline)
+    row().max_w(width).min_w(0.0).shrink().gap(4.0).center_y().child(accept).child(decline)
 }
 
 /// All suggestions at once, before anything is created.
@@ -1707,18 +1725,22 @@ fn review_view(s: &State, k: &Rc<Kit>, glass: bool, layer: &mut Vec<El>) {
 
 /// The folder of a meeting in the list, always at the same place so that one can skim it. Without a folder, an
 /// offer that only shows on the row under the pointer or chosen with the keys.
-pub fn folder_of(s: &State, m: &Meeting, chosen: bool, width: f32, k: &Kit) -> El {
+pub fn folder_of(s: &State, m: &Meeting, chosen: bool, axis: Axis, k: &Kit) -> El {
     let (id, key) = (m.id.clone(), format!("folder-of-{}", m.id));
+    let place = row().h(22.0).center_y();
     if let Some(name) = &m.suggested {
-        return row().w(width).child(suggestion(m, name, &key, width, k));
+        let width = if axis.narrow { 118.0 } else { FOLDER };
+        return place.w(width).child(suggestion(m, name, &key, width, k));
     }
     let (mark, name) = match s.folder(m.folder) {
-        Some(f) => (folder::mark(f, 14.0, false, k.c.icon_muted, k), f.name.clone()),
-        None => (icon(&glyphs::PLUS, 14.0).color(k.c.icon_muted), "Add folder".into()),
+        Some(f) => (folder::mark(f, 16.0, false, k.c.icon_muted, k), f.name.clone()),
+        None => (icon(&glyphs::PLUS, 16.0).color(k.c.icon_muted), "Add folder".into()),
     };
     let set = m.folder.is_some();
-    let content = row().child(mark).child(text(name.clone()).font(k.ty.ui).color(k.c.text_muted).truncate().shrink());
-    let chip = pressed_chip(content, false, k).max_w(width).key(key.clone()).help("Move to folder  ⌘O");
+    // Without the room its symbol says it.
+    let words = (!axis.narrow).then(|| text(name.clone()).font(k.ty.ui).color(k.c.text_muted).truncate().shrink());
+    let chip = pressed_chip(row().child(mark).children(words), false, k).gap(9.0).key(key.clone());
+    let chip = chip.max_w(FOLDER + 8.0).help(if axis.narrow { name.clone() } else { "Move to folder  ⌘O".into() });
     let label =
         if set { format!("Folder of “{}”: {name}", m.title) } else { format!("Add “{}” to a folder", m.title) };
     let mut chip = chip.label(label).on_press(move |s: &mut State, tx: &mut Tx| {
@@ -1727,7 +1749,8 @@ pub fn folder_of(s: &State, m: &Meeting, chosen: bool, width: f32, k: &Kit) -> E
     if !set && !chosen {
         chip = chip.group_opacity(0.0, 1.0);
     }
-    row().w(width).child(chip)
+    let place = if axis.narrow { place } else { place.w(FOLDER) };
+    place.child(chip.ml(-8.0))
 }
 
 /// Makes a row of the list draggable and gives it the context menu.

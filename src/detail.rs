@@ -26,7 +26,7 @@ use crate::jobs::Wanted;
 use crate::jobs::{Progress, Run};
 use crate::manage::{self, Tick};
 use crate::summary::{self, Source, TaskKey};
-use crate::ui::{Answer, BODY, QUICK, State, TIME, TITLE, clock, fold, pressable, rows, scroller};
+use crate::ui::{Answer, Axis, BODY, QUICK, State, TIME, TITLE, clock, fold, pressable, rows, scroller};
 use crate::unsaved::{self, Place};
 use crate::{find, first, from_notes, gate, listen, live, moment, names, passage, prep, record, search, steps, trash};
 
@@ -979,12 +979,14 @@ pub fn view(s: &State, open: &Open, k: &Rc<Kit>, (width, height): (f32, f32), gl
         overlay_view(s, open, m, overlay, k, glass, layer);
     }
     let panel = || s.floating_talk().map(|talk| chat::panel(s, talk, height, 40.0, glass, k));
+    let beside = if s.shows_transcript() && width >= SPLIT_MIN { (width * 0.42).clamp(300.0, 440.0) } else { 0.0 };
+    let axis = Axis::text(width - beside, height);
     let ask = || {
         if s.is_silent() {
-            return chat::docked(gate::instead_of_chat(s, k), 40.0);
+            return chat::docked(gate::instead_of_chat(s, k), None, axis, k);
         }
         let field = chat::field(s, prep::ask_hint(open), k);
-        chat::docked(col().w_full().children(chat::quick(s, k)).child(field), 40.0)
+        chat::docked(field, chat::quick(s, k), axis, k)
     };
     // The field for questions has its own space below the text.
     let above = |main: El| {
