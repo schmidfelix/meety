@@ -1,4 +1,4 @@
-"""Writes THIRD_PARTY_NOTICES.txt: the licenses of everything that is linked into the app.
+"""Writes THIRD_PARTY_NOTICES.txt: the licenses of everything that is in the app.
 
     nix develop -c cargo metadata --format-version 1 --locked --filter-platform aarch64-apple-darwin | python3 notices.py
 """
@@ -37,6 +37,9 @@ for p in sorted((packages[id] for id in linked), key=lambda p: p['name']):
         texts.setdefault(open(file, encoding='utf-8').read().strip(), []).append(name)
 missing = [f"{packages[id]['name']} {packages[id]['version']}" for id in linked if packages[id]['name'] in MISSING]
 mit = open(os.path.dirname(os.path.abspath(__file__)) + '/LICENSE').read().split('\n\n', 2)[2].strip()
+font = 'Nunito Sans (font)'
+listed.append(f'{font}: OFL-1.1, https://github.com/Fonthausen/NunitoSans')
+texts[open(os.path.dirname(os.path.abspath(__file__)) + '/assets/NunitoSans-OFL.txt').read().strip()] = [font]
 texts[f'MIT License\n\nCopyright 2026 Mads Marquart\n\n{mit}'] = sorted(missing)
 
 line = '\n\n' + '-' * 80 + '\n\n'

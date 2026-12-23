@@ -11,15 +11,15 @@ use std::time::Duration;
 
 use rune::tok::{Family, TextStyle};
 use rune::{
-    Anim, AppHandle, AppSpec, Curve, Cx, Easing, El, GrowthSpec, Key, KeyEvent, Latest, ScrollSpec, Spring,
-    SystemMaterial, TextEdit, Transition, Tx, col, el, hex, icon, row, text,
+    Anim, AppHandle, AppSpec, Color, Curve, Cx, Easing, El, GrowthSpec, Key, KeyEvent, Latest, ScrollSpec, Shadow,
+    Spring, SystemMaterial, TextEdit, Transition, Tx, col, el, hex, icon, row, text,
 };
 use rune_kit::shell::{
     self, PaneMotion, PaneState, Sidebar, SidebarPeek, SidebarRow, SidebarToggle, SplitView, Toolbar,
 };
 use rune_kit::{
-    Button, ButtonVariant, Callout, ControlSize, IconButton, IconButtonVariant, Kit, PaletteSeed, Radius, TextInput,
-    glyphs,
+    Button, ButtonMetrics, ButtonVariant, BySize, Callout, ControlSize, FieldMetrics, IconButton, IconButtonMetrics,
+    IconButtonVariant, Kit, Palette, PaletteFocus, PaletteSeed, Radius, StateColors, SwitchLook, TextInput, glyphs,
 };
 use rusqlite::Connection;
 
@@ -57,8 +57,18 @@ pub type Answer<T> = Result<T, String>;
 const SEARCH_FIELD: &str = "search-field";
 /// The same on the page, in a window too narrow for the sidebar.
 const SEARCH_HERE: &str = "search-here";
-pub const TITLE: TextStyle =
-    TextStyle::new(22.0, 500.0).family(Family::Named("ui-serif, Charter")).lh(28.0).tracking(-0.2);
+/// The round family of the icon (`assets/`), only for titles, headings and times that stand for "now". `HEADING` and
+/// `NUMBER` are its other styles, everything else is the system font.
+const ROUND: Family = Family::Named("Nunito Sans, system-ui");
+static FONTS: &[&[u8]] = &[include_bytes!("../assets/NunitoSans.ttf")];
+/// Title of a page.
+pub const TITLE: TextStyle = TextStyle::new(24.0, 730.0).family(ROUND).lh(30.0).tracking(-0.29);
+/// The same where the page is narrow.
+pub const TITLE_NARROW: TextStyle = TextStyle::new(20.0, 730.0).family(ROUND).lh(26.0).tracking(-0.24);
+/// Heading inside a page, and the title of a page that is a list (then in `text_muted`).
+pub const HEADING: TextStyle = TextStyle::new(16.0, 720.0).family(ROUND).lh(24.0).tracking(-0.06);
+/// Running time and the time of now.
+pub const NUMBER: TextStyle = TextStyle::new(15.0, 780.0).family(ROUND).lh(20.0).features("\"tnum\"");
 /// Key of the meeting list on the home page.
 const LIST: &str = "home";
 /// Least width of the page next to the sidebar.
@@ -152,17 +162,162 @@ pub struct State {
     pub kits: [Rc<Kit>; 2],
 }
 
+/// Colors the `Kit` has no name for. See `tones`.
+#[derive(Clone, Copy)]
+pub struct Tones {
+    /// The color of the icon, for surfaces and marks; as text it is `text_accent`.
+    pub coral: Color,
+    /// Behind a word that was found.
+    pub hit: Color,
+    /// What is still to come lies on this, with the line at its edge and the hover and the button on it.
+    pub zone: Color,
+    pub zone_line: Color,
+    pub zone_hover: Color,
+    pub zone_button: Color,
+}
+
+/// Every color in one place, light and dark.
+struct Colors {
+    window: &'static str,
+    card: &'static str,
+    text: &'static str,
+    muted: &'static str,
+    line: &'static str,
+    border: &'static str,
+    /// Quiet surfaces and buttons, what is chosen, and a switch that is off.
+    fill: &'static str,
+    chosen: &'static str,
+    track: &'static str,
+    /// Tint of hover and press, and how much of it.
+    ink: (&'static str, f32, f32),
+    accent: &'static str,
+    red: &'static str,
+    /// The main button: `hit` with this text, `coral` under the pointer.
+    on_hit: &'static str,
+    /// Coral, hit, zone, its line, its hover, its button.
+    tones: [&'static str; 6],
+}
+
+const LIGHT: Colors = Colors {
+    window: "#f5f1f0",
+    card: "#ffffff",
+    text: "#241b1a",
+    muted: "#6e6160",
+    line: "#ece4e3",
+    border: "#e0d5d3",
+    fill: "#f6efee",
+    chosen: "#e8dfde",
+    track: "#cfc2c0",
+    ink: ("#5a140f", 0.045, 0.10),
+    accent: "#9f4326",
+    red: "#c4122f",
+    on_hit: "#3a1410",
+    tones: ["#f2553d", "#ffe0d6", "#ffefe9", "#f5d8ca", "#ffe3d7", "#ffd5c6"],
+};
+
+const DARK: Colors = Colors {
+    window: "#292222",
+    card: "#1c1818",
+    text: "#f3eceb",
+    muted: "#afa3a1",
+    line: "#362e2d",
+    border: "#453b39",
+    fill: "#2b2423",
+    chosen: "#433735",
+    track: "#574a47",
+    ink: ("#ffe1d7", 0.055, 0.13),
+    accent: "#ffab8c",
+    red: "#ff4f68",
+    on_hit: "#fff3e6",
+    tones: ["#ff8a66", "#5e2c20", "#32211d", "#4a2f28", "#402a24", "#5e2c20"],
+};
+
 /// Light and dark.
 pub fn kits() -> [Rc<Kit>; 2] {
-    let kit = |bg, fg, accent| {
-        let c = |s| hex(s).expect("valid color");
-        let mut kit = Kit::from_palette(PaletteSeed { bg: c(bg), fg: c(fg), accent: c(accent) });
-        kit.radius = Radius { xs: 6.0, sm: 8.0, md: 10.0, lg: 14.0, xl: 18.0 };
-        // Off by default; Escape then only takes the focus from the field in the popover.
-        kit.popover_escape = true;
-        Rc::new(kit)
+    [LIGHT, DARK].map(kit)
+}
+
+fn kit(colors: Colors) -> Rc<Kit> {
+    let c = |s| hex(s).expect("valid color");
+    let [coral, hit, zone, zone_line, zone_hover, zone_button] = colors.tones.map(c);
+    let (window, card, fill, chosen) = (c(colors.window), c(colors.card), c(colors.fill), c(colors.chosen));
+    let (accent, muted, red, on_hit) = (c(colors.accent), c(colors.muted), c(colors.red), c(colors.on_hit));
+    let mut kit = Kit::from_palette_focus(PaletteSeed { bg: card, fg: c(colors.text), accent }, PaletteFocus::Accent);
+    let (ink, hover, pressed) = colors.ink;
+    // Over the main button and a switch that is on; dark, its light text would not be readable on full coral.
+    let warm = if kit.dark { coral.alpha(0.3) } else { coral };
+    kit.c = Palette {
+        bg_deep: window,
+        layer_01: window,
+        layer_02: fill,
+        layer_03: chosen,
+        layer_04: c(colors.track),
+        bg_button_neutral: fill,
+        text_muted: muted,
+        icon_muted: muted,
+        border_muted: c(colors.line),
+        border_base: c(colors.border),
+        hover: c(ink).alpha(hover),
+        pressed: c(ink).alpha(pressed),
+        bg_accent: coral,
+        // The main button.
+        bg_contrast: hit,
+        text_contrast: on_hit,
+        contrast_hover: warm,
+        contrast_pressed: warm,
+        // Its icon-only sibling.
+        bg_icon_button_contrast: hit,
+        submit_fg: on_hit,
+        submit_icon: on_hit,
+        submit_hover: warm,
+        submit_highlight: hit.alpha(0.0),
+        // Only sheens on buttons are made of it: like this they are flat.
+        white: hit,
+        knob: Color::WHITE,
+        knob_on: Color::WHITE,
+        danger: StateColors { fg: red, icon: red, ..kit.c.danger },
+        ..kit.c
     };
-    [kit("#ffffff", "#1d1d1f", "#2a6ae0"), kit("#1c1c1e", "#ececee", "#7fb0ff")]
+    kit.extensions.insert(Tones { coral, hit, zone, zone_line, zone_hover, zone_button });
+    kit.radius = Radius { xs: 6.0, sm: 7.0, md: 9.0, lg: 14.0, xl: 14.0 };
+    kit.ty.ui_medium = TextStyle { weight: 600.0, ..kit.ty.ui };
+    kit.ty.small = TextStyle::new(12.0, 400.0).lh(16.0).features("\"tnum\"");
+    kit.ty.small_medium = TextStyle { weight: 600.0, ..kit.ty.small };
+    (kit.elevation.button_neutral, kit.elevation.button_contrast) = (vec![], vec![]);
+    let ring = Shadow { spread: 1.0, inset: true, color: kit.c.border_base, ..Shadow::default() };
+    kit.elevation = kit.elevation.clone().with_input(vec![ring]);
+    let button = |height, icon| ButtonMetrics { height, padding_x: 12.0, radius: 9.0, icon };
+    kit.metrics.button = Some(BySize {
+        mini: button(20.0, 12.0),
+        small: button(28.0, 14.0),
+        regular: button(30.0, 16.0),
+        large: button(30.0, 16.0),
+        extra_large: button(36.0, 16.0),
+    });
+    let icon = |size, radius, icon| IconButtonMetrics { size, radius, icon };
+    kit.metrics.icon_button = Some(BySize {
+        mini: icon(16.0, 6.0, 12.0),
+        small: icon(22.0, 7.0, 16.0),
+        regular: icon(28.0, 8.0, 16.0),
+        large: icon(30.0, 8.0, 16.0),
+        extra_large: icon(36.0, 9.0, 18.0),
+    });
+    kit.metrics.field = Some(FieldMetrics {
+        height: 32.0,
+        padding_x: 10.0,
+        radius: 9.0,
+        focus_width: 2.0,
+        focus_offset: -2.0,
+        ..FieldMetrics::kit(&kit)
+    });
+    kit.metrics.switch_look = Some(SwitchLook::flat(&kit));
+    // Off by default; Escape then only takes the focus from the field in the popover.
+    kit.popover_escape = true;
+    Rc::new(kit)
+}
+
+pub fn tones(k: &Kit) -> Tones {
+    *k.extensions.get().expect("set in `kit`")
 }
 
 /// Meetings, notes and results by id, as they can change before the list is made anew. One that is gone shows nothing.
@@ -1187,6 +1342,7 @@ pub fn duration(ms: i64) -> String {
 pub fn spec() -> AppSpec<State> {
     AppSpec {
         min_size: Some((480.0, 400.0)),
+        fonts: FONTS,
         families: ("system-ui", "ui-monospace"),
         setup: Some(|s, waker| {
             s.inside.set_waker(waker.clone());
