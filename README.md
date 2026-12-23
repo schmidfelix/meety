@@ -288,6 +288,8 @@ Select it in the transcript and choose "Remove line from transcript" (⌘⌫). T
 
 Besides Hex and backups, these can still contain it, and Meety does not change them on its own: the summary, its earlier versions, title and search keywords, the name of a suggested folder, next steps you changed, your notes, and chat answers. "Clean up…" above the summary writes summary, title and keywords again and removes the earlier versions by the AI and the suggested name; versions and next steps with your own changes only if you tick them. Your notes, a title of your own and chats stay as they are.
 
+Until you clean up, the old summary still goes to Claude, with questions in the chat and for folder suggestions and next steps, and to programs that use the MCP server. Earlier questions and answers go to Claude again with the next question in the same chat, also after cleaning up; a new chat starts without them.
+
 ### Backups and removing everything
 
 Before an update changes the database, Meety saves a copy in `~/Library/Application Support/Meety/backups` and keeps the last three. Meety makes no other backups. To go back, quit Meety, install the older version, delete `meety.db-wal` and `meety.db-shm`, and put the copy in the place of `meety.db`.

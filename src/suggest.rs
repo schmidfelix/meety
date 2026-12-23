@@ -4,7 +4,7 @@ use std::collections::HashSet;
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, TransactionBehavior, params};
 
 use crate::chat::Ask;
 use crate::db::{self, Result, split_lines};
@@ -106,7 +106,7 @@ pub fn suggest(conn: &mut Connection, ask: &Ask) -> Result<bool> {
         let same = due.iter().filter(|o| o.id == d.id || o.series.is_some() && o.series == d.series);
         same.map(|o| o.id.clone()).collect::<Vec<_>>()
     };
-    let tx = conn.transaction()?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let Some(names) = names else {
         for id in batch.iter().flat_map(|d| same(d)) {
             tx.execute("UPDATE meetings SET folder_attempts = ?2 WHERE id = ?1", params![id, attempts + 1])?;
@@ -115,6 +115,13 @@ pub fn suggest(conn: &mut Connection, ask: &Ask) -> Result<bool> {
         eprintln!("Suggesting folders: no usable answer about {} meetings, attempt {}", batch.len(), attempts + 1);
         return error.map_or(Ok(inherited), |e| Err(e.into()));
     };
+    // Something it read is gone, for example because a passage was cleaned up, and the names may have it. Asked again.
+    let (now, left) = (self::due(&tx)?, self::suggested(&tx)?);
+    if !batch.iter().all(|d| now.iter().any(|n| (&n.id, &n.text) == (&d.id, &d.text)))
+        || !suggested.iter().all(|name| left.contains(name))
+    {
+        return Ok(true);
+    }
     let mut known = suggested;
     for (d, name) in batch.iter().zip(names) {
         let (folder, name) = match name.and_then(|n| settle(&n, &folders, &mut known)) {
@@ -580,5 +587,23 @@ mod tests {
             println!("{} {:?} -> {name:?}, wanted {}", if ok { "ok " } else { "BAD" }, m["title"], m["want"]);
         }
         println!("{right} of {}", list.len());
+    }
+
+    #[test]
+    fn an_answer_from_before_cleaning_up_is_dropped() {
+        for old in ["m1", "m2"] {
+            let mut conn = setup(&format!("suggest-clean-{old}"), 2);
+            let dir = std::path::Path::new(conn.path().unwrap()).parent().unwrap().to_owned();
+            // Either the summary it reads goes, or a name that was suggested before.
+            conn.execute("INSERT INTO suggestions (meeting_id, name) VALUES ('m2', 'Secret')", []).unwrap();
+            conn.execute("UPDATE summaries SET stale = 1 WHERE meeting_id = ?1", [old]).unwrap();
+            let ask = move |_: &Checked, _: &AtomicBool, _: &mut dyn FnMut(ai::Event)| {
+                assert!(crate::trash::clean(&mut db::open(&dir).unwrap(), old, false, true).unwrap());
+                Ok(r#"[{"meeting": 1, "folder": "Secret"}]"#.to_owned())
+            };
+            assert!(suggest(&mut conn, &ask).unwrap(), "asked again");
+            let names = "SELECT count(*) FROM suggestions WHERE meeting_id = 'm1' OR meeting_id = ?1";
+            assert_eq!(conn.query_row(names, [old], |r| r.get::<_, i64>(0)).unwrap(), 0, "{old}");
+        }
     }
 }

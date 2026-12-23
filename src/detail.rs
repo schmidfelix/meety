@@ -1291,7 +1291,7 @@ fn status(open: &Open, summary: &db::Summary, live: bool, blank: bool, k: &Kit) 
         return Some(line("A new version is ready. Your text is unchanged.").child(show));
     }
     if let Some(left) = open.leftovers.as_ref().filter(|_| !open.notes && summary.error.is_none()) {
-        let (label, button) = passage::offer(left, k);
+        let (label, button) = passage::offer(left, open.no_ai, k);
         return Some(line(&label).child(button));
     }
     if open.notes && !blank && summary.error.is_none() {
