@@ -1294,9 +1294,10 @@ fn wish_line(summary: &db::Summary, k: &Kit) -> Option<El> {
 
 /// A sentence of the page about itself: its sign in the column of signs, words, and what can be done about it.
 pub fn notice(sign: El, words: El, button: Option<El>) -> El {
-    let sign = row().w(INDENT).h(22.0).center_y().child(sign.ml(1.0));
-    let words = row().grow(1.0).min_w(0.0).flex_wrap().gap(10.0).center_y().child(words.shrink()).children(button);
-    row().w_full().items_center().pb(14.0).child(sign).child(words.min_h(32.0))
+    // The sign belongs to the first line, however many there are. A line is as high as a button.
+    let sign = row().w(INDENT).h(32.0).center_y().child(sign.ml(1.0));
+    let words = row().grow(1.0).min_w(0.0).flex_wrap().gap(10.0).center_y().child(words.shrink().py(5.0));
+    row().w_full().items_start().pb(14.0).child(sign).child(words.children(button))
 }
 
 pub fn sentence(words: &str, k: &Kit) -> El {
@@ -1365,7 +1366,7 @@ fn status(open: &Open, summary: &db::Summary, live: bool, blank: bool, k: &Kit) 
             let title = text("Couldn’t summarize this meeting").font(TextStyle { weight: 600.0, ..BODY }).color(red);
             let words = col().items_start().min_w(0.0).child(title.wrap()).child(sentence(e, k));
             let words = words.child(start("Try again").mt(9.0)).role("alert");
-            Some(notice(rune::icon(&WARNING, 14.0).color(red), words, None).items_start())
+            Some(notice(rune::icon(&WARNING, 14.0).color(red), words, None).mt(-5.0))
         }
         None if blank && !summary.worthwhile => line("Too little was said in this meeting to summarize it.", None),
         None if blank && open.no_ai => {
