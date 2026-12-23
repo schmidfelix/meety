@@ -1302,6 +1302,14 @@ pub fn asked(conn: &Connection, id: &str) -> Result<Option<String>> {
     Ok(conn.query_row("SELECT asked FROM summaries WHERE meeting_id = ?1", [id], |r| r.get(0)).optional()?.flatten())
 }
 
+/// The user stopped the run: from now on, the wish of the version on the page holds again, if it has one.
+fn unask(conn: &Connection, id: &str) -> Result<()> {
+    let sql =
+        "UPDATE summaries SET asked = substr(wish, 1, instr(wish || char(10), char(10)) - 1) WHERE meeting_id = ?1";
+    conn.execute(sql, [id])?;
+    Ok(())
+}
+
 /// The user asks for a new version, with a wish or without one.
 pub fn ask(conn: &Connection, id: &str, wish: &str) -> Result<()> {
     let wish: String = wish.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(MAX_WISH).collect();
@@ -1345,18 +1353,19 @@ pub fn drop_summary(conn: &Connection, id: &str) -> Result<()> {
          WHERE meeting_id = ?1",
         [id],
     )?;
-    Ok(())
+    unask(conn, id)
 }
 
 /// After an error about the text or a cancellation, that is it until the user starts another attempt. Without
 /// network or account the attempt does not count, and any other error leaves those of `MAX_ATTEMPTS` still to come.
+/// Unless it was cancelled, the wish stays for the next attempt.
 pub fn fail_summary(conn: &Connection, id: &str, error: &str) -> Result<()> {
     let is_final = error == ai::CANCELLED || ai::is_about_the_text(error);
     conn.execute(
         "UPDATE summaries SET error = ?2, attempts = CASE WHEN ?3 THEN ?4 ELSE attempts - ?5 END WHERE meeting_id = ?1",
         params![id, error, is_final, MAX_ATTEMPTS, ai::is_outage(error)],
     )?;
-    Ok(())
+    if error == ai::CANCELLED { unask(conn, id) } else { Ok(()) }
 }
 
 /// Stores a finished AI version. It takes the front, unless the user is writing (`keep_current`) or has changed the

@@ -603,6 +603,36 @@ mod tests {
     }
 
     #[test]
+    fn a_wish_outlasts_a_failure_but_not_a_cancellation() {
+        let mut conn = db::open(&crate::hex::tests::temp_dir("jobs-wish-end")).unwrap();
+        db::save(&mut conn, &db::tests::meeting("m1", 1)).unwrap();
+        let answer = RefCell::new(Ok(String::new()));
+        let ask = |_: &Checked, _: &AtomicBool, _: &mut dyn FnMut(ai::Event)| answer.borrow().clone();
+        let mut run = |wish: Option<&str>, result: std::result::Result<&str, &str>| {
+            if let Some(wish) = wish {
+                db::ask(&conn, "m1", wish).unwrap();
+            }
+            *answer.borrow_mut() = result.map(str::to_owned).map_err(str::to_owned);
+            generate(&mut conn, "m1", false, &ask, &|_, _| {}).unwrap();
+            (db::summary(&conn, "m1").unwrap().wish, db::asked(&conn, "m1").unwrap())
+        };
+        let some = |s: &str| Some(s.to_owned());
+        // Nothing to go back to: no wish.
+        assert_eq!(run(None, Ok("- Text ⟦1⟧")), (None, None));
+        assert_eq!(run(Some("shorter"), Err(ai::CANCELLED)), (None, None));
+        // Limit, network, anything that is not the user: the next attempt is the same, and works.
+        for error in ["No connection to Claude.", "You've hit your session limit", "Broken"] {
+            assert_eq!(run(Some("shorter"), Err(error)), (None, some("shorter")), "{error}");
+        }
+        assert_eq!(run(None, Ok("WISH: Not all of it.\n\n- Text ⟦1⟧")), (some("shorter"), some("shorter")));
+        // Back to the wish of the version on the page, without what the AI said about it.
+        for error in [ai::CANCELLED, gate::OFF] {
+            assert_eq!(run(Some("in German"), Err(error)), (some("shorter"), some("shorter")), "{error}");
+            assert_eq!(run(Some(""), Err(error)), (some("shorter"), some("shorter")), "{error}");
+        }
+    }
+
+    #[test]
     fn ticks_survive_a_new_version() {
         let mut conn = db::open(&crate::hex::tests::temp_dir("jobs-done")).unwrap();
         db::save(&mut conn, &db::tests::meeting("m1", 1)).unwrap();

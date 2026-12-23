@@ -929,6 +929,43 @@ mod tests {
     }
 
     #[test]
+    fn a_wish_waits_for_the_confirmation() {
+        let (mut rt, dir, say) = opened("gate-wish", "Text");
+        rt.update(|s, _| s.set_no_ai("m1".into(), true));
+        wait(&mut rt, |s| s.no_ai("m1"));
+        let state = || {
+            let conn = db::open(&dir).unwrap();
+            let attempts: i64 =
+                conn.query_row("SELECT attempts FROM summaries WHERE meeting_id = 'm1'", [], |r| r.get(0)).unwrap();
+            (db::asked(&conn, "m1").unwrap(), attempts)
+        };
+        let before = state();
+        let wish = |rt: &mut rune::Runtime<State>| {
+            rt.update(|s, tx| s.wish(true, tx));
+            (0..3).for_each(|_| _ = rt.frame(1.0 / 60.0));
+            rt.key(rune::KeyEvent { key: rune::Key::Text("shorter".into()), mods: Default::default() });
+            rt.frame(1.0 / 60.0);
+            rt.key(rune::KeyEvent { key: rune::Key::Enter, mods: Default::default() });
+            rt.frame(1.0 / 60.0);
+        };
+        wish(&mut rt);
+        assert!(rt.find("confirm").is_some(), "asks first");
+        // An answer is ready, so a request would show at once.
+        say.send("TITLE: A\n\n- Anyway").unwrap();
+        for _ in 0..40 {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(rt.state.asked.is_empty() && rt.state.live.is_none());
+        assert_eq!(state(), before, "nothing was sent or noted");
+        click(&mut rt, "confirm");
+        wait(&mut rt, |s| s.open.as_ref().unwrap().doc.text.starts_with("Anyway"));
+        let shown = rt.state.open.as_ref().unwrap().summary.as_ref().unwrap().as_ref().unwrap();
+        assert_eq!(shown.wish.as_deref(), Some("shorter"));
+        assert!(rt.state.no_ai("m1"), "for this one only");
+    }
+
+    #[test]
     fn a_click_on_summarize_asks_first() {
         let (mut rt, _dir, say) = opened("gate-ui", "Text");
         rt.update(|s, _| s.set_no_ai("m1".into(), true));
