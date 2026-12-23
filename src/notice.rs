@@ -1,6 +1,6 @@
 //! A few words for the guests that the call is recorded and transcribed, for the invitation or the chat of the call. The
 //! user pastes them, Meety sends nothing. They only say what is known: how long Hex keeps the sound comes from Hex, and
-//! Claude is not named where it gets nothing.
+//! Claude is not named where it gets nothing. That names are noted they say in doubt as well.
 
 use rune::{ClipboardContent, El, TextEdit, Tx, col, text};
 use rune_kit::{Kit, TextArea};
@@ -30,7 +30,7 @@ pub struct Facts {
     claude: bool,
     /// Hex sends it to a service of its own.
     hex: bool,
-    /// The browser says who speaks.
+    /// The browser may say who speaks: it does so for every call in Google Meet, whatever Meety knows of the call.
     names: bool,
 }
 
@@ -201,7 +201,7 @@ impl State {
                 let ready = read.map(|(own, names)| {
                     own.map(|own| (own, None)).unwrap_or_else(|| {
                         let app = recording.and_then(|id| hex.app(&id)).flatten();
-                        let names = names && calendar::in_meet(app.as_deref(), link.as_deref());
+                        let names = names && calendar::may_be_meet(app.as_deref(), link.as_deref());
                         let facts = Facts::of(&hex, claude, names);
                         let words = which.standard(facts, german(&title, &guests, language::mac_is_german()));
                         (words, Some(facts))
@@ -375,5 +375,35 @@ mod tests {
         rt.update(|s, _| s.reload());
         crate::ui::tests::wait(&mut rt, |s| s.no_ai("event-a"));
         assert!(!copied(&mut rt, Notice::Invitation).contains("Anthropic"));
+    }
+
+    /// Then the names are noted all the same.
+    #[test]
+    fn names_are_mentioned_unless_it_is_surely_another_service() {
+        let (mut rt, _dir) = crate::prep::tests::start("notice-app");
+        let hex = fake("notice-app-hex");
+        rt.state.back.as_mut().unwrap().hex = hex.clone();
+        rt.update(|s, _| s.keep(Place::Setting(meet::ON), Some("on".into())));
+        let board = rune::clipboard::memory();
+        rt.use_clipboard(&board);
+        let apps = [("null", true), (r#""Helium""#, true), (r#""Google Meet""#, true), (r#""Microsoft Teams""#, false)];
+        for (i, (app, noted)) in apps.into_iter().enumerate() {
+            let id = format!("9-{i}");
+            let dir = hex.dir.join(&id);
+            std::fs::create_dir_all(&dir).unwrap();
+            let manifest = format!(r#"{{"id":"{id}","status":"recording","app":{app}}}"#);
+            std::fs::write(dir.join("manifest.json"), manifest).unwrap();
+            let status = live::Status::Recording;
+            let r = live::Recording { id: id.clone(), title: None, started_at_ms: crate::record::now(), status };
+            rt.update(|s, tx| {
+                s.recorded(live::Event::Changed(r), tx);
+                s.copied = None;
+                s.copy_notice(Notice::Chat, &id, tx);
+            });
+            crate::ui::tests::wait(&mut rt, |s| s.copied.is_some());
+            rt.frame(1.0 / 60.0);
+            let words = board.content().unwrap().text().to_owned();
+            assert_eq!(words.contains("wer spricht") || words.contains("who speaks"), noted, "{app}: {words}");
+        }
     }
 }

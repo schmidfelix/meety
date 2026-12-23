@@ -350,9 +350,10 @@ fn service_of_app(app: &str) -> Option<&'static str> {
     SERVICES.iter().find(|(name, _)| app.contains(name)).map(|(name, _)| *name)
 }
 
-/// Whether this call is one in Google Meet: what Hex recorded counts more than the link of the event.
-pub fn in_meet(app: Option<&str>, link: Option<&str>) -> bool {
-    app.and_then(service_of_app).or_else(|| link.and_then(service_of_link)) == Some("google meet")
+/// Whether this call can be one in Google Meet: neither the app Hex recorded nor else the link of the event is that of
+/// another service. A browser, or no app at all, says nothing.
+pub fn may_be_meet(app: Option<&str>, link: Option<&str>) -> bool {
+    app.and_then(service_of_app).or_else(|| link.and_then(service_of_link)).is_none_or(|s| s == "google meet")
 }
 
 fn meeting_link(text: &str) -> Option<String> {
@@ -1261,9 +1262,11 @@ mod tests {
         assert_eq!(result(&app("Microsoft Teams"), &meet), "a");
 
         let link = meet[0].link.as_deref();
-        assert!(in_meet(None, link) && in_meet(Some("Helium"), link) && in_meet(Some("Google Meet"), None));
-        assert!(!in_meet(Some("Microsoft Teams"), link) && !in_meet(None, Some("https://zoom.us/j/1")));
-        assert!(!in_meet(None, None) && !in_meet(Some("Helium"), None));
+        let zoom = Some("https://zoom.us/j/1");
+        assert!(may_be_meet(None, link) && may_be_meet(Some("Helium"), link) && may_be_meet(Some("Google Meet"), zoom));
+        assert!(may_be_meet(None, None) && may_be_meet(Some("Helium"), None), "in doubt");
+        assert!(!may_be_meet(Some("Microsoft Teams"), link) && !may_be_meet(Some("Helium"), zoom));
+        assert!(!may_be_meet(None, zoom));
     }
 
     #[test]
