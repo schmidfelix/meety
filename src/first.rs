@@ -216,6 +216,30 @@ mod tests {
         wait(&mut rt, |s| s.open.as_ref().is_some_and(|o| o.summary.is_some()));
         rt.frame(1.0 / 60.0);
         assert!(rt.find("first-new").is_some());
+        // The suggestions wait for it, but only where it is.
+        let offers = |s: &mut State| {
+            let open = s.open.as_mut().unwrap();
+            let (key, now, name) = ("system".into(), "Others".into(), "Mia Berg".into());
+            open.offers.speaker = Some(crate::names::Speaker { key, now, name });
+            let m = s.meetings.iter().find(|m| m.id == "m1").unwrap();
+            s.turn_of(m, s.open.as_ref().unwrap()).is_some()
+        };
+        let summary = |s: &mut State, worthwhile| match &mut s.open.as_mut().unwrap().summary {
+            Some(Ok(summary)) => summary.worthwhile = worthwhile,
+            _ => panic!("no summary"),
+        };
+        let mut seen = |change: &dyn Fn(&mut State)| {
+            change(&mut rt.state);
+            let offers = offers(&mut rt.state);
+            rt.update(|_, _| {});
+            rt.frame(1.0 / 60.0);
+            (rt.find("first-new").is_some(), offers)
+        };
+        assert_eq!(seen(&|_| {}), (true, false));
+        assert_eq!(seen(&|s| summary(s, false)), (false, true), "too short");
+        assert_eq!(seen(&|s| summary(s, true)), (true, false));
+        assert_eq!(seen(&|s| s.open.as_mut().unwrap().no_ai = true), (false, true), "never sent to Claude");
+        rt.update(|s, _| s.open.as_mut().unwrap().no_ai = false);
         rt.update(|s, tx| s.answer_first(true, tx));
         rt.frame(1.0 / 60.0);
         assert!(rt.find("first-all").is_none(), "gone at once");

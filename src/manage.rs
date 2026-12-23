@@ -1115,7 +1115,7 @@ impl State {
     /// belongs, as that helps with the others. The next steps are no part of this. Notes that may belong to it and
     /// the question before the first summaries come before all of these.
     pub fn turn_of(&self, m: &Meeting, open: &Open) -> Option<Offer> {
-        if prep::asks(self, open, Some(m)) || self.unasked > 0 && open.unsummarized() {
+        if prep::asks(self, open, Some(m)) || detail::asks_first(self, open) {
             return None;
         }
         let unsure = m.event.is_none() && !m.event_by_user && open.choices.iter().any(|c| c.likely);

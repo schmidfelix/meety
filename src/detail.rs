@@ -1196,15 +1196,7 @@ fn summary_page(s: &State, open: &Open, m: Option<&Meeting>, width: f32, k: &Rc<
         Some(Ok(summary)) => summary,
     };
     let blank = open.unsummarized();
-    // Otherwise it would say that there is no summary, as if something were wrong.
-    let ask = blank
-        && !open.notes
-        && live.is_none()
-        && summary.worthwhile
-        && !summary.pending
-        && !open.no_ai
-        && !prep::asks(s, open, m);
-    let ask = first::question(s, k).filter(|_| ask && summary.error.is_none()).map(|q| q.mb(16.0));
+    let ask = first::question(s, k).filter(|_| asks_first(s, open) && !prep::asks(s, open, m)).map(|q| q.mb(16.0));
     let status = ask.or_else(|| status(open, summary, live.is_some(), blank, k)).map(|el| el.key("status"));
     match live.and_then(|l| l.text.as_ref()).filter(|_| !open.notes) {
         // As long as the user has written nothing, the AI's writing is visible. Progress is shown below it
@@ -1219,6 +1211,19 @@ fn summary_page(s: &State, open: &Open, m: Option<&Meeting>, width: f32, k: &Rc<
             page.children(status).child(editor(open, width, k)).children(wish).children(steps)
         }
     }
+}
+
+/// The question before the first summaries stands on this page: otherwise it would say that there is no summary, as if
+/// something were wrong. Not where there would be none anyway.
+pub fn asks_first(s: &State, open: &Open) -> bool {
+    let fits = match &open.summary {
+        // Not read yet. What is below must not come and go.
+        None => true,
+        Some(Err(_)) => false,
+        Some(Ok(summary)) => summary.worthwhile && !summary.pending && summary.error.is_none(),
+    };
+    let live = s.live.as_ref().is_some_and(|l| l.id == open.id);
+    s.unasked > 0 && fits && open.unsummarized() && !open.notes && !live && !open.no_ai
 }
 
 /// Below a summary that came of a wish: which one, and what the AI could not do of it. A click changes it.
