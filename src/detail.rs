@@ -142,8 +142,8 @@ pub struct Open {
     /// Position in the text under the pointer.
     pub hover: Option<usize>,
     pub overlay: Option<Overlay>,
-    /// Reference of the line whose passages are unfolded below it. Only ever drawn, never part of the text.
-    pub quoted: Option<String>,
+    /// References of the lines whose passages are unfolded below them. Only ever drawn, never part of the text.
+    pub quoted: HashSet<String>,
     /// Events that can be assigned.
     pub choices: Vec<Choice>,
     /// A new AI version arrived while the user was writing.
@@ -233,7 +233,7 @@ impl Open {
             edits,
             hover: None,
             overlay: None,
-            quoted: None,
+            quoted: HashSet::new(),
             choices: Vec::new(),
             fresh_version: false,
             loaded: false,
@@ -313,7 +313,8 @@ impl Open {
         doc.focused = old.focused;
         self.ai.extend(summary::ai_lines(html));
         (self.doc, self.doc_changed) = (doc, true);
-        (self.overlay, self.quoted, self.hover) = (None, None, None);
+        (self.overlay, self.hover) = (None, None);
+        self.quoted.clear();
     }
 
     /// The first line of the transcript in this second.
@@ -396,6 +397,17 @@ impl State {
         }
         let id = id.to_owned();
         self.change(move |conn| db::tick(conn, &id, key, done), |_, (), _| {});
+    }
+
+    /// A click on the checkbox of a task.
+    pub fn click_task(&mut self, task: summary::Task, tx: &mut Tx) {
+        let Some(open) = &self.open else { return };
+        let (id, writing) = (open.id.clone(), open.doc.focused);
+        self.tick_task(&id, task.key, !task.done, tx);
+        // While writing, the text has an undo of its own.
+        if !writing {
+            self.ticked(manage::Tick { id, task: task.key, done: !task.done, text: task.text }, tx);
+        }
     }
 
     pub fn transcript_loaded(&mut self, id: &str, transcript: Answer<Transcript>, tx: &mut Tx) {
@@ -518,7 +530,8 @@ impl State {
             // Leave unchanged text alone: otherwise cursor and undo history would be gone.
             if summary::text_of(html) != open.doc.to_html() {
                 (open.doc, open.ai) = (summary::load(html), summary::ai_lines(html));
-                (open.overlay, open.quoted, open.hover, open.lit) = (None, None, None, None);
+                (open.overlay, open.hover, open.lit) = (None, None, None);
+                open.quoted.clear();
             }
         }
         if early {
@@ -814,16 +827,19 @@ impl State {
         let Some(open) = &mut self.open else { return };
         let Some((_, id)) = summary::sources_at(&open.doc, byte).into_iter().next() else { return };
         tx.instant();
-        open.quoted = if open.quoted.as_ref() == Some(&id) { None } else { Some(id) };
-        if open.quoted.is_some() {
-            tx.scroll_into_view(lines::QUOTED);
+        let line = open.doc.paragraphs().partition_point(|p| p.range.end < byte);
+        // What is under the pointer stays there. So the other passages stay open as well: with one gone from above, the
+        // line would move up.
+        tx.keep_on_screen(format!("cite-{line}"));
+        if !open.quoted.remove(&id) {
+            open.quoted.insert(id);
         }
     }
 
     pub fn close_sources(&mut self, tx: &mut Tx) {
         tx.instant();
         if let Some(open) = &mut self.open {
-            open.quoted = None;
+            open.quoted.clear();
         }
     }
 
@@ -928,7 +944,7 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     } else if ev.key == Key::Escape
         && !s.floating()
         && s.floating_talk().is_none()
-        && s.open.as_ref().is_some_and(|o| o.quoted.is_some())
+        && s.open.as_ref().is_some_and(|o| !o.quoted.is_empty())
     {
         s.close_sources(tx);
     } else {

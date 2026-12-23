@@ -20,6 +20,7 @@ use crate::db::{self, Removed, Result};
 use crate::detail::line_icon;
 use crate::live::{self, Status};
 use crate::manage;
+use crate::summary::Source;
 use crate::ui::{State, TIME, clock};
 
 /// Before and after a line.
@@ -337,7 +338,9 @@ impl State {
             return true;
         }
         // Never without a way to stop it in view.
-        let quoted = self.open.as_ref().is_some_and(|o| o.quoted.is_some());
+        let seq = self.listening.as_ref().map(|l| l.seq);
+        let rests_on_it = |id: &String| Source::parse(id).is_some_and(|s| seq.is_some_and(|seq| s.seqs.contains(&seq)));
+        let quoted = self.open.as_ref().is_some_and(|o| o.quoted.iter().any(rests_on_it));
         if !quoted && !self.shows_transcript() && self.listening.take().is_some() {
             return true;
         }

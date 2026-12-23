@@ -14,7 +14,7 @@ use rune_kit::{Kit, glyphs};
 
 use crate::db::Segment;
 use crate::detail::{self, DOC, LIT, Open, QUOTE, doc_key, line_icon};
-use crate::manage::{Tick, small};
+use crate::manage::small;
 use crate::summary::{self, Source};
 use crate::ui::{Axis, BODY, COLUMN, HEADING, State, TIME, clock};
 use crate::{listen, live, moment, steps};
@@ -25,8 +25,6 @@ pub const INDENT: f32 = 26.0;
 const ASIDE: f32 = 24.0;
 /// Between two lines, half of it belongs to each.
 const GAP: f32 = 8.0;
-/// What is unfolded below a line.
-pub const QUOTED: &str = "quoted";
 const SAID: TextStyle = TextStyle::new(13.0, 400.0).lh(20.0);
 
 static TASK: Icon = line_icon(
@@ -155,13 +153,7 @@ pub fn editor(s: &State, open: &Open, (axis, width): (Axis, f32), k: &Kit, cx: &
                     }
                     let Some(open) = &mut s.open else { return };
                     if let Some(task) = summary::task_at(&open.doc, byte).filter(|_| !open.notes) {
-                        let (id, writing) = (open.id.clone(), open.doc.focused);
-                        s.tick_task(&id, task.key, !task.done, tx);
-                        // While writing, the text has an undo of its own.
-                        if !writing {
-                            s.ticked(Tick { id, task: task.key, done: !task.done, text: task.text }, tx);
-                        }
-                        return;
+                        return s.click_task(task, tx);
                     }
                     summary::toggle_todo(&mut open.doc, byte);
                     s.doc_edited(tx);
@@ -289,10 +281,26 @@ fn laid_out(
 
     // What stands between the lines. Its height is measured with the text, so nothing overlaps.
     let mut cards = s.map(|s| steps::at_tasks(s, open, axis, k)).unwrap_or_default();
-    let shown = |l: &Line| s.is_some() && l.source.is_some() && l.source == open.quoted;
+    let shown = |l: &Line| s.is_some() && l.source.as_ref().is_some_and(|id| open.quoted.contains(id));
     for (i, line) in lines.iter().enumerate() {
         let below = s.and_then(|s| {
-            let quoted = shown(line).then(|| quotes(s, open, line.range.start, axis, k));
+            let quoted = shown(line).then(|| {
+                let id = format!("quoted-{i}");
+                // Not at the click itself, and only if it has to: a scroll wins over the line staying where it is.
+                quotes(s, open, line.range.start, axis, k).key(id.clone()).on_mount(move |_: &mut State, tx| {
+                    let id = id.clone();
+                    tx.read_layout(id.clone(), move |_: &mut State, quoted, tx| {
+                        tx.read_layout("dock", move |_: &mut State, dock, tx| {
+                            if let (Some(quoted), Some(dock)) = (quoted, dock)
+                                && quoted[1] + quoted[3] > dock[1]
+                            {
+                                tx.instant();
+                                tx.scroll_into_view(id);
+                            }
+                        });
+                    });
+                })
+            });
             let task = summary::task_at(doc, line.range.start).and(line.source.as_ref());
             let steps = task.and_then(|id| cards.remove(id)).unwrap_or_default();
             let any = quoted.is_some() || !steps.is_empty();
@@ -320,9 +328,8 @@ fn laid_out(
 /// Everything in front of and behind the lines, where they were laid out. Rune asks for the view again in the same
 /// frame if that has moved, so it is never late.
 fn signs(s: Option<&State>, open: &Open, lines: &[Line], key: &str, axis: Axis, k: &Kit, cx: &Cx<State>) -> (El, El) {
-    let mut surface = None;
     let layer = || el().size(0.0, 0.0).absolute(0.0, 0.0).frame_motion(Anim::INSTANT);
-    let (mut behind, mut above) = (layer(), layer());
+    let (mut surfaces, mut behind, mut above) = (layer(), layer(), layer());
     let Some(page) = cx.layout_with(key, |r| (r[0], r[1], r[2])) else { return (behind, above) };
     let place = |key: String| cx.layout_with(&key, |r| (r[1], r[1] + r[3])).map(|(a, b)| (a - page.1, b - page.1));
     let hovered = |l: &Line| open.hover.is_some_and(|at| (l.range.start..=l.range.end).contains(&at));
@@ -363,15 +370,16 @@ fn signs(s: Option<&State>, open: &Open, lines: &[Line], key: &str, axis: Axis, 
             Sign::None | Sign::Own => {}
         }
         if let (Some(_), Some(id)) = (s, &line.source) {
-            let quoted = open.quoted.as_ref() == Some(id);
+            let quoted = open.quoted.contains(id);
             if quoted {
-                let end = place(QUOTED.into()).map_or(after.0, |q| q.1);
+                let end = place(format!("quoted-{i}")).map_or(after.0, |q| q.1);
                 let (left, right) = (if axis.narrow { 62.0 } else { 70.0 }, 12.0);
                 let back = el().radius(12.0).fill(k.c.layer_02).inert().absolute(-left, top - GAP);
                 let back = back.w(left + page.2 + right).h(end - top + GAP + 4.0);
-                surface = Some(back.key("quoted-surface"));
-                let close = small(&glyphs::CLOSE, "Close  Esc", "quoted-close", k);
-                let close = close.on_press(|s: &mut State, tx: &mut Tx| s.close_sources(tx));
+                surfaces = surfaces.child(back.key(format!("surface-{i}")));
+                let close = small(&glyphs::CLOSE, "Close", &format!("quoted-close-{i}"), k);
+                let byte = line.range.start;
+                let close = close.on_press(move |s: &mut State, tx: &mut Tx| s.toggle_sources(byte, tx));
                 above = above.child(close.absolute(page.2 - 16.0, top));
             }
             let time = time_of(open, line, i, quoted, quoted || hovered(line), k);
@@ -387,7 +395,7 @@ fn signs(s: Option<&State>, open: &Open, lines: &[Line], key: &str, axis: Axis, 
         behind = behind.child(stroke.absolute(6.5, from + 1.0).key(format!("sign-{i}")));
     }
     // Below all signs.
-    (layer().children(surface).child(behind), above)
+    (layer().child(surfaces).child(behind), above)
 }
 
 /// When what a line rests on was said. Only shows while one is at the line; its place is always kept.
@@ -419,7 +427,7 @@ fn time_of(open: &Open, line: &Line, i: usize, on: bool, shows: bool, k: &Kit) -
 /// The passages a line rests on, right below it.
 fn quotes(s: &State, open: &Open, byte: usize, axis: Axis, k: &Kit) -> El {
     let note = |s: &str| text(s.to_owned()).font(SAID).color(k.c.text_muted).wrap().py(4.0);
-    let mut list = col().key(QUOTED).w_full().pb(3.0);
+    let mut list = col().w_full().pb(3.0);
     if !summary::is_ai(&open.doc, byte, &open.ai) && open.written.is_none() {
         list = list.child(note("You changed this line. The references are for the original wording."));
     }
@@ -530,7 +538,7 @@ mod tests {
         let end = text.len();
         rt.update(move |s, _| s.open.as_mut().unwrap().doc.set_caret(end));
         write(&mut rt, " more");
-        rt.update(|s, _| _ = s.save());
+        rt.update(|s, _| s.save());
         let conn = db::open(&dir).unwrap();
         let saved = || db::summary(&conn, "m1").unwrap().html.unwrap();
         wait(&mut rt, |_| saved().contains("Second more"));
@@ -590,11 +598,56 @@ mod tests {
         rt.click("cite-0");
         frames(&mut rt);
         assert!(rt.find("reference-0").is_none());
-        rt.click("cite-0");
+        // So does Space with the keyboard focus on it.
+        rt.update(|_, tx| tx.focus("cite-0", true));
         frames(&mut rt);
-        rt.click("quoted-close");
+        press(&mut rt, Key::Text(" ".into()), Mods::default());
+        assert!(rt.find("reference-0").is_some());
+        rt.click("quoted-close-0");
         frames(&mut rt);
         assert!(rt.find("reference-0").is_none());
+    }
+
+    #[test]
+    fn the_line_one_clicks_stays_where_it_is() {
+        let (mut rt, dir) = setup("lines-still");
+        let conn = db::open(&dir).unwrap();
+        let version = db::transcript(&conn, "m1").unwrap().version;
+        let line = |i: usize| {
+            let line = format!("Point {i}");
+            format!("<li>{line}<span data-pill=\"q{version}:{:x}:0\">\u{2060}</span></li>", summary::hash(&line))
+        };
+        let html = format!("<ul>{}</ul><!--ki:-->", (0..60).map(line).collect::<String>());
+        conn.execute("UPDATE summaries SET html = ?1 WHERE meeting_id = 'm1'", [html]).unwrap();
+        rt.update(|s, _| s.reload());
+        wait(&mut rt, |s| s.open.as_ref().is_some_and(|o| o.doc.text.contains("Point 59")));
+        frames(&mut rt);
+        let y = |rt: &Runtime<State>, i: usize| rt.find(&format!("cite-{i}")).unwrap().1;
+        let click = |rt: &mut Runtime<State>, i: usize| {
+            let before = y(rt, i);
+            rt.click(&format!("cite-{i}"));
+            (0..30).for_each(|_| _ = rt.frame(1.0 / 60.0));
+            assert!((y(rt, i) - before).abs() < 1.0, "line {i} went from {before} to {}", y(rt, i));
+        };
+        // At the top, where nothing can be scrolled to make up for it.
+        click(&mut rt, 0);
+        click(&mut rt, 3);
+        // And further down.
+        rt.update(|_, tx| {
+            tx.instant();
+            tx.scroll_to_y(crate::detail::page_key("m1"), 300.0);
+        });
+        (0..30).for_each(|_| _ = rt.frame(1.0 / 60.0));
+        let seen: Vec<_> = (4..60).filter(|i| (100.0..400.0).contains(&y(&rt, *i))).collect();
+        click(&mut rt, seen[0]);
+        click(&mut rt, seen[1]);
+        click(&mut rt, seen[0]);
+        // One that would unfold below the edge comes into view.
+        let height = rt.find("ask-box").unwrap().1;
+        let last = (6..60).rfind(|i| y(&rt, *i) < height - 40.0).unwrap();
+        rt.click(&format!("cite-{last}"));
+        (0..30).for_each(|_| _ = rt.frame(1.0 / 60.0));
+        assert!(rt.find(&format!("quoted-{last}")).is_some_and(|q| q.1 + 20.0 < height));
     }
 
     #[test]
