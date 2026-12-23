@@ -516,6 +516,9 @@ pub fn before_key(edit: &mut TextEdit, ai: &mut HashSet<u32>, ev: &KeyEvent) -> 
     match ev.key {
         // Typing and deleting happen before the symbol, even if the cursor is behind it.
         Key::Text(_) | Key::Backspace if a > start && start > paragraph(edit, a).start => edit.set_caret(start),
+        // References take no room of their own, so no arrow key is spent on them.
+        Key::Right if a >= start => edit.set_caret(end),
+        Key::Left if a > start => edit.set_caret(start),
         // At the end of a line, a new line without references begins.
         Key::Enter if a >= start => edit.set_caret(end),
         // In the middle of a line, both halves keep the reference.
@@ -721,6 +724,13 @@ mod tests {
         caret(&mut e, "Möhren");
         press(&mut e, Key::Enter);
         assert_eq!(shown(&e)[1..3], ["", "Möhren säen bal[10, 12]"]);
+        // An arrow key is never spent on what nobody sees.
+        e.set_caret(e.text.find("bal").unwrap() + 3);
+        press(&mut e, Key::Right);
+        assert!(e.text[e.range().0..].starts_with("Neu"), "the next line");
+        press(&mut e, Key::Left);
+        press(&mut e, Key::Left);
+        assert!(e.text[e.range().0..].starts_with('l'));
         // When split, both halves keep the reference.
         caret(&mut e, " säen");
         press(&mut e, Key::Enter);
