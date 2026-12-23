@@ -197,6 +197,11 @@ pub struct Live {
 }
 
 impl Open {
+    pub fn save_soon(&mut self, tx: &mut Tx) {
+        self.save_at = Some(tx.clock() + SAVE_SECONDS);
+        tx.wake_at(tx.clock() + SAVE_SECONDS);
+    }
+
     pub fn new(id: String, target: Option<i64>, title: &str) -> Self {
         static VISITS: AtomicU64 = AtomicU64::new(0);
         let edits = VISITS.fetch_add(1, Ordering::Relaxed) << 32;
@@ -607,13 +612,13 @@ impl State {
         if let Some(open) = &mut self.open {
             // Nothing that arrives first is behind, as what was typed until then is added to it.
             open.edits += u64::from(open.loaded);
-            open.save_at = Some(tx.clock() + SAVE_SECONDS);
-            tx.wake_at(tx.clock() + SAVE_SECONDS);
+            open.save_soon(tx);
         }
     }
 
     /// Sends unsaved changes to the writer.
     pub fn save(&mut self) {
+        self.save_steps();
         let Some(open) = &mut self.open else { return };
         open.save_at = None;
         let title = std::mem::take(&mut open.title_changed).then(|| open.title.text.clone());

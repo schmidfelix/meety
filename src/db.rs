@@ -432,6 +432,11 @@ const MIGRATIONS: &[&str] = &[
     -- The wish for a run still to come, '' for none. NULL: that of the version on the page.
     ALTER TABLE summaries ADD COLUMN asked TEXT;
 ",
+    "
+    -- JSON: the event of the meeting at that time and the suggestion as the user changed it. \"content\" stays what was
+    -- suggested until it is done.
+    ALTER TABLE actions ADD COLUMN edited TEXT;
+",
 ];
 
 /// A meeting as it comes from the source.
@@ -917,11 +922,12 @@ pub const SPOKEN: &str = "(SELECT s.meeting_id, s.seq, s.source, s.start_ms, s.t
         AND l.start_ms = s.start_ms AND l.end_ms = s.end_ms)";
 
 /// The suggestions that still hold. What rests on another transcript may be about something the user removed. One without
-/// a source is from a chat and was asked for, so it only goes with a removed passage, which a state names after a space.
+/// a source is from a chat and was asked for, and one the user has worked on is theirs, so these only go with a removed
+/// passage, which a state names after a space.
 pub fn holds() -> String {
     let removed = |state: &str| format!("substr({state}, instr({state} || ' ', ' '))");
     format!(
-        "(CASE WHEN sources = '[]' THEN {} IS {} ELSE state IS {TRANSCRIPT_STATE} END)",
+        "(CASE WHEN sources = '[]' OR actions.edited IS NOT NULL THEN {} IS {} ELSE state IS {TRANSCRIPT_STATE} END)",
         removed("state"),
         removed(TRANSCRIPT_STATE)
     )

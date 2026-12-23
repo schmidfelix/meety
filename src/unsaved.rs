@@ -13,7 +13,7 @@ use rusqlite::Connection;
 use crate::db::{self, Result};
 use crate::filing::{self, Field};
 use crate::ui::State;
-use crate::{jobs, live};
+use crate::{actions, jobs, live};
 
 /// Tries again this long after a failed write.
 const RETRY_SECONDS: f64 = 5.0;
@@ -24,6 +24,8 @@ pub enum Place {
     Title(String),
     Summary(String),
     Notes(String),
+    /// A next step of this meeting as the user changed it, see `actions::Edited`.
+    Step(String, i64),
     /// Key of a setting; without a value it returns to the default.
     Setting(&'static str),
     /// Of the folder with this id.
@@ -60,7 +62,7 @@ impl Unsaved {
     /// Everything about these meetings.
     pub fn about(&self, ids: &[String]) -> Vec<(Place, Option<String>)> {
         let mine = |place: &Place| match place {
-            Place::Title(id) | Place::Summary(id) | Place::Notes(id) => ids.contains(id),
+            Place::Title(id) | Place::Summary(id) | Place::Notes(id) | Place::Step(id, _) => ids.contains(id),
             Place::Setting(_) | Place::Folder(..) => false,
         };
         self.changes.iter().filter(|(place, _)| mine(place)).map(|(p, c)| (p.clone(), c.value.clone())).collect()
@@ -96,6 +98,7 @@ pub fn write(conn: &mut Connection, place: &Place, value: Option<&str>) -> Resul
         Place::Title(id) => db::rename_meeting(conn, id, value.unwrap_or_default()),
         Place::Summary(id) => db::save_summary(conn, id, value.unwrap_or_default()),
         Place::Notes(id) => live::save_notes(conn, id, value.unwrap_or_default()),
+        Place::Step(_, id) => actions::save_edited(conn, *id, value.unwrap_or_default()),
         Place::Setting(key) => db::set_setting(conn, key, value),
         Place::Folder(id, field) => filing::set_field(conn, *id, *field, value),
     }
@@ -262,6 +265,7 @@ pub fn notice(s: &State, k: &Kit) -> Option<El> {
         Place::Title(id) => format!("The title of “{}”", title(id)),
         Place::Summary(id) => format!("Your text in “{}”", title(id)),
         Place::Notes(_) => "Your notes".into(),
+        Place::Step(id, _) => format!("Your changes to a next step of “{}”", title(id)),
         Place::Setting(_) => "Your settings".into(),
         Place::Folder(..) => "What you changed about the folder".into(),
     };

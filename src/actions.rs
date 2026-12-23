@@ -172,7 +172,7 @@ impl Draft {
         }
     }
 
-    fn title(&self) -> &str {
+    pub fn title(&self) -> &str {
         match self {
             Draft::Block { title, .. } | Draft::Reminder { title, .. } => title,
             Draft::Mail { subject, .. } => subject,
@@ -180,10 +180,29 @@ impl Draft {
     }
 }
 
+/// The suggestion as the user changed it, after the event of the meeting whose guests it was for.
+pub type Edited = (Option<String>, Draft);
+
+/// SQL: what a new answer of the AI replaces. One without a source is from `add_mail`: the user asked for it.
+pub const REPLACED: &str = "status = 'open' AND sources <> '[]' AND edited IS NULL";
+
+/// SQL: the lines it rests on. Their numbers say nothing in notes or another transcript.
+fn sources() -> String {
+    format!(
+        "CASE WHEN state IS {} AND NOT (SELECT from_notes FROM meetings WHERE id = meeting_id) THEN sources
+             ELSE '[]' END",
+        db::TRANSCRIPT_STATE
+    )
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Action {
     pub id: i64,
+    /// As it was suggested, to find its task.
+    pub title: String,
     pub draft: Draft,
+    /// Changed by the user, for the event the meeting still has.
+    pub edited: bool,
     /// Links to the lines it rests on as in the answers of a chat, and their time; at least one.
     pub sources: Vec<(String, i64)>,
     pub done: bool,
@@ -353,8 +372,7 @@ pub fn suggest(conn: &mut Connection, ask: &Ask, id: &str, now: i64) -> Result<(
         db::TRANSCRIPT_STATE
     );
     if tx.execute(&sql, [id, &state])? > 0 {
-        // One without a source is from `add_mail`: the user asked for it.
-        tx.execute("DELETE FROM actions WHERE meeting_id = ?1 AND status = 'open' AND sources <> '[]'", [id])?;
+        tx.execute(&format!("DELETE FROM actions WHERE meeting_id = ?1 AND {REPLACED}"), [id])?;
         trash::replaced(&tx, id)?;
         for (draft, sources) in found.iter().take(MAX_ACTIONS) {
             tx.execute(
@@ -379,9 +397,11 @@ struct Handled {
     sources: Vec<Line>,
 }
 
+/// Also what the user is working on: it stays, so it is not suggested again.
 fn handled(conn: &Connection, meeting: &str) -> Result<Vec<Handled>> {
-    let mut q =
-        conn.prepare("SELECT kind, content, sources FROM actions WHERE meeting_id = ?1 AND status <> 'open'")?;
+    let mut q = conn.prepare(
+        "SELECT kind, content, sources FROM actions WHERE meeting_id = ?1 AND (status <> 'open' OR edited IS NOT NULL)",
+    )?;
     let rows = q.query_map([meeting], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
     let rows: Vec<(String, Option<String>, String)> = rows.collect::<rusqlite::Result<_>>()?;
     let read = |(kind, content, sources): (String, Option<String>, String)| {
@@ -914,27 +934,30 @@ pub fn list(conn: &Connection, planner: &Planner, meeting: &str, now: i64) -> Re
         _ => State::NotAsked,
     };
     let mut q = conn.prepare(&format!(
-        "SELECT id, content, CASE WHEN (SELECT from_notes FROM meetings WHERE id = meeting_id) THEN '[]'
-             ELSE sources END, status = 'done' FROM actions
+        "SELECT id, content, {}, status = 'done', edited FROM actions
          WHERE meeting_id = ?1 AND status <> 'dismissed' AND content IS NOT NULL AND {} ORDER BY id",
+        sources(),
         db::holds()
     ))?;
-    let rows = q.query_map([meeting], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
-    let rows: Vec<(i64, String, String, bool)> = rows.collect::<rusqlite::Result<_>>()?;
+    let rows = q.query_map([meeting], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?;
+    let rows: Vec<(i64, String, String, bool, Option<String>)> = rows.collect::<rusqlite::Result<_>>()?;
     let mut actions = Vec::new();
-    for (id, content, sources, done) in rows {
+    for (id, content, sources, done, edited) in rows {
         let sources: Vec<Line> = serde_json::from_str(&sources)?;
         let sources = sources.into_iter().map(|(seq, ms)| (format!("meety:{meeting}/{seq}"), ms)).collect();
-        actions.push(Action { id, draft: serde_json::from_str(&content)?, sources, done });
+        let suggested: Draft = serde_json::from_str(&content)?;
+        let title = suggested.title().to_owned();
+        let edited: Option<Edited> = edited.filter(|_| !done).map(|e| serde_json::from_str(&e)).transpose()?;
+        let (event, draft) = edited.map_or((None, suggested), |(event, draft)| (Some(event), draft));
+        actions.push(Action { id, title, draft, edited: event == Some(m.event.clone()), sources, done });
     }
     fill_in(conn, planner, &m, &mut actions, now)?;
     Ok(List { state, actions })
 }
 
 /// What this suggestion is about, to find it among the tasks.
-pub fn about(draft: &Draft, version: i64, seqs: impl Iterator<Item = i64>) -> summary::Step {
-    let (Draft::Block { title, .. } | Draft::Reminder { title, .. } | Draft::Mail { subject: title, .. }) = draft;
-    summary::Step { title: title.clone(), version, seqs: seqs.collect() }
+pub fn about(title: &str, version: i64, seqs: impl Iterator<Item = i64>) -> summary::Step {
+    summary::Step { title: title.to_owned(), version, seqs: seqs.collect() }
 }
 
 /// Leaves out what the page hides: suggestions whose task is done. Only for the newest meetings, the list shows
@@ -944,14 +967,16 @@ pub fn count_open(conn: &Connection, meetings: &mut [Meeting]) -> Result<()> {
         let db::Summary { html: Some(html), translated, .. } = db::summary(conn, &m.id)? else { continue };
         let edit = summary::load(&html);
         let mut q = conn.prepare_cached(&format!(
-            "SELECT content, sources, (SELECT transcript_version FROM meetings WHERE id = ?1) FROM actions
+            "SELECT content, {}, (SELECT transcript_version FROM meetings WHERE id = ?1) FROM actions
              WHERE meeting_id = ?1 AND status = 'open' AND content IS NOT NULL AND {}",
+            self::sources(),
             db::holds()
         ))?;
         let rows = q.query_map([&m.id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
         for (content, sources, version) in rows.collect::<rusqlite::Result<Vec<(String, String, i64)>>>()? {
             let sources: Vec<Line> = serde_json::from_str(&sources)?;
-            let step = about(&serde_json::from_str(&content)?, version, sources.into_iter().map(|(seq, _)| seq));
+            let suggested: Draft = serde_json::from_str(&content)?;
+            let step = about(suggested.title(), version, sources.into_iter().map(|(seq, _)| seq));
             m.steps -= summary::task_for(&edit, &step, translated).is_some_and(|(task, _)| task.done) as usize;
         }
     }
@@ -979,6 +1004,7 @@ fn fill_in(conn: &Connection, planner: &Planner, m: &Meeting, actions: &mut [Act
     let selected = [0, 1].map(|i| places[i].as_ref().and_then(|p| preselected(conn, p, i == 1)));
     let mut times = Times { conn, work: WorkHours::load(conn)?, busy: taken.unwrap_or_default(), now, chosen: None };
     let mut event: Option<Option<Event>> = None;
+    let today = date(conn, now)?;
     for action in actions.iter_mut().filter(|a| !a.done) {
         let kind = usize::from(action.draft.kind() == "reminder");
         if let Draft::Block { calendar, own_calendar, .. } | Draft::Reminder { calendar, own_calendar, .. } =
@@ -992,8 +1018,9 @@ fn fill_in(conn: &Connection, planner: &Planner, m: &Meeting, actions: &mut [Act
         }
         match &mut action.draft {
             Draft::Block { start_ms, by_hand, day, minutes, from, until, .. } => {
-                // One from before an undo stays, unless it has passed.
-                if has_calendar && start_ms.is_none_or(|s| s < now) {
+                // One from before an undo stays, unless it has passed. So does a day the user chose that is full.
+                let full = || day.as_ref().is_some_and(|d| *d >= today);
+                if has_calendar && start_ms.map_or(!full(), |s| s < now) {
                     *start_ms = times.free(from.as_deref(), until.as_deref(), *minutes)?;
                     (*by_hand, *day) = (false, None);
                 }
@@ -1006,7 +1033,7 @@ fn fill_in(conn: &Connection, planner: &Planner, m: &Meeting, actions: &mut [Act
             }
             Draft::Mail { to, .. } => {
                 // The meeting may belong to another event by now, so only its guests, with addresses from there. What
-                // the user typed before an undo goes as well.
+                // the user typed for another one goes as well.
                 let guest = |r: &Recipient| m.attendees.iter().find(|g| **g == r.name || filing::guest(g).0 == r.name);
                 let event = event.get_or_insert_with(|| {
                     let id = m.event.as_ref()?;
@@ -1014,7 +1041,15 @@ fn fill_in(conn: &Connection, planner: &Planner, m: &Meeting, actions: &mut [Act
                     events.into_iter().find(|e| e.is(id))
                 });
                 let of = |g: &String| Recipient { name: filing::guest(g).0, email: email(g, event.as_ref()) };
-                *to = to.iter().filter_map(guest).map(of).collect();
+                let fresh: Vec<Recipient> = to.iter().filter_map(guest).map(of).collect();
+                if !action.edited {
+                    *to = fresh;
+                } else {
+                    // Only an address nobody knew when the user wrote.
+                    for r in to.iter_mut().filter(|r| r.email.is_none()) {
+                        r.email = fresh.iter().find(|f| f.name == r.name).and_then(|f| f.email.clone());
+                    }
+                }
             }
             _ => {}
         }
@@ -1155,6 +1190,12 @@ pub fn undo(conn: &Connection, planner: &Planner, id: i64) -> Result<()> {
         }
     }
     conn.execute("UPDATE actions SET status = 'open', created = NULL WHERE id = ?1", [id])?;
+    Ok(())
+}
+
+/// As JSON of `Edited`. Whether it is still open does not matter: only then does anybody read it, also after an undo.
+pub fn save_edited(conn: &Connection, id: i64, edited: &str) -> Result<()> {
+    conn.execute("UPDATE actions SET edited = ?2 WHERE id = ?1 AND content IS NOT NULL", params![id, edited])?;
     Ok(())
 }
 
@@ -1760,6 +1801,40 @@ mod tests {
         dismiss(&s.conn, first[1].id, false).unwrap();
         assert_eq!(s.list().actions.len(), 4);
         assert!(accept(&s.conn, &s.planner, first[2].id, &first[2].draft, s.now).is_err(), "replaced meanwhile");
+    }
+
+    #[test]
+    fn what_the_user_works_on_stays_when_the_ai_looks_again() {
+        let mut s = setup("actions-edited");
+        s.run(&*answer(ANSWER));
+        let first = s.list().actions.remove(0);
+        let Draft::Block { minutes, .. } = first.draft.clone() else { panic!() };
+        let mut mine = first.draft.clone();
+        if let Draft::Block { title, .. } = &mut mine {
+            *title = "SECRET".into();
+        }
+        let edited: Edited = (None, mine);
+        save_edited(&s.conn, first.id, &serde_json::to_string(&edited).unwrap()).unwrap();
+        request(&s.conn, "m").unwrap();
+        s.run(&|r: &Checked, _: &AtomicBool, _: &mut dyn FnMut(ai::Event)| {
+            assert!(r.input.contains("- block: Write offer\n") && !r.input.contains("SECRET"), "{}", r.input);
+            Ok(ANSWER.into())
+        });
+        let blocks = |s: &Setup| -> Vec<_> {
+            let all = s.list().actions.into_iter();
+            all.filter(|a| a.draft.kind() == "block").map(|a| (a.id, a.title, a.draft)).collect()
+        };
+        let there = blocks(&s);
+        assert!(
+            matches!(&there[..], [(id, about, Draft::Block { title, minutes: m, .. })]
+            if *id == first.id && about == "Write offer" && title == "SECRET" && *m == minutes),
+            "{there:?}"
+        );
+
+        // Another transcript: no longer the lines, but still the work.
+        s.conn.execute("UPDATE meetings SET transcript_version = transcript_version + 1", []).unwrap();
+        let left = s.list().actions;
+        assert!(left.len() == 1 && left[0].id == first.id && left[0].sources.is_empty(), "{left:?}");
     }
 
     #[test]

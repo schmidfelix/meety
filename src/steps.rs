@@ -15,6 +15,7 @@ use crate::manage::{Note, Revert, pressed_chip, short_day, small};
 use crate::settings::Area;
 use crate::summary;
 use crate::ui::{State, card, clock, duration};
+use crate::unsaved::Place;
 
 const FIELD: &str = "step-field";
 const MINUTES: [i64; 6] = [15, 30, 45, 60, 90, 120];
@@ -63,6 +64,8 @@ struct Card {
     shown: Shown,
     /// The user changed something, so loading again must not take it back.
     changed: bool,
+    /// Not yet on its way to the database.
+    unsaved: bool,
     /// Being added.
     busy: bool,
     error: Option<String>,
@@ -435,14 +438,21 @@ struct Loaded {
     event: Option<String>,
 }
 
-fn load(conn: &Connection, planner: &Planner, meeting: &str) -> Result<Loaded> {
-    let list = actions::list(conn, planner, meeting, now())?;
+/// `unsaved`: what could not be written yet counts, not what the database has.
+fn load(conn: &Connection, planner: &Planner, meeting: &str, unsaved: Vec<(Place, Option<String>)>) -> Result<Loaded> {
+    let mut list = actions::list(conn, planner, meeting, now())?;
+    for (place, edited) in unsaved {
+        let of = |a: &&mut actions::Action| !a.done && place == Place::Step(meeting.to_owned(), a.id);
+        if let Some((action, edited)) = list.actions.iter_mut().find(of).zip(edited) {
+            action.draft = serde_json::from_str::<actions::Edited>(&edited)?.1;
+        }
+    }
     let sql = "SELECT event_id, transcript_version FROM meetings WHERE id = ?1";
     let found = conn.query_row(sql, [meeting], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
     let (event, version) = found.unwrap_or_default();
     let about = |a: &actions::Action| {
         let seqs = a.sources.iter().filter_map(|(link, _)| link.rsplit_once('/')?.1.parse().ok());
-        actions::about(&a.draft, version, seqs)
+        actions::about(&a.title, version, seqs)
     };
     let (done, open): (Vec<_>, Vec<_>) = list.actions.into_iter().partition(|a| a.done);
     let added = done.iter().map(|a| (about(a), glyph(&a.draft))).collect();
@@ -457,6 +467,7 @@ fn load(conn: &Connection, planner: &Planner, meeting: &str) -> Result<Loaded> {
             sources,
             shown,
             changed: false,
+            unsaved: false,
             busy: false,
             error: None,
         });
@@ -486,7 +497,8 @@ impl State {
         let (Some(open), Some(back)) = (&self.open, &self.back) else { return };
         let (id, edits) = (open.id.clone(), open.steps.edits);
         let (app, planner) = (back.app.clone(), back.planner.clone());
-        back.store.run(move |conn| match load(conn, &planner, &id) {
+        let unsaved = self.unsaved.about(std::slice::from_ref(&id));
+        back.store.run(move |conn| match load(conn, &planner, &id, unsaved) {
             Ok(new) => app.update(move |s: &mut State, tx: &mut Tx| {
                 let Some(open) = s.open.as_mut().filter(|o| o.id == id) else { return };
                 if open.steps.edits != edits {
@@ -580,6 +592,27 @@ impl State {
         true
     }
 
+    /// What the user changed stays, also when the page or the app closes.
+    pub fn save_steps(&mut self) {
+        let Some(open) = &mut self.open else { return };
+        let (meeting, event) = (open.id.clone(), open.steps.event.clone());
+        let unsaved = open
+            .steps
+            .cards
+            .iter_mut()
+            .filter_map(|c| std::mem::take(&mut c.unsaved).then(|| (c.id, c.shown.draft.clone())));
+        for (id, draft) in unsaved.collect::<Vec<_>>() {
+            self.keep_step(&meeting, id, (event.clone(), draft));
+        }
+    }
+
+    fn keep_step(&mut self, meeting: &str, id: i64, edited: actions::Edited) {
+        match serde_json::to_string(&edited) {
+            Ok(json) => self.keep(Place::Step(meeting.to_owned(), id), Some(json)),
+            Err(e) => eprintln!("Next steps: {e}"),
+        }
+    }
+
     fn step_card(&mut self, id: i64) -> Option<&mut Card> {
         self.open.as_mut()?.steps.cards.iter_mut().find(|c| c.id == id)
     }
@@ -642,12 +675,13 @@ impl State {
         let back = self.back.as_ref().map(|b| (b.app.clone(), b.planner.clone()));
         let Some(card) = self.step_card(id) else { return };
         (card.changed, card.error) = (true, None);
+        card.unsaved = matches!(choice, Choice::Title(_) | Choice::Calendar(_));
         let (day, change) = match choice {
             Choice::Title(new) => {
                 if let Draft::Block { title, .. } | Draft::Reminder { title, .. } = &mut card.shown.draft {
                     *title = new;
                 }
-                return;
+                return self.save_steps();
             }
             Choice::Calendar(new) => {
                 if let Draft::Block { calendar, own_calendar, .. } | Draft::Reminder { calendar, own_calendar, .. } =
@@ -656,14 +690,15 @@ impl State {
                     // Only here, the setting stays.
                     (*calendar, *own_calendar) = (Some(new), true);
                 }
-                return;
+                return self.save_steps();
             }
             Choice::Change(change) => (None, change),
             Choice::At(day, minutes) => (Some(day), Change::Time(minutes)),
         };
         // Nothing can be added until the time is known.
         card.busy = true;
-        let (draft, meeting) = (card.shown.draft.clone(), self.open.as_ref().map(|o| o.id.clone()));
+        let draft = card.shown.draft.clone();
+        let Some((meeting, event)) = self.open.as_ref().map(|o| (o.id.clone(), o.steps.event.clone())) else { return };
         let (Some((app, planner)), Some(back)) = (back, &self.back) else { return };
         back.store.run(move |conn| {
             let change = match (change, day) {
@@ -674,9 +709,13 @@ impl State {
             let expected = !matches!(change, Ok(Change::Minutes(_)));
             let new = change.and_then(|c| shown(conn, &planner, &draft, &others, Some(c))).map_err(|e| e.to_string());
             app.update(move |s: &mut State, tx: &mut Tx| {
-                if s.open.as_ref().map(|o| &o.id) != meeting.as_ref() {
-                    return;
+                // Also if the user has left the page meanwhile.
+                if let Ok(new) = &new {
+                    s.keep_step(&meeting, id, (event, new.draft.clone()));
                 }
+                let Some(open) = s.open.as_mut().filter(|o| o.id == meeting) else { return };
+                // On another visit, what is on its way does not know it yet.
+                open.steps.edits += 1;
                 tx.instant();
                 let Some(card) = s.step_card(id) else { return };
                 card.busy = false;
@@ -798,6 +837,8 @@ impl State {
 
     fn dismiss_step(&mut self, id: i64, tx: &mut Tx) {
         tx.instant();
+        // For undo.
+        self.save_steps();
         self.remove_step(id, tx);
         self.change(
             move |conn| actions::dismiss(conn, id, true),
@@ -835,7 +876,7 @@ impl State {
     }
 
     /// The card takes over what was written, so that nothing is lost when the text closes.
-    fn mail_changed(&mut self) {
+    fn mail_changed(&mut self, tx: &mut Tx) {
         let Some(open) = &mut self.open else { return };
         let Some(Overlay::Mail(mail)) = &mut open.overlay else { return };
         mail.error = None;
@@ -852,11 +893,13 @@ impl State {
             .chain(known.iter().filter(|r| r.email.is_none()).cloned())
             .collect();
         (*subject, *body) = (mail.subject.text.clone(), mail.body.text.clone());
-        card.changed = true;
+        (card.changed, card.unsaved) = (true, true);
+        open.save_soon(tx);
     }
 
     fn mail_done(&mut self, opens: bool, tx: &mut Tx) {
-        self.mail_changed();
+        self.mail_changed(tx);
+        self.save_steps();
         let Some(Overlay::Mail(mail)) = self.open.as_mut().and_then(|o| o.overlay.as_mut()) else { return };
         tx.instant();
         let wrong = mail.to.text.split([',', ';', ' ', '\n']).find(|a| !a.is_empty() && !actions::is_address(a));
@@ -1224,7 +1267,7 @@ pub fn mail_view(s: &State, open: &Open, m: &Mail, k: &Kit, glass: bool, layer: 
             .placeholder(hint)
             .width(None)
             .on_edit_opt(move |s: &mut State| field(s, of))
-            .on_change(|s: &mut State, _: &mut Tx| s.mail_changed())
+            .on_change(|s: &mut State, tx: &mut Tx| s.mail_changed(tx))
             .build(k)
             .key(format!("mail-{}", label.to_lowercase()));
         let name = text(label).font(k.ty.ui).color(k.c.text_muted).w(56.0);
@@ -1238,7 +1281,7 @@ pub fn mail_view(s: &State, open: &Open, m: &Mail, k: &Kit, glass: bool, layer: 
         .scroll_bar(true)
         .label("Text")
         .on_edit_opt(|s: &mut State| field(s, |m| &mut m.body))
-        .on_change(|s: &mut State, _: &mut Tx| s.mail_changed())
+        .on_change(|s: &mut State, tx: &mut Tx| s.mail_changed(tx))
         .build(k)
         .key("mail-body");
     let missing: Vec<&str> = match open.steps.card(m.id).map(|c| &c.shown.draft) {
@@ -1530,6 +1573,98 @@ pub mod tests {
         assert_eq!(cards(&rt.state).len(), 2);
     }
 
+    /// Closes the page and opens it again.
+    fn reopen(rt: &mut Runtime<State>, count: usize) {
+        rt.update(|s, tx| {
+            s.close();
+            s.open("m1".into(), None, tx);
+        });
+        wait(rt, |s| cards(s).len() == count);
+        rt.frame(1.0 / 60.0);
+    }
+
+    fn mail(rt: &Runtime<State>) -> (String, String) {
+        let card = cards(&rt.state).iter().find(|c| c.id == 3).unwrap();
+        let Draft::Mail { body, .. } = &card.shown.draft else { panic!() };
+        (addresses(&card.shown.draft), body.clone())
+    }
+
+    fn write_mail(rt: &mut Runtime<State>, to: &'static str, body: &'static str) {
+        rt.update(|s, tx| {
+            s.review_mail(3, tx);
+            let Some(Overlay::Mail(m)) = &mut s.open.as_mut().unwrap().overlay else { panic!() };
+            (m.to, m.body) = (TextEdit::new(to), TextEdit::new(body));
+            s.mail_changed(tx);
+            detail::close_overlay(s, tx);
+        });
+    }
+
+    #[test]
+    fn what_the_user_changed_on_a_card_outlives_the_page() {
+        let (mut rt, dir, _say) = setup("steps-kept");
+        let conn = db::open(&dir).unwrap();
+        let mine = ("ben@example.com".to_owned(), "Mine".to_owned());
+        write_mail(&mut rt, "ben@example.com", "Mine");
+        enter(&mut rt, "step-1-minutes", "35");
+        enter(&mut rt, "step-2-title", " again");
+        let before = |rt: &Runtime<State>| {
+            cards(&rt.state).iter().map(|c| (c.shown.draft.clone(), c.about.title.clone())).collect::<Vec<_>>()
+        };
+        let all = before(&rt);
+        assert_eq!(title(&all[1].0), "Call Ben again");
+        assert!(matches!(all[0].0, Draft::Block { minutes: 35, .. }));
+        reopen(&mut rt, 3);
+        assert_eq!(before(&rt), all, "with the task each is about");
+        assert_eq!(mail(&rt), mine);
+
+        // A full day the user chose is no value to replace either.
+        let day = cards(&rt.state)[0].shown.date.clone();
+        let full = "UPDATE actions SET edited = json_set(edited, '$[1].start_ms', NULL, '$[1].day', ?1,
+                        '$[1].minutes', 1440) WHERE id = 1";
+        conn.execute(full, [&day]).unwrap();
+        reopen(&mut rt, 3);
+        assert!(cards(&rt.state)[0].shown.date == day && !cards(&rt.state)[0].shown.is_complete());
+
+        // Quitting does not wait for the pause in typing.
+        write_mail(&mut rt, "ben@example.com", "Mine too");
+        rt.update(|s, _| assert!(s.settle()));
+        let saved: String = conn.query_row("SELECT edited FROM actions WHERE id = 3", [], |r| r.get(0)).unwrap();
+        assert!(saved.contains("Mine too"));
+
+        // What was typed last is back after undo.
+        write_mail(&mut rt, "ben@example.com", "Mine");
+        rt.update(|s, tx| s.dismiss_step(3, tx));
+        reopen(&mut rt, 2);
+        rt.update(|s, _| s.undo_step(3, false));
+        wait(&mut rt, |s| cards(s).len() == 3);
+        assert_eq!(mail(&rt), mine);
+
+        // Never to the guests of another event, but the text stays.
+        conn.execute("UPDATE meetings SET event_id = 'other' WHERE id = 'm1'", []).unwrap();
+        reopen(&mut rt, 3);
+        assert_eq!(mail(&rt), (String::new(), "Mine".into()));
+    }
+
+    #[test]
+    fn a_mail_that_cant_be_saved_is_kept_and_tried_again() {
+        let (mut rt, dir, _say) = setup("steps-unsaved");
+        let conn = db::open(&dir).unwrap();
+        let fail = "CREATE TRIGGER full BEFORE UPDATE ON actions BEGIN SELECT RAISE(ABORT, 'disk full'); END;";
+        conn.execute_batch(fail).unwrap();
+        write_mail(&mut rt, "", "Mine");
+        reopen(&mut rt, 3);
+        assert_eq!(mail(&rt).1, "Mine");
+        wait(&mut rt, |s| s.unsaved.value(&Place::Step("m1".into(), 3)).is_some());
+        assert!(rt.find("unsaved").is_some());
+        conn.execute_batch("DROP TRIGGER full").unwrap();
+        for _ in 0..400 {
+            rt.frame(1.0 / 60.0);
+        }
+        wait(&mut rt, |s| s.unsaved.value(&Place::Step("m1".into(), 3)).is_none());
+        reopen(&mut rt, 3);
+        assert_eq!(mail(&rt).1, "Mine");
+    }
+
     #[test]
     fn loading_again_keeps_what_was_written_and_why_it_failed() {
         let (mut rt, _dir, _say) = setup("steps-error-race");
@@ -1538,7 +1673,7 @@ pub mod tests {
             s.review_mail(3, tx);
             let Some(Overlay::Mail(m)) = &mut s.open.as_mut().unwrap().overlay else { panic!() };
             m.body = TextEdit::new("Hello");
-            s.mail_changed();
+            s.mail_changed(tx);
         });
         for _ in 0..2 {
             settle(&mut rt);

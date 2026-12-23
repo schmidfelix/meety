@@ -15,7 +15,7 @@ use crate::jobs::Wanted;
 use crate::manage::{self, Note, Revert};
 use crate::ui::State;
 use crate::unsaved::Place;
-use crate::{ai, chat, filing, gate, live, moment, summary, trash};
+use crate::{actions, ai, chat, filing, gate, live, moment, summary, trash};
 
 /// Speaker of what was written before the meeting.
 pub const PREPARED: &str = "Prepared";
@@ -233,8 +233,8 @@ pub fn join(conn: &mut Connection, id: &str, recording: &str, batch: i64) -> Res
         params![id, recording, all.join("\n"), !worthwhile],
     )?;
 
-    // Suggestions nobody has decided about rest on the notes alone. The others are not made again.
-    tx.execute("DELETE FROM actions WHERE meeting_id = ?1 AND status = 'open' AND sources <> '[]'", [id])?;
+    // Suggestions nobody has decided about or worked on rest on the notes alone. The others are not made again.
+    tx.execute(&format!("DELETE FROM actions WHERE meeting_id = ?1 AND {}", actions::REPLACED), [id])?;
     tx.execute("UPDATE actions SET meeting_id = ?2, sources = '[]' WHERE meeting_id = ?1", [id, recording])?;
     tx.execute("UPDATE OR IGNORE suggestions SET meeting_id = ?2 WHERE meeting_id = ?1", [id, recording])?;
 

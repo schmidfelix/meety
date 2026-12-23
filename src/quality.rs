@@ -572,7 +572,8 @@ fn live_wish() {
             let rows = q.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get(2)?))).unwrap();
             let step = |(content, sources, version): (String, String, i64)| {
                 let sources: Vec<(i64, i64)> = serde_json::from_str(&sources).unwrap();
-                actions::about(&serde_json::from_str(&content).unwrap(), version, sources.into_iter().map(|s| s.0))
+                let draft: actions::Draft = serde_json::from_str(&content).unwrap();
+                actions::about(draft.title(), version, sources.into_iter().map(|s| s.0))
             };
             rows.map(|r| {
                 let step = step(r.unwrap());

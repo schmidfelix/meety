@@ -371,7 +371,10 @@ pub fn purge(conn: &mut Connection, batch: Option<i64>) -> Result<()> {
              AND (r.meeting_id, r.start_ms, r.end_ms) = (meet_lines.meeting_id, meet_lines.start_ms, meet_lines.end_ms))
          AND meeting_id NOT IN (SELECT json_extract(row, '$.id') FROM trash WHERE tbl = 'passage')";
     let stale = tx.execute(&format!("DELETE FROM actions WHERE status = 'open' AND {differs}"), [])?
-        + tx.execute(&format!("UPDATE actions SET content = NULL WHERE content IS NOT NULL AND {differs}"), [])?
+        + tx.execute(
+            &format!("UPDATE actions SET content = NULL, edited = NULL WHERE content IS NOT NULL AND {differs}"),
+            [],
+        )?
         + tx.execute(unsaid, [])?
         + tx.execute(unheard, [])?;
     voices::forget_old(&tx)?;
