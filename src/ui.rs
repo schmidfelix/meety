@@ -219,7 +219,7 @@ const LIGHT: Colors = Colors {
     window: "#f5f1f0",
     card: "#ffffff",
     text: "#241b1a",
-    muted: "#6e6160",
+    muted: "#6b5e5d",
     line: "#ece4e3",
     border: "#e0d5d3",
     fill: "#f6efee",
@@ -236,7 +236,7 @@ const DARK: Colors = Colors {
     window: "#292222",
     card: "#1c1818",
     text: "#f3eceb",
-    muted: "#afa3a1",
+    muted: "#b4a8a6",
     line: "#362e2d",
     border: "#453b39",
     fill: "#2b2423",
@@ -1385,7 +1385,12 @@ fn hex_buttons(alone: bool, k: &Kit) -> [El; 2] {
 pub fn pressable(line: El, chosen: bool, k: &Kit) -> El {
     let line =
         k.focus_ring(k.interactive(line.role("button").focusable(true)), 2.0, 0.0).radius(10.0).px(10.0).mx(-10.0);
-    if chosen { line.fill(k.c.pressed) } else { line }
+    if chosen { self::chosen(line, k.c.pressed) } else { line }
+}
+
+/// Surface of what is chosen. Muted text can just be read on it, so the pointer does not darken it further.
+pub fn chosen(line: El, fill: Color) -> El {
+    line.fill(fill).hover(Color::TRANSPARENT)
 }
 
 fn meeting_row(m: &Meeting, chosen: bool, folder: Option<El>, axis: Axis, k: &Kit) -> El {
@@ -1438,7 +1443,7 @@ pub fn list_row(
     let line = if axis.low { line.py(4.0) } else { line.pt(6.0).pb(7.0) };
     let line = line.child(names).children(folder.map(|f| f.ml(14.0)));
     let line = k.focus_ring(k.interactive(line.role("button").focusable(true)), 2.0, -2.0);
-    if chosen { line.fill(k.c.layer_03.alpha(0.8)) } else { line }
+    if chosen { self::chosen(line, k.c.layer_03.alpha(0.8)) } else { line }
 }
 
 /// For the title search: case and umlauts do not matter.

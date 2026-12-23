@@ -21,7 +21,7 @@ use crate::gate::{self, What};
 use crate::questions::Question;
 use crate::settings::Area;
 use crate::summary::TaskKey;
-use crate::ui::{Axis, BODY, QUICK, State, duration, fold, pressable, row_kit, row_label};
+use crate::ui::{self, Axis, BODY, QUICK, State, duration, fold, pressable, row_kit, row_label};
 use crate::{from_notes, live, names, notice, prep, record, search, spelling, steps, suggest, trash, unsaved, voices};
 
 const FOLDER_FIELD: &str = "folder-name";
@@ -2161,7 +2161,7 @@ fn picker_view(s: &State, p: &Picker, k: &Rc<Kit>, glass: bool, layer: &mut Vec<
             .children(item.checked.then(|| icon(&glyphs::CHECK, 14.0).color(k.c.text_accent)))
             .on_press(move |s: &mut State, tx: &mut Tx| s.act(act.clone(), tx));
         let line = k.interactive(line);
-        list = list.child(if i == cursor { line.fill(k.c.pressed) } else { line });
+        list = list.child(if i == cursor { ui::chosen(line, k.c.pressed) } else { line });
     }
     let writing = s.open.as_ref().is_some_and(|o| o.doc.focused);
     let mut popover = detail::popover("picker", label, k, glass)

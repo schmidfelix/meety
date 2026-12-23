@@ -15,7 +15,7 @@ use crate::lines::{INDENT, above_heading};
 use crate::manage::{Note, Revert, pressed_chip, short_day, small};
 use crate::settings::Area;
 use crate::summary::{self, Source};
-use crate::ui::{Axis, HEADING, State, TIME, clock, duration};
+use crate::ui::{self, Axis, HEADING, State, TIME, clock, duration};
 use crate::unsaved::Place;
 
 const FIELD: &str = "step-field";
@@ -1275,7 +1275,7 @@ pub fn value_view(open: &Open, e: &Editing, k: &Kit, glass: bool, layer: &mut Ve
         let line = line.preserve_focus_on_press(true).key(format!("step-option-{i}"));
         let line = line.child(text(name).font(k.ty.ui).color(k.c.text_base).truncate().shrink());
         let line = k.interactive(line).on_press(move |s: &mut State, tx: &mut Tx| s.choose(id, choice.clone(), tx));
-        if i == e.cursor && !typing { line.fill(k.c.pressed) } else { line }
+        if i == e.cursor && !typing { ui::chosen(line, k.c.pressed) } else { line }
     });
     let list = col().w_full().role("listbox").children(rows.collect::<Vec<_>>());
     let keys = move |s: &mut State, ev: &KeyEvent, tx: &mut Tx| {

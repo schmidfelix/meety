@@ -8,7 +8,7 @@ use rune_kit::{Button, ButtonVariant, ControlSize, Kit, glyphs};
 use crate::briefing::{Point, Upcoming};
 use crate::calendar::{self, Event};
 use crate::detail::NOTES;
-use crate::ui::{Axis, BODY, EVENT, EVENT_NARROW, State, TIME, clock, tones, zone_kit};
+use crate::ui::{self, Axis, BODY, EVENT, EVENT_NARROW, State, TIME, clock, tones, zone_kit};
 use crate::{call, manage, record, summary};
 
 /// A window this low has no room for lists above what matters.
@@ -233,7 +233,7 @@ fn event(s: &State, u: &Upcoming, open: bool, now: bool, axis: Axis, k: &Kit) ->
     let line = axis.row(Some(time), if axis.narrow { 58.0 } else { 118.0 }).hover_group().min_h(least).py(py);
     let line = line.child(title).children(noted.map(|n| n.ml(8.0))).child(buttons.ml(12.0));
     let line = k.focus_ring(k.interactive(line.role("button").focusable(true)), 2.0, -2.0);
-    let line = if chosen { line.fill(k.c.pressed) } else { line };
+    let line = if chosen { ui::chosen(line, k.c.pressed) } else { line };
     let line = line.key(format!("event-{id}")).on_press(move |s: &mut State, tx: &mut Tx| s.open_event(&of, tx));
     let points = points(u).iter().enumerate().map(|(i, p)| point(s, u, i, p, axis.narrow, k));
     let quiet = k.c.text_muted.alpha(0.45);
