@@ -808,7 +808,7 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     if let Some((id, transcript)) = loaded {
         s.transcript_loaded(&id, transcript, tx);
     }
-    let changed = s.looked_inside(tx) | changed;
+    let changed = s.looked_inside(tx) | s.notice_format(tx) | changed;
     s.settings_tick(now);
     s.retry(now);
     s.tick(now) | s.copied_faded(now) | s.note_faded(now) | s.record_tick(tx) | s.listen_tick(tx) | changed

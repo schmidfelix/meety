@@ -6,7 +6,9 @@ use std::ops::Range;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use rune::{Block, Color, Cx, El, Icon, Key, KeyEvent, Mark, TextEdit, TextStyle, Tx, col, el, row, text, text_input};
+use rune::{
+    Block, Color, Cx, El, Icon, Key, KeyEvent, Mark, MarkRange, TextEdit, TextStyle, Tx, col, el, row, text, text_input,
+};
 use rune_kit::{
     Button, ButtonVariant, Callout, ControlSize, IconButton, IconButtonVariant, Kit, Placement, Popover, TextInput,
     glyphs, shell::toolbar_height,
@@ -136,6 +138,8 @@ pub struct Open {
     pub summary: Option<Answer<db::Summary>>,
     title_changed: bool,
     doc_changed: bool,
+    /// Marks and kinds of lines of `doc` as loaded or saved, see `State::notice_format`.
+    format: Format,
     save_at: Option<f64>,
     /// Counts edits and saves. Anything loaded that was requested before is outdated, also by an earlier visit.
     pub edits: u64,
@@ -184,6 +188,12 @@ pub enum Overlay {
     People,
 }
 
+type Format = (Vec<MarkRange>, Vec<Block>);
+
+fn format(doc: &TextEdit) -> Format {
+    (doc.marks().to_vec(), doc.blocks().to_vec())
+}
+
 /// The summary the AI is writing right now.
 pub struct Live {
     pub id: String,
@@ -229,6 +239,7 @@ impl Open {
             summary: None,
             title_changed: false,
             doc_changed: false,
+            format: format(&summary::load("")),
             save_at: None,
             edits,
             hover: None,
@@ -289,6 +300,10 @@ impl Open {
         } else {
             self.is_blank()
         }
+    }
+
+    fn reformatted(&self) -> bool {
+        !self.doc_changed && (self.doc.marks(), self.doc.blocks()) != (&*self.format.0, &*self.format.1)
     }
 
     /// The notes on disk have arrived. What was written here before goes below them.
@@ -381,12 +396,14 @@ impl State {
     /// Ticks a task or takes the tick off, whether its meeting is open or not. That is no change to the text, so the
     /// summary does not count as edited.
     pub fn tick_task(&mut self, id: &str, key: TaskKey, done: bool, tx: &mut Tx) {
+        self.notice_format(tx);
         if let Some(open) = self.open.as_mut().filter(|o| o.id == id && !o.notes) {
             summary::tick(&mut open.doc, key, done);
             // Goes along with the text that is about to be saved.
             if open.doc_changed {
                 return self.doc_edited(tx);
             }
+            open.format = format(&open.doc);
             open.edits += 1;
         }
         let place = Place::Summary(id.to_owned());
@@ -474,6 +491,7 @@ impl State {
         notes: Answer<Option<live::Notes>>,
         tx: &mut Tx,
     ) {
+        self.notice_format(tx);
         let title = self.meetings.iter().find(|m| m.id == id).map(|m| m.title.clone());
         // What could not be written yet counts, not what the database has.
         let unsaved = |place| self.unsaved.value(&place).cloned().flatten();
@@ -530,6 +548,7 @@ impl State {
             // Leave unchanged text alone: otherwise cursor and undo history would be gone.
             if summary::text_of(html) != open.doc.to_html() {
                 (open.doc, open.ai) = (summary::load(html), summary::ai_lines(html));
+                open.format = format(&open.doc);
                 (open.overlay, open.hover, open.lit) = (None, None, None);
                 open.quoted.clear();
             }
@@ -548,6 +567,7 @@ impl State {
         let (id, new) = (open.id.clone(), summary::to_html(&open.doc, &open.ai));
         // If the page stays after all, it all comes back from there, and nothing read before that counts.
         (open.doc, open.doc_changed) = (TextEdit::new(""), false);
+        open.format = format(&open.doc);
         open.edits += 1;
         let place = Place::Notes(id.clone());
         let below = move |old: &str| summary::text_of(old).to_owned() + &new;
@@ -598,6 +618,7 @@ impl State {
             let focused = open.doc.focused;
             (open.doc, open.doc_changed, open.loaded) = (TextEdit::new(""), false, false);
             open.doc.focused = focused;
+            open.format = format(&open.doc);
             return;
         };
         let blank = |html: &str| summary::plain(html).trim().is_empty();
@@ -607,6 +628,16 @@ impl State {
         let html = if blank(&below) { above.clone() } else { summary::text_of(&above).to_owned() + &below };
         open.ai.extend(summary::ai_lines(&above));
         open.rewrite(&html, open.id == recording);
+    }
+
+    /// Bold, indentation or a tick taken back with ⌘Z change no letter, and Rune only reports changed letters. Without
+    /// this they would not be saved, and the next load would undo them. Runs every frame. `true`: there was one.
+    pub fn notice_format(&mut self, tx: &mut Tx) -> bool {
+        let changed = self.open.as_ref().is_some_and(Open::reformatted);
+        if changed {
+            self.doc_edited(tx);
+        }
+        changed
     }
 
     pub fn doc_edited(&mut self, tx: &mut Tx) {
@@ -636,12 +667,16 @@ impl State {
         self.save_steps();
         let Some(open) = &mut self.open else { return };
         open.save_at = None;
+        open.doc_changed |= open.reformatted();
         let title = std::mem::take(&mut open.title_changed).then(|| open.title.text.clone());
         // Until all is loaded, it would replace what it does not know, see `take_in`.
         let html =
             (open.loaded && std::mem::take(&mut open.doc_changed)).then(|| summary::to_html(&open.doc, &open.ai));
         if title.is_none() && html.is_none() {
             return;
+        }
+        if html.is_some() {
+            open.format = format(&open.doc);
         }
         // Whatever is still being loaded does not know this change.
         open.edits += 1;
@@ -1648,6 +1683,7 @@ mod tests {
     use super::*;
     use crate::manage::Tick;
     use crate::ui::tests::{opened, wait, write};
+    use rune::Mods;
 
     const TWO: &str = "<h3>To-dos</h3>\
         <p><span data-pill=\"todo\">\u{2060}</span>Me: write the offer</p>\
@@ -1697,5 +1733,68 @@ mod tests {
         wait(&mut rt, |s| s.unsaved.value(&Place::Summary("m1".into())).is_none());
         assert!(html().contains("New ") && done() == [true, true]);
         assert!(db::summary(&conn, "m1").unwrap().edited);
+    }
+
+    #[test]
+    fn a_change_of_no_letter_is_saved_and_survives_a_reload() {
+        const LIST: &str = "<ul><li>One</li><li></li></ul><p><span data-pill=\"todo\">\u{2060}</span>Me: write</p>";
+        let cmd = |key| KeyEvent { key: Key::Command(key), mods: Mods { cmd: true, ..Default::default() } };
+        let plain = |key| KeyEvent { key, mods: Default::default() };
+        // The last one takes back a tick.
+        let keys = [cmd('b'), cmd('i'), plain(Key::Tab), plain(Key::Backspace), plain(Key::Enter), cmd('z')];
+        for (i, key) in keys.into_iter().enumerate() {
+            let (mut rt, dir, _say) = opened(&format!("format-{i}"), "Text");
+            let conn = db::open(&dir).unwrap();
+            conn.execute("UPDATE summaries SET html = ?1 || '<!--ki:-->' WHERE meeting_id = 'm1'", [LIST]).unwrap();
+            rt.update(|s, _| s.reload());
+            wait(&mut rt, |s| s.open.as_ref().is_some_and(|o| o.doc.text.contains("write")));
+            rt.update(|_, tx| tx.focus(DOC, false));
+            rt.frame(1.0 / 60.0);
+            let (ticked, empty) = (key == cmd('z'), matches!(key.key, Key::Backspace | Key::Enter));
+            rt.update(move |s, tx| {
+                let doc = &mut s.open.as_mut().unwrap().doc;
+                doc.set_selection(if empty { 4 } else { 0 }, if empty { 4 } else { 3 });
+                if ticked {
+                    s.click_task(summary::tasks(&s.open.as_ref().unwrap().doc).remove(0), tx);
+                }
+            });
+            rt.frame(1.0 / 60.0);
+            let doc = |s: &State| s.open.as_ref().unwrap().doc.to_html();
+            let before = doc(&rt.state);
+            assert!(!rt.state.open.as_ref().unwrap().doc_changed, "neither the cursor nor a tick is an edit");
+            // Whatever the tick still has on its way arrives after this.
+            rt.key(key.clone());
+            rt.frame(1.0 / 60.0);
+            let after = doc(&rt.state);
+            assert_ne!(before, after, "{key:?}");
+            rt.update(|s, _| s.reload());
+            let saved = || db::summary(&conn, "m1").unwrap().html.unwrap();
+            wait(&mut rt, |_| summary::text_of(&saved()) == after);
+            rt.state.back.as_ref().unwrap().store.flush();
+            rt.frame(1.0 / 60.0);
+            assert_eq!(doc(&rt.state), after, "{key:?}");
+            assert_eq!(db::summary(&conn, "m1").unwrap().edited, !ticked, "{key:?}");
+
+            // Before the next frame has noticed it, an answer from before does not replace it, and closing saves it.
+            rt.update(move |s, tx| {
+                let open = s.open.as_mut().unwrap();
+                open.doc.set_selection(0, 3);
+                open.doc.toggle_mark(Mark::Strike);
+                let (now, edits, old) = (open.doc.to_html(), open.edits, open.summary.take());
+                s.loaded("m1", edits, old, Ok(None), tx);
+                assert_eq!(s.open.as_ref().unwrap().doc.to_html(), now);
+                s.save();
+                s.open.as_mut().unwrap().doc.toggle_mark(Mark::Strike);
+                s.close();
+            });
+            wait(&mut rt, |_| summary::text_of(&saved()) == after);
+
+            // A new version still arrives.
+            rt.update(|s, tx| s.open("m1".into(), None, tx));
+            wait(&mut rt, |s| s.open.as_ref().is_some_and(|o| o.doc.text.contains("write")));
+            conn.execute("UPDATE summaries SET html = '<p>New</p><!--ki:-->' WHERE meeting_id = 'm1'", []).unwrap();
+            rt.update(|s, _| s.reload());
+            wait(&mut rt, |s| s.open.as_ref().is_some_and(|o| o.doc.text == "New"));
+        }
     }
 }
