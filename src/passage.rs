@@ -269,7 +269,8 @@ impl State {
         let worthwhile = matches!(&open.summary, Some(Ok(s)) if s.worthwhile);
         if left.is_some_and(|l| l.summary.is_some()) && worthwhile {
             self.cleaning.insert(id, own);
-            return self.regenerate(true, tx);
+            // Without the wish: it could name what is to go, and the AI did not get to see it otherwise.
+            return self.summarize(Some(String::new()), tx);
         }
         self.clean(id, own, true);
     }
@@ -508,7 +509,7 @@ mod tests {
         m.segments = texts.iter().enumerate().map(line).collect();
         db::save(&mut conn, &m).unwrap();
         db::begin_summary(&conn, "m1", 2).unwrap();
-        db::finish_summary(&mut conn, "m1", "<p>The doctor</p>", None, "", false).unwrap();
+        db::finish_summary(&mut conn, "m1", "<p>The doctor</p>", None, "", false, None).unwrap();
         rt.update(|s, tx| {
             s.transcript_open = true;
             s.load_transcript(tx);

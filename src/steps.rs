@@ -296,6 +296,11 @@ pub fn open_outside(address: &str) -> std::io::Result<()> {
 }
 
 impl Open {
+    fn task_for(&self, step: &summary::Step) -> Option<(summary::Task, String)> {
+        let translated = matches!(&self.summary, Some(Ok(s)) if s.translated);
+        summary::task_for(&self.doc, step, translated)
+    }
+
     /// The suggestions to see. Ticking off its task hides one, with everything the user changed on it, and it is back
     /// when the tick is gone; not while the user is at it.
     fn cards(&self) -> impl Iterator<Item = &Card> {
@@ -304,7 +309,7 @@ impl Open {
             Some(Overlay::Mail(m)) => Some(m.id),
             _ => None,
         };
-        let task_done = |c: &Card| summary::task_for(&self.doc, &c.about).is_some_and(|(task, _)| task.done);
+        let task_done = |c: &Card| self.task_for(&c.about).is_some_and(|(task, _)| task.done);
         self.steps.cards.iter().filter(move |c| self.notes || c.busy || edited == Some(c.id) || !task_done(c))
     }
 
@@ -327,7 +332,7 @@ impl Open {
         let cards = self.cards().map(|c| (&c.about, glyph(&c.shown.draft), Some(c.id)));
         // What is still to do comes first.
         for (about, icon, card) in cards.chain(self.steps.added.iter().map(|(about, icon)| (about, *icon, None))) {
-            if let Some((_, id)) = summary::task_for(&self.doc, about).filter(|(task, _)| !task.done) {
+            if let Some((_, id)) = self.task_for(about).filter(|(task, _)| !task.done) {
                 found.entry(id).or_insert((icon, card));
             }
         }

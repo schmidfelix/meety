@@ -941,7 +941,7 @@ pub fn about(draft: &Draft, version: i64, seqs: impl Iterator<Item = i64>) -> su
 /// nothing for the others.
 pub fn count_open(conn: &Connection, meetings: &mut [Meeting]) -> Result<()> {
     for m in meetings.iter_mut().filter(|m| m.has_fresh_steps()) {
-        let Some(html) = db::summary(conn, &m.id)?.html else { continue };
+        let db::Summary { html: Some(html), translated, .. } = db::summary(conn, &m.id)? else { continue };
         let edit = summary::load(&html);
         let mut q = conn.prepare_cached(&format!(
             "SELECT content, sources, (SELECT transcript_version FROM meetings WHERE id = ?1) FROM actions
@@ -952,7 +952,7 @@ pub fn count_open(conn: &Connection, meetings: &mut [Meeting]) -> Result<()> {
         for (content, sources, version) in rows.collect::<rusqlite::Result<Vec<(String, String, i64)>>>()? {
             let sources: Vec<Line> = serde_json::from_str(&sources)?;
             let step = about(&serde_json::from_str(&content)?, version, sources.into_iter().map(|(seq, _)| seq));
-            m.steps -= summary::task_for(&edit, &step).is_some_and(|(task, _)| task.done) as usize;
+            m.steps -= summary::task_for(&edit, &step, translated).is_some_and(|(task, _)| task.done) as usize;
         }
     }
     Ok(())
@@ -1254,7 +1254,7 @@ mod tests {
         m.segments = spoken.iter().enumerate().map(line).collect();
         db::save(conn, &m).unwrap();
         db::begin_summary(conn, id, 1).unwrap();
-        db::finish_summary(conn, id, "<p>- Notes</p>", Some("Offer"), "", false).unwrap();
+        db::finish_summary(conn, id, "<p>- Notes</p>", Some("Offer"), "", false, None).unwrap();
     }
 
     const ANSWER: &str = r#"Sure: [

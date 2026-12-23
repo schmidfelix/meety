@@ -240,15 +240,17 @@ pub fn join(conn: &mut Connection, id: &str, recording: &str, batch: i64) -> Res
 
     // What the user wrote stays among the other versions. Without a summary, it is the one to show.
     tx.execute("INSERT OR IGNORE INTO summaries (meeting_id) VALUES (?1)", [recording])?;
-    let sql = "SELECT coalesce(html, ''), edited, stale, keywords FROM summaries WHERE meeting_id = ?1";
-    let of = |id: &str| -> Result<Option<(String, bool, bool, String)>> {
-        Ok(tx.query_row(sql, [id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).optional()?)
+    let sql = "SELECT coalesce(html, ''), edited, stale, keywords, wish FROM summaries WHERE meeting_id = ?1";
+    type Kept = (String, bool, bool, String, Option<String>);
+    let of = |id: &str| -> Result<Option<Kept>> {
+        Ok(tx.query_row(sql, [id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))).optional()?)
     };
-    if let (Some((html, edited, stale, keywords)), Some((now, ..))) = (of(id)?, of(recording)?) {
+    if let (Some((html, edited, stale, keywords, wish)), Some((now, ..))) = (of(id)?, of(recording)?) {
         if now.is_empty() {
             tx.execute(
-                "UPDATE summaries SET html = nullif(?2, ''), edited = ?3, stale = ?4, keywords = ?5 WHERE meeting_id = ?1",
-                params![recording, html, edited, stale, keywords],
+                "UPDATE summaries SET html = nullif(?2, ''), edited = ?3, stale = ?4, keywords = ?5, wish = ?6, asked = NULL
+                 WHERE meeting_id = ?1",
+                params![recording, html, edited, stale, keywords, wish],
             )?;
             db::index_text(&tx, recording, "keywords", keywords)?;
             if !worthwhile && !html.is_empty() {
@@ -258,7 +260,7 @@ pub fn join(conn: &mut Connection, id: &str, recording: &str, batch: i64) -> Res
                 tx.execute(sql, [recording])?;
             }
         } else if edited {
-            db::add_version(&tx, recording, &html, (true, stale), db::Next::First)?;
+            db::add_version(&tx, recording, &html, (true, stale), wish.as_deref(), db::Next::First)?;
         }
     }
     tx.execute("UPDATE versions SET meeting_id = ?2 WHERE meeting_id = ?1 AND by_user", [id, recording])?;

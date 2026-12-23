@@ -40,6 +40,7 @@ const LIT: &str = "found-here";
 const TITLE_FIELD: &str = "title";
 const NAME_FIELD: &str = "speaker-name";
 const SYMBOL_WIDTH: f32 = 22.0;
+const WISH_FIELD: &str = "wish";
 const AGAIN: &str = "again";
 
 pub const fn line_icon(name: &'static str, body: &'static str) -> Icon {
@@ -169,9 +170,10 @@ pub enum Overlay {
         key: String,
         name: TextEdit,
     },
-    Regenerate,
-    /// AI is off, but one can still want this summary.
-    Anyway,
+    /// The user's wish for the new version, none if empty.
+    Regenerate(TextEdit),
+    /// AI is off, but one can still want this summary. With the wish for it, see `State::summarize`.
+    Anyway(Option<String>),
     Correct(passage::Correcting),
     /// What still has a removed passage. `own`: versions with text of the user go as well.
     /// `at`: where it was asked for, else at its button.
@@ -687,30 +689,69 @@ impl State {
         }
     }
 
-    /// Summarizes again; an edited version only after asking.
+    /// Summarizes again; an edited version only after asking. `confirmed`: another attempt at what was asked for.
     pub fn regenerate(&mut self, confirmed: bool, tx: &mut Tx) {
+        if confirmed {
+            return self.summarize(None, tx);
+        }
+        let edited = |o: &Open| matches!(&o.summary, Some(Ok(s)) if s.edited) && !o.unsummarized();
+        match self.open.as_ref().is_some_and(edited) {
+            true => self.wish(false, tx),
+            false => self.summarize(Some(String::new()), tx),
+        }
+    }
+
+    /// Asks what should be different about the summary. `again`: beginning with the wish of the version on the page.
+    pub fn wish(&mut self, again: bool, tx: &mut Tx) {
+        if !self.can_wish() {
+            return;
+        }
+        let before = match self.open.as_ref().map(|o| &o.summary) {
+            Some(Some(Ok(s))) if again => s.wish.as_deref().unwrap_or_default(),
+            _ => "",
+        };
+        let mut wish = TextEdit::new(before);
+        wish.set_selection(0, wish.text.len());
+        self.save();
+        self.show(Overlay::Regenerate(wish), tx);
+        tx.focus_when_shown(WISH_FIELD, false);
+    }
+
+    /// There is a summary to make again, and nothing is on its way.
+    pub fn can_wish(&self) -> bool {
+        self.open.as_ref().is_some_and(|o| {
+            matches!(&o.summary, Some(Ok(s)) if s.worthwhile && !s.pending)
+                && !is_live(self, o)
+                && !o.unsummarized()
+                && !self.asked.contains(&o.id)
+        })
+    }
+
+    fn wished(&mut self, tx: &mut Tx) {
+        let Some(Overlay::Regenerate(wish)) = self.open.as_ref().and_then(|o| o.overlay.as_ref()) else { return };
+        let wish = wish.text.clone();
+        tx.instant();
+        self.summarize(Some(wish), tx);
+    }
+
+    /// `wish`: what should be different about the new version. Empty: nothing; `None`: the same as the last time.
+    pub fn summarize(&mut self, wish: Option<String>, tx: &mut Tx) {
         // One run is enough, however often the key is pressed.
         if self.open.as_ref().is_none_or(|o| is_live(self, o) || self.asked.contains(&o.id)) {
             return;
         }
         self.save();
         let Some(open) = &mut self.open else { return };
-        let edited = matches!(&open.summary, Some(Ok(s)) if s.edited);
-        if edited && !open.unsummarized() && !confirmed {
-            tx.instant();
-            open.overlay = Some(Overlay::Regenerate);
-            return;
-        }
         if self.meetings.iter().any(|m| m.id == open.id && m.no_ai) {
             tx.instant();
-            open.overlay = Some(Overlay::Anyway);
+            open.overlay = Some(Overlay::Anyway(wish));
             return self.reload();
         }
-        self.request_summary(false);
+        self.request_summary(false, wish);
     }
 
     /// `confirmed`: although AI is off for the meeting. Holds for this one summary.
-    fn request_summary(&mut self, confirmed: bool) {
+    fn request_summary(&mut self, confirmed: bool, wish: Option<String>) {
         let (Some(open), Some(back)) = (&mut self.open, &self.back) else { return };
         open.overlay = None;
         if let Some(Ok(summary)) = &mut open.summary {
@@ -721,7 +762,12 @@ impl State {
         // Not before the user's text is written, or the new version would not know that it replaces it.
         let (id, wanted) = (open.id.clone(), back.wanted.clone());
         self.asked.insert(id.clone());
-        self.write_then(Place::Summary(id.clone()), move |_| Ok(wanted.send(Wanted { id, confirmed })?));
+        self.write_then(Place::Summary(id.clone()), move |conn| {
+            if let Some(wish) = wish {
+                db::ask(conn, &id, &wish)?;
+            }
+            Ok(wanted.send(Wanted { id, confirmed })?)
+        });
     }
 
     /// Brings the other version to the front.
@@ -1052,7 +1098,7 @@ pub fn toolbar(s: &State, width: f32, k: &Kit) -> El {
             let label = if open.notes { "Show other version" } else { summary.other_label() };
             bar = bar.child(button(&SWAP, label, "other").on_press(|s: &mut State, _: &mut Tx| s.swap()));
         }
-        if summary.worthwhile && !summary.pending && !is_live(s, open) && !open.unsummarized() {
+        if s.can_wish() {
             bar = bar.child(
                 button(&glyphs::SPARKLE, "Summarize again  ⌘R", AGAIN)
                     .on_press(|s: &mut State, tx: &mut Tx| s.regenerate(false, tx)),
@@ -1163,9 +1209,20 @@ fn summary_page(s: &State, open: &Open, m: Option<&Meeting>, width: f32, k: &Rc<
         _ if blank && !open.notes && (live.is_some() || summary.pending) => page.children(status),
         _ => {
             let steps = if blank || open.notes { None } else { steps::section(s, open, k) };
-            page.children(status).child(editor(open, width, k)).children(steps)
+            let wish = if blank || open.notes { None } else { wish_line(summary, k) };
+            page.children(status).child(editor(open, width, k)).children(wish).children(steps)
         }
     }
+}
+
+/// Below a summary that came of a wish: which one, and what the AI could not do of it. A click changes it.
+fn wish_line(summary: &db::Summary, k: &Kit) -> Option<El> {
+    let said = format!("Summarized with “{}”.", summary.wish.as_ref()?);
+    let line = text(said).font(k.ty.ui).color(k.c.text_muted).wrap();
+    let line = k.interactive(line.key("wished").role("button").focusable(true)).help("Summarize again, but…");
+    let line = line.on_press(|s: &mut State, tx: &mut Tx| s.wish(true, tx));
+    let refused = summary.refused.as_ref().map(|r| text(r.clone()).font(k.ty.ui).color(k.c.text_muted).wrap());
+    Some(col().w_full().pt(20.0).items_start().child(line).children(refused))
 }
 
 /// What is above the summary: progress, an error or an offer.
@@ -1571,12 +1628,13 @@ fn overlay_view(s: &State, open: &Open, m: &Meeting, overlay: &Overlay, k: &Rc<K
                 passage::leftovers_view(open, left, (*own, *at), k, glass, layer);
             }
         }
-        Overlay::Anyway => {
+        Overlay::Anyway(wish) => {
+            let wish = wish.clone();
             let go = Button::new("Send once and summarize")
                 .variant(ButtonVariant::Contrast)
-                .on_press(|s: &mut State, tx: &mut Tx| {
+                .on_press(move |s: &mut State, tx: &mut Tx| {
                     tx.instant();
-                    s.request_summary(true);
+                    s.request_summary(true, wish.clone());
                 })
                 .build(k)
                 .key("confirm");
@@ -1591,13 +1649,23 @@ fn overlay_view(s: &State, open: &Open, m: &Meeting, overlay: &Overlay, k: &Rc<K
                 .child(row().w_full().gap(6.0).justify_end().pt(4.0).child(no).child(go))
                 .build_overlay(k, layer);
         }
-        Overlay::Regenerate => {
+        Overlay::Regenerate(wish) => {
+            let field = TextInput::new(wish)
+                .label("What should be different?")
+                .placeholder("Shorter, more on the budget, in German…")
+                .width(None)
+                .on_edit_opt(|s: &mut State| match s.open.as_mut()?.overlay.as_mut()? {
+                    Overlay::Regenerate(wish) => Some(wish),
+                    _ => None,
+                })
+                .on_submit(|s: &mut State, tx: &mut Tx| s.wished(tx))
+                .build(k)
+                .key(WISH_FIELD);
+            let edited = matches!(&open.summary, Some(Ok(s)) if s.edited);
+            let kept = edited.then(|| note("You edited this summary. Your version is kept and you can bring it back."));
             let go = Button::new("Summarize again")
                 .variant(ButtonVariant::Contrast)
-                .on_press(|s: &mut State, tx: &mut Tx| {
-                    tx.instant();
-                    s.regenerate(true, tx);
-                })
+                .on_press(|s: &mut State, tx: &mut Tx| s.wished(tx))
                 .build(k)
                 .key("confirm");
             let no = Button::new("Cancel").variant(ButtonVariant::Ghost).on_press(close_overlay).build(k);
@@ -1605,7 +1673,8 @@ fn overlay_view(s: &State, open: &Open, m: &Meeting, overlay: &Overlay, k: &Rc<K
                 .anchor_key(AGAIN)
                 .placement(Placement::BottomEnd)
                 .width(320.0)
-                .child(note("You edited this summary. Your version is kept and you can bring it back."))
+                .child(col().w_full().pt(4.0).child(field))
+                .child(col().w_full().children(kept))
                 .child(row().w_full().gap(6.0).justify_end().pt(4.0).child(no).child(go))
                 .build_overlay(k, layer);
         }

@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, Transaction, TransactionBehavior, params};
 
-use crate::{ai, first, gate, spelling, summary, trash};
+use crate::{ai, first, gate, language, spelling, summary, trash};
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
@@ -424,6 +424,13 @@ const MIGRATIONS: &[&str] = &[
     "
     -- When Hex was last asked to record for these notes. NULL: never, so no recording takes them by itself.
     ALTER TABLE notes ADD COLUMN tried_at_ms INTEGER;
+",
+    "
+    -- What the user wished for this version, and in a second line what the AI could not do of it.
+    ALTER TABLE summaries ADD COLUMN wish TEXT;
+    ALTER TABLE versions ADD COLUMN wish TEXT;
+    -- The wish for the next run: every one until the user asks for another one.
+    ALTER TABLE summaries ADD COLUMN asked TEXT;
 ",
 ];
 
@@ -1187,6 +1194,12 @@ pub struct Summary {
     pub worthwhile: bool,
     /// The AI will still get to it by itself.
     pub pending: bool,
+    /// What the user wished for this version.
+    pub wish: Option<String>,
+    /// What the AI could not do of it.
+    pub refused: Option<String>,
+    /// Because of the wish, it is in another language than the meeting.
+    pub translated: bool,
 }
 
 impl Summary {
@@ -1245,13 +1258,17 @@ pub fn summary(conn: &Connection, id: &str) -> Result<Summary> {
     let sql = format!(
         "SELECT s.html, coalesce(s.edited, 0), EXISTS (SELECT 1 FROM versions v WHERE v.meeting_id = m.id),
              s.error, {}, {}, (SELECT count(*) FROM versions v WHERE v.meeting_id = m.id),
-             coalesce((SELECT CAST(value AS INTEGER) FROM settings WHERE key = ?2), 0)
+             coalesce((SELECT CAST(value AS INTEGER) FROM settings WHERE key = ?2), 0), s.wish
          FROM meetings m LEFT JOIN summaries s ON s.meeting_id = m.id WHERE m.id = ?1",
         worthwhile(),
         pending()
     );
-    Ok(conn.query_row(&sql, [id, &turned_key(id)], |r| {
+    let mut found = conn.query_row(&sql, [id, &turned_key(id)], |r| {
+        let (wish, refused) = r.get::<_, Option<String>>(8)?.map(split_wish).unzip();
         Ok(Summary {
+            wish,
+            refused: refused.flatten(),
+            translated: false,
             others: r.get(6)?,
             turned: r.get(7)?,
             html: r.get(0)?,
@@ -1261,8 +1278,38 @@ pub fn summary(conn: &Connection, id: &str) -> Result<Summary> {
             worthwhile: r.get(4)?,
             pending: r.get(5)?,
         })
-    })?)
+    })?;
+    if let (Some(_), Some(html)) = (&found.wish, &found.html) {
+        let mut q = conn.prepare_cached("SELECT text FROM segments WHERE meeting_id = ?1 ORDER BY seq")?;
+        let said = q.query_map([id], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        let spoken = language::of(said.iter().map(String::as_str));
+        let written = language::of(summary::plain(html).lines());
+        found.translated = spoken.zip(written).is_some_and(|(spoken, written)| spoken != written);
+    }
+    Ok(found)
 }
+
+/// As kept with a version: the wish, and in a second line what the AI could not do of it.
+fn split_wish(kept: String) -> (String, Option<String>) {
+    match kept.split_once('\n') {
+        Some((wish, refused)) => (wish.into(), Some(refused.into())),
+        None => (kept, None),
+    }
+}
+
+/// The wish for the next run.
+pub fn asked(conn: &Connection, id: &str) -> Result<Option<String>> {
+    Ok(conn.query_row("SELECT asked FROM summaries WHERE meeting_id = ?1", [id], |r| r.get(0)).optional()?.flatten())
+}
+
+/// The user asks for a new version, with a wish or without one.
+pub fn ask(conn: &Connection, id: &str, wish: &str) -> Result<()> {
+    let wish: String = wish.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(MAX_WISH).collect();
+    conn.execute("UPDATE summaries SET asked = nullif(?2, '') WHERE meeting_id = ?1", [id, &wish])?;
+    Ok(())
+}
+
+const MAX_WISH: usize = 500;
 
 /// The meetings the AI still has to summarize, newest first, and whether it has failed at them before.
 pub fn all_pending(conn: &Connection) -> Result<Vec<(String, bool)>> {
@@ -1322,21 +1369,24 @@ pub fn finish_summary(
     title: Option<&str>,
     keywords: &str,
     keep_current: bool,
+    wish: Option<&str>,
 ) -> Result<bool> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let (current, edited, touched, stale): (Option<String>, bool, bool, bool) =
-        tx.query_row("SELECT html, edited, touched, stale FROM summaries WHERE meeting_id = ?1", [id], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+    type Current = (Option<String>, bool, bool, bool, Option<String>);
+    let (current, edited, touched, stale, before): Current =
+        tx.query_row("SELECT html, edited, touched, stale, wish FROM summaries WHERE meeting_id = ?1", [id], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
         })?;
     let keep = keep_current || touched;
     tx.execute("DELETE FROM versions WHERE meeting_id = ?1 AND NOT by_user", [id])?;
     if keep {
-        add_version(&tx, id, html, (false, false), Next::First)?;
+        add_version(&tx, id, html, (false, false), wish, Next::First)?;
     } else {
         let current = current.unwrap_or_default();
         let html = summary::carry_ticks(&current, html.to_owned());
-        add_version(&tx, id, &current, (edited, stale), Next::First)?;
-        tx.execute("UPDATE summaries SET html = ?2, edited = 0, stale = 0 WHERE meeting_id = ?1", [id, &html])?;
+        add_version(&tx, id, &current, (edited, stale), before.as_deref(), Next::First)?;
+        let sql = "UPDATE summaries SET html = ?2, edited = 0, stale = 0, wish = ?3 WHERE meeting_id = ?1";
+        tx.execute(sql, params![id, html, wish])?;
     }
     tx.execute("UPDATE summaries SET keywords = ?2, attempts = 0, error = NULL WHERE meeting_id = ?1", [id, keywords])?;
     tx.execute("UPDATE meetings SET ai_title = coalesce(nullif(?2, ''), ai_title) WHERE id = ?1", params![id, title])?;
@@ -1360,6 +1410,7 @@ pub fn add_version(
     meeting: &str,
     html: &str,
     (by_user, stale): (bool, bool),
+    wish: Option<&str>,
     next: Next,
 ) -> Result<()> {
     if summary::plain(html).trim().is_empty() {
@@ -1372,11 +1423,11 @@ pub fn add_version(
     // Those in the trash may come back and need their ids.
     tx.execute(
         &format!(
-            "INSERT INTO versions (id, meeting_id, html, by_user, stale)
-             SELECT coalesce({id}, 0), ?1, ?2, ?3, ?4 FROM
+            "INSERT INTO versions (id, meeting_id, html, by_user, stale, wish)
+             SELECT coalesce({id}, 0), ?1, ?2, ?3, ?4, ?5 FROM
                  (SELECT id FROM versions UNION ALL SELECT json_extract(row, '$.id') FROM trash WHERE tbl = 'versions')"
         ),
-        params![meeting, html, by_user, stale],
+        params![meeting, html, by_user, stale, wish],
     )?;
     Ok(())
 }
@@ -1416,22 +1467,25 @@ pub fn swap_summary(conn: &mut Connection, id: &str) -> Result<()> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let next = tx
         .query_row(
-            "SELECT id, html, by_user, stale FROM versions WHERE meeting_id = ?1 ORDER BY id LIMIT 1",
+            "SELECT id, html, by_user, stale, wish FROM versions WHERE meeting_id = ?1 ORDER BY id LIMIT 1",
             [id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
         )
         .optional()?;
-    let Some((version, html, by_user, old)): Option<(i64, String, bool, bool)> = next else { return Ok(()) };
-    let sql = "SELECT html, edited, stale FROM summaries WHERE meeting_id = ?1";
-    let (current, edited, stale): (Option<String>, bool, bool) =
-        tx.query_row(sql, [id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+    type Version = (i64, String, bool, bool, Option<String>);
+    let Some((version, html, by_user, old, wish)): Option<Version> = next else { return Ok(()) };
+    let sql = "SELECT html, edited, stale, wish FROM summaries WHERE meeting_id = ?1";
+    let (current, edited, stale, before): (Option<String>, bool, bool, Option<String>) =
+        tx.query_row(sql, [id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
     let current = current.unwrap_or_default();
     let html = summary::carry_ticks(&current, html);
-    add_version(&tx, id, &current, (edited, stale), Next::Last)?;
+    add_version(&tx, id, &current, (edited, stale), before.as_deref(), Next::Last)?;
     tx.execute("DELETE FROM versions WHERE id = ?1", [version])?;
     tx.execute(
-        "UPDATE summaries SET html = ?2, edited = ?3, stale = ?4, touched = 1 WHERE meeting_id = ?1",
-        params![id, html, by_user, old],
+        "UPDATE summaries SET html = ?2, edited = ?3, stale = ?4, touched = 1, wish = ?5, asked = ?6
+         WHERE meeting_id = ?1",
+        // If the transcript changes, this is the version to make anew.
+        params![id, html, by_user, old, wish, wish.as_ref().and_then(|w| w.lines().next())],
     )?;
     let turned = if (0..others).contains(&turned) { Some((turned + 1).to_string()) } else { None };
     set_setting(&tx, &turned_key(id), turned.as_deref())?;
@@ -1748,7 +1802,7 @@ pub mod tests {
         assert!(!summary(&conn, "m2").unwrap().has_previous);
         for _ in 0..2 {
             begin_summary(&conn, "m1", 1).unwrap();
-            finish_summary(&mut conn, "m1", "<p>AI</p>", None, "", false).unwrap();
+            finish_summary(&mut conn, "m1", "<p>AI</p>", None, "", false, None).unwrap();
         }
         let state = |c: &Connection| {
             let s = summary(c, "m1").unwrap();
@@ -1765,7 +1819,7 @@ pub mod tests {
         show_current(&mut conn, "m1").unwrap();
         assert_eq!(state(&conn), ("<p>AI</p>".into(), false, "Show previous version"));
         // The user was writing: the new version waits behind.
-        finish_summary(&mut conn, "m1", "<p>New</p>", None, "", true).unwrap();
+        finish_summary(&mut conn, "m1", "<p>New</p>", None, "", true, None).unwrap();
         assert_eq!(state(&conn), ("<p>AI</p>".into(), false, "Show new version"));
         swap_summary(&mut conn, "m1").unwrap();
         assert_eq!(state(&conn), ("<p>New</p>".into(), false, "Show previous version"));
@@ -1798,7 +1852,7 @@ pub mod tests {
         let title = |c: &Connection| meetings(c).unwrap()[0].title.clone();
         let finish = |c: &mut Connection, title: Option<&str>| {
             begin_summary(c, "m1", 1).unwrap();
-            finish_summary(c, "m1", "<p>x</p>", title, "", false).unwrap();
+            finish_summary(c, "m1", "<p>x</p>", title, "", false, None).unwrap();
         };
         finish(&mut conn, Some("Beratung"));
         assert_eq!(title(&conn), "Beratung", "replaces the placeholder");
@@ -1826,7 +1880,7 @@ pub mod tests {
         let mut conn = setup("fassungen");
         let html = |c: &Connection| summary(c, "m1").unwrap().html.unwrap();
         begin_summary(&conn, "m1", 1).unwrap();
-        finish_summary(&mut conn, "m1", "<p>KI eins</p>", None, "Rabatt", false).unwrap();
+        finish_summary(&mut conn, "m1", "<p>KI eins</p>", None, "Rabatt", false, None).unwrap();
         assert!(!summary(&conn, "m1").unwrap().has_previous);
         assert_eq!(hits(&conn, "Rabatt"), 1, "search terms find the meeting");
 
@@ -1837,12 +1891,12 @@ pub mod tests {
 
         // Regenerated on request: the user's version becomes the other one.
         begin_summary(&conn, "m1", 1).unwrap();
-        assert!(!finish_summary(&mut conn, "m1", "<p>KI zwei</p>", None, "", false).unwrap());
+        assert!(!finish_summary(&mut conn, "m1", "<p>KI zwei</p>", None, "", false, None).unwrap());
         assert_eq!(html(&conn), "<p>KI zwei</p>");
         assert!(!summary(&conn, "m1").unwrap().edited);
         // And stays available however often the AI writes again.
         begin_summary(&conn, "m1", 2).unwrap();
-        finish_summary(&mut conn, "m1", "<p>KI drei</p>", None, "", false).unwrap();
+        finish_summary(&mut conn, "m1", "<p>KI drei</p>", None, "", false, None).unwrap();
         let mut around = || {
             swap_summary(&mut conn, "m1").unwrap();
             (html(&conn), summary(&conn, "m1").unwrap().edited)
@@ -1857,7 +1911,7 @@ pub mod tests {
             if !known {
                 save_summary(&mut conn, "m1", "<p>Meine zweite</p>").unwrap();
             }
-            assert!(finish_summary(&mut conn, "m1", ai, None, "", known).unwrap());
+            assert!(finish_summary(&mut conn, "m1", ai, None, "", known, None).unwrap());
             assert!(html(&conn).contains("Meine"));
         }
         swap_summary(&mut conn, "m1").unwrap();
@@ -1866,7 +1920,7 @@ pub mod tests {
         swap_summary(&mut conn, "m1").unwrap();
         save_summary(&mut conn, "m1", "<p>Meine dritte</p>").unwrap();
         begin_summary(&conn, "m1", 2).unwrap();
-        finish_summary(&mut conn, "m1", "<p>KI sechs</p>", None, "", false).unwrap();
+        finish_summary(&mut conn, "m1", "<p>KI sechs</p>", None, "", false, None).unwrap();
         swap_summary(&mut conn, "m1").unwrap();
         assert_eq!(html(&conn), "<p>Meine dritte</p>");
         swap_summary(&mut conn, "m1").unwrap();
@@ -1908,7 +1962,7 @@ pub mod tests {
         save(&mut conn, &changed("m1")).unwrap();
         assert_eq!(next(&conn).as_deref(), Some("m1"));
         begin_summary(&conn, "m1", 2).unwrap();
-        finish_summary(&mut conn, "m1", "<p>Fertig</p>", None, "", false).unwrap();
+        finish_summary(&mut conn, "m1", "<p>Fertig</p>", None, "", false, None).unwrap();
         assert_eq!(next(&conn), None);
         save_summary(&mut conn, "m2", "<p>Von Hand</p>").unwrap();
         save(&mut conn, &changed("m2")).unwrap();

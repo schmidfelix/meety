@@ -787,7 +787,7 @@ mod tests {
 
     fn summarized(conn: &mut Connection, id: &str, html: &str) {
         db::begin_summary(conn, id, 1).unwrap();
-        db::finish_summary(conn, id, html, None, "", false).unwrap();
+        db::finish_summary(conn, id, html, None, "", false, None).unwrap();
     }
 
     /// Meeting, line and number of places.

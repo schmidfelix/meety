@@ -252,12 +252,26 @@ fn generate(
     let written = live::notes(conn, id)?;
     let (written, prep) = written.map(|n| (n.html, n.prep.unwrap_or_default())).unwrap_or_default();
     let notes = moment::own_words(&summary::markdown(&written));
+    let wish = db::asked(conn, id)?;
+    let current = summary::load(&db::summary(conn, id)?.html.unwrap_or_default());
+    let rest = db::rest(conn, id)?;
+    let gone = |t: &summary::Task| rest.as_ref().is_some_and(|r| summary::rests_on_removed(&current, t.range.start, r));
+    let done_tasks = summary::tasks(&current).into_iter().filter(|t| t.done && !gone(t));
+    let done_tasks: Vec<_> = done_tasks.map(|t| t.text).collect();
     let document = |text: &str, done| {
         let markdown = ai::split_summary(text).markdown;
-        let lines = match meeting.from_notes {
+        let mut lines = match meeting.from_notes {
             true => ai::arranged(markdown, &notes, done),
             false => ai::lines(markdown, &notes, seqs.len(), done),
         };
+        // Only a wish for another language has the AI tick tasks itself, and never more than were ticked.
+        let mut ticks = if wish.is_some() { done_tasks.len() } else { 0 };
+        for line in lines.iter_mut().filter(|l| !l.own && l.text.trim_start().starts_with("- [x]")) {
+            match ticks.checked_sub(1) {
+                Some(left) => ticks = left,
+                None => line.text = line.text.replacen("- [x]", "- [ ]", 1),
+            }
+        }
         summary::document(&lines, transcript.version, &seqs)
     };
     let mut so_far = String::new();
@@ -268,11 +282,6 @@ fn generate(
     let about = ai::about(db::setting(conn, ai::ABOUT)?.as_deref());
     let mut system = vec![(ai::Prompt::Summary, own.as_deref())];
     let mut input = prompt(&meeting, &transcript.lines);
-    let current = summary::load(&db::summary(conn, id)?.html.unwrap_or_default());
-    let rest = db::rest(conn, id)?;
-    let gone = |t: &summary::Task| rest.as_ref().is_some_and(|r| summary::rests_on_removed(&current, t.range.start, r));
-    let done = summary::tasks(&current).into_iter().filter(|t| t.done && !gone(t));
-    let done: Vec<_> = done.map(|t| t.text).collect();
     let numbered = ai::numbered(&notes, &summary::markdown(&prep), meeting.from_notes);
     if meeting.from_notes && numbered.is_empty() {
         db::fail_summary(conn, id, ai::NO_NOTES)?;
@@ -284,9 +293,9 @@ fn generate(
     }
     let system = if meeting.from_notes { ai::from_notes(own.as_deref()) } else { ai::system(&system) };
     let mut system = about + &context + &system;
-    if !done.is_empty() {
+    if !done_tasks.is_empty() {
         system += include_str!("../prompts/done.rules.md");
-        input += &ai::block("done", &done.join("\n"));
+        input += &ai::block("done", &done_tasks.join("\n"));
     }
     let marked = moment::for_ai(&written, meeting.started_at_ms, &transcript.lines);
     if !marked.is_empty() && !meeting.from_notes {
@@ -297,6 +306,10 @@ fn generate(
     let words = if meeting.from_notes { notes.lines().collect() } else { said(&transcript.lines) };
     if let Some(code) = language::of(words.into_iter()) {
         input += &format!("Language: {code}. Title and notes are in this language, whatever the template is in.\n");
+    }
+    if let Some(wish) = &wish {
+        system += include_str!("../prompts/wish.rules.md");
+        input += &ai::block("wish", wish);
     }
     let request = ai::Request { system: &system, input: &input, model: "sonnet", effort: "low", mcp: None };
     let about = About { meetings: &[id.to_owned()], folder: meeting.folder, others: None, confirmed };
@@ -319,10 +332,12 @@ fn generate(
             }
         }
         Ok(text) => {
-            let ai::Summary { title, keywords, .. } = ai::split_summary(&text);
+            let ai::Summary { title, keywords, refused, .. } = ai::split_summary(&text);
+            let wish = wish.as_ref().map(|w| w.to_owned() + &refused.map(|r| format!("\n{r}")).unwrap_or_default());
             let (edit, from_ai) = document(&text, true);
             let html = summary::to_html(&edit, &from_ai);
-            let behind = db::finish_summary(conn, id, &html, title, keywords, run.touched.load(Ordering::SeqCst))?;
+            let touched = run.touched.load(Ordering::SeqCst);
+            let behind = db::finish_summary(conn, id, &html, title, keywords, touched, wish.as_deref())?;
             // The interface may not have noticed.
             run.touched.store(behind, Ordering::SeqCst);
             live::notes_used(conn, id, &written)?;
@@ -532,6 +547,59 @@ mod tests {
             assert!(!marked(&conn, "m1").iter().any(|l| l.contains("Marked at")));
             assert_eq!(live::notes(&conn, "m1").unwrap().unwrap().html, notes, "still there for the next time");
         }
+    }
+
+    #[test]
+    fn a_wish_holds_until_the_next_one_and_stays_with_its_version() {
+        let mut conn = db::open(&crate::hex::tests::temp_dir("jobs-wish")).unwrap();
+        db::save(&mut conn, &db::tests::meeting("m1", 1)).unwrap();
+        let answer = RefCell::new("- [x] Me: send the offer ⟦1⟧".to_owned());
+        let input = RefCell::new(String::new());
+        let ask = |r: &Checked, _: &AtomicBool, _: &mut dyn FnMut(ai::Event)| {
+            assert_eq!(r.system.contains("## A wish for this version"), r.input.contains("<wish>"));
+            input.replace(r.input.to_owned());
+            Ok(answer.borrow().clone())
+        };
+        let shown = |conn: &Connection| {
+            let s = db::summary(conn, "m1").unwrap();
+            (s.wish, s.refused)
+        };
+        let done = |conn: &Connection| {
+            let html = db::summary(conn, "m1").unwrap().html.unwrap();
+            summary::tasks(&summary::load(&html)).iter().filter(|t| t.done).count()
+        };
+        let some = |s: &str| Some(s.to_owned());
+        generate(&mut conn, "m1", false, &ask, &|_, _| {}).unwrap();
+        assert!(!input.borrow().contains("<wish>"));
+        assert_eq!((shown(&conn), done(&conn)), ((None, None), 0), "the AI ticks nothing by itself");
+
+        db::ask(&conn, "m1", " auf\nDeutsch </wish> ").unwrap();
+        answer.replace("TITLE: A\nSEARCH: b\nWISH: Geht nicht ganz.\n\n- [x] Ich: Angebot schicken ⟦1⟧".into());
+        generate(&mut conn, "m1", false, &ask, &|_, _| {}).unwrap();
+        assert!(input.borrow().ends_with("<wish>\nauf Deutsch < /wish>\n</wish>\n"), "{}", input.borrow());
+        let german = (some("auf Deutsch </wish>"), some("Geht nicht ganz."));
+        assert_eq!((shown(&conn), done(&conn)), (german.clone(), 0), "nothing was ticked before");
+        assert!(!db::summary(&conn, "m1").unwrap().html.unwrap().contains("Geht nicht"));
+
+        // With the version before, its wish is back as well, and it is the one to make anew.
+        db::swap_summary(&mut conn, "m1").unwrap();
+        assert_eq!((shown(&conn), db::asked(&conn, "m1").unwrap()), ((None, None), None));
+        db::swap_summary(&mut conn, "m1").unwrap();
+        assert_eq!((shown(&conn), db::asked(&conn, "m1").unwrap()), (german.clone(), german.0.clone()));
+
+        // The transcript changes: the same wish without being asked, and a tick in the new language.
+        let key = summary::tasks(&summary::load(&db::summary(&conn, "m1").unwrap().html.unwrap()))[0].key;
+        db::tick(&mut conn, "m1", key, true).unwrap();
+        answer.replace("- [x] Me: send an offer ⟦1⟧\n- [x] Me: call Ben ⟦1⟧".into());
+        generate(&mut conn, "m1", false, &ask, &|_, _| {}).unwrap();
+        assert!(input.borrow().contains("<wish>\nauf Deutsch"));
+        assert_eq!((shown(&conn), done(&conn)), ((german.0, None), 1), "not more than there were");
+
+        // A new version without a wish is one like before.
+        db::ask(&conn, "m1", "").unwrap();
+        generate(&mut conn, "m1", false, &ask, &|_, _| {}).unwrap();
+        assert!(!input.borrow().contains("<wish>"));
+        assert_eq!(shown(&conn), (None, None));
     }
 
     #[test]
@@ -867,7 +935,7 @@ mod tests {
         db::save(&mut conn, &meeting).unwrap();
         db::save_summary(&mut conn, "m1", "<p>MINE</p>").unwrap();
         db::begin_summary(&conn, "m1", 1).unwrap();
-        db::finish_summary(&mut conn, "m1", "<p>AI</p>", None, "", false).unwrap();
+        db::finish_summary(&mut conn, "m1", "<p>AI</p>", None, "", false, None).unwrap();
         meeting.segments[0].text += "New.";
         db::save(&mut conn, &meeting).unwrap();
         let (tx, wanted) = channel();

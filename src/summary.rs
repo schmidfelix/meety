@@ -444,7 +444,21 @@ pub struct Step {
 
 /// The task a next step is about, with the id of its reference. Without a reference there is no place to show it, and
 /// when in doubt there is none either: then both just stand there.
-pub fn task_for(edit: &TextEdit, step: &Step) -> Option<(Task, String)> {
+///
+/// `translated`: the summary is in another language than the step, so the words say nothing. Then only a single task of
+/// the user at the same place will do.
+pub fn task_for(edit: &TextEdit, step: &Step, translated: bool) -> Option<(Task, String)> {
+    if translated {
+        let here = |id: &str| {
+            Source::parse(id)
+                .is_some_and(|s| s.version == step.version && s.seqs.iter().any(|seq| step.seqs.contains(seq)))
+        };
+        let mut found = tasks(edit).into_iter().filter(|t| owner(&t.text) == "me").filter_map(|t| {
+            let (_, id) = sources_at(edit, t.range.start).into_iter().next()?;
+            here(&id).then_some((t, id))
+        });
+        return found.next().filter(|_| found.next().is_none());
+    }
     // Short words say little about what to do.
     let words = |s: &str| -> HashSet<String> {
         let words = s.split(|c: char| !c.is_alphanumeric()).filter(|w| w.chars().count() > 3);
@@ -588,7 +602,7 @@ mod tests {
         let edit = load(&html);
         let find = |title: &str, version, seqs: &[i64]| {
             let step = Step { title: title.into(), version, seqs: seqs.into() };
-            task_for(&edit, &step).map(|(t, _)| t.text.split_once(':').unwrap().0.to_owned())
+            task_for(&edit, &step, false).map(|(t, _)| t.text.split_once(':').unwrap().0.to_owned())
         };
         assert_eq!(find("Set up the test environment for Northwind", 2, &[8]).as_deref(), Some("Me"));
         assert_eq!(find("Angebot schreiben", 2, &[9]).as_deref(), Some("Mia"));
@@ -602,6 +616,15 @@ mod tests {
         ] {
             assert_eq!(find(title, version, seqs), None, "{title}");
         }
+        // In another language only the place counts, and only for a single task of the user.
+        let translated = |html: &str, seqs: &[i64]| {
+            let step = Step { title: "Testumgebung aufsetzen".into(), version: 2, seqs: seqs.into() };
+            task_for(&load(html), &step, true).map(|(t, _)| t.text)
+        };
+        assert!(translated(&html, &[8]).is_some_and(|t| t.starts_with("Me: Set up")));
+        assert_eq!(translated(&html, &[5]), None, "of somebody else");
+        assert_eq!(translated(&html, &[3]), None);
+        assert_eq!(translated(&(html.clone() + &task("Me: Call Ben", "8")), &[8]), None, "one of two");
     }
 
     #[test]

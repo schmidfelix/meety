@@ -340,7 +340,7 @@ mod tests {
             let id = format!("m{i}");
             db::save(&mut conn, &db::tests::meeting(&id, i * 1000)).unwrap();
             db::begin_summary(&conn, &id, 1).unwrap();
-            db::finish_summary(&mut conn, &id, "<p>Text</p>", Some(&format!("Titel {i}")), "", false).unwrap();
+            db::finish_summary(&mut conn, &id, "<p>Text</p>", Some(&format!("Titel {i}")), "", false, None).unwrap();
         }
         conn
     }

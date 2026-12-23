@@ -893,7 +893,7 @@ mod tests {
 
         // Precedence of titles: own before AI before event.
         db::begin_summary(&conn, "m1", 1).unwrap();
-        db::finish_summary(&mut conn, "m1", "", Some("Hochbeet"), "", false).unwrap();
+        db::finish_summary(&mut conn, "m1", "", Some("Hochbeet"), "", false, None).unwrap();
         assert_eq!(
             (get(&conn, "m1").title.as_str(), get(&conn, "m1").planned.unwrap().as_str()),
             ("Hochbeet", "Garten Jour fixe")

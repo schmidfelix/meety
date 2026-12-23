@@ -664,7 +664,8 @@ mod tests {
         let seqs: Vec<i64> = (0..spoken.len() as i64).collect();
         let (edit, ai) = summary::document(&lines, 1, &seqs);
         db::begin_summary(conn, id, 1).unwrap();
-        db::finish_summary(conn, id, &summary::to_html(&edit, &ai), Some(&format!("Title {id}")), "", false).unwrap();
+        db::finish_summary(conn, id, &summary::to_html(&edit, &ai), Some(&format!("Title {id}")), "", false, None)
+            .unwrap();
         if let Some(event) = of {
             let event = Event { id: format!("past-{id}"), ..event.clone() };
             filing::link(conn, id, Some(&event), false).unwrap();

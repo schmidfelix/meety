@@ -2008,6 +2008,13 @@ fn menu(s: &State, target: &MenuFor, x: f32, y: f32, k: &Kit, glass: bool, layer
                 1 => "Delete meeting".into(),
                 n => format!("Delete {n} meetings"),
             };
+            if here && s.can_wish() {
+                menu = menu.item(
+                    MenuItem::new("Summarize again, but…")
+                        .icon(&glyphs::SPARKLE)
+                        .on_select_tx(|s: &mut State, tx: &mut Tx| s.wish(true, tx)),
+                );
+            }
             if here && s.can_suggest_steps() {
                 menu = menu.item(
                     MenuItem::new("Suggest next steps")

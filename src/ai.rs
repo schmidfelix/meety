@@ -511,6 +511,8 @@ pub struct Summary<'a> {
     pub title: Option<&'a str>,
     /// Terms for the search index only, not said that way in the meeting. Not for display.
     pub keywords: &'a str,
+    /// What the AI could not do of the user's wish for this version.
+    pub refused: Option<&'a str>,
     pub markdown: &'a str,
 }
 
@@ -522,7 +524,8 @@ pub fn split_summary(text: &str) -> Summary<'_> {
     if markdown.starts_with("TITLE:") {
         return split_summary(markdown);
     }
-    Summary { title, keywords: keywords.unwrap_or(""), markdown }
+    let (refused, markdown) = head_line(markdown, "WISH:");
+    Summary { title, keywords: keywords.unwrap_or(""), refused: refused.filter(|r| !r.is_empty()), markdown }
 }
 
 fn head_line<'a>(text: &'a str, label: &str) -> (Option<&'a str>, &'a str) {
@@ -745,10 +748,19 @@ mod tests {
     #[test]
     fn title_and_notes() {
         let full = split_summary("TITLE: Relaunch\nSEARCH: Website, Launch\n\n### A\n- b");
-        assert_eq!(full, Summary { title: Some("Relaunch"), keywords: "Website, Launch", markdown: "### A\n- b" });
+        assert_eq!(
+            full,
+            Summary { title: Some("Relaunch"), keywords: "Website, Launch", refused: None, markdown: "### A\n- b" }
+        );
         let again = "TITLE: Tarif\nSEARCH: Preis\n\nTITLE: Rate\nSEARCH: price\n\n- b";
-        assert_eq!(split_summary(again), Summary { title: Some("Rate"), keywords: "price", markdown: "- b" });
-        assert_eq!(split_summary("TITLE: X\n\n### A"), Summary { title: Some("X"), keywords: "", markdown: "### A" });
+        assert_eq!(
+            split_summary(again),
+            Summary { title: Some("Rate"), keywords: "price", refused: None, markdown: "- b" }
+        );
+        assert_eq!(
+            split_summary("TITLE: X\n\n### A"),
+            Summary { title: Some("X"), keywords: "", refused: None, markdown: "### A" }
+        );
         assert_eq!(split_summary("### A"), Summary { markdown: "### A", ..Default::default() });
         for partial in ["", "TIT", "TITLE: X\nSE", "TITLE: X\nSEARCH: a, b"] {
             assert_eq!(split_summary(partial).markdown, "", "{partial}");

@@ -1294,7 +1294,7 @@ pub mod tests {
         assert!(doc(&rt.state).contains("Mein "), "the user wins");
         // An edited version is only regenerated after asking.
         rt.update(|s, tx| s.regenerate(false, tx));
-        assert!(matches!(rt.state.open.as_ref().unwrap().overlay, Some(detail::Overlay::Regenerate)));
+        assert!(matches!(rt.state.open.as_ref().unwrap().overlay, Some(detail::Overlay::Regenerate(_))));
         rt.update(|s, _| s.swap());
         wait(&mut rt, |s| doc(s).starts_with("Neue Fassung"));
         rt.update(|s, _| s.swap());
@@ -1303,12 +1303,48 @@ pub mod tests {
         assert!(html.contains("Mein "), "and that is in the database, too: {html}");
     }
 
+    #[test]
+    fn a_wish_is_asked_for_and_stays_visible() {
+        let (mut rt, dir, say) = opened("wunsch", "Lang");
+        let wish = |s: &State| match &s.open.as_ref().unwrap().summary {
+            Some(Ok(summary)) => summary.wish.clone(),
+            _ => None,
+        };
+        let asked = || db::asked(&db::open(&dir).unwrap(), "m1").unwrap();
+        let key = |rt: &mut Runtime<State>, key| {
+            rt.key(KeyEvent { key, mods: Default::default() });
+            (0..3).for_each(|_| _ = rt.frame(1.0 / 60.0));
+        };
+        rt.update(|s, tx| s.wish(true, tx));
+        (0..3).for_each(|_| _ = rt.frame(1.0 / 60.0));
+        key(&mut rt, Key::Text("kürzer".into()));
+        key(&mut rt, Key::Enter);
+        assert!(!rt.state.floating(), "Return is enough");
+        say.send("TITLE: Neu\n\n- Kurz ⟦1⟧").unwrap();
+        wait(&mut rt, |s| doc(s).starts_with("Kurz"));
+        assert_eq!((wish(&rt.state), asked()), (Some("kürzer".into()), Some("kürzer".into())));
+        crate::steps::tests::click(&mut rt, "wished");
+        assert!(rt.state.floating(), "a click on the line changes the wish");
+        key(&mut rt, Key::Escape);
+        // The version before is not of that wish.
+        rt.update(|s, _| s.swap());
+        wait(&mut rt, |s| doc(s).starts_with("Lang"));
+        assert_eq!((wish(&rt.state), asked()), (None, None));
+        rt.update(|s, _| s.swap());
+        wait(&mut rt, |s| doc(s).starts_with("Kurz"));
+        // As always, one key press writes it again, without the wish.
+        rt.update(|s, tx| s.regenerate(false, tx));
+        say.send("TITLE: Neu\n\n- Wieder ⟦1⟧").unwrap();
+        wait(&mut rt, |s| doc(s).starts_with("Wieder"));
+        assert_eq!((wish(&rt.state), asked()), (None, None));
+    }
+
     /// The first meeting with this summary, opened.
     pub fn opened(name: &str, text: &str) -> (Runtime<State>, std::path::PathBuf, Sender<&'static str>) {
         let (mut rt, dir, say) = with_ai_after(name, |conn| {
             for id in ["m1", "m2"] {
                 db::begin_summary(conn, id, 1).unwrap();
-                db::finish_summary(conn, id, &format!("<p>{text}</p>"), None, "", false).unwrap();
+                db::finish_summary(conn, id, &format!("<p>{text}</p>"), None, "", false, None).unwrap();
             }
         });
         rt.update(|s, tx| s.open("m1".into(), None, tx));
@@ -1710,7 +1746,7 @@ pub mod tests {
         wait(&mut rt, |s| failed() == 2 && s.live.is_none());
         let garden = filing::create_folder(&conn, "Garden").unwrap();
         db::begin_summary(&conn, "m1", 1).unwrap();
-        db::finish_summary(&mut conn, "m1", "<p>One</p>", None, "", false).unwrap();
+        db::finish_summary(&mut conn, "m1", "<p>One</p>", None, "", false, None).unwrap();
         conn.execute("UPDATE summaries SET edited = 1", []).unwrap();
         rt.update(|s, _| s.reload());
         wait(&mut rt, |s| s.manage.folders.len() == 1);
@@ -1761,6 +1797,7 @@ pub mod tests {
                 click(rt, &other, false);
             }),
             ("again", &|rt| press(rt, Key::Command('r'), false)),
+            ("again, with a wish", &|rt| rt.update(|s, tx| s.wish(true, tx))),
             ("again, while writing", &|rt| {
                 click(rt, crate::detail::DOC, false);
                 assert!(rt.state.open.as_ref().unwrap().doc.focused);

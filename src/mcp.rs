@@ -820,7 +820,7 @@ mod tests {
         let lines = crate::ai::lines("### Preis\n- Rabatt steht ⟦1⟧\n- [ ] Ich: Angebot", "", 1, true);
         db::begin_summary(&conn, "m-oel", 1).unwrap();
         let html = summary::document(&lines, 1, &[0]).0.to_html();
-        db::finish_summary(&mut conn, "m-oel", &html, None, "Preisgestaltung", false).unwrap();
+        db::finish_summary(&mut conn, "m-oel", &html, None, "Preisgestaltung", false, None).unwrap();
         assert_eq!(get("m-oel").unwrap()["summary"], "### Preis\n- Rabatt steht\n- [ ] Ich: Angebot");
         let found = call(&dir, "search_meetings", json!({ "queries": ["gestaltung"] })).unwrap();
         assert_eq!(found["meetings"][0]["snippets"][0]["in"], "keywords");

@@ -521,6 +521,163 @@ fn live_quality() {
     assert!(stopped.is_none(), "{stopped:?}");
 }
 
+/// The wishes in `test/quality/wishes`, each against the version without one. Starts like `live_quality`; about 20
+/// calls. `MEETY_QUALITY_TALKS` picks lines by their number.
+#[test]
+#[ignore]
+fn live_wish() {
+    let env = |name: &str| std::env::var(name).unwrap_or_default();
+    let dir = PathBuf::from(std::env::var_os("MEETY_QUALITY").expect("a folder for the answers"));
+    std::fs::create_dir_all(&dir).unwrap();
+    let picked = env("MEETY_QUALITY_TALKS");
+    let run = Some(env("MEETY_QUALITY_RUN")).filter(|r| !r.is_empty()).unwrap_or("1".into());
+    let asker: &'static Asker =
+        Box::leak(Box::new(Asker { dir, run, calls: AtomicUsize::new(0), stop: Mutex::new(None) }));
+    let all: &'static [Talk] = talks(&Connection::open_in_memory().unwrap()).leak();
+    let lines = include_str!("../test/quality/wishes").lines().filter(|l| !l.starts_with('#')).enumerate();
+    let lines: Vec<(usize, &str)> = lines
+        .map(|(i, l)| (i + 1, l))
+        .filter(|(i, _)| picked.is_empty() || picked.split(',').any(|p| p == i.to_string()))
+        .collect();
+    let used = |t: &&Talk| lines.iter().any(|(_, l)| t.name.starts_with(&l[..2]));
+    // First the versions without a wish, once each.
+    three(&all.iter().filter(used).collect::<Vec<_>>(), |t| {
+        let (_, mut conn) = setup(&format!("wish-{}", t.name), &[*t]);
+        summarize(&mut conn, asker, t);
+        check_steps(&mut conn, asker, t, &mut Score::default());
+    });
+    let results = Mutex::new(BTreeMap::new());
+    three(&lines, |(n, line)| {
+        let [talk, wish, checks] = line.split(" | ").collect::<Vec<_>>()[..] else { panic!("{line}") };
+        let t = all.iter().find(|t| t.name.starts_with(talk)).unwrap();
+        let (_, mut conn) = setup(&format!("wish-{n}"), &[t]);
+        summarize(&mut conn, asker, t);
+        let page = |conn: &Connection| {
+            let summary = db::summary(conn, &t.name).unwrap();
+            let edit = summary::load(summary.html.as_deref().unwrap_or_default());
+            (db::title(conn, &t.name).unwrap().unwrap_or_default(), summary, edit)
+        };
+        let (_, before, edit) = page(&conn);
+        let words =
+            |html: &Option<String>| summary::plain(html.as_deref().unwrap_or_default()).split_whitespace().count();
+        let mut score = Score::default();
+        let translates = checks.contains("lang");
+        // How many next steps have their task.
+        let linked = |conn: &Connection, summary: &db::Summary, edit: &rune::TextEdit| {
+            let mut q = conn
+                .prepare(
+                    "SELECT content, sources, transcript_version FROM actions JOIN meetings m ON m.id = meeting_id",
+                )
+                .unwrap();
+            let rows = q.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get(2)?))).unwrap();
+            let step = |(content, sources, version): (String, String, i64)| {
+                let sources: Vec<(i64, i64)> = serde_json::from_str(&sources).unwrap();
+                actions::about(&serde_json::from_str(&content).unwrap(), version, sources.into_iter().map(|s| s.0))
+            };
+            rows.map(|r| {
+                let step = step(r.unwrap());
+                let task = summary::task_for(edit, &step, summary.translated).map(|(t, _)| t.text);
+                format!("{} -> {}", step.title, task.unwrap_or("-".into()))
+            })
+            .collect::<Vec<_>>()
+        };
+        let mut links = Vec::new();
+        if translates {
+            check_steps(&mut conn, asker, t, &mut Score::default());
+            links = linked(&conn, &before, &edit);
+            let first = summary::tasks(&edit).into_iter().next().unwrap();
+            db::tick(&mut conn, &t.name, first.key, true).unwrap();
+        }
+        db::ask(&conn, &t.name, wish).unwrap();
+        summarize(&mut conn, asker, t);
+        let (title, after, edit) = page(&conn);
+        let html = after.html.clone().unwrap_or_default();
+        let (note, text) = (after.refused.clone().unwrap_or_default(), summary::markdown(&html));
+        let (old, new) = (words(&before.html), words(&after.html));
+        score.report += &format!("\n=== {n} {talk} {wish}\n{title}\nWISH: {note}\n{old} -> {new} words\n{text}\n");
+        score.check("wish kept", after.wish.as_deref() == Some(wish) && after.has_previous, wish);
+        let points = summary::cited(&html);
+        for (point, sources) in points.iter().filter(|(p, _)| !p.starts_with('#')) {
+            score.check("has evidence", !sources.is_empty(), point);
+        }
+        let spoken: String = t.lines.iter().map(|(_, _, said)| format!("{said} ")).collect();
+        for number in text.split(|c: char| !c.is_ascii_digit()).filter(|n| n.len() > 1 && !spoken.contains(n)) {
+            score.report += &format!("?? {number} is not among the digits that were said\n");
+        }
+        let tasks: Vec<String> = summary::tasks(&edit).into_iter().map(|t| t.text).collect();
+        score.check("at most eight tasks", tasks.len() <= 8, &tasks.len().to_string());
+        for check in checks.split("; ") {
+            let (kind, want) = check.split_once(' ').unwrap_or((check, ""));
+            match kind {
+                "shorter" => score.check(
+                    "shorter",
+                    new as f32 <= old as f32 * want.parse::<f32>().unwrap(),
+                    &format!("{old} -> {new}"),
+                ),
+                "longer" => score.check(
+                    "longer",
+                    new as f32 >= old as f32 * want.parse::<f32>().unwrap(),
+                    &format!("{old} -> {new}"),
+                ),
+                "focus" => {
+                    // The first topic is the one asked for, and has most of what is not a decision or a task.
+                    let sections: Vec<&str> = text.split("### ").skip(1).filter(|s| !s.contains("- [")).collect();
+                    let points = |s: &str| s.lines().filter(|l| l.trim_start().starts_with("- ")).count();
+                    let topics: Vec<_> =
+                        sections.iter().filter(|s| !has(s.lines().next().unwrap(), "entscheid|decision")).collect();
+                    let all: usize = topics.iter().map(|s| points(s)).sum();
+                    let first = points(topics[0]);
+                    score.check("focus", has(topics[0], want) && first * 2 >= all, &format!("{first} of {all}"));
+                }
+                "tasks" => {
+                    for (_, want) in t.want.iter().filter(|(kind, _)| kind.starts_with("task ")) {
+                        let words = want.split(" | ").next().unwrap();
+                        if summary::markdown(before.html.as_deref().unwrap())
+                            .lines()
+                            .any(|l| l.contains("- [") && has(l, words))
+                        {
+                            score.check("tasks kept", tasks.iter().any(|t| has(t, words)), want);
+                        }
+                    }
+                    for (_, want) in t.want.iter().filter(|(kind, _)| kind == "decision") {
+                        score.check("decisions kept", has(&text, want.split('@').next().unwrap()), want);
+                    }
+                }
+                "lang" => {
+                    let found = crate::language::of(text.lines());
+                    score.check("language", found.as_deref() == Some(want), &format!("{found:?} {title}"));
+                    let same = linked(&conn, &after, &edit);
+                    score.report += &format!("before: {links:#?}\nafter: {same:#?}\n");
+                    let count = |l: &[String]| l.iter().filter(|l| !l.ends_with("-> -")).count();
+                    score.check("steps still linked", count(&same) >= count(&links), "");
+                    let ticked = summary::tasks(&edit).iter().filter(|t| t.done).count();
+                    score.check("the tick stays, and only it", ticked == 1, &ticked.to_string());
+                }
+                "note" => score.check("says what it could not do", !note.is_empty() && has(&note, want), &note),
+                "nonote" => score.check("nothing refused", note.is_empty(), &note),
+                "not" => score.check("nothing invented", !has(&format!("{title} {text}"), want), want),
+                _ => panic!("{kind}"),
+            }
+        }
+        for (_, want) in t.want.iter().filter(|(kind, _)| kind == "not") {
+            score.check("nothing wrong", !has(&text, want.split('@').next().unwrap()), want);
+        }
+        results.lock().unwrap().insert(*n, score);
+    });
+    let mut totals = BTreeMap::<String, (usize, usize)>::new();
+    for score in results.into_inner().unwrap().values() {
+        println!("{}", score.report);
+        for (kind, (n, of)) in &score.counts {
+            let total = totals.entry(kind.clone()).or_default();
+            *total = (total.0 + n, total.1 + of);
+        }
+    }
+    totals.iter().for_each(|(kind, (n, of))| println!("{kind:28}{:>8}", format!("{n}/{of}")));
+    println!("{} calls", asker.calls.load(Ordering::Relaxed));
+    let stopped = asker.stop.lock().unwrap().clone();
+    assert!(stopped.is_none(), "{stopped:?}");
+}
+
 /// The meetings in `test/quality/stock`, over a month and for several clients, some of them without AI. Their summaries
 /// are written there, so that only the questions cost a call.
 fn stock(name: &str) -> (PathBuf, Connection) {

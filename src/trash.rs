@@ -425,7 +425,8 @@ mod tests {
             conn.execute(sql, params![chat, text]).unwrap();
             for part in ["eins", "zwei"] {
                 db::begin_summary(&conn, id, 1).unwrap();
-                db::finish_summary(&mut conn, id, &format!("<p>{part} {text}</p>"), Some("KI"), text, false).unwrap();
+                db::finish_summary(&mut conn, id, &format!("<p>{part} {text}</p>"), Some("KI"), text, false, None)
+                    .unwrap();
                 db::save_summary(&mut conn, id, &format!("<p>meins {part} {text}</p>")).unwrap();
             }
             live::save_notes(&conn, id, &format!("<p>Notiz {text}</p>")).unwrap();
@@ -468,7 +469,7 @@ mod tests {
         let mut c = db::open(&crate::hex::tests::temp_dir("trash-ids")).unwrap();
         let finish = |c: &mut Connection, id: &str, text: &str| {
             db::begin_summary(c, id, 1).unwrap();
-            db::finish_summary(c, id, &format!("<p>{id} {text}</p>"), None, "", false).unwrap();
+            db::finish_summary(c, id, &format!("<p>{id} {text}</p>"), None, "", false, None).unwrap();
         };
         for id in ["m1", "m2", "m3"] {
             db::save(&mut c, &meeting(id, 1)).unwrap();
@@ -669,7 +670,7 @@ mod tests {
         let html = crate::summary::to_html(&edit, &ai);
         if ask {
             db::begin_summary(conn, "m1", version).unwrap();
-            db::finish_summary(conn, "m1", &html, Some(text), text, false).unwrap();
+            db::finish_summary(conn, "m1", &html, Some(text), text, false, None).unwrap();
         } else {
             db::save_summary(conn, "m1", &html).unwrap();
         }
@@ -699,7 +700,7 @@ mod tests {
         conn.execute("UPDATE summaries SET edited = 0, html = ?1", [RARE]).unwrap();
         for text in ["neu", "noch neuer"] {
             db::begin_summary(&conn, "m1", 1).unwrap();
-            db::finish_summary(&mut conn, "m1", text, None, "", false).unwrap();
+            db::finish_summary(&mut conn, "m1", text, None, "", false, None).unwrap();
         }
         assert!(in_files(&dir));
         tidy(&conn).unwrap();

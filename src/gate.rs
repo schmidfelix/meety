@@ -458,7 +458,7 @@ mod tests {
         db::save(conn, &m).unwrap();
         if summary {
             db::begin_summary(conn, id, 1).unwrap();
-            db::finish_summary(conn, id, &format!("<p>- [ ] {text}</p>"), Some(text), text, false).unwrap();
+            db::finish_summary(conn, id, &format!("<p>- [ ] {text}</p>"), Some(text), text, false, None).unwrap();
         }
     }
 
