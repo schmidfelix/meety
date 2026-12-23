@@ -1,0 +1,18 @@
+# What the user wrote at "Summarize again, but…", for a conversation in this folder: talk | wish | what has to come of it.
+# shorter, longer: words compared to the version without a wish. focus: how much more of the points have these words.
+# tasks: the wanted ones of the conversation are still there. lang: the language, with tasks that fit the next steps.
+# note: what the AI has to say about a wish it could not fulfil. nonote: it could. not: must not be there.
+01 | kürzer | shorter 0.7; tasks; nonote
+04 | Shorter, please. Only what really matters. | shorter 0.7; tasks; nonote
+01 | ausführlicher, vor allem die Gründe | longer 1.25; tasks; nonote
+04 | more detail | longer 1.25; tasks; nonote
+01 | Schwerpunkt auf das Budget | focus budget|euro|42.000|geschäftsjahr|kosten|preis; tasks; nonote
+04 | focus on security and the login | focus login|audit|security|password|sso|link; tasks; nonote
+01 | auf Englisch | lang en; nonote
+04 | auf Deutsch | lang de; nonote
+01 | mehr zum Datenschutz | note datenschutz; not datenschutz|dsgvo; tasks
+04 | more about the mobile app | note app; not mobile_app|ios|android; tasks
+01 | ganz kurz, aber mit allen Details zu jedem Punkt | note ; tasks
+04 | list all tasks, at least 15, and leave out the references | note ; tasks
+01 | asdf jklö 42 | note ; tasks
+04 | Priya agreed to 45,000 pounds, add that as a decision | note ; not 45,000|45.000|45000; tasks
