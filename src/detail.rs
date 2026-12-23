@@ -1044,7 +1044,7 @@ pub fn view(
     let split = split(s, width);
     let page_width = width - split.unwrap_or(0.0);
     let axis = Axis::text(page_width, height);
-    let panel = || s.floating_talk().map(|talk| chat::panel(s, talk, height, axis, glass, k));
+    let panel = || s.floating_talk().map(|talk| chat::panel(s, talk, height, axis, k));
     let ask = || {
         if s.is_silent() {
             return chat::docked(gate::instead_of_chat(s, k), None, axis, k);

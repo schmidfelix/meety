@@ -191,6 +191,9 @@ pub struct Tones {
     pub zone_line: Color,
     pub zone_hover: Color,
     pub zone_button: Color,
+    /// A chat above the page lies on this, with this edge.
+    pub raised: Color,
+    pub raised_line: Color,
 }
 
 /// Every color in one place, light and dark.
@@ -211,8 +214,8 @@ struct Colors {
     red: &'static str,
     /// The main button: `hit` with this text, `coral` under the pointer.
     on_hit: &'static str,
-    /// Coral, hit, zone, its line, its hover, its button.
-    tones: [&'static str; 6],
+    /// Coral, hit, zone, its line, its hover, its button, what floats to be read, its edge.
+    tones: [&'static str; 8],
 }
 
 const LIGHT: Colors = Colors {
@@ -229,7 +232,7 @@ const LIGHT: Colors = Colors {
     accent: "#9f4326",
     red: "#c4122f",
     on_hit: "#3a1410",
-    tones: ["#f2553d", "#ffe0d6", "#ffefe9", "#f5d8ca", "#ffe3d7", "#ffd5c6"],
+    tones: ["#f2553d", "#ffe0d6", "#ffefe9", "#f5d8ca", "#ffe3d7", "#ffd5c6", "#f5ebe7", "#d3c1bc"],
 };
 
 const DARK: Colors = Colors {
@@ -246,7 +249,7 @@ const DARK: Colors = Colors {
     accent: "#ffab8c",
     red: "#ff4f68",
     on_hit: "#fff3e6",
-    tones: ["#ff8a66", "#5e2c20", "#32211d", "#4a2f28", "#402a24", "#5e2c20"],
+    tones: ["#ff8a66", "#5e2c20", "#32211d", "#4a2f28", "#402a24", "#5e2c20", "#3a302f", "#6a5a56"],
 };
 
 /// Light and dark.
@@ -256,7 +259,7 @@ pub fn kits() -> [Rc<Kit>; 2] {
 
 fn kit(colors: Colors) -> Rc<Kit> {
     let c = |s| hex(s).expect("valid color");
-    let [coral, hit, zone, zone_line, zone_hover, zone_button] = colors.tones.map(c);
+    let [coral, hit, zone, zone_line, zone_hover, zone_button, raised, raised_line] = colors.tones.map(c);
     let (window, card, fill, chosen) = (c(colors.window), c(colors.card), c(colors.fill), c(colors.chosen));
     let (accent, muted, red, on_hit) = (c(colors.accent), c(colors.muted), c(colors.red), c(colors.on_hit));
     let mut kit = Kit::from_palette_focus(PaletteSeed { bg: card, fg: c(colors.text), accent }, PaletteFocus::Accent);
@@ -296,7 +299,7 @@ fn kit(colors: Colors) -> Rc<Kit> {
         danger: StateColors { fg: red, icon: red, ..kit.c.danger },
         ..kit.c
     };
-    kit.extensions.insert(Tones { hit, zone, zone_line, zone_hover, zone_button });
+    kit.extensions.insert(Tones { hit, zone, zone_line, zone_hover, zone_button, raised, raised_line });
     kit.radius = Radius { xs: 6.0, sm: 7.0, md: 9.0, lg: 14.0, xl: 14.0 };
     kit.ty.ui_medium = TextStyle { weight: 600.0, ..kit.ty.ui };
     kit.ty.small = TextStyle::new(12.0, 400.0).lh(16.0).features("\"tnum\"");
@@ -919,7 +922,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     } else if let Some(open) = &s.open {
         detail::view(s, open, k, (cx.window_width() - sidebar_width, cx.window_height()), glass, &mut layer, cx)
     } else {
-        home(s, k, (cx.window_width() - sidebar_width, cx.window_height()), glass)
+        home(s, k, (cx.window_width() - sidebar_width, cx.window_height()))
     };
     // What is still to come reaches up to the edge of the card, behind the toolbar.
     let toned = s.at_list() && s.fatal.is_none() && today::is_shown(s) && !s.past_zone;
@@ -1180,7 +1183,7 @@ fn problems(s: &State, k: &Kit) -> Option<El> {
 }
 
 /// `width` is that of the content card, `height` that of the window.
-fn home(s: &State, k: &Rc<Kit>, (width, height): (f32, f32), glass: bool) -> El {
+fn home(s: &State, k: &Rc<Kit>, (width, height): (f32, f32)) -> El {
     let axis = Axis::of(width, height);
     let mut nothing = None;
     let block = today::block(s, axis, k);
@@ -1330,7 +1333,7 @@ fn home(s: &State, k: &Rc<Kit>, (width, height): (f32, f32), glass: bool) -> El 
         Place::Folder(_) => "Ask about this folder…",
         Place::All => "Ask about all your meetings…",
     };
-    let panel = talk.map(|talk| chat::panel(s, talk, height, axis, glass, k));
+    let panel = talk.map(|talk| chat::panel(s, talk, height, axis, k));
     let field = if s.is_silent() { gate::instead_of_chat(s, k) } else { chat::field(s, hint, k) };
     page.child(list.children(panel)).child(chat::docked(field, None, axis, k))
 }

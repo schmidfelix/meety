@@ -28,7 +28,7 @@ use crate::gate::{self, About, Checked};
 use crate::jobs::{planned, spoken};
 use crate::lines::INDENT;
 use crate::manage::{Pick, Place};
-use crate::ui::{Axis, BODY, COLUMN, State, clock};
+use crate::ui::{Axis, BODY, COLUMN, State, clock, tones};
 use crate::{connectors, copy, filing, folder, live, mcp, prep, questions, summary, trash};
 
 /// Key of the field for questions; every view has one at most.
@@ -1605,7 +1605,13 @@ pub fn panel_height(page: f32) -> f32 {
 }
 
 /// The chat above the page, right on top of the question field. It leaves the page usable. `axis`: of the page.
-pub fn panel(s: &State, talk: &Talk, height: f32, axis: Axis, glass: bool, k: &Rc<Kit>) -> El {
+pub fn panel(s: &State, talk: &Talk, height: f32, axis: Axis, k: &Rc<Kit>) -> El {
+    let tones = tones(k);
+    // References and code keep their distance from the ground.
+    let mut raised = (**k).clone();
+    (raised.c.bg_base, raised.c.layer_02) = (tones.raised, k.c.layer_03);
+    raised.c.bg_button_neutral = k.c.layer_03;
+    let k = &Rc::new(raised);
     // A little wider than the text of the page, whose column its own text keeps.
     let out = if axis.narrow { 8.0 } else { 20.0 };
     let close = button(&glyphs::CLOSE, "Close chat  Esc", "close-chat", k)
@@ -1620,17 +1626,12 @@ pub fn panel(s: &State, talk: &Talk, height: f32, axis: Axis, glass: bool, k: &R
         .max_w(COLUMN - 2.0 * out)
         .corners([14.0, 14.0, 0.0, 0.0])
         .shadow(-4.0, 24.0, rune::Color::BLACK.alpha(if k.dark { 0.45 } else { 0.14 }))
-        // The shadow alone would not show there.
-        .border(if k.dark { 1.0 } else { 0.0 }, k.c.border_muted)
+        .border(1.0, tones.raised_line)
+        // Nothing of the page shows through: this is text to read.
+        .fill(k.c.bg_base)
         .hover_group()
         .child(thread(s, talk, Axis { at: axis.at - out, right: 60.0, ..axis }, Some(panel_height(height)), k))
         .child(buttons);
-    let surface = if glass {
-        // Denser than a menu: this is text to read.
-        surface.backdrop_blur(28.0).fill(k.c.bg_base.alpha(0.94))
-    } else {
-        surface.fill(k.c.bg_base)
-    };
     // Only the panel itself takes clicks.
     row().key("chat-place").pin(Some(out), None, Some(out), Some(0.0)).justify_center().child(moves_in(surface))
 }
