@@ -1,6 +1,6 @@
 # Design
 
-Calm, warm and round, with little color.
+Calm, warm and round, with little color. The coral of the icon is the thread: it marks what is to come, what is mine and the one main button.
 
 - **Two levels.** The window is the glass surface (`SystemMaterial::Glass` plus a veil) and carries the sidebar. Content lies on an opaque card. Reading text never sits on glass. With "Reduce transparency", the glass becomes opaque. The card has one more tone, blush, and only for what is still to come.
 - **Content first.** Above the content there is the title and exactly one line, nothing else. With a title of one line, the first content starts at most 120 points below the top of the card, with two lines at most 150. Open questions and suggestions fit into that line; whatever does not fit goes into a popover behind it (date: details, people: names). The list, folders and the question field follow the same rule.
