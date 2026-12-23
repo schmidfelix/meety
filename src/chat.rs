@@ -478,8 +478,8 @@ impl<'a> Links<'a> {
         Some(marks)
     }
 
-    /// Where the final transcript has the line that began at `second` during the recording, by its words and as near as
-    /// possible: its second and its number. Hex keeps what it wrote meanwhile for as long as it keeps the recording.
+    /// Where the final transcript has the line that began at `second` during the recording, by its words: its
+    /// second and its number. Hex keeps what it wrote meanwhile for as long as it keeps the recording.
     fn found_again(&mut self, id: &str, second: i64) -> Option<(i64, i64)> {
         const NEAR: i64 = 30;
         let (conn, hex_dir) = (self.conn, self.hex_dir);
@@ -493,12 +493,16 @@ impl<'a> Links<'a> {
         // It may have been put in one with what followed.
         let whole = |l: &&Segment| words(&old.text).is_subset(&words(&l.text));
         let same = |l: &&Segment| likeness(l) >= summary::SAME_PLACE;
-        let here = last.iter().filter(|l| at(l) == second && (same(l) || whole(l)));
-        let near = last.iter().filter(|l| (at(l) - second).abs() <= NEAR && same(l));
-        let nearest = |a: &&Segment, b: &&Segment| {
-            likeness(b).total_cmp(&likeness(a)).then((at(a) - second).abs().cmp(&(at(b) - second).abs()))
+        let fits = |l: &&Segment| (at(l) - second).abs() <= NEAR && (same(l) || whole(l));
+        let here = last.iter().filter(|l| at(l) == second).filter(fits);
+        // Elsewhere, it must be the only one that can be meant: "Yes, exactly." is said again and again.
+        let only = || {
+            let mut near = last.iter().filter(fits);
+            let found = near.next().filter(same)?;
+            (near.next().is_none() && live.iter().filter(fits).count() == 1).then_some(found)
         };
-        here.min_by(nearest).or_else(|| near.min_by(nearest)).map(|l| (at(l), l.seq))
+        let found = here.max_by(|a, b| likeness(a).total_cmp(&likeness(b))).or_else(only)?;
+        Some((at(found), found.seq))
     }
 
     fn place(&mut self, id: &str) -> Option<&Known> {
@@ -2448,6 +2452,24 @@ mod tests {
         ] {
             assert!(shown(name, &[(10_200, last)]).contains("r1/0>"), "{last}");
         }
+    }
+
+    #[test]
+    fn a_phrase_said_again_and_again_is_only_found_where_it_is_certain() {
+        let (yes, price) = ("Yes, exactly.", "And that is the price we agreed on last week? Yes, exactly.");
+        let shown =
+            |name, live: &[(i64, &str)], last: &[(i64, &str)]| after_recording(name, live, "Agreed [00:10].", last);
+        let (once, twice) = ([(10_000, yes)], [(10_000, yes), (30_000, yes)]);
+        // Now part of a longer line, there twice, or once but said twice.
+        for (name, live, last) in [
+            ("again-longer", &once[..], [(9_000, price), (31_000, yes)]),
+            ("again-twice", &once, [(9_000, yes), (31_000, yes)]),
+            ("again-lost", &twice, [(9_000, "Hm."), (31_000, yes)]),
+        ] {
+            assert!(shown(name, live, &last).contains("r1/old-10>"), "{name}");
+        }
+        assert!(shown("again-once", &once, &[(9_000, yes), (31_000, "Good.")]).contains("r1/0>"));
+        assert!(shown("again-there", &twice, &[(10_300, yes), (31_000, yes)]).contains("r1/0>"), "the very second");
     }
 
     #[test]
