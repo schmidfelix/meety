@@ -1664,12 +1664,13 @@ fn thread(s: &State, talk: &Talk, axis: Axis, up_to: Option<f32>, k: &Rc<Kit>) -
             .font(TextStyle { weight: 600.0, ..BODY })
             .color(k.c.text_base)
             .wrap()
+            .grow(1.0)
             .min_w(0.0)
             .selectable(true)
             .selection_color(k.selection());
         // The same sign as everything the user wrote.
         let bar = el().w(3.0).radius(1.5).fill(k.c.bg_accent).pin(Some(6.5), Some(1.0), None, Some(1.0));
-        let asked = row().key(format!("question-{}", turn.id)).pl(INDENT).child(question).child(bar);
+        let asked = row().key(format!("question-{}", turn.id)).w_full().pl(INDENT).child(question).child(bar);
         let asked = if saved.is_some() { asked.help(turn.question.clone()) } else { asked };
         let last = i + 1 == talk.turns.len();
         let answer = reply(s, turn, last, k).key(format!("answer-{}", turn.id));
@@ -2339,6 +2340,30 @@ mod tests {
         assert_eq!(asked, ["What is open?", "And then?"]);
         press(&mut rt, Key::Enter);
         assert_eq!(rt.state.chat.draft.text, "", "nothing stays behind");
+    }
+
+    #[test]
+    fn a_long_question_wraps_beside_the_cross() {
+        let (mut rt, _dir, _say) = with_ai("chat-long");
+        let question = format!("Please wait {}{}", "for all of the others ".repeat(12), "Donaudampf".repeat(20));
+        type_question(&mut rt, &question);
+        let shown = format!("question-{}", rt.state.talk().unwrap().turns[0].id);
+        for size in [(1080.0, 720.0), (720.0, 560.0), (480.0, 400.0)] {
+            rt.set_viewport(size, 1.0);
+            (0..10).for_each(|_| _ = rt.frame(1.0 / 60.0));
+            let of = |rt: &mut Runtime<State>, key: String| {
+                let (tell, told) = std::sync::mpsc::channel();
+                rt.update(move |_, tx| tx.read_layout(key, move |_: &mut State, at, _| tell.send(at).unwrap()));
+                (0..3).for_each(|_| _ = rt.frame(1.0 / 60.0));
+                told.recv().unwrap()
+            };
+            let asked = of(&mut rt, shown.clone()).unwrap();
+            assert!(asked[3] > 60.0, "one line only at {size:?}: {asked:?}");
+            assert!(asked[0] + asked[2] <= size.0, "{asked:?} at {size:?}");
+            if let Some(cross) = of(&mut rt, "close-chat".into()) {
+                assert!(asked[0] + asked[2] <= cross[0], "{asked:?} under {cross:?} at {size:?}");
+            }
+        }
     }
 
     #[test]
