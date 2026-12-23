@@ -9,7 +9,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
 use rune::{
-    Anim, Curve, Easing, El, Icon, Key, KeyEvent, PillStyle, ScrollSpec, TextEdit, Transition, Tx, col, icon, row, text,
+    Anim, Curve, Easing, El, Icon, Key, KeyEvent, PillStyle, ScrollSpec, TextEdit, TextStyle, Transition, Tx, col, el,
+    icon, row, text,
 };
 use rune_kit::{
     Button, ButtonVariant, Callout, ControlSize, IconButton, IconButtonVariant, Kit, Markdown, MarkdownStyle, Spinner,
@@ -25,14 +26,13 @@ use crate::db::{self, Result, Segment};
 use crate::detail::line_icon;
 use crate::gate::{self, About, Checked};
 use crate::jobs::{planned, spoken};
+use crate::lines::INDENT;
 use crate::manage::{Pick, Place};
-use crate::ui::{Axis, BODY, State, clock};
+use crate::ui::{Axis, BODY, COLUMN, State, clock};
 use crate::{connectors, copy, filing, folder, live, mcp, prep, questions, summary, trash};
 
 /// Key of the field for questions; every view has one at most.
 pub const FIELD: &str = "ask";
-/// Height of the buttons above a floating chat.
-const PANEL_HEAD: f32 = 40.0;
 /// Key of the button with earlier chats.
 pub const HISTORY: &str = "chats";
 /// Links to a place in a meeting: `meety:<id>/<seq>`, without a place `meety:<id>/`, and with one that is no longer
@@ -1092,7 +1092,7 @@ impl State {
 
     /// Whether a floating chat would have room for about six lines. If not, it starts out large.
     pub fn roomy(&self) -> bool {
-        panel_height(self.height.get()) - PANEL_HEAD >= 156.0
+        panel_height(self.height.get()) >= 196.0
     }
 
     fn draft(&mut self) -> &mut TextEdit {
@@ -1604,42 +1604,35 @@ pub fn panel_height(page: f32) -> f32 {
     ((page - 180.0) / 2.0).clamp(110.0, 400.0)
 }
 
-/// The chat above the page, right on top of the question field. It leaves the page usable.
-pub fn panel(s: &State, talk: &Talk, height: f32, margin: f32, glass: bool, k: &Rc<Kit>) -> El {
+/// The chat above the page, right on top of the question field. It leaves the page usable. `axis`: of the page.
+pub fn panel(s: &State, talk: &Talk, height: f32, axis: Axis, glass: bool, k: &Rc<Kit>) -> El {
+    // A little wider than the text of the page, whose column its own text keeps.
+    let out = if axis.narrow { 8.0 } else { 20.0 };
     let close = button(&glyphs::CLOSE, "Close chat  Esc", "close-chat", k)
         .on_press(|s: &mut State, tx: &mut Tx| s.close_talk(tx));
-    let head = row()
-        .w_full()
-        .pl(16.0)
-        .pr(6.0)
-        .pt(4.0)
-        .center_y()
-        .child(text("Chat").font(k.ty.ui_medium).color(k.c.text_muted).role("heading").grow(1.0))
-        .child(actions(false, k).child(close));
+    // The rest only shows with the pointer or the keyboard in the panel, on a ground of its own.
+    let rest = actions(false, k).radius(9.0).fill(k.c.bg_base).group_opacity(0.0, 1.0);
+    let buttons = row().gap(2.0).pin(None, Some(8.0), Some(8.0), None).child(rest).child(close);
     let surface = col()
         .key("chat-panel")
         .label("Chat")
         .w_full()
-        .max_w(752.0)
-        .radius(14.0)
-        .border(1.0, k.c.border_base)
-        .shadow(8.0, 28.0, rune::Color::BLACK.alpha(if k.dark { 0.45 } else { 0.16 }))
-        .child(head)
-        .child(thread(
-            s,
-            talk,
-            Axis { at: 16.0, right: 16.0, ..Axis::of(0.0, height) },
-            Some(panel_height(height) - PANEL_HEAD),
-            k,
-        ));
+        .max_w(COLUMN - 2.0 * out)
+        .corners([14.0, 14.0, 0.0, 0.0])
+        .shadow(-4.0, 24.0, rune::Color::BLACK.alpha(if k.dark { 0.45 } else { 0.14 }))
+        // The shadow alone would not show there.
+        .border(if k.dark { 1.0 } else { 0.0 }, k.c.border_muted)
+        .hover_group()
+        .child(thread(s, talk, Axis { at: axis.at - out, right: 60.0, ..axis }, Some(panel_height(height)), k))
+        .child(buttons);
     let surface = if glass {
         // Denser than a menu: this is text to read.
-        surface.backdrop_blur(28.0).fill(k.c.layer_01.alpha(if k.dark { 0.86 } else { 0.88 }))
+        surface.backdrop_blur(28.0).fill(k.c.bg_base.alpha(0.94))
     } else {
-        surface.fill(k.c.layer_01)
+        surface.fill(k.c.bg_base)
     };
     // Only the panel itself takes clicks.
-    row().key("chat-place").pin(Some(margin), None, Some(margin), Some(0.0)).justify_center().child(moves_in(surface))
+    row().key("chat-place").pin(Some(out), None, Some(out), Some(0.0)).justify_center().child(moves_in(surface))
 }
 
 /// Coming in, a chat moves a few points; what it takes the place of is gone at once.
@@ -1662,23 +1655,24 @@ fn foot(s: &State, talk: &Talk, axis: Axis, k: &Kit) -> El {
 
 /// `up_to`: only as high as its content, but no higher than this.
 fn thread(s: &State, talk: &Talk, axis: Axis, up_to: Option<f32>, k: &Rc<Kit>) -> El {
-    let mut turns = col().w_full().max_w(832.0).pl(axis.at).pr(axis.right).pt(12.0).pb(12.0).gap(18.0);
+    let mut turns = col().w_full().max_w(COLUMN).pl(axis.at).pr(axis.right).pt(18.0).pb(20.0).gap(22.0);
     for (i, turn) in talk.turns.iter().enumerate() {
         // A saved question goes by its name, as in the menu it was picked from.
         let saved = s.questions.iter().find(|q| q.text == turn.question);
         let question = text(saved.map_or(&*turn.question, |q| q.label()).to_owned())
-            .font(BODY)
+            .font(TextStyle { weight: 600.0, ..BODY })
             .color(k.c.text_base)
             .wrap()
             .min_w(0.0)
             .selectable(true)
             .selection_color(k.selection());
-        let bubble =
-            col().max_w(560.0).min_w(0.0).shrink().px(14.0).py(8.0).radius(14.0).fill(k.c.layer_02).child(question);
-        let bubble = if saved.is_some() { bubble.help(turn.question.clone()) } else { bubble };
-        let asked = row().key(format!("question-{}", turn.id)).w_full().justify_end().pl(40.0).child(bubble);
+        // The same sign as everything the user wrote.
+        let bar = el().w(3.0).radius(1.5).fill(k.c.bg_accent).pin(Some(6.5), Some(1.0), None, Some(1.0));
+        let asked = row().key(format!("question-{}", turn.id)).pl(INDENT).child(question).child(bar);
+        let asked = if saved.is_some() { asked.help(turn.question.clone()) } else { asked };
         let last = i + 1 == talk.turns.len();
-        turns = turns.child(asked).child(reply(s, turn, last, k).key(format!("answer-{}", turn.id)));
+        let answer = reply(s, turn, last, k).key(format!("answer-{}", turn.id));
+        turns = turns.child(col().w_full().gap(10.0).child(asked).child(el().w_full().pl(INDENT).child(answer)));
     }
     let offset = talk.offset.clone();
     let list = col()
@@ -1762,8 +1756,7 @@ fn reply(s: &State, turn: &Turn, last: bool, k: &Rc<Kit>) -> El {
 
 fn markdown(source: &Arc<str>, streaming: bool, k: &Kit) -> El {
     let style = MarkdownStyle::from_kit(k).body_font(BODY);
-    let chip = PillStyle::new().bg(k.c.text_accent.alpha(if k.dark { 0.16 } else { 0.1 })).fg(k.c.text_accent);
-    let chip = chip.radius(7.0).pad_x(6.0);
+    let chip = PillStyle::new().bg(k.c.layer_02).fg(k.c.text_accent).radius(5.0).pad_x(5.0);
     let text = Markdown::from_shared(source.clone())
         .streaming(streaming)
         .streaming_motion(false)

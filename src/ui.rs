@@ -1316,7 +1316,7 @@ fn home(s: &State, k: &Rc<Kit>, (width, height): (f32, f32), glass: bool) -> El 
         Place::Folder(_) => "Ask about this folder…",
         Place::All => "Ask about all your meetings…",
     };
-    let panel = talk.map(|talk| chat::panel(s, talk, height, 40.0, glass, k));
+    let panel = talk.map(|talk| chat::panel(s, talk, height, axis, glass, k));
     let field = if s.is_silent() { gate::instead_of_chat(s, k) } else { chat::field(s, hint, k) };
     page.child(list.children(panel)).child(chat::docked(field, None, axis, k))
 }
