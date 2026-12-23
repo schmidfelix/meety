@@ -1,0 +1,330 @@
+//! A few words for the guests that the call is recorded and transcribed, for the invitation or the chat of the call. The
+//! user pastes them, Meety sends nothing. They only say what is known: how long Hex keeps the sound comes from Hex, and
+//! Claude is not named where it gets nothing.
+
+use rune::{ClipboardContent, El, TextEdit, Tx, col, text};
+use rune_kit::{Kit, TextArea};
+
+use crate::calendar::Attendee;
+use crate::db;
+use crate::language;
+use crate::live::{self, Hex, Kept};
+use crate::ui::State;
+use crate::unsaved::Place;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Notice {
+    Invitation,
+    Chat,
+}
+
+pub const ALL: [Notice; 2] = [Notice::Invitation, Notice::Chat];
+
+/// What becomes of a recording.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Facts {
+    /// `None`: Hex does not say.
+    sound: Option<Kept>,
+    /// Claude gets the transcript.
+    claude: bool,
+    /// Hex sends it to a service of its own.
+    hex: bool,
+}
+
+impl Facts {
+    /// As long as Hex has not answered.
+    pub const UNKNOWN: Facts = Facts { sound: None, claude: true, hex: false };
+
+    /// Runs the CLI, so not for the UI thread.
+    pub fn of(hex: &Hex, claude: bool) -> Self {
+        Facts { sound: hex.keeps_sound(), claude, hex: hex.sends_elsewhere().is_some() }
+    }
+}
+
+impl Notice {
+    /// Setting: the user's own words. Without it, Meety uses its own.
+    pub const fn key(self) -> &'static str {
+        match self {
+            Notice::Invitation => "notice_invitation",
+            Notice::Chat => "notice_chat",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Notice::Invitation => "Copy notice for invitation",
+            Notice::Chat => "Copy notice for chat",
+        }
+    }
+
+    fn standard(self, facts: Facts, german: bool) -> String {
+        match (self, german) {
+            (Notice::Invitation, true) => {
+                let sound = match facts.sound {
+                    Some(Kept::Days(1)) => "Die Tonaufnahme kommt dort nach einem Tag in den Papierkorb, das",
+                    Some(Kept::Days(7)) => "Die Tonaufnahme kommt dort nach einer Woche in den Papierkorb, das",
+                    Some(Kept::Days(_)) => "Die Tonaufnahme kommt dort nach einem Monat in den Papierkorb, das",
+                    Some(Kept::Forever) => "Die Tonaufnahme bleibt dort, bis ich sie lösche, das",
+                    None => "Das",
+                };
+                let claude = if facts.claude { "; zur Zusammenfassung geht es an Anthropic (Claude)" } else { "" };
+                let hex = match (facts.hex, facts.claude) {
+                    (true, true) => " Mein Aufnahmeprogramm Hex schickt es außerdem an einen weiteren KI-Dienst.",
+                    (true, false) => " Mein Aufnahmeprogramm Hex schickt es an einen KI-Dienst.",
+                    _ => "",
+                };
+                format!(
+                    "Ich möchte dieses Gespräch auf meinem Mac aufzeichnen und automatisch mitschreiben lassen. {sound} \
+                     Transkript behalte ich{claude}.{hex} Wer das nicht möchte, sagt mir bitte vorher oder im Gespräch \
+                     Bescheid, dann zeichne ich nicht auf."
+                )
+            }
+            (Notice::Invitation, false) => {
+                let sound = match facts.sound {
+                    Some(Kept::Days(1)) => "The audio goes to the Trash there after a day, and I keep",
+                    Some(Kept::Days(7)) => "The audio goes to the Trash there after a week, and I keep",
+                    Some(Kept::Days(_)) => "The audio goes to the Trash there after a month, and I keep",
+                    Some(Kept::Forever) => "The audio stays there until I delete it, and I keep",
+                    None => "I keep",
+                };
+                let claude = if facts.claude { "; it goes to Anthropic (Claude) for a summary" } else { "" };
+                let hex = match (facts.hex, facts.claude) {
+                    (true, true) => " Hex, the app I record with, also sends it to another AI service.",
+                    (true, false) => " Hex, the app I record with, sends it to an AI service.",
+                    _ => "",
+                };
+                format!(
+                    "I would like to record this meeting on my Mac and have it transcribed automatically. {sound} the \
+                     transcript{claude}.{hex} If you would rather not be recorded, please tell me beforehand or during \
+                     the meeting, and I will not record."
+                )
+            }
+            (Notice::Chat, true) => {
+                let sent = match (facts.claude, facts.hex) {
+                    (true, true) => {
+                        ", das Transkript geht zur Zusammenfassung an Anthropic (Claude) und über Hex an einen \
+                         weiteren KI-Dienst"
+                    }
+                    (true, false) => ", das Transkript geht zur Zusammenfassung an Anthropic (Claude)",
+                    (false, true) => ", das Transkript geht über mein Aufnahmeprogramm Hex an einen KI-Dienst",
+                    (false, false) => "",
+                };
+                format!(
+                    "Ich zeichne dieses Gespräch auf meinem Mac auf und lasse es automatisch mitschreiben{sent}; wer \
+                     das nicht möchte, sagt bitte kurz Bescheid."
+                )
+            }
+            (Notice::Chat, false) => {
+                let sent = match (facts.claude, facts.hex) {
+                    (true, true) => {
+                        ", and the transcript goes to Anthropic (Claude) for a summary and through Hex to another AI \
+                         service"
+                    }
+                    (true, false) => ", and the transcript goes to Anthropic (Claude) for a summary",
+                    (false, true) => ", and Hex, the app I record with, sends the transcript to an AI service",
+                    (false, false) => "",
+                };
+                format!(
+                    "I am recording this meeting on my Mac and having it transcribed automatically{sent}; if you would \
+                     rather not be recorded, please say so."
+                )
+            }
+        }
+    }
+}
+
+/// The guests get it in German if the title or one of them is German, in English if that is as clear, and in doubt in
+/// the language of this Mac.
+fn german(title: &str, guests: &[Attendee], mac_is_german: bool) -> bool {
+    let title_in = language::guess(title);
+    let from = |ends: &[&str]| {
+        let mut mails = guests.iter().filter(|g| !g.is_me).filter_map(|g| g.email.as_deref());
+        mails.any(|m| m.rsplit_once('.').is_some_and(|(_, end)| ends.iter().any(|e| end.eq_ignore_ascii_case(e))))
+    };
+    if title_in.as_deref() == Some("de") || from(&["de", "at"]) {
+        return true;
+    }
+    // "Weekly" and "Kick-off" are said in German as well.
+    let english = title_in.as_deref() == Some("en") && title.split_whitespace().count() >= 3;
+    !english && !from(&["uk", "us", "ie", "au", "nz"]) && mac_is_german
+}
+
+/// What fits this page: nothing once the call is over.
+pub fn offered(s: &State, page: &str) -> &'static [Notice] {
+    if s.record.is_open(page) {
+        &ALL[1..]
+    } else if live::is_event(page) && s.event_of(page).is_some() {
+        &ALL
+    } else {
+        &[]
+    }
+}
+
+impl State {
+    /// `page`: that of the event or the recording.
+    pub fn copy_notice(&mut self, which: Notice, page: &str, tx: &mut Tx) {
+        tx.instant();
+        let event = self.event_of(page).map(|u| &u.event);
+        let (title, guests) = event.map(|e| (e.title.clone(), e.attendees.clone())).unwrap_or_default();
+        let (claude, Some(back)) = (!self.no_ai(page), &self.back) else { return };
+        let (app, hex) = (back.app.clone(), back.hex.clone());
+        // On the writer, so that what was just typed in the settings counts.
+        back.store.run(move |conn| {
+            let own = db::setting(conn, which.key()).map_err(|e| e.to_string());
+            std::thread::spawn(move || {
+                let ready = own.map(|own| {
+                    own.map(|own| (own, None)).unwrap_or_else(|| {
+                        let facts = Facts::of(&hex, claude);
+                        let words = which.standard(facts, german(&title, &guests, language::mac_is_german()));
+                        (words, Some(facts))
+                    })
+                });
+                app.update(move |s: &mut State, tx: &mut Tx| match ready {
+                    Ok((words, facts)) => s.notice_ready(which, words, facts, tx),
+                    Err(e) => s.failed(format!("The notice can’t be read: {e}"), tx),
+                });
+            });
+        });
+    }
+
+    fn notice_ready(&mut self, which: Notice, words: String, facts: Option<Facts>, tx: &mut Tx) {
+        self.copy(which.key().into(), ClipboardContent::new(words), tx);
+        if which == Notice::Chat && self.record.hud.notice_copied() {
+            return;
+        }
+        let silent = which == Notice::Invitation && facts.is_some_and(|f| f.sound.is_none());
+        let hint = match silent {
+            true => "Copied. How long the audio is kept is left out, as Hex didn’t say.",
+            false => "Copied. Paste it for your guests.",
+        };
+        self.hint(hint, tx);
+    }
+
+    /// For the settings, which show the standard words.
+    pub fn load_notice_facts(&self) {
+        let Some(back) = &self.back else { return };
+        let (app, hex) = (back.app.clone(), back.hex.clone());
+        std::thread::spawn(move || {
+            let facts = Facts::of(&hex, true);
+            app.update(move |s: &mut State, _: &mut Tx| {
+                if let Some(settings) = &mut s.settings {
+                    settings.facts = Some(facts);
+                }
+            });
+        });
+    }
+
+    pub fn keep_notice(&mut self, which: Notice, words: &str) {
+        self.keep(Place::Setting(which.key()), (!words.is_empty()).then(|| words.to_owned()));
+    }
+}
+
+/// The part of the settings page.
+pub fn setting(edits: &[(String, TextEdit); 2], facts: Facts, k: &Kit) -> El {
+    let german = language::mac_is_german();
+    let field = |i: usize, name: &str| {
+        let which = ALL[i];
+        let label = text(name.to_owned()).font(k.ty.ui).color(k.c.text_muted);
+        let field = TextArea::new(&edits[i].1)
+            .width(None)
+            .auto_grow(2, 12)
+            .return_inserts_newline(true)
+            .line_home_end(true)
+            .scroll_bar(true)
+            .label(name)
+            .placeholder(which.standard(facts, german))
+            .on_edit_opt(move |s: &mut State| Some(&mut s.settings.as_mut()?.notices.as_mut()?[i].1))
+            .on_change(move |s: &mut State, tx: &mut Tx| s.settings_changed(which.key(), tx))
+            .build(k)
+            .key(which.key());
+        col().w_full().gap(6.0).child(label).child(field)
+    };
+    col().w_full().pt(10.0).gap(14.0).child(field(0, "For the invitation")).child(field(1, "For the chat of the call"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::live::tests::{answer, fake};
+
+    const FACTS: Facts = Facts { sound: Some(Kept::Days(7)), claude: true, hex: false };
+
+    #[test]
+    fn says_only_what_is_true() {
+        for german in [true, false] {
+            let words = |which: Notice, facts| which.standard(facts, german);
+            for which in ALL {
+                let all = words(which, FACTS);
+                assert!(all.contains("Anthropic") && !all.contains("Hex"), "{all}");
+                assert!(!words(which, Facts { claude: false, ..FACTS }).contains("Anthropic"));
+                let both = words(which, Facts { hex: true, claude: false, ..FACTS });
+                assert!(both.contains("Hex") && !both.contains("Anthropic"), "{both}");
+            }
+            assert_eq!(words(Notice::Invitation, FACTS).matches(". ").count(), 2, "three sentences");
+            assert_eq!(words(Notice::Chat, FACTS).matches(". ").count(), 0, "one");
+            let unknown = words(Notice::Invitation, Facts { sound: None, ..FACTS });
+            assert!(!["Ton", "audio", "Trash"].iter().any(|w| unknown.contains(w)), "{unknown}");
+        }
+    }
+
+    #[test]
+    fn the_language_is_that_of_the_guests() {
+        let guest = |mail: &str| Attendee {
+            name: None,
+            email: Some(mail.into()),
+            is_me: mail.starts_with("me@"),
+            reply: crate::calendar::Reply::Accepted,
+        };
+        let is =
+            |title: &str, mails: &[&str], mac| german(title, &mails.iter().map(|m| guest(m)).collect::<Vec<_>>(), mac);
+        assert!(is("Besprechung der neuen Angebote mit dem Kunden", &["a@x.com"], false));
+        assert!(is("Weekly", &["a@x.de"], false) && is("Weekly", &["a@x.com"], true));
+        assert!(!is("Quarterly planning with the product team", &["a@x.com"], true));
+        assert!(!is("Weekly", &["a@x.co.uk", "me@x.de"], true), "one’s own address says nothing about the guests");
+        assert!(!is("", &[], false) && is("", &[], true));
+    }
+
+    #[test]
+    fn the_shorter_time_counts_and_nothing_is_guessed() {
+        let hex = fake("notice-kept");
+        let kept = |value: &str| {
+            answer(&hex, 0, &format!(r#"{{"status":"settings","settings":[{{"value":"{value}"}}]}}"#));
+            hex.keeps_sound()
+        };
+        assert_eq!(kept("day"), Some(Kept::Days(1)));
+        assert_eq!(kept("none"), Some(Kept::Days(7)), "follows the meetings, which stay a week by default");
+        assert_eq!(kept("forever"), Some(Kept::Forever));
+        assert_eq!(kept("fortnight"), None);
+        answer(&hex, 3, "");
+        assert_eq!(hex.keeps_sound(), None);
+        assert!(Kept::Days(30) < Kept::Forever);
+    }
+
+    #[test]
+    fn is_copied_from_the_page_and_the_own_words_win() {
+        let (mut rt, dir) = crate::prep::tests::start("notice-page");
+        crate::prep::tests::tap(&mut rt, "event-a");
+        assert_eq!(offered(&rt.state, "event-a"), ALL);
+        assert!(offered(&rt.state, "m1").is_empty() && offered(&rt.state, "draft-1").is_empty());
+        let board = rune::clipboard::memory();
+        rt.use_clipboard(&board);
+        let copied = |rt: &mut rune::Runtime<State>, which: Notice| {
+            rt.update(move |s, tx| {
+                s.copied = None;
+                s.copy_notice(which, "event-a", tx);
+            });
+            crate::ui::tests::wait(rt, |s| s.copied.is_some());
+            {
+                rt.frame(1.0 / 60.0);
+                board.content().unwrap().text().to_owned()
+            }
+        };
+        assert!(copied(&mut rt, Notice::Chat).contains("Anthropic"));
+        rt.update(|s, _| s.keep_notice(Notice::Chat, "My own words"));
+        assert_eq!(copied(&mut rt, Notice::Chat), "My own words");
+        crate::gate::set_meeting(&db::open(&dir).unwrap(), "event-a", true).unwrap();
+        rt.update(|s, _| s.reload());
+        crate::ui::tests::wait(&mut rt, |s| s.no_ai("event-a"));
+        assert!(!copied(&mut rt, Notice::Invitation).contains("Anthropic"));
+    }
+}

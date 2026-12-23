@@ -30,6 +30,7 @@ mod mcp;
 mod meet;
 mod moment;
 mod names;
+mod notice;
 mod passage;
 mod prep;
 #[cfg(test)]

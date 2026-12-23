@@ -20,6 +20,7 @@ use crate::hud;
 use crate::login;
 use crate::manage;
 use crate::meet::{self, Meet};
+use crate::notice;
 use crate::questions::{self, Editing};
 use crate::steps;
 use crate::takeover;
@@ -99,6 +100,10 @@ pub struct Settings {
     copied: bool,
     /// What the user wrote about themselves, as saved and as being edited. `None`: not read yet.
     about: Option<(String, TextEdit)>,
+    /// The words for the guests of a call, likewise.
+    pub notices: Option<[(String, TextEdit); 2]>,
+    /// What the standard words rest on. `None`: still asking Hex.
+    pub facts: Option<notice::Facts>,
     /// Hours of work as saved, and their start and end as being edited. `None`: not read yet.
     hours: Option<(WorkHours, [TextEdit; 2])>,
     /// Calendars for next steps and lists for reminders. `None`: not read yet.
@@ -166,6 +171,7 @@ impl State {
         self.follow_meet();
         self.sync_hex();
         self.check_login();
+        self.load_notice_facts();
         let Some(back) = &self.back else { return };
         let app = back.app.clone();
         back.store.run(move |conn| {
@@ -173,6 +179,7 @@ impl State {
             let own = own.map_err(|e| e.to_string());
             let services = db::setting(conn, connectors::KEY).ok();
             let about = db::setting(conn, ai::ABOUT).ok();
+            let notices = notice::ALL.map(|n| (n, db::setting(conn, n.key()).ok()));
             let hours = WorkHours::load(conn).ok();
             app.update(move |s: &mut State, tx: &mut Tx| {
                 // Read for an earlier visit as well: by now, the user may have typed something.
@@ -182,12 +189,17 @@ impl State {
                 s.templates_loaded(own, tx);
                 let unsaved = s.unsaved.value(&Place::Setting(connectors::KEY)).cloned();
                 let about = s.unsaved.value(&Place::Setting(ai::ABOUT)).cloned().or(about);
+                let notices = notices.map(|(n, own)| s.unsaved.value(&Place::Setting(n.key())).cloned().or(own));
                 if let Some(settings) = &mut s.settings {
                     settings.hours = hours.map(|h| {
                         let edits = [h.start, h.end].map(|m| TextEdit::new(format!("{}:{:02}", m / 60, m % 60)));
                         (h, edits)
                     });
                     settings.about = about.map(|a| a.unwrap_or_default()).map(|a| (a.clone(), TextEdit::new(a)));
+                    if let [Some(a), Some(b)] = notices {
+                        let edit = |own: Option<String>| own.unwrap_or_default();
+                        settings.notices = Some([a, b].map(edit).map(|own| (own.clone(), TextEdit::new(own))));
+                    }
                     settings.services = unsaved.or(services).map(|json| connectors::chosen(json.as_deref()));
                 }
                 s.refresh_services();
@@ -372,6 +384,17 @@ impl State {
                 about = Some((!text.is_empty()).then(|| text.to_owned()));
             }
         }
+        let mut notices = Vec::new();
+        for (which, (saved, edit)) in notice::ALL.into_iter().zip(settings.notices.iter_mut().flatten()) {
+            let words = edit.text.trim();
+            if words != saved {
+                *saved = words.to_owned();
+                notices.push((which, words.to_owned()));
+            }
+        }
+        for (which, words) in notices {
+            self.keep_notice(which, &words);
+        }
         if questions {
             self.keep_questions();
         }
@@ -527,6 +550,16 @@ pub fn page(s: &State, settings: &Settings, sidebar: bool, k: &Rc<Kit>, layer: &
             hud::setting(s, k),
             heading("Before a call"),
             call::setting(s, k),
+            heading("Notice for guests"),
+            note(
+                "Tells them that you record, in the invitation or the chat of the call. Copy it from “…” on the page of \
+                 the event or the recording, or from the overlay; Meety sends nothing. Left empty, Meety picks German \
+                 or English and says what it knows: how long Hex keeps the audio and who gets the transcript. Your \
+                 own words are copied as they are. This is no legal advice, and a notice may not be enough.",
+            ),
+            el().key("notices")
+                .w_full()
+                .children(settings.notices.as_ref().map(|n| notice::setting(n, settings.facts.unwrap_or(notice::Facts::UNKNOWN), k))),
             heading("Names from Google Meet"),
             meet::setting(&settings.meet, s.back.as_ref().map(|b| b.dir.as_path()), k),
         ]

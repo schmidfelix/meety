@@ -73,18 +73,29 @@ Closing the window leaves Meety running, so imports, summaries and answers go on
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/overlay-dark.webp">
-  <img src="docs/overlay-light.webp" width="560" alt="The recording overlay: a small black capsule with the time, and the same capsule opened with Leave me out, Mark this moment and Stop">
+  <img src="docs/overlay-light.webp" width="560" alt="The recording overlay: a small black capsule with the time, and the same capsule opened with Leave me out, Copy notice for chat, Mark this moment and Stop">
 </picture>
 
 While Hex records, a small capsule with the time stays above all windows, also with the window of Meety closed and no matter where the recording was started. A click on the time opens the meeting, everything around it drags the capsule. Under the pointer it opens and offers Stop, which asks once more.
 
 - **Leave me out** keeps your own microphone out of the recording, for a word with someone in the room. It does not mute you in the call; the others still hear you. The button needs a version of Hex with `hex meetings mute`. The first time, Meety turns on "Mute the microphone while recording" in Hex, under Labs.
 - **Mark this moment** (also ⌘D in the window) puts a line with a flag and the time into your notes, also if the page is not open or there are no notes yet. The summary then takes care to cover what was said in the minute before it, without making more of it than was said. A click on the flag leads to that place in the transcript. Delete the line and the mark is gone; what you write next to it is a note like any other.
+- **Copy notice for chat** copies a sentence that tells your guests about the recording, see [Telling your guests](#telling-your-guests).
 - **If someone is missing**, the capsule says so once and calmly, instead of the summary after the call: the others for five minutes although you keep waiting for an answer, you for fifteen minutes (ten if you never said a word) or at once if Hex reports a silent microphone, or nobody for ten. It goes by what Hex has transcribed so far, so a late transcript or a microphone you left out raises nothing, and it goes away by itself as soon as they are heard, or with a click. Around one table, where only your microphone hears everyone, it can be wrong.
 - **When the call is over** and the recording is not, the capsule says "Call seems over" and stops it a minute later. "Keep recording" settles it for the rest of this recording, and it takes the question back by itself as soon as somebody speaks or the call goes on. It never goes by one sign alone: the app or browser of the call has let go of microphone and sound for one and a half minutes (three while the event is still planned to go on) and nobody has spoken for one, or, around a table, nobody has spoken for ten minutes and the event ended five minutes ago. A page like that of Google Meet can keep the microphone after you have left; then it takes fifteen minutes in which nobody speaks, and either no sound from the browser all that time or an event that ended five minutes ago. In doubt it keeps recording, for example while another app uses the microphone. macOS tells which apps use the microphone without asking you, and nothing is listened to. Recordings Hex stops by itself are left to Hex. You can turn this off in the settings; without the capsule it does nothing.
 - **When the summary of a call is there**, the capsule says "Summary ready" for eight seconds, with the number of next steps if there are any. A click opens the meeting. It makes no sound, names nothing, and keeps quiet during a recording, within five minutes before an event, for older meetings and if you are looking at the summary already.
 - **Hex's own indicator** is replaced by the capsule: Meety turns it off once and puts it back when you turn off "Recording overlay" in the settings. If you change it in Hex yourself, Meety leaves it alone from then on. While Meety is not running, neither shows.
 - **Screen sharing**: the capsule asks macOS to stay out of it, which not every app respects, so it never shows a title.
+
+### Telling your guests
+
+Meety can't know whether your guests agree, so tell them. It has two notices to copy, and you paste them yourself; Meety sends nothing. "Copy notice for invitation" (three sentences) and "Copy notice for chat" (one) are behind "…" on the page of an event, the latter also on the page of a running recording and in the overlay.
+
+- **What they say**: that you record on your Mac and have it transcribed, that the transcript goes to Anthropic for the summary, and that whoever minds should say so. The one for the invitation adds after which time Hex moves the audio to the Trash. Meety reads that from Hex and leaves it out if Hex doesn't say. For a meeting set to "Never send to Claude", Anthropic is not mentioned. If Hex itself sends transcripts to an AI service, they say that.
+- **Language**: German or English, going by the title of the event and the country in the guests' addresses, in doubt that of your Mac. This is worked out on the Mac.
+- **Your own words**: under "Notice for guests" in the settings. They are copied as they are, for every meeting, so check that they are true. Empty the field to go back to those of Meety.
+
+None of this is legal advice. A notice may not be enough where you or your guests are.
 
 ### Names from Google Meet
 
@@ -395,6 +406,7 @@ Real meeting content does not belong in the repository, not even as a screenshot
 - `src/takeover.rs`: the settings of Hex that Meety changes, and putting them back
 - `src/moment.rs`: moments marked during the recording, as lines in the notes. `live_marked` in `src/jobs.rs` checks them with the real AI, only on request
 - `src/spelling.rs`: teaches misheard names to Hex and corrects them in existing meetings; the database keeps what Hex wrote
+- `src/notice.rs`: the notices for guests that a call is recorded, to copy
 - `src/names.rs`: finds misheard names of guests and terms on this Mac, one suggestion per meeting, and the name for the only other voice
 - `extension/`, `src/meet.rs`: the browser extension for names from Google Meet, and the receiver the browser starts for it. Its version follows from its files
 - `src/voices.rs`: works out who said which line, from what the browser heard in Google Meet and the voices of Hex

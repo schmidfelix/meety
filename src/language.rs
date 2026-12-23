@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use objc2::msg_send;
 use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::AnyClass;
-use objc2_foundation::NSString;
+use objc2_foundation::{NSArray, NSString};
 
 #[link(name = "NaturalLanguage", kind = "framework")]
 unsafe extern "C" {}
@@ -30,6 +30,21 @@ pub fn of<'a>(lines: impl Iterator<Item = &'a str>) -> Option<String> {
         }
     }
     votes.into_iter().max_by_key(|(_, n)| *n).map(|(code, _)| code)
+}
+
+/// The same for a few words such as a title, so it can be wrong.
+pub fn guess(text: &str) -> Option<String> {
+    dominant(text)
+}
+
+/// The first language of macOS.
+pub fn mac_is_german() -> bool {
+    let Some(class) = AnyClass::get(c"NSLocale") else { return false };
+    autoreleasepool(|_| {
+        // SAFETY: `+ (NSArray<NSString *> *)preferredLanguages`.
+        let all: Option<Retained<NSArray<NSString>>> = unsafe { msg_send![class, preferredLanguages] };
+        all.and_then(|all| all.firstObject()).is_some_and(|first| first.to_string().starts_with("de"))
+    })
 }
 
 fn dominant(text: &str) -> Option<String> {

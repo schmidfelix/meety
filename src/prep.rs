@@ -386,7 +386,7 @@ pub mod tests {
         list
     }
 
-    fn start(name: &str) -> (Runtime<State>, std::path::PathBuf) {
+    pub fn start(name: &str) -> (Runtime<State>, std::path::PathBuf) {
         let (mut rt, dir, _say) = opened(name, "Text");
         cli(&dir, r#"{"status":"done","changed":true,"id":"r1"}"#);
         rt.update(|s, tx| {

@@ -45,6 +45,13 @@ pub enum Trouble {
     MeetingsOff,
 }
 
+/// How long something is kept, the shorter one first.
+#[derive(Clone, Copy, Debug, PartialEq, PartialOrd)]
+pub enum Kept {
+    Days(u32),
+    Forever,
+}
+
 /// Refused because a switch in Labs is off.
 pub const DISABLED: &str = "disabled";
 
@@ -237,6 +244,26 @@ impl Hex {
     pub fn setting(&self, key: &str) -> std::result::Result<bool, String> {
         let reply = self.call(&["settings", "get", key, "--json"]).map_err(|e| e.message)?;
         reply["settings"][0]["value"].as_bool().ok_or("Hex gave no clear answer. An update of Hex may help.".into())
+    }
+
+    /// How long Hex keeps the sound of a recording from now on, after which it goes to the Trash. `None`: no clear answer.
+    /// Runs the CLI, so not for the UI thread.
+    pub fn keeps_sound(&self) -> Option<Kept> {
+        let kept = |key: &str, default: Option<Kept>| {
+            let reply = self.call(&["settings", "get", key, "--json"]).ok()?;
+            match reply["settings"][0]["value"].as_str()? {
+                "day" => Some(Kept::Days(1)),
+                "week" => Some(Kept::Days(7)),
+                "month" => Some(Kept::Days(30)),
+                "forever" => Some(Kept::Forever),
+                "none" => default,
+                _ => None,
+            }
+        };
+        // With the whole recording, its sound goes as well.
+        let all = kept("meetings.retention", Some(Kept::Days(7)))?;
+        let sound = kept("meetings.audio_retention", Some(all))?;
+        Some(if sound < all { sound } else { all })
     }
 
     /// Where Hex sends every transcript for notes of its own, if that leaves this Mac: a sentence for where the user keeps

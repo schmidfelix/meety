@@ -24,6 +24,7 @@ use crate::detail::line_icon;
 use crate::ending::Ending;
 use crate::live::{self, Heard, Hex, Missing, Status, Trouble};
 use crate::moment;
+use crate::notice::Notice;
 use crate::record::{RECORD, now};
 use crate::takeover::{self, INDICATOR, ONE_AT_A_TIME, take_over};
 use crate::ui::{self, BODY, Back, State, card, clock};
@@ -76,6 +77,7 @@ const READY: f64 = 8.0;
 const SETTLED: f64 = 0.5;
 const NOTE_SECONDS: f64 = 12.0;
 const MARKED_SECONDS: f64 = 2.5;
+const COPIED: &str = "Notice copied";
 
 /// What the app knows about the overlay.
 #[derive(Default)]
@@ -195,6 +197,12 @@ impl Overlay {
         if let Some(handle) = &self.handle {
             handle.update(move |h, tx| h.confirm(ms, tx));
         }
+    }
+
+    /// The notice for the chat was copied. `false`: there is no overlay to say so.
+    pub fn notice_copied(&self) -> bool {
+        let handle = self.handle.as_ref().filter(|_| self.told.0.is_some());
+        handle.inspect(|handle| handle.update(|h, tx| h.copied = Some(tx.clock() + MARKED_SECONDS))).is_some()
     }
 
     pub fn heard(&self, id: String, heard: Heard) {
@@ -326,6 +334,8 @@ pub struct Hud {
     hinted: Vec<Missing>,
     /// The moment just marked, in milliseconds of the recording, and until when to say so.
     marked: Option<(i64, f64)>,
+    /// Until when to say that the notice for the guests was copied.
+    copied: Option<f64>,
     /// Where the user wants the middle of the time, in points of the whole desktop.
     place: Option<[f32; 2]>,
     /// Where Meety put it, and where it was last seen.
@@ -379,6 +389,7 @@ impl Hud {
             hint: None,
             hinted: Vec::new(),
             marked: None,
+            copied: None,
             place,
             put: None,
             seen: [0.0; 2],
@@ -420,7 +431,7 @@ impl Hud {
         let starts = new.recording && before.as_ref().is_none_or(|b| !b.recording);
         if before.is_none() {
             self.mic = Mic { asked: self.mic.asked + 1, ..Mic::default() };
-            (self.armed, self.note, self.marked) = (None, None, None);
+            (self.armed, self.note, self.marked, self.copied) = (None, None, None, None);
             (self.heard, self.left_out, self.hint, self.hinted) = (Heard::default(), 0, None, Vec::new());
             self.ending = Ending::default();
             self.find_out(new.id.clone());
@@ -447,6 +458,7 @@ impl Hud {
         let clock = tx.clock();
         self.armed.take_if(|at| clock - *at > ARMED.end);
         self.marked.take_if(|(_, until)| clock > *until);
+        self.copied.take_if(|until| clock > *until);
         self.note.take_if(|(_, until)| clock > *until && !self.hovered);
         if self.mic.follow && self.second % LOOK == 0 {
             self.ask(None);
@@ -839,9 +851,14 @@ fn view(h: &Hud, _: &mut Cx<Hud>) -> El {
         }
         (None, Some(shown)) => {
             let (stop, mic, mark) = (stop(h, shown), known.then(|| mic(h, shown)), mark(h, shown));
+            let copy = copy(h, shown);
             // Stop is next to the time, whichever way it opens.
-            let all = if h.above { [mic, Some(mark), Some(stop)] } else { [Some(stop), Some(mark), mic] };
-            let full = HEIGHT + PAD + 2.0 * ROW + GAP + if known { ROW + LINE + GAP } else { 0.0 };
+            let all = if h.above {
+                [mic, Some(copy), Some(mark), Some(stop)]
+            } else {
+                [Some(stop), Some(mark), Some(copy), mic]
+            };
+            let full = HEIGHT + PAD + 3.0 * ROW + 2.0 * GAP + if known { ROW + LINE + GAP } else { 0.0 };
             // They are there before it opens: a row that only arrives with the edge would travel with it, over the time.
             (fade(rows("rows").children(all.into_iter().flatten()), open), full)
         }
@@ -869,10 +886,10 @@ fn view(h: &Hud, _: &mut Cx<Hud>) -> El {
         let line = text(note.clone()).font(k.ty.ui).color(k.c.danger.fg).wrap().max_lines(4).max_w(PANEL - 32.0);
         bubble("note").child(line)
     });
-    // Marked by its key: its row can't say so.
-    let marked = h.marked.filter(|_| note.is_none() && !open);
-    let marked =
-        marked.map(|(ms, _)| bubble("marked").child(text(moment::label(ms)).font(k.ty.ui).color(k.c.text_base)));
+    // Marked by its key or copied in the window: its row can't say so.
+    let marked = h.marked.map(|(ms, _)| moment::label(ms)).or(h.copied.map(|_| COPIED.to_owned()));
+    let marked = marked.filter(|_| note.is_none() && !open);
+    let marked = marked.map(|words| bubble("marked").child(text(words).font(k.ty.ui).color(k.c.text_base)));
     // No fault for sure, so it is no red either, and an error goes first.
     let hint = h.hint.filter(|_| note.is_none() && marked.is_none() && !stopping).map(|who| {
         let (what, next) = h.missing(who);
@@ -993,6 +1010,19 @@ fn mark(h: &Hud, shown: &Shown) -> El {
     let idle = !shown.recording || shown.stopping;
     let row = row.key("mark").disabled(idle || h.marked.is_some()).opacity(if idle { 0.5 } else { 1.0 });
     row.on_press(|h: &mut Hud| h.app.update(|s: &mut State, tx| s.mark_moment(tx)))
+}
+
+/// For the guests, to paste into the chat of the call.
+fn copy(h: &Hud, shown: &Shown) -> El {
+    let (k, id) = (&h.kit, shown.id.clone());
+    let row = match h.copied {
+        Some(_) => entry(k, &glyphs::CHECK, COPIED, k.c.text_strong),
+        None => entry(k, &glyphs::COPY, Notice::Chat.label(), k.c.text_muted),
+    };
+    row.key("copy-notice").disabled(h.copied.is_some()).on_press(move |h: &mut Hud| {
+        let id = id.clone();
+        h.app.update(move |s: &mut State, tx| s.copy_notice(Notice::Chat, &id, tx));
+    })
 }
 
 fn stop(h: &Hud, shown: &Shown) -> El {

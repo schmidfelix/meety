@@ -22,7 +22,7 @@ use crate::questions::Question;
 use crate::settings::Area;
 use crate::summary::TaskKey;
 use crate::ui::{BODY, QUICK, State, duration, fold, pressable};
-use crate::{from_notes, live, names, record, search, spelling, steps, suggest, trash, unsaved, voices};
+use crate::{from_notes, live, names, notice, record, search, spelling, steps, suggest, trash, unsaved, voices};
 
 const FOLDER_FIELD: &str = "folder-name";
 const PICKER_FIELD: &str = "picker-field";
@@ -1948,6 +1948,18 @@ fn menu(s: &State, target: &MenuFor, x: f32, y: f32, k: &Kit, glass: bool, layer
             let here = s.open.is_some();
             let no_ai = |id: &String| gate::menu_item(s, What::Page(id.clone()), (x + MENU, y));
             if let (Some(open), [id]) = (&s.open, &ids[..]) {
+                let notices = notice::offered(s, id);
+                for which in notices {
+                    let id = id.clone();
+                    menu = menu.item(
+                        MenuItem::new(which.label())
+                            .icon(&glyphs::COPY)
+                            .on_select_tx(move |s: &mut State, tx: &mut Tx| s.copy_notice(*which, &id, tx)),
+                    );
+                }
+                if !notices.is_empty() {
+                    menu = menu.separator();
+                }
                 // Nothing else to do while Hex is still at it or as long as there is nothing.
                 if s.record.is_busy(id) || open.transcript.is_none() && open.is_blank() {
                     return menu.item(no_ai(id)).build_overlay(k, layer);
