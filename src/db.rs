@@ -429,12 +429,8 @@ const MIGRATIONS: &[&str] = &[
     -- What the user wished for this version, and in a second line what the AI could not do of it.
     ALTER TABLE summaries ADD COLUMN wish TEXT;
     ALTER TABLE versions ADD COLUMN wish TEXT;
-    -- The wish for the next run: every one until the user asks for another one.
+    -- The wish for a run still to come, '' for none. NULL: that of the version on the page.
     ALTER TABLE summaries ADD COLUMN asked TEXT;
-",
-    "
-    -- From now on only the wish for a run still to come, '' for none. NULL: that of the version on the page.
-    UPDATE summaries SET asked = NULL WHERE attempts = 0 AND error IS NULL;
 ",
 ];
 
