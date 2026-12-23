@@ -8,6 +8,7 @@ use std::process::Command;
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde_json::json;
 
+use crate::actions;
 use crate::db::{self, Result};
 use crate::voices;
 
@@ -378,7 +379,7 @@ pub fn purge(conn: &mut Connection, batch: Option<i64>) -> Result<()> {
     let settled = "meeting_id NOT IN (SELECT json_extract(row, '$.id') FROM trash WHERE tbl = 'passage')";
     let differs = format!("NOT {} AND {settled}", db::holds());
     // Of what the user works on only the words of the AI go, nobody sees them anyway.
-    let blank = "json_replace(content, '$.title', '', '$.subject', '', '$.body', '')";
+    let blank = actions::wordless("content");
     let blank = format!(
         "UPDATE actions SET content = {blank} WHERE {} AND NOT {} AND {settled} AND content IS NOT {blank}",
         db::WORKED_ON,
@@ -846,7 +847,7 @@ mod tests {
         );
         conn.execute(&sql, []).unwrap();
         let mine = r#"[null,{"kind":"mail","to":[],"subject":"Offer","body":"My long mail"}]"#;
-        crate::actions::save_edited(&conn, 1, mine).unwrap();
+        actions::save_edited(&conn, "m1", 1, mine).unwrap();
         let version = db::transcript(&conn, "m1").unwrap().version;
         let shown = |conn: &Connection| -> i64 {
             let sql = format!("SELECT count(*) FROM actions WHERE {} AND edited IS NOT NULL", db::holds());

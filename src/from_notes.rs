@@ -999,13 +999,13 @@ mod tests {
         filing::link(&mut conn, "7-1", Some(&event("e")), false).unwrap();
         let mail = actions::add_mail(&conn, "7-1", "Offer", "Hello Anna").unwrap();
         let joined = join(&mut conn, "notes-1", "7-1", 1).unwrap();
-        actions::save_edited(&conn, mail, mine).unwrap();
+        actions::save_edited(&conn, "7-1", mail, mine).unwrap();
         assert!(separate(&mut conn, &joined).is_err());
 
         let mut conn = noted("from-notes-unmake-step", true);
         summarize(&mut conn, ANSWER);
         let mail = actions::add_mail(&conn, "notes-1", "Offer", "Hello Anna").unwrap();
-        actions::save_edited(&conn, mail, mine).unwrap();
+        actions::save_edited(&conn, "notes-1", mail, mine).unwrap();
         assert!(unmake(&mut conn, "notes-1", "event-e").is_err());
     }
 }

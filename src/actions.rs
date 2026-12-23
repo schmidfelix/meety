@@ -1203,9 +1203,25 @@ pub fn undo(conn: &Connection, planner: &Planner, id: i64) -> Result<()> {
 }
 
 /// As JSON of `Edited`. Whether it is still open does not matter: only then does anybody read it, also after an undo.
-pub fn save_edited(conn: &Connection, id: i64, edited: &str) -> Result<()> {
-    conn.execute("UPDATE actions SET edited = ?2 WHERE id = ?1 AND content IS NOT NULL", params![id, edited])?;
+/// If a new answer of the AI has just replaced it, it comes back.
+pub fn save_edited(conn: &Connection, meeting: &str, id: i64, edited: &str) -> Result<()> {
+    let sql = "UPDATE actions SET edited = ?2 WHERE id = ?1 AND content IS NOT NULL";
+    if conn.execute(sql, params![id, edited])? == 0 {
+        let sql = format!(
+            "INSERT INTO actions (id, meeting_id, state, kind, content, sources, edited)
+             SELECT ?1, meeting_id, {}, json_extract(?2, '$[1].kind'), {}, '[]', ?2
+             FROM (SELECT id AS meeting_id FROM meetings WHERE id = ?3) WHERE ?1 NOT IN (SELECT id FROM actions)",
+            db::TRANSCRIPT_STATE,
+            wordless("json_extract(?2, '$[1]')")
+        );
+        conn.execute(&sql, params![id, edited, meeting])?;
+    }
     Ok(())
+}
+
+/// SQL: a suggestion without its texts, next to what the user made of it: neither for the AI nor for the page.
+pub fn wordless(content: &str) -> String {
+    format!("json_replace({content}, '$.title', '', '$.subject', '', '$.body', '')")
 }
 
 /// The user does not want this suggestion, or does after all.
@@ -1823,7 +1839,7 @@ mod tests {
             *title = "SECRET".into();
         }
         let edited: Edited = (None, mine);
-        save_edited(&s.conn, first.id, &serde_json::to_string(&edited).unwrap()).unwrap();
+        save_edited(&s.conn, "m", first.id, &serde_json::to_string(&edited).unwrap()).unwrap();
         request(&s.conn, "m").unwrap();
         s.run(&|r: &Checked, _: &AtomicBool, _: &mut dyn FnMut(ai::Event)| {
             assert!(r.input.contains("- block: Write offer\n") && !r.input.contains("SECRET"), "{}", r.input);

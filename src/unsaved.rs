@@ -98,7 +98,7 @@ pub fn write(conn: &mut Connection, place: &Place, value: Option<&str>) -> Resul
         Place::Title(id) => db::rename_meeting(conn, id, value.unwrap_or_default()),
         Place::Summary(id) => db::save_summary(conn, id, value.unwrap_or_default()),
         Place::Notes(id) => live::save_notes(conn, id, value.unwrap_or_default()),
-        Place::Step(_, id) => actions::save_edited(conn, *id, value.unwrap_or_default()),
+        Place::Step(meeting, id) => actions::save_edited(conn, meeting, *id, value.unwrap_or_default()),
         Place::Setting(key) => db::set_setting(conn, key, value),
         Place::Folder(id, field) => filing::set_field(conn, *id, *field, value),
     }

@@ -601,7 +601,10 @@ impl State {
             .cards
             .iter_mut()
             .filter_map(|c| std::mem::take(&mut c.unsaved).then(|| (c.id, c.shown.draft.clone())));
-        for (id, draft) in unsaved.collect::<Vec<_>>() {
+        let unsaved: Vec<_> = unsaved.collect();
+        // What is being loaded does not know it and may lack the whole card.
+        open.steps.edits += u64::from(!unsaved.is_empty());
+        for (id, draft) in unsaved {
             self.keep_step(&meeting, id, (event.clone(), draft));
         }
     }
@@ -717,7 +720,7 @@ impl State {
                 // On another visit, what is on its way does not know it yet.
                 open.steps.edits += 1;
                 tx.instant();
-                let Some(card) = s.step_card(id) else { return };
+                let Some(card) = s.step_card(id) else { return s.load_steps() };
                 card.busy = false;
                 match new {
                     Ok(new) => {
@@ -893,8 +896,13 @@ impl State {
             .chain(known.iter().filter(|r| r.email.is_none()).cloned())
             .collect();
         (*subject, *body) = (mail.subject.text.clone(), mail.body.text.clone());
-        (card.changed, card.unsaved) = (true, true);
-        open.save_soon(tx);
+        card.unsaved = true;
+        if std::mem::replace(&mut card.changed, true) {
+            open.save_soon(tx);
+        } else {
+            // From the first letter on it is the user's, so that a new answer of the AI does not replace it.
+            self.save_steps();
+        }
     }
 
     fn mail_done(&mut self, opens: bool, tx: &mut Tx) {
@@ -1643,6 +1651,43 @@ pub mod tests {
         conn.execute("UPDATE meetings SET event_id = 'other' WHERE id = 'm1'", []).unwrap();
         reopen(&mut rt, 3);
         assert_eq!(mail(&rt), (String::new(), "Mine".into()));
+    }
+
+    /// Typing without a pause while the final transcript and other suggestions come in.
+    #[test]
+    fn a_mail_being_written_is_not_replaced() {
+        let (mut rt, dir, _say) = setup("steps-typing");
+        let body = |s: &State| match &s.open.as_ref().unwrap().overlay {
+            Some(Overlay::Mail(m)) => m.body.text.clone(),
+            _ => String::new(),
+        };
+        let mut conn = db::open(&dir).unwrap();
+        overtake(&mut rt, |s, tx| s.review_mail(3, tx));
+        // The answer is there before the first letter, the page only hears of it afterwards.
+        let nothing = |_: &crate::gate::Checked,
+                       _: &std::sync::atomic::AtomicBool,
+                       _: &mut dyn FnMut(crate::ai::Event)| Ok("[]".to_owned());
+        actions::suggest(&mut conn, &nothing, "m1", now()).unwrap();
+        assert_eq!(conn.query_row("SELECT count(*) FROM actions", [], |r| r.get(0)), Ok(0));
+        overtake(&mut rt, |s, tx| {
+            let Some(Overlay::Mail(m)) = &mut s.open.as_mut().unwrap().overlay else { panic!() };
+            m.body = TextEdit::new("Mine");
+            s.mail_changed(tx);
+        });
+        settle(&mut rt);
+        assert_eq!((body(&rt.state).as_str(), cards(&rt.state).len()), ("Mine", 1), "goes on");
+
+        let mut m = db::tests::meeting("m1", 1_767_260_000_000);
+        m.segments[0].text = "Final words.".into();
+        db::save(&mut conn, &m).unwrap();
+        actions::suggest(&mut conn, &nothing, "m1", now()).unwrap();
+        rt.update(|s, _| s.steps_changed("m1"));
+        settle(&mut rt);
+        assert_eq!(body(&rt.state), "Mine");
+        reopen(&mut rt, 1);
+        assert_eq!(mail(&rt).1, "Mine");
+        let content: String = conn.query_row("SELECT content FROM actions", [], |r| r.get(0)).unwrap();
+        assert!(!content.contains("Mine"), "that goes to the AI");
     }
 
     #[test]
