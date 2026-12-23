@@ -71,6 +71,14 @@ struct Card {
     error: Option<String>,
 }
 
+impl Card {
+    fn rename(&mut self, new: String) {
+        if let Draft::Block { title, .. } | Draft::Reminder { title, .. } = &mut self.shown.draft {
+            *title = new;
+        }
+    }
+}
+
 /// What is left of a card once it was added.
 struct Done {
     id: i64,
@@ -672,6 +680,20 @@ impl State {
         if same || e.error.is_some() { detail::close_overlay(self, tx) } else { self.step_entered(tx) }
     }
 
+    /// The page or the app closes with a title still in its field: it counts, as with a click next to it.
+    pub fn take_title(&mut self) {
+        let Some(open) = &mut self.open else { return };
+        let Some(Overlay::Step(e)) = open.overlay.take_if(|o| matches!(o, Overlay::Step(e) if e.value == Value::Title))
+        else {
+            return;
+        };
+        let (typed, card) = (e.field.text.trim(), open.steps.cards.iter_mut().find(|c| c.id == e.id));
+        if let Some(card) = card.filter(|c| !typed.is_empty() && title(&c.shown.draft) != typed) {
+            card.rename(typed.to_owned());
+            (card.changed, card.unsaved) = (true, true);
+        }
+    }
+
     fn choose(&mut self, id: i64, choice: Choice, tx: &mut Tx) {
         detail::close_overlay(self, tx);
         let Some(others) = self.open.as_ref().map(|o| o.steps.others(id)) else { return };
@@ -681,9 +703,7 @@ impl State {
         card.unsaved = matches!(choice, Choice::Title(_) | Choice::Calendar(_));
         let (day, change) = match choice {
             Choice::Title(new) => {
-                if let Draft::Block { title, .. } | Draft::Reminder { title, .. } = &mut card.shown.draft {
-                    *title = new;
-                }
+                card.rename(new);
                 return self.save_steps();
             }
             Choice::Calendar(new) => {
@@ -1688,6 +1708,30 @@ pub mod tests {
         assert_eq!(mail(&rt).1, "Mine");
         let content: String = conn.query_row("SELECT content FROM actions", [], |r| r.get(0)).unwrap();
         assert!(!content.contains("Mine"), "that goes to the AI");
+    }
+
+    #[test]
+    fn a_title_still_in_its_field_counts_when_the_page_closes() {
+        let (mut rt, _dir, _say) = setup("steps-title-open");
+        let write = |rt: &mut Runtime<State>| {
+            click(rt, "step-1-title");
+            press(rt, Key::Text(" again".into()), false);
+        };
+        let now = |rt: &Runtime<State>| title(&cards(&rt.state)[0].shown.draft).to_owned();
+        write(&mut rt);
+        press(&mut rt, Key::Escape, false);
+        reopen(&mut rt, 3);
+        assert_eq!(now(&rt), "Write offer", "Escape forgets it");
+        write(&mut rt);
+        reopen(&mut rt, 3);
+        assert_eq!(now(&rt), "Write offer again");
+        write(&mut rt);
+        rt.update(|s, _| s.window_closed());
+        assert_eq!(now(&rt), "Write offer again again");
+        write(&mut rt);
+        rt.update(|s, _| assert!(s.settle()));
+        reopen(&mut rt, 3);
+        assert_eq!(now(&rt), "Write offer again again again");
     }
 
     #[test]

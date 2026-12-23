@@ -357,6 +357,7 @@ impl State {
     pub fn close(&mut self) {
         self.stop_listening();
         self.keep_early();
+        self.take_title();
         self.save();
         self.dismiss();
         self.open = None;

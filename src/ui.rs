@@ -472,6 +472,7 @@ impl State {
     /// The window is gone, the app goes on. What can’t be written now stays in `unsaved` and is tried again.
     pub fn window_closed(&mut self) {
         self.stop_listening();
+        self.take_title();
         self.save();
         self.save_template();
         self.dismiss();
