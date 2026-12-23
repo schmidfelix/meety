@@ -1541,7 +1541,7 @@ pub fn quick(s: &State, k: &Kit) -> Option<El> {
             .build(k)
             .key(question)
     };
-    Some(row().key("quick").w_full().gap(6.0).pb(12.0).scroll_x().children(QUICK.map(ask)))
+    Some(row().key("quick").w_full().flex_wrap().gap(6.0).pb(12.0).children(QUICK.map(ask)))
 }
 
 /// The field at the bottom of a page or column; it has its own space and covers nothing.
