@@ -633,6 +633,34 @@ mod tests {
     }
 
     #[test]
+    fn a_wish_on_its_way_outlasts_a_look_at_the_other_version() {
+        let mut conn = db::open(&crate::hex::tests::temp_dir("jobs-wish-swap")).unwrap();
+        db::save(&mut conn, &db::tests::meeting("m1", 1)).unwrap();
+        let input = RefCell::new(String::new());
+        let ask = |r: &Checked, _: &AtomicBool, _: &mut dyn FnMut(ai::Event)| {
+            input.replace(r.input.to_owned());
+            Ok("- Text ⟦1⟧".to_owned())
+        };
+        for _ in 0..2 {
+            generate(&mut conn, "m1", false, &ask, &|_, _| {}).unwrap();
+        }
+        db::save_summary(&mut conn, "m1", "<p>Mine</p>").unwrap();
+        db::finish_summary(&mut conn, "m1", "<p>Other</p>", None, "", false, None).unwrap();
+        db::ask(&conn, "m1", "in German").unwrap();
+        db::swap_summary(&mut conn, "m1").unwrap();
+        generate(&mut conn, "m1", false, &ask, &|_, _| {}).unwrap();
+        assert!(input.borrow().contains("in German"), "the wish is gone without a word");
+        // Neither does the wish of another version get into a run that is to have none.
+        db::swap_summary(&mut conn, "m1").unwrap();
+        db::ask(&conn, "m1", "").unwrap();
+        while db::summary(&conn, "m1").unwrap().wish.is_none() {
+            db::swap_summary(&mut conn, "m1").unwrap();
+        }
+        generate(&mut conn, "m1", false, &ask, &|_, _| {}).unwrap();
+        assert!(!input.borrow().contains("<wish>"));
+    }
+
+    #[test]
     fn ticks_survive_a_new_version() {
         let mut conn = db::open(&crate::hex::tests::temp_dir("jobs-done")).unwrap();
         db::save(&mut conn, &db::tests::meeting("m1", 1)).unwrap();

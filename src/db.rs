@@ -432,6 +432,10 @@ const MIGRATIONS: &[&str] = &[
     -- The wish for the next run: every one until the user asks for another one.
     ALTER TABLE summaries ADD COLUMN asked TEXT;
 ",
+    "
+    -- From now on only the wish for a run still to come, '' for none. NULL: that of the version on the page.
+    UPDATE summaries SET asked = NULL WHERE attempts = 0 AND error IS NULL;
+",
 ];
 
 /// A meeting as it comes from the source.
@@ -1297,23 +1301,23 @@ fn split_wish(kept: String) -> (String, Option<String>) {
     }
 }
 
-/// The wish for the next run.
+/// The wish for the next run: what the user asked for if that is still to come, else that of the version on the page.
 pub fn asked(conn: &Connection, id: &str) -> Result<Option<String>> {
-    Ok(conn.query_row("SELECT asked FROM summaries WHERE meeting_id = ?1", [id], |r| r.get(0)).optional()?.flatten())
+    let sql = "SELECT coalesce(asked, wish) FROM summaries WHERE meeting_id = ?1";
+    let kept: Option<String> = conn.query_row(sql, [id], |r| r.get(0)).optional()?.flatten();
+    Ok(kept.map(|kept| split_wish(kept).0).filter(|wish| !wish.is_empty()))
 }
 
 /// The user stopped the run: from now on, the wish of the version on the page holds again, if it has one.
 fn unask(conn: &Connection, id: &str) -> Result<()> {
-    let sql =
-        "UPDATE summaries SET asked = substr(wish, 1, instr(wish || char(10), char(10)) - 1) WHERE meeting_id = ?1";
-    conn.execute(sql, [id])?;
+    conn.execute("UPDATE summaries SET asked = NULL WHERE meeting_id = ?1", [id])?;
     Ok(())
 }
 
 /// The user asks for a new version, with a wish or without one.
 pub fn ask(conn: &Connection, id: &str, wish: &str) -> Result<()> {
     let wish: String = wish.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(MAX_WISH).collect();
-    conn.execute("UPDATE summaries SET asked = nullif(?2, '') WHERE meeting_id = ?1", [id, &wish])?;
+    conn.execute("UPDATE summaries SET asked = ?2 WHERE meeting_id = ?1", [id, &wish])?;
     Ok(())
 }
 
@@ -1397,6 +1401,9 @@ pub fn finish_summary(
         let sql = "UPDATE summaries SET html = ?2, edited = 0, stale = 0, wish = ?3 WHERE meeting_id = ?1";
         tx.execute(sql, params![id, html, wish])?;
     }
+    // Done, unless the user asked for something else since.
+    let done = wish.and_then(|w| w.lines().next()).unwrap_or_default();
+    tx.execute("UPDATE summaries SET asked = nullif(asked, ?2) WHERE meeting_id = ?1", [id, done])?;
     tx.execute("UPDATE summaries SET keywords = ?2, attempts = 0, error = NULL WHERE meeting_id = ?1", [id, keywords])?;
     tx.execute("UPDATE meetings SET ai_title = coalesce(nullif(?2, ''), ai_title) WHERE id = ?1", params![id, title])?;
     index_title(&tx, id)?;
@@ -1491,10 +1498,8 @@ pub fn swap_summary(conn: &mut Connection, id: &str) -> Result<()> {
     add_version(&tx, id, &current, (edited, stale), before.as_deref(), Next::Last)?;
     tx.execute("DELETE FROM versions WHERE id = ?1", [version])?;
     tx.execute(
-        "UPDATE summaries SET html = ?2, edited = ?3, stale = ?4, touched = 1, wish = ?5, asked = ?6
-         WHERE meeting_id = ?1",
-        // If the transcript changes, this is the version to make anew.
-        params![id, html, by_user, old, wish, wish.as_ref().and_then(|w| w.lines().next())],
+        "UPDATE summaries SET html = ?2, edited = ?3, stale = ?4, touched = 1, wish = ?5 WHERE meeting_id = ?1",
+        params![id, html, by_user, old, wish],
     )?;
     let turned = if (0..others).contains(&turned) { Some((turned + 1).to_string()) } else { None };
     set_setting(&tx, &turned_key(id), turned.as_deref())?;

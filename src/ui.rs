@@ -1348,6 +1348,29 @@ pub mod tests {
         assert_eq!((wish(&rt.state), asked()), (None, None));
     }
 
+    #[test]
+    fn the_other_version_leaves_a_waiting_wish_alone() {
+        let (mut rt, dir, say) = opened("wunsch-wechsel", "Text");
+        let mut conn = db::open(&dir).unwrap();
+        db::save_summary(&mut conn, "m1", "<p>Mine</p>").unwrap();
+        db::finish_summary(&mut conn, "m1", "<p>Other</p>", None, "", false, None).unwrap();
+        rt.update(|s, _| s.reload());
+        wait(&mut rt, |s| s.open.as_ref().unwrap().doc.text.starts_with("Mine"));
+        // The queue is busy with another meeting: here, it is asked first.
+        let id = rt.state.meetings.iter().find(|m| m.id != "m1").unwrap().id.clone();
+        rt.state.back.as_ref().unwrap().wanted.send(crate::jobs::Wanted { id, confirmed: false }).unwrap();
+        wait(&mut rt, |s| s.live.is_some());
+        rt.update(|s, tx| s.summarize(Some("in German".into()), tx));
+        rt.state.back.as_ref().unwrap().store.flush();
+        rt.frame(1.0 / 60.0);
+        rt.update(|s, _| s.swap());
+        rt.state.back.as_ref().unwrap().store.flush();
+        say.send("TITLE: A\n\n- One").unwrap();
+        say.send("TITLE: A\n\n- Two").unwrap();
+        wait(&mut rt, |s| s.live.is_none() && s.asked.is_empty());
+        assert_eq!(db::summary(&conn, "m1").unwrap().wish.as_deref(), Some("in German"));
+    }
+
     /// The first meeting with this summary, opened.
     pub fn opened(name: &str, text: &str) -> (Runtime<State>, std::path::PathBuf, Sender<&'static str>) {
         let (mut rt, dir, say) = with_ai_after(name, |conn| {
