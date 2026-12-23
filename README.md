@@ -286,7 +286,7 @@ Claude Code sends whatever it reads through the [MCP server](#meetings-in-claude
 
 Select it in the transcript and choose "Remove line from transcript" (⌘⌫). That always takes whole lines and has an undo; a thin line with the time stays in the transcript. The text leaves the transcript, search, the chat, the MCP server and every later summary; only when it was said stays, so that the import leaves it out even if Hex cuts the transcript differently. To be safe, it then also leaves out what the same side said within two seconds of the passage.
 
-Besides Hex and backups, these can still contain it, and Meety does not change them on its own: the summary, its earlier versions, title and search keywords, next steps you changed, your notes, and chat answers. "Clean up…" above the summary writes summary, title and keywords again and removes the earlier versions by the AI; versions and next steps with your own changes only if you tick them. Your notes, a title of your own and chats stay as they are.
+Besides Hex and backups, these can still contain it, and Meety does not change them on its own: the summary, its earlier versions, title and search keywords, the name of a suggested folder, next steps you changed, your notes, and chat answers. "Clean up…" above the summary writes summary, title and keywords again and removes the earlier versions by the AI and the suggested name; versions and next steps with your own changes only if you tick them. Your notes, a title of your own and chats stay as they are.
 
 ### Backups and removing everything
 

@@ -258,7 +258,9 @@ fn generate(
     let was_in = language::of(summary::plain(&before).lines());
     let rest = db::rest(conn, id)?;
     let gone = |t: &summary::Task| rest.as_ref().is_some_and(|r| summary::rests_on_removed(&current, t.range.start, r));
-    let done_tasks = summary::tasks(&current).into_iter().filter(|t| t.done && !gone(t));
+    // One from before a passage was removed can repeat it without a reference. `carry_ticks` still finds the same words.
+    let stale = trash::leftovers(conn, id)?.is_some_and(|l| l.summary.is_some());
+    let done_tasks = summary::tasks(&current).into_iter().filter(|t| t.done && !stale && !gone(t));
     let done_tasks: Vec<_> = done_tasks.map(|t| t.text).collect();
     let document = |text: &str, done| {
         let markdown = ai::split_summary(text).markdown;

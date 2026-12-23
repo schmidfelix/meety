@@ -1415,7 +1415,9 @@ pub fn finish_summary(
     let done = wish.and_then(|w| w.lines().next()).unwrap_or_default();
     tx.execute("UPDATE summaries SET asked = nullif(asked, ?2) WHERE meeting_id = ?1", [id, done])?;
     tx.execute("UPDATE summaries SET keywords = ?2, attempts = 0, error = NULL WHERE meeting_id = ?1", [id, keywords])?;
-    tx.execute("UPDATE meetings SET ai_title = coalesce(nullif(?2, ''), ai_title) WHERE id = ?1", params![id, title])?;
+    // Without a new title the old one stays, unless a passage was removed since.
+    let sql = "UPDATE meetings SET ai_title = coalesce(nullif(?2, ''), iif(?3, NULL, ai_title)) WHERE id = ?1";
+    tx.execute(sql, params![id, title, stale])?;
     index_title(&tx, id)?;
     index_text(&tx, id, "keywords", keywords.into())?;
     index_summary(&tx, id)?;

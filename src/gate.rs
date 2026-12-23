@@ -421,8 +421,9 @@ mod tests {
     use crate::hex::tests::temp_dir;
     use crate::jobs::{self, Wanted};
     use crate::steps::tests::click;
+    use crate::trash::tests::{RARE as SECRET, dump, in_files};
     use crate::ui::tests::{opened, wait};
-    use crate::{actions, briefing, suggest};
+    use crate::{actions, briefing, suggest, summary, trash};
     use std::path::Path;
     use std::sync::Mutex;
 
@@ -569,6 +570,121 @@ mod tests {
             assert_eq!(asked(), usize::from(answered));
         }
         assert!(db::briefs(&conn, "", "~").unwrap().iter().all(|m| m.id.starts_with("open")), "the MCP server");
+    }
+
+    /// What the AI and Hex wrote. The notes, titles and chats of the user stay as they are, so they are not in here.
+    #[test]
+    fn nothing_of_a_removed_passage_is_left_after_cleaning_up() {
+        for case in 0..8 {
+            // With the user's own changes, with a new summary, and while the passage could still come back.
+            let [own, again, early] = [1, 2, 4].map(|bit| case & bit != 0);
+            let case = format!("own {own}, again {again}, early {early}");
+            let dir = temp_dir(&format!("gate-passage-{own}-{again}-{early}"));
+            let mut conn = db::open(&dir).unwrap();
+            let mut m = db::tests::meeting("m1", NOW - 2 * HOUR);
+            let first = m.segments.pop().unwrap();
+            let line = |i: i64| db::NewSegment {
+                start_ms: i * 60_000,
+                end_ms: i * 60_000 + 1000,
+                text: if i == 1 { SECRET.into() } else { "We talk about the garden. ".repeat(20) },
+                ..first.clone()
+            };
+            m.segments = (0..3).map(line).collect();
+            db::save(&mut conn, &m).unwrap();
+            add(&mut conn, "m2", 5, "Garden", true);
+            for (id, hours) in [("m1", 2), ("m2", 5)] {
+                filing::link(&mut conn, id, Some(&event(id, NOW - hours * HOUR)), true).unwrap();
+            }
+            let finish = |conn: &mut Connection| {
+                db::begin_summary(conn, "m1", 1).unwrap();
+                let html = summary::document(&crate::ai::lines(&format!("- [x] {SECRET}"), "", 3, true), 1, &[0, 1, 2]);
+                let html = summary::to_html(&html.0, &html.1);
+                let wish = format!("{SECRET}\n{SECRET}");
+                db::finish_summary(conn, "m1", &html, Some(SECRET), SECRET, false, Some(&wish)).unwrap();
+            };
+            finish(&mut conn);
+            db::save_summary(&mut conn, "m1", "<p>Mine</p>").unwrap();
+            finish(&mut conn);
+            if !again {
+                db::save_summary(&mut conn, "m1", "<p>Mine too</p>").unwrap();
+            }
+            db::ask(&conn, "m1", SECRET).unwrap();
+            let card = |title: &str| {
+                format!(r#"{{"kind":"reminder","title":"{title}","due_ms":null,"from":null,"until":null}}"#)
+            };
+            for (status, edited) in [("open", None), ("done", None), ("open", Some("Mine")), ("done", Some("Mine"))] {
+                let sql = format!(
+                    "INSERT INTO actions (meeting_id, state, status, kind, content, sources, edited)
+                     SELECT meeting_id, {}, ?1, 'reminder', ?2, '[[1, 60000]]', ?3 FROM (SELECT 'm1' AS meeting_id)",
+                    db::TRANSCRIPT_STATE
+                );
+                let edited = edited.map(|e| format!("[null,{}]", card(e)));
+                conn.execute(&sql, params![status, card(SECRET), edited]).unwrap();
+            }
+            for sql in [
+                "INSERT INTO suggestions (meeting_id, name) VALUES ('m1', ?1), ('m2', ?1)",
+                "INSERT INTO name_offers VALUES ('m1', 'word', ?1, 'Ben', 'taken')",
+                "INSERT INTO corrections VALUES ('m1', ?1, 'Ben'), ('m1', 'GARDEN', 'Gardens')",
+                "INSERT INTO meet_lines VALUES ('m1', 60000, 61000, 1, ?1, 1)",
+            ] {
+                conn.execute(sql, [SECRET]).unwrap();
+            }
+
+            trash::remove_lines(&mut conn, "m1", 1, &[1], 1).unwrap();
+            // Written while the old summary was still there.
+            let sql = "INSERT INTO briefings VALUES ('next', ?2, '[\"m1\"]', '', 1, ?1)";
+            conn.execute(sql, params![SECRET, NOW + HOUR]).unwrap();
+            if !early {
+                trash::purge(&mut conn, None).unwrap();
+            }
+
+            let count = std::sync::Arc::new(Mutex::new(0));
+            let seen = count.clone();
+            let asked = || std::mem::take(&mut *count.lock().unwrap());
+            let ask = move |r: &Checked, _: &AtomicBool, _: &mut dyn FnMut(ai::Event)| {
+                let all = format!("{}\n{}", r.system, r.input);
+                assert!(!all.contains('ǂ'), "{all}");
+                *seen.lock().unwrap() += 1;
+                Ok("[]".into())
+            };
+            if again {
+                // As the button does.
+                db::ask(&conn, "m1", "").unwrap();
+                summarize(&mut conn, &[("m1", true)], &ask);
+                assert_eq!(asked(), 1, "{case}");
+            }
+            assert!(trash::clean(&mut conn, "m1", own, !again).unwrap());
+            trash::purge(&mut conn, None).unwrap();
+            let gone = |conn: &Connection| {
+                let left: Vec<_> = dump(conn).into_iter().filter(|r| r.contains('ǂ')).collect();
+                assert!(left.is_empty(), "{case}: {left:?}");
+            };
+            gone(&conn);
+            let mine = dump(&conn).iter().filter(|r| r.contains("Mine")).count();
+            // The versions, their place in the search index and two cards.
+            assert_eq!(mine > 0, !own, "{case}: {mine}");
+            assert_eq!(crate::spelling::corrections(&conn, "m1").unwrap().len(), 1, "the other word is still there");
+
+            assert!(suggest::suggest(&mut conn, &ask).unwrap());
+            assert_eq!(asked(), 1, "{case}");
+            actions::suggest(&mut conn, &ask, "m1", NOW).unwrap();
+            assert_eq!(asked(), 1, "{case}");
+            let next = event("next", NOW + HOUR);
+            let (_, history) = briefing::gather(&conn, std::slice::from_ref(&next), NOW).unwrap().remove(0);
+            briefing::write(&mut conn, &ask, &next, &history).unwrap();
+            assert_eq!(asked(), 1, "{case}");
+            for (scope, meeting) in [("meeting", Some("m1")), ("all", None)] {
+                chat(&conn, &dir, scope, meeting, None, &ask);
+                assert_eq!(asked(), 1, "{case}");
+            }
+            for m in db::briefs(&conn, "", "~").unwrap() {
+                let all = [Some(m.title), m.html, m.planned, m.folder].into_iter().flatten().collect::<String>();
+                assert!(!all.contains('ǂ'), "{case}, the MCP server: {all}");
+            }
+            gone(&conn);
+            trash::tidy(&conn).unwrap();
+            assert!(!in_files(&dir), "{case}");
+        }
     }
 
     /// `ai::run` and `ai::bare` are the only ways to start Claude. `Checked` can’t be made elsewhere, so whoever calls

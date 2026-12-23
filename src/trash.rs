@@ -10,6 +10,7 @@ use serde_json::json;
 
 use crate::actions;
 use crate::db::{self, Result};
+use crate::spelling;
 use crate::voices;
 
 /// Every table with something about a meeting, and which rows; `?1` is a JSON list of meetings. In the order for
@@ -171,6 +172,8 @@ fn restore_in(tx: &Transaction, batch: i64) -> Result<Vec<String>> {
     Ok(ids)
 }
 
+const BRIEFINGS_GO: &str = "DELETE FROM briefings WHERE EXISTS (SELECT 1 FROM json_each(meetings) WHERE value = ?1)";
+
 /// Removes lines from the transcript the user sees as `version`. Only their times stay, so that the import leaves
 /// them out from now on, and the other lines keep their numbers. For good with `purge`, like everything else.
 pub fn remove_lines(conn: &mut Connection, id: &str, version: i64, seqs: &[i64], batch: i64) -> Result<()> {
@@ -189,8 +192,7 @@ pub fn remove_lines(conn: &mut Connection, id: &str, version: i64, seqs: &[i64],
     tx.execute("UPDATE summaries SET stale = 1 WHERE meeting_id = ?1 AND html <> ''", [id])?;
     tx.execute("UPDATE versions SET stale = 1 WHERE meeting_id = ?1", [id])?;
     // They are written again, without the passage.
-    let sql = "DELETE FROM briefings WHERE EXISTS (SELECT 1 FROM json_each(meetings) WHERE value = ?1)";
-    tx.execute(sql, [id])?;
+    tx.execute(BRIEFINGS_GO, [id])?;
     let sql = format!(
         "INSERT OR IGNORE INTO removed SELECT meeting_id, source, start_ms, end_ms FROM segments WHERE {LINES}"
     );
@@ -273,34 +275,51 @@ fn old_steps() -> String {
 pub fn keep_leftovers(conn: &Connection, id: &str) -> Result<()> {
     conn.execute("UPDATE summaries SET stale = 0 WHERE meeting_id = ?1", [id])?;
     conn.execute("UPDATE versions SET stale = 0 WHERE meeting_id = ?1", [id])?;
-    // Without the lines, as some are gone.
-    let sql = format!("UPDATE actions SET state = {}, sources = '[]' WHERE {}", db::TRANSCRIPT_STATE, old_steps());
+    // Without the lines, as some are gone, and without the words of the AI, which would be sent to it again.
+    let sql = format!(
+        "UPDATE actions SET state = {}, sources = '[]', content = {} WHERE {}",
+        db::TRANSCRIPT_STATE,
+        actions::wordless("content"),
+        old_steps()
+    );
     conn.execute(&sql, [id])?;
     Ok(())
 }
 
 /// Removes the versions of the summary from before a passage was removed, for good; those with text of the user, and
-/// suggestions they changed, only with `own`. The current one has to be new by then, or it goes as well (`current`), with title and search keywords.
-/// `false`: it is not new, so nothing was changed.
+/// suggestions they changed, only with `own`. The current one has to be new by then, or it goes as well (`current`),
+/// with title and search keywords. `false`: it is not new, so nothing was changed.
 pub fn clean(conn: &mut Connection, id: &str, own: bool, current: bool) -> Result<bool> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let sql = "SELECT edited FROM summaries WHERE meeting_id = ?1 AND stale";
-    let old: Option<bool> = tx.query_row(sql, [id], |r| r.get(0)).optional()?;
-    if old.is_some() && !current {
+    let sql = "SELECT EXISTS (SELECT 1 FROM summaries WHERE meeting_id = ?1 AND stale)";
+    let old: bool = tx.query_row(sql, [id], |r| r.get(0))?;
+    if old && !current {
         return Ok(false);
     }
     tx.execute("DELETE FROM versions WHERE meeting_id = ?1 AND stale AND (?2 OR NOT by_user)", params![id, own])?;
     if own {
         tx.execute(&format!("DELETE FROM actions WHERE {}", old_steps()), [id])?;
     }
-    if old.is_some_and(|edited| own || !edited) {
-        let sql = "UPDATE summaries SET html = NULL, edited = 0, keywords = '' WHERE meeting_id = ?1";
-        tx.execute(sql, [id])?;
+    // A wish can name what is to go, and it would be sent again with the version it belongs to.
+    tx.execute("UPDATE versions SET wish = NULL WHERE meeting_id = ?1 AND stale", [id])?;
+    if old {
+        let sql = "UPDATE summaries SET html = CASE WHEN edited AND NOT ?2 THEN html END, edited = edited AND NOT ?2,
+                       keywords = '', wish = NULL, asked = NULL WHERE meeting_id = ?1";
+        tx.execute(sql, params![id, own])?;
         tx.execute("UPDATE meetings SET ai_title = NULL WHERE id = ?1", [id])?;
         db::index_title(&tx, id)?;
         db::index_summary(&tx, id)?;
         db::index_text(&tx, id, "keywords", String::new())?;
     }
+    tx.execute(BRIEFINGS_GO, [id])?;
+    // The name of a folder may be from the old summary, and the series has it as well. Asked for again, unless the user
+    // did not want any.
+    let series = "meeting_id IN (SELECT o.id FROM meetings m JOIN meetings o ON o.id = m.id OR o.series = m.series
+                                 WHERE m.id = ?1)";
+    let sql = "UPDATE suggestions SET name = NULL WHERE name = (SELECT name FROM suggestions WHERE meeting_id = ?1)";
+    tx.execute(&format!("{sql} AND {series}"), [id])?;
+    let sql = "DELETE FROM suggestions WHERE name IS NULL AND folder_id IS NULL AND NOT dismissed";
+    tx.execute(&format!("{sql} AND {series}"), [id])?;
     // What is left now was kept on purpose.
     keep_leftovers(&tx, id)?;
     untidy(&tx)?;
@@ -370,6 +389,23 @@ pub fn tidy(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// Removes corrections of words that were only in a removed passage.
+fn unspoken(tx: &Transaction, settled: &str) -> Result<usize> {
+    let sql = format!("SELECT DISTINCT meeting_id FROM corrections JOIN removed USING (meeting_id) WHERE {settled}");
+    let ids = tx.prepare(&sql)?.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<Vec<String>>>()?;
+    let mut gone = 0;
+    for id in ids {
+        let mut q = tx.prepare("SELECT text FROM segments WHERE meeting_id = ?1")?;
+        let lines = q.query_map([&id], |r| r.get(0))?.collect::<rusqlite::Result<Vec<String>>>()?;
+        for (heard, _) in spelling::corrections(tx, &id)? {
+            if !lines.iter().any(|l| spelling::count(l, &heard) > 0) {
+                gone += tx.execute("DELETE FROM corrections WHERE meeting_id = ?1 AND heard = ?2", [&id, &heard])?;
+            }
+        }
+    }
+    Ok(gone)
+}
+
 /// Removes what was deleted for good, `None`: all of it. Only after `tidy` can it not be read from the file either.
 /// Answers in other chats stay, and so do older backups.
 pub fn purge(conn: &mut Connection, batch: Option<i64>) -> Result<()> {
@@ -398,7 +434,8 @@ pub fn purge(conn: &mut Connection, batch: Option<i64>) -> Result<()> {
         )?
         + tx.execute(&blank, [])?
         + tx.execute(unsaid, [])?
-        + tx.execute(unheard, [])?;
+        + tx.execute(unheard, [])?
+        + unspoken(&tx, settled)?;
     voices::forget_old(&tx)?;
     if gone + stale > 0 {
         untidy(&tx)?;
@@ -407,7 +444,7 @@ pub fn purge(conn: &mut Connection, batch: Option<i64>) -> Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use crate::db::tests::meeting;
     use crate::{chat, filing, live};
@@ -419,10 +456,10 @@ mod tests {
     }
 
     /// In no other text, so that it can be looked for in the files.
-    const RARE: &str = "ǂǂǂ Wühlmaus ǂǂǂ";
+    pub const RARE: &str = "ǂǂǂ Wühlmaus ǂǂǂ";
 
     /// Every row of every table, except for the order in the index.
-    fn dump(conn: &Connection) -> Vec<String> {
+    pub fn dump(conn: &Connection) -> Vec<String> {
         let names = "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'search_%' ORDER BY name";
         let mut rows = Vec::new();
         for table in conn.prepare(names).unwrap().query_map([], |r| r.get::<_, String>(0)).unwrap() {
@@ -482,7 +519,7 @@ mod tests {
         vec!["m1".into(), "lose".into()]
     }
 
-    fn in_files(dir: &Path) -> bool {
+    pub fn in_files(dir: &Path) -> bool {
         ["meety.db", "meety.db-wal"].iter().any(|name| {
             let bytes = std::fs::read(dir.join(name)).unwrap_or_default();
             bytes.windows(6).any(|w| w == "ǂǂǂ".as_bytes())
