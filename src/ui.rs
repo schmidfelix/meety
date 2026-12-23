@@ -1038,8 +1038,9 @@ fn ask(s: &State, empty: bool, k: &Kit) -> Option<El> {
     };
     first::question(s, k)
         .map(|q| q.mt(14.0))
-        .or_else(|| (s.no_hex && !empty).then(no_hex))
+        // Before Hex, which may stay away for good and can't be hidden: nothing would ever come after it.
         .or_else(|| trouble::notice(s, k))
+        .or_else(|| (s.no_hex && !empty).then(no_hex))
         .or_else(|| login::offer(s, k).filter(|_| !empty))
 }
 
@@ -1482,15 +1483,17 @@ pub mod tests {
         rt.update(|s, _| {
             s.close();
             (s.unasked, s.no_hex) = (2, true);
-            s.trouble("m1", Some(crate::ai::Outage::Limit));
+            s.trouble("m1", Some(crate::ai::Outage::SignedOut));
         });
-        let mut shown = || {
+        let shown = |rt: &mut Runtime<State>| {
             rt.frame(1.0 / 60.0);
-            let shown = ["first", "no-hex", "trouble"].map(|key| rt.find(key).is_some());
-            rt.update(|s, _| if s.unasked > 0 { s.unasked = 0 } else { s.no_hex = false });
-            shown
+            ["first", "trouble", "no-hex"].map(|key| rt.find(key).is_some())
         };
-        assert_eq!([shown(), shown(), shown()], [[true, false, false], [false, true, false], [false, false, true]]);
+        assert_eq!(shown(&mut rt), [true, false, false]);
+        rt.update(|s, _| s.unasked = 0);
+        assert_eq!(shown(&mut rt), [false, true, false], "also without Hex");
+        crate::prep::tests::tap(&mut rt, "trouble-hide");
+        assert_eq!(shown(&mut rt), [false, false, true]);
     }
 
     #[test]
