@@ -575,11 +575,12 @@ mod tests {
     /// What the AI and Hex wrote. The notes, titles and chats of the user stay as they are, so they are not in here.
     #[test]
     fn nothing_of_a_removed_passage_is_left_after_cleaning_up() {
-        for case in 0..8 {
-            // With the user's own changes, with a new summary, and while the passage could still come back.
-            let [own, again, early] = [1, 2, 4].map(|bit| case & bit != 0);
-            let case = format!("own {own}, again {again}, early {early}");
-            let dir = temp_dir(&format!("gate-passage-{own}-{again}-{early}"));
+        for case in 0..16 {
+            // With the user's own changes, with a new summary, while the passage could still come back, and with next
+            // steps suggested in between.
+            let [own, again, early, steps] = [1, 2, 4, 8].map(|bit| case & bit != 0);
+            let dir = temp_dir(&format!("gate-passage-{case}"));
+            let case = format!("own {own}, again {again}, early {early}, steps {steps}");
             let mut conn = db::open(&dir).unwrap();
             let mut m = db::tests::meeting("m1", NOW - 2 * HOUR);
             let first = m.segments.pop().unwrap();
@@ -647,6 +648,10 @@ mod tests {
                 *seen.lock().unwrap() += 1;
                 Ok("[]".into())
             };
+            if steps {
+                actions::suggest(&mut conn, &ask, "m1", NOW).unwrap();
+                assert_eq!(asked(), 1, "{case}");
+            }
             if again {
                 // As the button does.
                 db::ask(&conn, "m1", "").unwrap();

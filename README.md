@@ -288,7 +288,7 @@ Select it in the transcript and choose "Remove line from transcript" (⌘⌫). T
 
 Besides Hex and backups, these can still contain it, and Meety does not change them on its own: the summary, its earlier versions, title and search keywords, the name of a suggested folder, next steps you changed, your notes, and chat answers. "Clean up…" above the summary writes summary, title and keywords again and removes the earlier versions by the AI and the suggested name; versions and next steps with your own changes only if you tick them. Your notes, a title of your own and chats stay as they are.
 
-Until you clean up, the old summary still goes to Claude, with questions in the chat and for folder suggestions and next steps, and to programs that use the MCP server. Earlier questions and answers go to Claude again with the next question in the same chat, also after cleaning up; a new chat starts without them.
+Until you clean up, the old summary still goes to Claude with questions in the chat, and to programs that use the MCP server; a briefing for the next meeting gets it without the lines that rest on the passage. New next steps do without it, and a folder suggestion for the meeting waits. Earlier questions and answers go to Claude again with the next question in the same chat, also after cleaning up; a new chat starts without them.
 
 ### Backups and removing everything
 

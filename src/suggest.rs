@@ -142,7 +142,8 @@ pub fn suggest(conn: &mut Connection, ask: &Ask) -> Result<bool> {
     Ok(true)
 }
 
-/// Meetings with a summary that are in no folder and were not asked about yet. A folder of the series and a choice
+/// Meetings with a summary that are in no folder and were not asked about yet. One from before a passage was removed
+/// waits until the user has settled what happens to it. A folder of the series and a choice
 /// of the user settle the matter without AI.
 fn due(conn: &Connection) -> Result<Vec<Due>> {
     let own = own_domains(conn)?;
@@ -153,7 +154,7 @@ fn due(conn: &Connection) -> Result<Vec<Due>> {
              (SELECT max(folder_attempts) FROM meetings o WHERE o.id = meetings.id OR o.series = meetings.series)
          FROM meetings JOIN summaries ON meeting_id = id
          WHERE html IS NOT NULL AND {} IS NULL AND NOT folder_by_user AND id NOT IN (SELECT meeting_id FROM suggestions)
-             AND id NOT IN (SELECT id FROM no_ai) AND folder_attempts < {MAX_ATTEMPTS}
+             AND id NOT IN (SELECT id FROM no_ai) AND NOT stale AND folder_attempts < {MAX_ATTEMPTS}
          ORDER BY started_at_ms DESC, id",
         db::TITLE,
         db::PLANNED,
@@ -185,13 +186,18 @@ fn due(conn: &Connection) -> Result<Vec<Due>> {
 fn suggested(conn: &Connection) -> Result<Vec<String>> {
     let mut q = conn.prepare(
         "SELECT DISTINCT name FROM suggestions JOIN meetings ON id = meeting_id
-         WHERE name IS NOT NULL AND id NOT IN (SELECT id FROM no_ai) ORDER BY name",
+         WHERE name IS NOT NULL AND id NOT IN (SELECT id FROM no_ai)
+             AND id NOT IN (SELECT meeting_id FROM summaries WHERE stale) ORDER BY name",
     )?;
     Ok(q.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?)
 }
 
 fn input(conn: &Connection, folders: &[Folder], suggested: &[String], batch: &[&Due]) -> Result<String> {
-    let meetings = db::meetings(conn)?;
+    let mut meetings = db::meetings(conn)?;
+    // Their titles may be from before a passage was removed.
+    let mut q = conn.prepare("SELECT meeting_id FROM summaries WHERE stale")?;
+    let stale = q.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<HashSet<String>>>()?;
+    meetings.retain(|m| !stale.contains(&m.id));
     let line = |f: &Folder| {
         let titles: Vec<&str> =
             meetings.iter().filter(|m| m.folder == Some(f.id) && !m.no_ai).map(|m| m.title.as_str()).take(5).collect();
@@ -590,15 +596,35 @@ mod tests {
     }
 
     #[test]
+    fn nothing_from_before_a_passage_was_removed_is_sent() {
+        let mut conn = setup("suggest-stale", 4);
+        // One to file, one in a folder, one with a suggestion, and one that has nothing to do with it.
+        conn.execute("UPDATE meetings SET ai_title = 'Secret' WHERE id <> 'm4'", []).unwrap();
+        conn.execute("UPDATE summaries SET stale = 1, html = 'Secret' WHERE meeting_id <> 'm4'", []).unwrap();
+        let folder = filing::create_folder(&conn, "Garden").unwrap();
+        filing::place(&mut conn, &["m2".into()], Some(folder), Scope::Auto).unwrap();
+        conn.execute("INSERT INTO suggestions (meeting_id, name) VALUES ('m3', 'Secret')", []).unwrap();
+        let ask = |r: &Checked, _: &AtomicBool, _: &mut dyn FnMut(ai::Event)| {
+            assert!(r.input.contains("Titel 4") && r.input.contains("Garden") && !r.input.contains("Secret"));
+            Ok("[]".to_owned())
+        };
+        assert!(suggest(&mut conn, &ask).unwrap());
+        assert!(!suggest(&mut conn, &ask).unwrap(), "the first one waits");
+        crate::trash::keep_leftovers(&conn, "m1").unwrap();
+        assert_eq!(due(&conn).unwrap().len(), 1);
+    }
+
+    #[test]
     fn an_answer_from_before_cleaning_up_is_dropped() {
         for old in ["m1", "m2"] {
             let mut conn = setup(&format!("suggest-clean-{old}"), 2);
             let dir = std::path::Path::new(conn.path().unwrap()).parent().unwrap().to_owned();
             // Either the summary it reads goes, or a name that was suggested before.
             conn.execute("INSERT INTO suggestions (meeting_id, name) VALUES ('m2', 'Secret')", []).unwrap();
-            conn.execute("UPDATE summaries SET stale = 1 WHERE meeting_id = ?1", [old]).unwrap();
             let ask = move |_: &Checked, _: &AtomicBool, _: &mut dyn FnMut(ai::Event)| {
-                assert!(crate::trash::clean(&mut db::open(&dir).unwrap(), old, false, true).unwrap());
+                let mut conn = db::open(&dir).unwrap();
+                conn.execute("UPDATE summaries SET stale = 1 WHERE meeting_id = ?1", [old]).unwrap();
+                assert!(crate::trash::clean(&mut conn, old, false, true).unwrap());
                 Ok(r#"[{"meeting": 1, "folder": "Secret"}]"#.to_owned())
             };
             assert!(suggest(&mut conn, &ask).unwrap(), "asked again");

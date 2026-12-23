@@ -452,13 +452,18 @@ fn prompt(
     let handled: Vec<String> =
         handled.iter().filter_map(|h| Some(format!("- {}: {}", h.kind, h.title.as_ref()?))).collect();
     // What the user wrote is for them alone, but a mail could repeat it.
-    let notes = summary::markdown_by_ai(&db::summary(conn, &m.id)?.html.unwrap_or_default());
+    // From before a passage was removed, summary and title may have it; the transcript is enough.
+    let old = trash::leftovers(conn, &m.id)?.is_some_and(|l| l.summary.is_some());
+    let notes = match db::summary(conn, &m.id)?.html {
+        _ if old => String::new(),
+        html => format!("{}\n\n{}", one_line(&m.title), summary::markdown_by_ai(&html.unwrap_or_default())),
+    };
     let transcript = ai::numbered_transcript(jobs::spoken(lines).iter().map(String::as_str));
     let parts = [
         ("days", days.trim_end()),
         ("invited", &guests.join("\n")),
         ("handled", &handled.join("\n")),
-        ("notes", &format!("{}\n\n{notes}", one_line(&m.title))),
+        ("notes", &notes),
         ("transcript", &transcript),
     ];
     let input = parts.iter().map(|(tag, text)| ai::block(tag, if text.is_empty() { "(none)" } else { text })).collect();
