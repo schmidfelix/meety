@@ -22,7 +22,7 @@ use crate::questions::Question;
 use crate::settings::Area;
 use crate::summary::TaskKey;
 use crate::ui::{BODY, QUICK, State, duration, fold, pressable};
-use crate::{from_notes, live, names, notice, record, search, spelling, steps, suggest, trash, unsaved, voices};
+use crate::{from_notes, live, names, notice, prep, record, search, spelling, steps, suggest, trash, unsaved, voices};
 
 const FOLDER_FIELD: &str = "folder-name";
 const PICKER_FIELD: &str = "picker-field";
@@ -1112,8 +1112,12 @@ impl State {
     }
 
     /// The one suggestion a meeting shows; the next one follows when this is answered or dismissed. First where it
-    /// belongs, as that helps with the others. The next steps are no part of this.
+    /// belongs, as that helps with the others. The next steps are no part of this. Notes that may belong to it and
+    /// the question before the first summaries come before all of these.
     pub fn turn_of(&self, m: &Meeting, open: &Open) -> Option<Offer> {
+        if prep::asks(self, open, Some(m)) || self.unasked > 0 && open.unsummarized() {
+            return None;
+        }
         let unsure = m.event.is_none() && !m.event_by_user && open.choices.iter().any(|c| c.likely);
         if unsure && self.place_in_series(m).is_none() {
             Some(Offer::Event)
@@ -2289,6 +2293,10 @@ mod tests {
             let turn = rt.state.turn_of(rt.state.meetings.iter().find(|m| m.id == "m1").unwrap(), open);
             (turn, rt.find("no-event").is_some(), rt.find("decline-m1").is_some())
         };
+        rt.update(|s, _| s.meetings.iter_mut().for_each(|m| m.recording = (m.id == "m1").then(|| "r1".into())));
+        assert_eq!(shown(&mut rt), (None, false, false), "the notes come first");
+        assert!(rt.find("join-notes").is_some());
+        rt.update(|s, _| s.meetings.iter_mut().for_each(|m| m.recording = None));
         assert_eq!(shown(&mut rt), (Some(Offer::Event), true, false));
         crate::steps::tests::click(&mut rt, "no-event");
         wait(&mut rt, |s| s.meetings.iter().any(|m| m.id == "m1" && m.event_by_user));

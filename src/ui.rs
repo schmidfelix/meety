@@ -1004,14 +1004,7 @@ fn home(s: &State, k: &Rc<Kit>, (width, height): (f32, f32), glass: bool) -> El 
     let content = col()
         .child(head)
         .children([unsaved::notice(s, k), problems(s, k)].into_iter().flatten().map(|p| p.mt(16.0)))
-        .children((s.no_hex && !empty && s.at_all()).then(|| {
-            let line = text("Meety needs Hex to record").font(k.ty.ui).color(k.c.text_muted).grow(1.0);
-            row().w_full().gap(8.0).pt(10.0).center_y().child(line).children(hex_buttons(false, k)).key("no-hex")
-        }))
-        .children(first::question(s, k).filter(|_| s.at_all()).map(|q| q.mt(14.0)))
-        .children(trouble::notice(s, k).filter(|_| s.at_all()))
-        // One question at a time.
-        .children(login::offer(s, k).filter(|_| !empty && s.at_all() && s.unasked == 0))
+        .children(ask(s, empty, k))
         .children(block)
         .children(nothing)
         .child(list)
@@ -1032,6 +1025,22 @@ fn home(s: &State, k: &Rc<Kit>, (width, height): (f32, f32), glass: bool) -> El 
     let panel = talk.map(|talk| chat::panel(s, talk, height, 40.0, glass, k));
     let field = if s.is_silent() { gate::instead_of_chat(s, k) } else { chat::field(s, hint, k) };
     col().w_full().h_full().child(list.children(panel)).child(chat::docked(field, 40.0))
+}
+
+/// The one thing the home page asks for above the list. The next one waits until that is settled.
+fn ask(s: &State, empty: bool, k: &Kit) -> Option<El> {
+    if !s.at_all() {
+        return None;
+    }
+    let no_hex = || {
+        let line = text("Meety needs Hex to record").font(k.ty.ui).color(k.c.text_muted).grow(1.0);
+        row().w_full().gap(8.0).pt(10.0).center_y().child(line).children(hex_buttons(false, k)).key("no-hex")
+    };
+    first::question(s, k)
+        .map(|q| q.mt(14.0))
+        .or_else(|| (s.no_hex && !empty).then(no_hex))
+        .or_else(|| trouble::notice(s, k))
+        .or_else(|| login::offer(s, k).filter(|_| !empty))
 }
 
 /// What the page says as long as there is no meeting.
@@ -1442,6 +1451,23 @@ pub mod tests {
         assert!(rt.state.manage.picker.is_some(), "stays for more");
         press(&mut rt, Key::Enter, Default::default());
         wait(&mut rt, |s| s.meetings.iter().filter(|m| m.folder.is_some()).count() == 1);
+    }
+
+    #[test]
+    fn the_home_page_asks_for_one_thing_at_a_time() {
+        let (mut rt, _dir, _say) = opened("one-ask", "Text");
+        rt.update(|s, _| {
+            s.close();
+            (s.unasked, s.no_hex) = (2, true);
+            s.trouble("m1", Some(crate::ai::Outage::Limit));
+        });
+        let mut shown = || {
+            rt.frame(1.0 / 60.0);
+            let shown = ["first", "no-hex", "trouble"].map(|key| rt.find(key).is_some());
+            rt.update(|s, _| if s.unasked > 0 { s.unasked = 0 } else { s.no_hex = false });
+            shown
+        };
+        assert_eq!([shown(), shown(), shown()], [[true, false, false], [false, true, false], [false, false, true]]);
     }
 
     #[test]

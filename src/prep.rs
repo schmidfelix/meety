@@ -315,6 +315,11 @@ pub fn briefing(s: &State, open: &Open, width: f32, k: &Rc<Kit>) -> Option<El> {
     Some(block.child(head).children(points).children(more).children(links))
 }
 
+/// `offer` has something to ask.
+pub fn asks(s: &State, open: &Open, m: Option<&Meeting>) -> bool {
+    maybe(s, open, m).is_some() || m.is_some_and(|m| to_join(s, m).is_some())
+}
+
 /// Asks quietly where notes for an event belong, or those another recording got ahead of.
 pub fn offer(s: &State, open: &Open, m: Option<&Meeting>, k: &Kit) -> Option<El> {
     let Some((notes, title, recording)) = maybe(s, open, m) else { return offer_to_join(s, m?, k) };
@@ -339,10 +344,13 @@ fn question(words: String, k: &Kit) -> El {
     row().key("offer").w_full().gap(10.0).center_y().pb(16.0).child(mark).child(words)
 }
 
+fn to_join<'a>(s: &'a State, m: &Meeting) -> Option<&'a Meeting> {
+    s.meetings.iter().find(|n| n.recording.as_ref().is_some_and(|r| n.id == m.id || *r == m.id))
+}
+
 /// The same for notes that are a meeting by now, on its page and on that of the recording.
 fn offer_to_join(s: &State, m: &Meeting, k: &Kit) -> Option<El> {
-    let of = |n: &&Meeting| n.recording.as_ref().is_some_and(|r| n.id == m.id || *r == m.id);
-    let notes = s.meetings.iter().find(of)?;
+    let notes = to_join(s, m)?;
     let words = match notes.id == m.id {
         true => "There is a recording of this event. Add these notes to it?",
         false => "Add your notes from this meeting?",

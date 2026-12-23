@@ -1184,7 +1184,7 @@ fn summary_page(s: &State, open: &Open, m: Option<&Meeting>, width: f32, k: &Rc<
     let live = s.live.as_ref().filter(|l| l.id == open.id);
     if open.notes && !matches!(open.summary, Some(Ok(_))) {
         let status = record::status(s, open, k).filter(|_| m.is_none()).map(|el| el.key("status"));
-        let make = from_notes::offer(s, open, k).map(|el| el.mt(20.0));
+        let make = from_notes::offer(s, open, k).filter(|_| !prep::asks(s, open, m)).map(|el| el.mt(20.0));
         return page.children(status).child(editor(open, width, k)).children(make);
     }
     let summary = match &open.summary {
@@ -1197,7 +1197,13 @@ fn summary_page(s: &State, open: &Open, m: Option<&Meeting>, width: f32, k: &Rc<
     };
     let blank = open.unsummarized();
     // Otherwise it would say that there is no summary, as if something were wrong.
-    let ask = blank && !open.notes && live.is_none() && summary.worthwhile && !summary.pending && !open.no_ai;
+    let ask = blank
+        && !open.notes
+        && live.is_none()
+        && summary.worthwhile
+        && !summary.pending
+        && !open.no_ai
+        && !prep::asks(s, open, m);
     let ask = first::question(s, k).filter(|_| ask && summary.error.is_none()).map(|q| q.mb(16.0));
     let status = ask.or_else(|| status(open, summary, live.is_some(), blank, k)).map(|el| el.key("status"));
     match live.and_then(|l| l.text.as_ref()).filter(|_| !open.notes) {
