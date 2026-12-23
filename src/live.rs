@@ -275,9 +275,17 @@ impl Hex {
     /// Where Hex sends every transcript for notes of its own, if that leaves this Mac: a sentence for where the user keeps
     /// something from Claude, as Meety can't prevent it for a single meeting. Runs the CLI, so not for the UI thread.
     pub fn sends_elsewhere(&self) -> Option<&'static str> {
+        (self.sends() == Some(true)).then_some(ELSEWHERE)
+    }
+
+    /// Whether it does. `None`: Hex does not answer, or with a value of a later version, about which nobody knows.
+    pub fn sends(&self) -> Option<bool> {
         let reply = self.call(&["settings", "get", "meetings.summaries", "--json"]).ok()?;
-        // "off" and "mac" stay here. About a value of a later version nobody knows.
-        (reply["settings"][0]["value"] == "opencode").then_some(ELSEWHERE)
+        match reply["settings"][0]["value"].as_str()? {
+            "opencode" => Some(true),
+            "off" | "mac" => Some(false),
+            _ => None,
+        }
     }
 
     pub fn trouble(&self) -> Option<Trouble> {
@@ -1040,16 +1048,16 @@ pub mod tests {
     #[test]
     fn knows_whether_hex_sends_transcripts_elsewhere() {
         let hex = fake("woanders");
-        for (value, elsewhere) in [("opencode", true), ("mac", false), ("off", false), ("new", false)] {
+        for (value, sends) in [("opencode", Some(true)), ("mac", Some(false)), ("off", Some(false)), ("new", None)] {
             answer(
                 &hex,
                 0,
                 &format!(r#"{{"status":"settings","settings":[{{"key":"meetings.summaries","value":"{value}"}}]}}"#),
             );
-            assert_eq!(hex.sends_elsewhere().is_some(), elsewhere, "{value}");
+            assert_eq!((hex.sends(), hex.sends_elsewhere().is_some()), (sends, sends == Some(true)), "{value}");
         }
         answer(&hex, 1, "");
-        assert!(hex.sends_elsewhere().is_none(), "nothing is claimed without an answer");
+        assert!(hex.sends().is_none() && hex.sends_elsewhere().is_none(), "nothing is claimed without an answer");
     }
 
     #[test]

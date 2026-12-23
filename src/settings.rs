@@ -568,7 +568,7 @@ pub fn page(s: &State, settings: &Settings, sidebar: bool, k: &Rc<Kit>, layer: &
                 settings
                     .notices
                     .as_ref()
-                    .map(|n| notice::setting(n, settings.facts.unwrap_or(notice::Facts::UNKNOWN), k)),
+                    .map(|n| notice::setting(n, settings.facts, settings.meet.on == Some(true), k)),
             ),
             heading("Names from Google Meet"),
             meet::setting(&settings.meet, s.back.as_ref().map(|b| b.dir.as_path()), k),

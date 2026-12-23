@@ -77,6 +77,8 @@ const READY: f64 = 8.0;
 const SETTLED: f64 = 0.5;
 const NOTE_SECONDS: f64 = 12.0;
 const MARKED_SECONDS: f64 = 2.5;
+/// The same with a sentence to read.
+const READING_SECONDS: f64 = 8.0;
 const COPIED: &str = "Notice copied";
 
 /// What the app knows about the overlay.
@@ -199,10 +201,10 @@ impl Overlay {
         }
     }
 
-    /// The notice for the chat was copied. `false`: there is no overlay to say so.
-    pub fn notice_copied(&self) -> bool {
+    /// The notice for the chat was copied, and what it can't say. `false`: there is no overlay to tell.
+    pub fn notice_copied(&self, left_out: Option<&'static str>) -> bool {
         let handle = self.handle.as_ref().filter(|_| self.told.0.is_some());
-        handle.inspect(|handle| handle.update(|h, tx| h.copied = Some(tx.clock() + MARKED_SECONDS))).is_some()
+        handle.inspect(|handle| handle.update(move |h, tx| h.confirm_copy(left_out, tx))).is_some()
     }
 
     pub fn heard(&self, id: String, heard: Heard) {
@@ -334,8 +336,8 @@ pub struct Hud {
     hinted: Vec<Missing>,
     /// The moment just marked, in milliseconds of the recording, and until when to say so.
     marked: Option<(i64, f64)>,
-    /// Until when to say that the notice for the guests was copied.
-    copied: Option<f64>,
+    /// Until when to say that the notice for the guests was copied, and what it can't say.
+    copied: Option<(f64, Option<&'static str>)>,
     /// Where the user wants the middle of the time, in points of the whole desktop.
     place: Option<[f32; 2]>,
     /// Where Meety put it, and where it was last seen.
@@ -442,6 +444,14 @@ impl Hud {
         self.tick(tx);
     }
 
+    fn confirm_copy(&mut self, left_out: Option<&'static str>, tx: &mut Tx) {
+        let seconds = if left_out.is_some() { READING_SECONDS } else { MARKED_SECONDS };
+        self.copied = Some((tx.clock() + seconds, left_out));
+        if let Some(words) = left_out {
+            tx.announce(words.to_owned(), rune::LiveRegion::Polite);
+        }
+    }
+
     /// Once per second while something is shown. `true`: it looks different now.
     fn tick(&mut self, tx: &mut Tx) -> bool {
         if self.shown.is_none() && self.prompt.is_none() {
@@ -458,7 +468,7 @@ impl Hud {
         let clock = tx.clock();
         self.armed.take_if(|at| clock - *at > ARMED.end);
         self.marked.take_if(|(_, until)| clock > *until);
-        self.copied.take_if(|until| clock > *until);
+        self.copied.take_if(|(until, _)| clock > *until);
         self.note.take_if(|(_, until)| clock > *until && !self.hovered);
         if self.mic.follow && self.second % LOOK == 0 {
             self.ask(None);
@@ -888,8 +898,13 @@ fn view(h: &Hud, _: &mut Cx<Hud>) -> El {
     });
     // Marked by its key or copied in the window: its row can't say so.
     let marked = h.marked.map(|(ms, _)| moment::label(ms)).or(h.copied.map(|_| COPIED.to_owned()));
-    let marked = marked.filter(|_| note.is_none() && !open);
-    let marked = marked.map(|words| bubble("marked").child(text(words).font(k.ty.ui).color(k.c.text_base)));
+    let marked = marked.filter(|_| !open);
+    // No row has room for that.
+    let left_out = h.copied.and_then(|(_, left_out)| left_out).map(str::to_owned);
+    let marked = left_out.or(marked).filter(|_| note.is_none()).map(|words| {
+        let words = text(words).font(k.ty.ui).color(k.c.text_base).wrap().max_w(PANEL - 32.0);
+        bubble("marked").child(words)
+    });
     // No fault for sure, so it is no red either, and an error goes first.
     let hint = h.hint.filter(|_| note.is_none() && marked.is_none() && !stopping).map(|who| {
         let (what, next) = h.missing(who);
@@ -1155,6 +1170,26 @@ pub mod tests {
         rt.update(|h, tx| h.show(Some(shown), None, tx));
         rt.frame(0.1);
         rt
+    }
+
+    #[test]
+    fn says_what_the_copied_notice_leaves_out() {
+        let mut rt = hud();
+        let words = "Hex didn’t say whether it sends the transcript to an AI service. The notice leaves that out.";
+        for open in [false, true] {
+            rt.update(|h, tx| {
+                (h.hovered, h.mic.known) = (open, true);
+                h.confirm_copy(None, tx);
+            });
+            (0..5).for_each(|_| _ = rt.frame(0.1));
+            assert_eq!(rt.find("marked").is_some(), !open, "its row says it");
+            rt.update(|h, tx| h.confirm_copy(Some(words), tx));
+            (0..5).for_each(|_| _ = rt.frame(0.1));
+            let (_, middle) = rt.find("marked").expect("said, open or not");
+            let full = HEIGHT + PAD + 4.0 * ROW + LINE + 3.0 * GAP;
+            let top = REST.1 + if open { full } else { HEIGHT } + 8.0;
+            assert!(2.0 * middle - top <= SIZE.1, "all of it is in the window: {top} {middle}");
+        }
     }
 
     /// On the row next to the time, above it.

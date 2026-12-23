@@ -370,7 +370,7 @@ pub fn renew(data_dir: &Path, conn: &Connection) {
 #[derive(Default)]
 pub struct Meet {
     /// `None`: not read yet.
-    on: Option<bool>,
+    pub on: Option<bool>,
     status: Option<Status>,
     now_ms: i64,
     error: Option<String>,
