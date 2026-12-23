@@ -21,7 +21,7 @@ use serde_json::json;
 
 use crate::ai::{self, Prompt};
 use crate::briefing::Upcoming;
-use crate::db::{self, Result};
+use crate::db::{self, Result, Segment};
 use crate::detail::line_icon;
 use crate::gate::{self, About, Checked};
 use crate::jobs::{planned, spoken};
@@ -259,6 +259,8 @@ struct Links<'a> {
     last: Option<String>,
     /// What the text rests on.
     read: Versions,
+    /// The transcript of `only` as it was during the recording, and the final one.
+    recorded: Option<(Vec<Segment>, Vec<Segment>)>,
 }
 
 struct Known {
@@ -271,7 +273,7 @@ struct Known {
 impl<'a> Links<'a> {
     fn new(conn: &'a Connection, hex_dir: &'a Path, scope: &Scope) -> Self {
         let only = only_meeting(scope).cloned();
-        Links { conn, hex_dir, only, known: HashMap::new(), last: None, read: None }
+        Links { conn, hex_dir, only, known: HashMap::new(), last: None, read: None, recorded: None }
     }
 
     /// `done: false`: the text is still being written, so a reference at the end may be incomplete.
@@ -441,23 +443,21 @@ impl<'a> Links<'a> {
                 }
                 continue;
             };
-            // Asked during the recording. The final transcript is of the same recording, so if a line starts in that very
-            // second, it is the one. Otherwise Hex has divided it anew.
+            // Asked during the recording. The final transcript is of the same recording, but Hex has divided it anew.
             let live = read == Some(Some(0)) && known.version == 1;
-            let moved = live && second.is_some_and(|s| !known.lines.contains_key(&s));
-            let found = if moved { second.and_then(|s| self.found_again(id, s)) } else { None };
-            let second = found.or(second);
+            let found = second.filter(|_| live).and_then(|s| self.found_again(id, s));
+            let second = found.map(|(at, _)| at).or(second);
             let Some(known) = self.place(id) else { continue };
             let current = match read {
                 // Unknown: only a transcript that was never replaced is certain to be the one.
                 None => known.version == 1,
-                Some(_) if live => second.is_none_or(|s| known.lines.contains_key(&s)),
+                Some(_) if live => second.is_none() || found.is_some(),
                 Some(read) => read == Some(known.version),
             };
             let (label, seq) = match second {
                 None => (short(&known.title), String::new()),
                 Some(second) => {
-                    let (note, seq) = match known.lines.get(&second) {
+                    let (note, seq) = match found.as_ref().map(|(_, seq)| seq).or(known.lines.get(&second)) {
                         _ if !current => (" · older transcript", format!("{OLD}{second}")),
                         Some(_) if known.version == 0 => ("", format!("{AT}{second}")),
                         Some(seq) => ("", seq.to_string()),
@@ -478,16 +478,27 @@ impl<'a> Links<'a> {
         Some(marks)
     }
 
-    /// The second at which the final transcript has the line that began at `second` during the recording, by its words
-    /// and as near as possible. Hex keeps what it wrote meanwhile for as long as it keeps the recording.
-    fn found_again(&self, id: &str, second: i64) -> Option<i64> {
+    /// Where the final transcript has the line that began at `second` during the recording, by its words and as near as
+    /// possible: its second and its number. Hex keeps what it wrote meanwhile for as long as it keeps the recording.
+    fn found_again(&mut self, id: &str, second: i64) -> Option<(i64, i64)> {
         const NEAR: i64 = 30;
-        let live = live::transcript(self.hex_dir, id).lines;
-        let old = live.iter().find(|l| l.start_ms.max(0) / 1000 == second)?;
-        let lines = db::transcript(self.conn, id).ok()?.lines;
-        let seconds = lines.iter().map(|l| (l.start_ms.max(0) / 1000, summary::shared(&l.text, &old.text)));
-        let near = seconds.filter(|(at, shared)| (at - second).abs() <= NEAR && *shared >= summary::SAME_PLACE);
-        near.min_by(|a, b| b.1.total_cmp(&a.1).then((a.0 - second).abs().cmp(&(b.0 - second).abs()))).map(|(at, _)| at)
+        let (conn, hex_dir) = (self.conn, self.hex_dir);
+        let read =
+            || (live::transcript(hex_dir, id).lines, db::transcript(conn, id).map(|t| t.lines).unwrap_or_default());
+        // Only the meeting this chat is about can have been asked about while it was recorded.
+        let (live, last) = self.recorded.get_or_insert_with(read);
+        let at = |l: &Segment| l.start_ms.max(0) / 1000;
+        let old = live.iter().find(|l| at(l) == second)?;
+        let likeness = |l: &Segment| summary::shared(&l.text, &old.text);
+        // It may have been put in one with what followed.
+        let whole = |l: &&Segment| words(&old.text).is_subset(&words(&l.text));
+        let same = |l: &&Segment| likeness(l) >= summary::SAME_PLACE;
+        let here = last.iter().filter(|l| at(l) == second && (same(l) || whole(l)));
+        let near = last.iter().filter(|l| (at(l) - second).abs() <= NEAR && same(l));
+        let nearest = |a: &&Segment, b: &&Segment| {
+            likeness(b).total_cmp(&likeness(a)).then((at(a) - second).abs().cmp(&(at(b) - second).abs()))
+        };
+        here.min_by(nearest).or_else(|| near.min_by(nearest)).map(|l| (at(l), l.seq))
     }
 
     fn place(&mut self, id: &str) -> Option<&Known> {
@@ -511,6 +522,10 @@ impl<'a> Links<'a> {
         };
         self.known.entry(id.to_owned()).or_insert_with(look).as_ref()
     }
+}
+
+fn words(text: &str) -> HashSet<String> {
+    text.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_owned).collect()
 }
 
 /// Puts brackets around the references that lack them, or one of the two. `done: false`: the last word may go on.
@@ -2360,7 +2375,7 @@ mod tests {
         // Divided anew at the end, with another number not far away.
         let other = budget.replace("500", "600");
         meeting.segments =
-            vec![first("Whatever", 2_400), first(&other, 10_000), first("So the budget is 500 euros for now.", 14_000)];
+            vec![first("Satz.", 2_400), first(&other, 10_000), first("So the budget is 500 euros for now.", 14_000)];
         db::save(&mut conn, &meeting).unwrap();
         let shown = |conn: &Connection| {
             let (_, turns) = load(conn, &hex_dir, 1).unwrap();
@@ -2376,6 +2391,63 @@ mod tests {
         meeting.segments[0].text = "Something else.".into();
         db::save(&mut conn, &meeting).unwrap();
         assert!(shown(&conn).contains("r1/old-2>"));
+    }
+
+    /// How an answer from the recording, `live` its transcript then, reads once `last` is the final one.
+    fn after_recording(name: &str, live: &[(i64, &str)], answer: &str, last: &[(i64, &str)]) -> String {
+        let (dir, mut conn, _) = setup(name);
+        let hex_dir = dir.join("hex");
+        std::fs::create_dir_all(hex_dir.join("r1")).unwrap();
+        let line = |(at, text): &(i64, &str)| {
+            format!("{{\"source\":\"system\",\"start_ms\":{at},\"end_ms\":{at},\"text\":\"{text}\"}}\n")
+        };
+        std::fs::write(hex_dir.join("r1/transcript.rolling.ndjson"), live.iter().map(line).collect::<String>())
+            .unwrap();
+        live::save_notes(&conn, "r1", "<p>x</p>").unwrap();
+        let question = Turn { as_of: Some(200_000), ..new_turn(1, "Now?") };
+        save_question(&mut conn, 1, &Scope::Meeting("r1".into()), &question).unwrap();
+        let words = answer.to_owned();
+        let ask = move |_: &Checked, _: &AtomicBool, _: &mut dyn FnMut(ai::Event)| Ok(words.clone());
+        super::answer(&conn, (&dir, &hex_dir), (1, 1), &ask, &AtomicBool::new(false), |_, _| {}).unwrap();
+        let mut meeting = db::tests::meeting("r1", 5);
+        let source = meeting.segments[0].source;
+        let line = |&(at, text): &(i64, &str)| db::NewSegment {
+            source,
+            speaker: None,
+            start_ms: at,
+            end_ms: at,
+            text: text.into(),
+        };
+        meeting.segments = last.iter().map(line).collect();
+        db::save(&mut conn, &meeting).unwrap();
+        let (_, turns) = load(&conn, &hex_dir, 1).unwrap();
+        let Reply::Answer(text) = &turns[0].reply else { panic!() };
+        text.to_string()
+    }
+
+    #[test]
+    fn a_reference_from_the_recording_never_leads_to_another_line() {
+        let budget = "The budget is 500 euros for now.";
+        let shown = |name, last: &[(i64, &str)]| after_recording(name, &[(10_000, budget)], "It is 500 [00:10].", last);
+        // The line moved by a second, and another one starts where it was, or both within the same one.
+        for (name, at) in [("ref-second", 9_400), ("ref-both", 10_900)] {
+            let mut last = [(at, budget), (10_800, "Nice weather today.")];
+            last.sort();
+            let seq = last.iter().position(|l| l.1 == budget).unwrap();
+            let text = shown(name, &last);
+            assert!(text.contains(&format!("r1/{seq}>")), "{text}");
+        }
+        assert!(shown("ref-gone", &[(10_800, "Nice weather today.")]).contains("r1/old-10>"));
+        // A little better in the end, or in one with what followed: still the same.
+        for (name, last) in [
+            ("ref-better", "So the budget is 500 Euro for now."),
+            (
+                "ref-longer",
+                "The budget is 500 euros for now. Everybody was fine with that, and we go on with the garden.",
+            ),
+        ] {
+            assert!(shown(name, &[(10_200, last)]).contains("r1/0>"), "{last}");
+        }
     }
 
     #[test]
