@@ -106,7 +106,7 @@ Off by default. Hex can tell voices apart, but not who they are. An extension fo
 
 - **What it passes on**: only while Hex records, the names in the call and when each voice was audible. No sound, no text, no picture, no address or title of the call. Without a recording, just a few numbers such as how many voices it could hear.
 - **Where to**: to Meety on this Mac, and nowhere else. The extension may talk to Meety and look at meet.google.com, nothing more. Once you accept the names, they are part of the transcript, and [Claude gets that](#what-is-sent-to-anthropic).
-- **What you see**: "Meety notes who speaks" in the upper left corner of the call while it does. A click hides that.
+- **What you see**: "Meety notes who speaks" in the upper left corner of the call while it does. If you turned the names on during the call, it asks you to reload the page instead, as nothing can be noted before that. A click hides either.
 - **What the others see**: nothing, unless you share that tab. Tell them that you record and note who said what, and ask whether that is all right.
 
 People choose their names in Meet themselves, so a name can be wrong. Several people at one microphone get one name. Names that could be mistaken for the labels in a transcript, such as "Me" or "Speaker 2", are left out. If you record something else while a call runs in a tab, the pauses do not match and Meety suggests nothing. If Google changes how Meet works, names stay away; the recording never depends on it.
@@ -370,7 +370,7 @@ open -W --stdout /tmp/calendar.txt target/bundle/Meety.app --args calendar reque
 
 ### Names from Google Meet in a real browser
 
-`test/meet/` tries the extension and the receiver with a stand-in for Google Meet in Helium: no window, an empty profile, no internet, three minutes. It needs Node 24 or later; `BROWSER` names another browser.
+`test/meet/` tries the extension and the receiver with a stand-in for Google Meet in Helium: no window, an empty profile, no internet, four minutes. It needs Node 24 or later; `BROWSER` names another browser.
 
 ```sh
 nix develop -c cargo build && cd test/meet && npm ci --ignore-scripts && node run.mjs

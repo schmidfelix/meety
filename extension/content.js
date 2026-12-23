@@ -15,6 +15,7 @@ let later = 0; // not to ask before
 let on = false;
 let heard = []; // voices at the last look
 let lines = 0;
+let stopped = false; // hook.js has let go of the page, so there is nothing to hear until it is loaded again
 let sounding = 0;
 let sent = 0;
 let beat = 0;
@@ -39,9 +40,11 @@ document.addEventListener("meety-answer", (e) => {
     heard = answer.heard.filter((v) => Number.isInteger(v)).slice(0, 100);
     lines = Number(answer.lines) || 0;
     sounding = Number(answer.sounding) || 0;
+    stopped = answer.stopped === true;
   } catch {
     heard = [];
   }
+  notice();
 });
 
 function tiles() {
@@ -161,11 +164,15 @@ function connect() {
   port.onDisconnect.addListener(() => {
     port = null;
     set(false);
-    // While the switch in Meety is off, the extension keeps out of the way as far as it can.
-    if (!answered) document.dispatchEvent(new CustomEvent("meety-stop"));
-    later = Date.now() + (answered ? 15_000 : 300_000);
+    later = Math.max(later, Date.now() + 15_000);
   });
   port.onMessage.addListener((m) => {
+    if (m.off) {
+      if (answered) return;
+      // While the switch in Meety is off, the extension keeps out of the way as far as it can.
+      document.dispatchEvent(new CustomEvent("meety-stop"));
+      return void (later = Date.now() + 300_000);
+    }
     if (typeof m.on === "boolean") {
       answered = true;
       return set(m.on);
@@ -191,21 +198,23 @@ function set(now) {
   notice();
 }
 
-// Shown in the call while Meety listens to who speaks. Only the user sees it. A click hides it for this call.
+// Shown in the call while Meety listens to who speaks, or would if it could. Only the user sees it. A click hides it
+// for this call.
 let pill = null;
 let hidden = false;
 function notice() {
-  if (!on || hidden) {
-    pill?.remove();
-    pill = null;
-    return;
-  }
-  if (pill) return;
+  const what = !on || hidden ? null : stopped ? "reload" : lines ? "on" : null;
+  if (what === (pill?.dataset.meety ?? null)) return;
+  pill?.remove();
+  pill = null;
+  if (!what) return;
   pill = document.createElement("div");
-  pill.dataset.meety = "on";
+  pill.dataset.meety = what;
   const button = document.createElement("button");
-  button.textContent = "Meety notes who speaks";
-  button.title = "Names and times go to Meety on this Mac, no sound and no text. Click to hide this.";
+  button.textContent = stopped ? "Reload this page so that Meety notes who speaks" : "Meety notes who speaks";
+  button.title = stopped
+    ? "Names from Google Meet were off when this call began. Reloading leaves the call for a moment. Click to hide this."
+    : "Names and times go to Meety on this Mac, no sound and no text. Click to hide this.";
   button.style.cssText =
     "all:initial;position:fixed;top:8px;left:8px;z-index:2147483647;padding:4px 10px;border-radius:12px;" +
     "font:12px system-ui;color:#fff;background:rgba(0,0,0,.6);cursor:pointer";

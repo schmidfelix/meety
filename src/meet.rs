@@ -138,7 +138,11 @@ fn serve(data_dir: &Path, hex_dir: &Path, from: &mut impl Read, to: &mut impl Wr
                     return;
                 }
             }
-            Ok(None) => return,
+            // Said aloud, as a receiver that only ends may have failed.
+            Ok(None) => {
+                let _ = write(to, &json!({ "off": true }));
+                return;
+            }
             // The database is busy, or belongs to another version of Meety by now. The browser tries again later.
             Err(e) => return eprintln!("Cannot keep who spoke: {e}"),
         }
@@ -579,9 +583,10 @@ mod tests {
         };
         let good = frame(&message(7, json!([[11, now - 9_000, now - 8_000]]), json!([[11, "Mia Beet", 0.8]])));
 
-        // Off, which is the default: no answer, no trace.
+        // Off, which is the default: it says so and leaves no trace.
         hex(&meetings, "r1", "recording", now - 60_000);
-        assert!(say(&data, &meetings, std::slice::from_ref(&good)).is_empty() && kept().is_empty());
+        assert_eq!(say(&data, &meetings, std::slice::from_ref(&good)), [json!({"off":true})]);
+        assert!(kept().is_empty());
         assert_eq!(db::setting(&conn, STATUS).unwrap(), None);
 
         // On, but Hex is not recording.

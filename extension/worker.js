@@ -14,13 +14,19 @@ function tell(tab, on) {
 
 function connect() {
   host = chrome.runtime.connectNative(HOST);
-  host.onMessage.addListener(({ tab, on }) => tell(tab, on));
+  let off = false;
+  host.onMessage.addListener((m) => {
+    if (m.off) off = true;
+    else tell(m.tab, m.on);
+  });
   host.onDisconnect.addListener(() => {
-    void chrome.runtime.lastError;
+    // Meety takes the file for the browser away with its switch. Anything else can pass, such as a busy database.
+    off ||= /not found/i.test(chrome.runtime.lastError?.message ?? "");
     host = null;
-    // Without the switch in Meety there is nobody to talk to. The pages ask again later, see content.js.
+    // The pages ask again later, see content.js.
     for (const { port, timer } of pages.values()) {
       clearInterval(timer);
+      if (off) port.postMessage({ off });
       port.disconnect();
     }
     pages.clear();

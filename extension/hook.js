@@ -47,6 +47,6 @@
       if (at > (last.get(voice) ?? 0) && level > LOUD) heard.push(voice);
       last.set(voice, at);
     }
-    document.dispatchEvent(new CustomEvent("meety-answer", { detail: JSON.stringify({ heard, lines, sounding }) }));
+    document.dispatchEvent(new CustomEvent("meety-answer", { detail: JSON.stringify({ heard, lines, sounding, stopped: !wanted }) }));
   });
 })();

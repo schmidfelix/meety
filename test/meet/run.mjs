@@ -1,5 +1,5 @@
 // Tries the extension and the receiver in a real browser: without a window, with an empty profile of its own, without
-// the internet and without touching this Mac's browsers, Hex or Meety. Takes about three minutes.
+// the internet and without touching this Mac's browsers, Hex or Meety. Takes about four minutes.
 //   cargo build && cd test/meet && npm ci --ignore-scripts && node run.mjs
 import { execFileSync, spawn } from "node:child_process";
 import fs from "node:fs";
@@ -37,6 +37,9 @@ db.exec("INSERT INTO settings VALUES ('names_from_meet', 'on')");
 snap(); // brings the files in line
 check("the receiver and the extension are there", fs.existsSync(manifest) && fs.existsSync(path.join(data, "extension/hook.js")));
 
+// The first contact fails, as it does while the database is busy or being updated.
+db.exec("ALTER TABLE settings RENAME TO settings_away");
+
 const [key, cert] = ["key", "cert"].map((f) => path.join(dir, f));
 execFileSync("/usr/bin/openssl", ["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", key, "-out", cert, "-days", "2", "-subj", "/CN=meet.google.com"], { stdio: "ignore" });
 let seed = 5;
@@ -63,24 +66,42 @@ async function ask(method, params) {
   ws.close();
   return result;
 }
+/** In the part of the extension that lives beside the page. */
+async function inExtension(expression) {
+  const tab = (await tabs()).find((t) => t.url.startsWith("https://meet.google.com"));
+  const ws = new WebSocket(tab.webSocketDebuggerUrl);
+  await new Promise((r) => ws.addEventListener("open", r));
+  const world = new Promise((r) => ws.addEventListener("message", ({ data }) => {
+    const { method, params } = JSON.parse(data);
+    if (method === "Runtime.executionContextCreated" && params.context.name.startsWith("Meety")) r(params.context.id);
+  }));
+  ws.send(JSON.stringify({ id: 1, method: "Runtime.enable" }));
+  ws.send(JSON.stringify({ id: 2, method: "Runtime.evaluate", params: { expression, contextId: await world } }));
+  await new Promise((r) => ws.addEventListener("message", ({ data }) => JSON.parse(data).id === 2 && r()));
+  ws.close();
+}
 const evaluate = async (expression) => (await ask("Runtime.evaluate", { expression })).result.value;
-const visible = () => evaluate("!!document.querySelector('[data-meety]')");
+const notice = () => evaluate("document.querySelector('[data-meety]')?.dataset.meety ?? null");
+const hooked = () => evaluate("!RTCPeerConnection.toString().includes('RTCPeerConnection')");
 
 const recording = path.join(hex, "r1");
 const say = (status, started) => fs.writeFileSync(path.join(recording, "manifest.json"), JSON.stringify({ status, created_at_ms: started }));
 let writing;
 try {
-  await sleep(15);
+  await sleep(8);
+  check("a first contact that failed leaves the hook in the call", await hooked());
+  db.exec("ALTER TABLE settings_away RENAME TO settings");
+  await sleep(20);
   check("reports itself without a recording", status()?.recording === false && status().counts.lines === 3, JSON.stringify(status()));
   check("takes nothing without a recording", count("heard") === 0 && count("heard_names") === 0);
-  check("the call shows no notice", !(await visible()));
+  check("the call shows no notice", (await notice()) === null);
 
   fs.mkdirSync(recording);
   const from = Date.now();
   say("recording", from);
   writing = setInterval(() => fs.writeFileSync(path.join(recording, "system.wav"), ""), 1000);
   await sleep(10);
-  check("the call shows that Meety listens", await visible());
+  check("the call shows that Meety listens", (await notice()) === "on");
   const shot = await ask("Page.captureScreenshot", { format: "png" });
   fs.writeFileSync(path.join(dir, "call.png"), Buffer.from(shot.data, "base64"));
   await sleep(50);
@@ -96,7 +117,7 @@ try {
 
   say("complete", from);
   await sleep(10);
-  check("the notice goes with the recording", !(await visible()) && status().recording === false);
+  check("the notice goes with the recording", (await notice()) === null && status().recording === false);
 
   const names = db.prepare("SELECT voice, name, sure FROM heard_names").all();
   const right = names.filter((n) => people.some((p) => p.voice === n.voice && p.name === n.name));
@@ -110,11 +131,22 @@ try {
   db.exec("DELETE FROM settings WHERE key LIKE 'names_from_meet%'");
   await sleep(8);
   check("the switch ends it at once", status() === null);
-  const hooked = () => evaluate("!RTCPeerConnection.toString().includes('RTCPeerConnection')");
   const before = await hooked();
+  fs.rmSync(manifest); // as Meety does with its switch
   await ask("Page.reload");
   await sleep(12);
-  check("keeps out of a call that begins with the switch off", before && !(await hooked()) && !(await visible()) && status() === null);
+  check("keeps out of a call that begins with the switch off", before && !(await hooked()) && (await notice()) === null && status() === null);
+
+  // On again during that call: too late to hear anything, and nothing may say otherwise.
+  db.exec("INSERT INTO settings VALUES ('names_from_meet', 'on')");
+  snap();
+  say("recording", Date.now());
+  await inExtension("later = 0");
+  await sleep(10);
+  check("says so where only a new page can help", (await notice()) === "reload" && status().recording && status().counts.lines === 0, `${await notice()} ${JSON.stringify(status())}`);
+  await ask("Page.reload");
+  await sleep(12);
+  check("and notes again after that", (await notice()) === "on" && status().counts.lines === 3);
 } finally {
   clearInterval(writing);
   browser.kill();
