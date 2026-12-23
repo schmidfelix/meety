@@ -73,7 +73,7 @@ pub const EVENT_NARROW: TextStyle = TextStyle::new(17.0, 750.0).family(ROUND).lh
 /// Running time and the time of now.
 pub const NUMBER: TextStyle = TextStyle::new(15.0, 780.0).family(ROUND).lh(20.0).features("\"tnum\"");
 /// Key of the meeting list on the home page.
-const LIST: &str = "home";
+pub const LIST: &str = "home";
 /// Least width of the page next to the sidebar.
 const MAIN_MIN: f32 = 420.0;
 /// Points per arrow key press in the transcript.
@@ -163,10 +163,10 @@ pub struct State {
     /// Covers everything else while open.
     pub settings: Option<Settings>,
     /// Scroll position of the list, for the way back from a meeting.
-    list_offset: Rc<Cell<f32>>,
+    pub list_offset: Rc<Cell<f32>>,
     /// Height of what is still to come, on top of the list, and whether it is scrolled out of view.
     zone: Rc<Cell<f32>>,
-    past_zone: bool,
+    pub past_zone: bool,
     /// Height of the window as last drawn.
     pub height: Cell<f32>,
     /// It has room for the sidebar.
@@ -1277,10 +1277,15 @@ fn home(s: &State, k: &Rc<Kit>, (width, height): (f32, f32), glass: bool) -> El 
     let head = manage::home_head(s, name, axis, k);
     let notices = [unsaved::notice(s, k), problems(s, k)].into_iter().flatten().map(|p| p.mb(16.0));
     let page = col()
-        .pt(if zoned { 22.0 } else { 0.0 })
+        .key("page")
+        .pt(match (zoned, axis.low) {
+            (true, false) => 22.0,
+            (true, true) => 12.0,
+            _ => 0.0,
+        })
         .children(notices)
-        .children(ask(s, empty, k).map(|a| a.pb(20.0)))
-        .child(head)
+        .children(ask(s, empty, k).map(|a| a.pb(if axis.low { 10.0 } else { 20.0 })))
+        .child(head.key("head"))
         .children(nothing)
         .child(list)
         .children((s.home.is_empty() && !s.searching() && !empty).then(|| manage::empty_folder(s, k)));
@@ -1288,6 +1293,13 @@ fn home(s: &State, k: &Rc<Kit>, (width, height): (f32, f32), glass: bool) -> El 
     let page = page.pb(if talk.is_some() { 64.0 + chat::panel_height(height) } else { 64.0 });
     let offset = s.list_offset.clone();
     let zone = s.zone.clone();
+    // With few rows left, a list that was scrolled would slide down again, and the tags from under the pointer.
+    let scrolled = s.list_offset.get().min(s.zone.get() + 60.0);
+    let page = if s.manage.tag.is_some() && scrolled > 0.0 {
+        page.min_h(height + scrolled - if zoned { s.zone.get() } else { 0.0 })
+    } else {
+        page
+    };
     let block = block.map(|b| {
         b.on_layout_any(move |[_, _, _, height], tx: &mut Tx| {
             zone.set(height);
@@ -1296,7 +1308,7 @@ fn home(s: &State, k: &Rc<Kit>, (width, height): (f32, f32), glass: bool) -> El 
     });
     let list = scrolls(LIST.into())
         .children(block)
-        .child(axis.column(page))
+        .child(axis.column(page).key("column"))
         .on_scroll_offset(move |p| offset.set(p.offset[1]))
         .on_scroll_offset_state(|s: &mut State, p, tx| {
             let past = p.offset[1] > s.zone.get();

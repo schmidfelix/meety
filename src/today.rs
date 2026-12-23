@@ -47,7 +47,7 @@ impl Today {
 impl State {
     /// The events in the block, from top to bottom.
     pub fn shown_events(&self) -> Vec<&Upcoming> {
-        if !self.at_all() || self.manage.tag.is_some() {
+        if !self.at_all() {
             return Vec::new();
         }
         let (few, ahead) = self.today.few();
@@ -93,7 +93,7 @@ impl State {
 
 /// There is something ahead, and this is where it belongs.
 pub fn is_shown(s: &State) -> bool {
-    !s.today.list.is_empty() && s.at_all() && s.manage.tag.is_none()
+    !s.today.list.is_empty() && s.at_all()
 }
 
 /// What is still to come, on a surface of its own from edge to edge of the card. The list of what has been begins below.
@@ -333,6 +333,65 @@ pub mod tests {
         rt.update(|s, tx| {
             s.go(Place::All, tx);
             s.set_today(vec![upcoming("a", ""), upcoming("b", "")]);
+    /// The list with a tag to filter by and an event above.
+    fn tagged(name: &str) -> (rune::Runtime<State>, std::path::PathBuf) {
+        let (mut rt, dir, _say) = opened(name, "Text");
+        rt.set_viewport((480.0, 300.0), 1.0);
+        rt.update(|s, tx| {
+            s.go(Place::All, tx);
+            s.meetings[0].tags = vec!["lease".into()];
+            s.set_today(vec![upcoming("a", "")]);
+        });
+        (0..5).for_each(|_| _ = rt.frame(1.0 / 60.0));
+        (rt, dir)
+    }
+
+    const TAG: &str = "filter-lease";
+
+    #[test]
+    fn a_tag_stays_under_the_pointer() {
+        let (mut rt, _dir) = tagged("today-tag-still");
+        for scrolled in [0.0, 30.0] {
+            rt.update(move |_, tx| tx.scroll_to_y(ui::LIST, scrolled));
+            (0..30).for_each(|_| _ = rt.frame(1.0 / 60.0));
+            assert_eq!(rt.state.list_offset.get(), scrolled);
+            let before = rt.find(TAG).unwrap();
+            for on in [true, false] {
+                rt.click(TAG);
+                (0..30).for_each(|_| _ = rt.frame(1.0 / 60.0));
+                assert_eq!(rt.state.manage.tag.is_some(), on, "the second click hits it as well");
+                assert_eq!(rt.find(TAG).unwrap(), before, "scrolled by {scrolled}");
+            }
+        }
+    }
+
+    #[test]
+    fn what_has_the_focus_keeps_it_whatever_comes_or_goes_above() {
+        let (mut rt, _dir) = tagged("today-focus");
+        let press = |rt: &mut rune::Runtime<State>| {
+            rt.key(KeyEvent { key: Key::Text(" ".into()), mods: Mods::default() });
+            (0..5).for_each(|_| _ = rt.frame(1.0 / 60.0));
+            rt.state.manage.tag.is_some()
+        };
+        rt.update(|_, tx| tx.focus(TAG, true));
+        rt.frame(1.0 / 60.0);
+        assert!(press(&mut rt));
+        assert!(!press(&mut rt), "after filtering");
+        // The event is over, another one comes, the toolbar changes its tone, a problem is reported.
+        let changes: [fn(&mut State); 4] = [
+            |s| s.set_today(vec![]),
+            |s| s.set_today(vec![upcoming("b", "")]),
+            |s| s.past_zone = true,
+            |s| s.problems = vec!["Broken".into()],
+        ];
+        for (i, change) in changes.into_iter().enumerate() {
+            rt.update(move |s, _| change(s));
+            (0..5).for_each(|_| _ = rt.frame(1.0 / 60.0));
+            assert!(press(&mut rt), "change {i}");
+            assert!(!press(&mut rt), "change {i}");
+        }
+    }
+
         });
         let mut press = |key: Key, shift: bool| {
             rt.key(KeyEvent { key, mods: Mods { shift, ..Mods::default() } });

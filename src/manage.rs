@@ -1426,7 +1426,10 @@ pub fn home_head(s: &State, title: El, axis: Axis, k: &Kit) -> El {
             line = line.child(chip.on_press(move |s: &mut State, tx: &mut Tx| {
                 tx.instant();
                 s.manage.tag = (!on).then(|| tag.clone());
+                // The tags stay under the pointer.
+                let at = s.list_offset.get();
                 s.query_changed(tx);
+                tx.scroll_to_y(ui::LIST, at);
             }));
         }
         head = head
