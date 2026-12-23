@@ -11,13 +11,13 @@ use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use rune::{AudioOutput, AudioOutputSpec, AudioOutputState, El, Icon, SampleFormat, Tx, WakeKey, col, icon, row, text};
+use rune::{AudioOutput, AudioOutputSpec, AudioOutputState, El, Icon, SampleFormat, Tx, WakeKey, icon, row, text};
 use rune_kit::Kit;
 use rusqlite::{Connection, OptionalExtension};
 use serde::Deserialize;
 
 use crate::db::{self, Removed, Result};
-use crate::detail::{Overlay, line_icon};
+use crate::detail::line_icon;
 use crate::live::{self, Status};
 use crate::manage;
 use crate::ui::{State, TIME, clock};
@@ -32,7 +32,6 @@ const PER_MS: i64 = 16;
 const FADE: i64 = 160;
 const TICK: WakeKey = WakeKey::new(2);
 
-const MARGIN_LEFT: f32 = 30.0;
 static PLAY: Icon = line_icon("play", r#"<path d="M5.5 3.75V12.25L12.25 8Z" fill="currentColor"/>"#);
 static STOP: Icon = line_icon("stop", r#"<rect x="4.5" y="4.5" width="7" height="7" rx="1.5" fill="currentColor"/>"#);
 
@@ -338,7 +337,7 @@ impl State {
             return true;
         }
         // Never without a way to stop it in view.
-        let quoted = matches!(self.open.as_ref().and_then(|o| o.overlay.as_ref()), Some(Overlay::Sources { .. }));
+        let quoted = self.open.as_ref().is_some_and(|o| o.quoted.is_some());
         if !quoted && !self.shows_transcript() && self.listening.take().is_some() {
             return true;
         }
@@ -352,17 +351,23 @@ impl State {
 
 // Views
 
-/// In front of a line, on demand. Stops while it plays, then it is always there.
+/// At a line, on demand. Stops while it plays, then it is always there.
 pub fn button(s: &State, seq: i64, k: &Kit) -> Option<El> {
+    let playing = s.listening.as_ref().is_some_and(|l| l.seq == seq && l.playing());
+    shown(s, seq, k).map(|button| if playing { button } else { button.group_opacity(0.0, 1.0) })
+}
+
+/// The same, always to see.
+pub fn shown(s: &State, seq: i64, k: &Kit) -> Option<El> {
     if !s.can_listen() {
         return None;
     }
     let playing = s.listening.as_ref().is_some_and(|l| l.seq == seq && l.playing());
     let (glyph, label) = if playing { (&STOP, "Stop  Esc") } else { (&PLAY, "Listen to this") };
-    let button = manage::small(glyph, label, &format!("listen-{seq}"), k)
-        .preserve_focus_on_press(true)
-        .on_press(move |s: &mut State, tx: &mut Tx| if playing { s.stop_listening() } else { s.listen(seq, tx) });
-    Some(if playing { button } else { button.group_opacity(0.0, 1.0) })
+    let button = manage::small(glyph, label, &format!("listen-{seq}"), k).preserve_focus_on_press(true);
+    Some(
+        button.on_press(move |s: &mut State, tx: &mut Tx| if playing { s.stop_listening() } else { s.listen(seq, tx) }),
+    )
 }
 
 /// Below the line that plays or was the last one: where it is, and a way to go on.
@@ -382,16 +387,6 @@ pub fn below(s: &State, seq: i64, k: &Kit) -> Option<El> {
             .on_press(|s: &mut State, tx: &mut Tx| s.listen_on(tx))
     });
     Some(row().key("listening").min_h(28.0).gap(8.0).center_y().children(at).children(on))
-}
-
-/// A line with its button in the margin on the left, which is part of the line for the pointer.
-pub fn beside(s: &State, seq: i64, line: El, k: &Kit) -> El {
-    match button(s, seq, k) {
-        Some(button) => {
-            col().hover_group().ml(-MARGIN_LEFT).pl(MARGIN_LEFT).child(line).child(button.absolute(0.0, 0.0))
-        }
-        None => line,
-    }
 }
 
 #[cfg(test)]

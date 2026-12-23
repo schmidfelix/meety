@@ -10,7 +10,7 @@ use rune_kit::{Button, ButtonVariant, Callout, ControlSize, Kit, Spinner, glyphs
 use crate::calendar;
 use crate::call;
 use crate::db::{Segment, Transcript};
-use crate::detail::{DOC, Open, line_icon};
+use crate::detail::{self, DOC, Open, line_icon};
 use crate::gate;
 use crate::hotkey;
 use crate::hud;
@@ -18,7 +18,7 @@ use crate::live::{self, Event, Loose, Recording, Status};
 use crate::manage::{self, MenuFor};
 use crate::moment;
 use crate::ready::Ready;
-use crate::ui::{Axis, BODY, FACTS, NUMBER, State, clock, list_row};
+use crate::ui::{Axis, FACTS, NUMBER, State, clock, list_row};
 use crate::unsaved::Place;
 
 pub static RECORD: Icon =
@@ -611,16 +611,15 @@ pub fn meta(s: &State, open: &Open, k: &Kit) -> El {
         _ => "Notes".to_owned(),
     };
     let label = text(label).font(k.ty.ui).color(k.c.text_muted);
-    let line = row().key("meta").w_full().py(5.0).gap(14.0).center_y();
+    let line = row().key("meta").w_full().pt(7.0).pb(2.0).gap(14.0).center_y();
     line.child(label).children(gate::sign_of(s, &open.id, k))
 }
 
 /// What is above the notes while there is no meeting.
 pub fn status(s: &State, open: &Open, k: &Kit) -> Option<El> {
     let busy = |label: &str| {
-        let label = text(label.to_owned()).font(BODY).color(k.c.text_muted);
         let spinner = Spinner::new().size(14.0).color(k.c.text_muted).build(k);
-        Some(row().w_full().gap(10.0).center_y().pb(16.0).child(spinner).child(label))
+        Some(detail::notice(spinner, detail::sentence(label, k), None))
     };
     let r = &s.record;
     if r.starting.as_deref() == Some(&open.id) {
@@ -628,10 +627,10 @@ pub fn status(s: &State, open: &Open, k: &Kit) -> Option<El> {
     }
     if s.is_next(Some(open)) {
         let words = "Not recording yet. It starts when Hex is done with the last recording.";
-        let words = text(words).font(BODY).color(k.c.text_base).wrap();
         let button = Button::new("Don’t record").variant(ButtonVariant::Neutral).control_size(ControlSize::Regular);
         let button = button.on_press(|s: &mut State, _: &mut Tx| s.drop_waiting()).build(k).key("drop-next");
-        return Some(row().w_full().gap(12.0).center_y().pb(16.0).child(words.grow(1.0).min_w(0.0)).child(button));
+        let sign = ring(Ring::Waiting, k);
+        return Some(detail::notice(sign, detail::sentence(words, k).grow(1.0).min_w(0.0), Some(button)));
     }
     if r.elapsed(&open.id).is_some() {
         return None;

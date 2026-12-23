@@ -3,14 +3,14 @@
 use std::ops::Range;
 
 use rune::{El, Key, KeyEvent, TextEdit, TextHighlight, Tx, col, row, text};
-use rune_kit::{Kit, TextInput, glyphs};
+use rune_kit::{Kit, TextInput, glyphs, shell::toolbar_height};
 
 use crate::db::Segment;
 use crate::detail::{self, Open, line_icon, line_key, transcript_key};
 use crate::manage::small;
 use crate::passage;
 use crate::spelling;
-use crate::ui::State;
+use crate::ui::{HEADING, State};
 
 const FIELD: &str = "find-field";
 /// Of the highlight that is the current hit.
@@ -240,13 +240,17 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
 }
 
 /// Head of the transcript: its name, or the search in its place. Always as high.
-pub fn head(s: &State, open: &Open, narrow: bool, k: &Kit) -> El {
-    let head = row().w_full().h(34.0).gap(2.0).center_y();
+pub fn head(s: &State, open: &Open, k: &Kit) -> El {
+    // Next to the text it stands at the height of the toolbar, and moves the window like that.
+    let head = row().w_full().gap(2.0).center_y();
+    let head = if s.beside.get() { head.h(toolbar_height(k)).window_drag() } else { head.h(34.0) };
     let Some(find) = &open.find else {
-        let name = text("Transcript").font(k.ty.ui_medium).color(k.c.text_muted).role("heading");
+        let name = text("Transcript").font(HEADING).color(k.c.text_base).role("heading");
         let button = small(&glyphs::SEARCH, "Find in transcript  ⌘F", "find", k);
         let button = button.on_press(|s: &mut State, tx: &mut Tx| s.find(tx));
-        return head.pl(40.0).pr(34.0).child(name.grow(1.0).key("find-name")).child(button);
+        let close = small(&glyphs::CLOSE, "Hide transcript  ⌘T", "hide-transcript", k);
+        let close = close.on_press(|s: &mut State, tx: &mut Tx| s.toggle_transcript(tx));
+        return head.pl(20.0).pr(12.0).gap(8.0).child(name.grow(1.0).key("find-name")).child(button).child(close);
     };
     let field = TextInput::new(&find.field)
         .label("Find in transcript")
@@ -287,8 +291,8 @@ pub fn head(s: &State, open: &Open, narrow: bool, k: &Kit) -> El {
         let next = button(&glyphs::CHEVRON_DOWN, "Next  ⌘G", "find-next", |s, tx| s.next_hit(false, tx));
         row().key("find-steps").child(back).child(next)
     });
-    head.pl(if narrow { 16.0 } else { 32.0 })
-        .pr(if narrow { 10.0 } else { 34.0 })
+    head.pl(12.0)
+        .pr(12.0)
         .child(col().key("find-box").grow(1.0).min_w(0.0).child(field))
         .child(count)
         .children(correct)

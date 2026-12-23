@@ -79,7 +79,7 @@ const MAIN_MIN: f32 = 420.0;
 /// Points per arrow key press in the transcript.
 const LINE_STEP: f64 = 66.0;
 /// The column a page has in the middle of its card. See `Axis`.
-const COLUMN: f32 = 832.0;
+pub const COLUMN: f32 = 832.0;
 /// Duration of the motion with which a view appears after a click.
 const OPEN_SECONDS: f32 = 0.11;
 const CARD_RADIUS: f32 = 12.0;
@@ -917,7 +917,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     } else if let Some(talk) = s.full_talk() {
         chat::moves_in(chat::page(s, talk, Axis::text(cx.window_width() - sidebar_width, cx.window_height()), k))
     } else if let Some(open) = &s.open {
-        detail::view(s, open, k, (cx.window_width() - sidebar_width, cx.window_height()), glass, &mut layer)
+        detail::view(s, open, k, (cx.window_width() - sidebar_width, cx.window_height()), glass, &mut layer, cx)
     } else {
         home(s, k, (cx.window_width() - sidebar_width, cx.window_height()), glass)
     };
@@ -929,7 +929,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         row()
             .gap(6.0)
             .center_y()
-            .children([rest.map(|r| r.key("page-actions")), record::toolbar(s, bar)].into_iter().flatten())
+            .children([record::toolbar(s, bar), rest.map(|r| r.key("page-actions"))].into_iter().flatten())
             .key("trailing")
     };
     if s.settings.is_some() {
@@ -1134,7 +1134,7 @@ pub fn scroller(key: String, content: El) -> El {
 }
 
 /// The same with whatever content.
-fn scrolls(key: String) -> El {
+pub fn scrolls(key: String) -> El {
     col()
         .key(key)
         .w_full()

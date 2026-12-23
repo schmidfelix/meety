@@ -1474,7 +1474,7 @@ pub fn meta(s: &State, m: &Meeting, open: &Open, width: f32, k: &Kit) -> El {
         Some(name) if offer == Some(Offer::Folder) => suggestion(m, name, "pick-folder", space, k),
         _ => pick(folder, "pick-folder", Pick::Folder),
     };
-    let mut line = row().key("meta").w_full().gap(2.0).pt(2.0).ml(-8.0).center_y();
+    let mut line = row().key("meta").gap(if wide { 2.0 } else { 0.0 }).pt(4.0).mx(-8.0).center_y();
     line = line.child(show(date, || Overlay::Info)).child(folder);
     if m.from_notes {
         // Where there is no room for the words, the symbol says it.
@@ -1495,7 +1495,7 @@ pub fn meta(s: &State, m: &Meeting, open: &Open, width: f32, k: &Kit) -> El {
                 None => button.opacity(0.35).focusable(false),
             }
         };
-        let place = wide.then(|| {
+        let place = (width >= 380.0).then(|| {
             let chip = chip(None, format!("{at} of {count}"), "pick-event").px(4.0).help("All meetings in this series");
             pick(chip, "pick-event", Pick::Series)
         });
@@ -1532,12 +1532,8 @@ pub fn meta(s: &State, m: &Meeting, open: &Open, width: f32, k: &Kit) -> El {
             1 => "1 next step".to_owned(),
             n => format!("{n} next steps"),
         };
-        let label = match width {
-            _ if wide => full.clone(),
-            380.0.. => full.replace("next ", ""),
-            // The name of the folder needs the room.
-            _ => s.open_steps().to_string(),
-        };
+        // The name of the folder needs the room.
+        let label = if wide { full.clone() } else { s.open_steps().to_string() };
         let chip = chip(Some(&DOWN), label, "go-to-steps").label(full).help("Next steps  ⇧⌘A");
         line = line.child(chip.on_press(|s: &mut State, tx: &mut Tx| s.go_to_steps(tx)));
     }
@@ -1610,7 +1606,7 @@ pub fn people(s: &State, m: &Meeting, open: &Open, k: &Kit) -> El {
     let offer =
         names::speaker_offer(open, k).filter(|_| s.turn_of(m, open) == Some(Offer::Name) && open.offers.word.is_none());
     list = list.children(offer.map(|o| o.key("offer").pl(10.0).pr(4.0).pb(6.0)));
-    for (i, (key, name)) in open.people.iter().enumerate() {
+    for (key, name) in &open.people {
         let line = row()
             .key(format!("person-{key}"))
             .w_full()
@@ -1619,8 +1615,7 @@ pub fn people(s: &State, m: &Meeting, open: &Open, k: &Kit) -> El {
             .gap(8.0)
             .radius(8.0)
             .center_y()
-            .child(row().size(8.0, 8.0).radius(4.0).fill(detail::speaker_color(i, key, k)))
-            .child(text(name.clone()).font(k.ty.ui).color(k.c.text_base).truncate());
+            .child(text(name.clone()).font(k.ty.ui).color(detail::speaker_color(key, k)).truncate());
         list = list.child(detail::renamable(line, PEOPLE_KEY.into(), key, k));
     }
     if !m.attendees.is_empty() {

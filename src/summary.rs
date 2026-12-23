@@ -458,15 +458,15 @@ pub struct Step {
 /// `translated`: the summary is in another language than the step, so the words say nothing. Then only a single task of
 /// the user at the same place will do.
 pub fn task_for(edit: &TextEdit, step: &Step, translated: bool) -> Option<(Task, String)> {
+    let same_place = |id: &str| {
+        Source::parse(id).is_some_and(|s| s.version == step.version && s.seqs.iter().any(|seq| step.seqs.contains(seq)))
+    };
+    let all = tasks(edit).into_iter().filter_map(|t| {
+        let (_, id) = sources_at(edit, t.range.start).into_iter().next()?;
+        Some((t, id))
+    });
     if translated {
-        let here = |id: &str| {
-            Source::parse(id)
-                .is_some_and(|s| s.version == step.version && s.seqs.iter().any(|seq| step.seqs.contains(seq)))
-        };
-        let mut found = tasks(edit).into_iter().filter(|t| owner(&t.text) == "me").filter_map(|t| {
-            let (_, id) = sources_at(edit, t.range.start).into_iter().next()?;
-            here(&id).then_some((t, id))
-        });
+        let mut found = all.filter(|(t, id)| owner(&t.text) == "me" && same_place(id));
         return found.next().filter(|_| found.next().is_none());
     }
     // Short words say little about what to do.
@@ -475,22 +475,22 @@ pub fn task_for(edit: &TextEdit, step: &Step, translated: bool) -> Option<(Task,
         words.map(str::to_lowercase).collect()
     };
     let wanted = words(&step.title);
+    let all: Vec<_> = all.collect();
+    let here = all.iter().filter(|(_, id)| same_place(id)).count();
     let likeness = |t: &Task, id: &str| {
         // Without the owner and the deadline.
         let text = t.text.split_once(": ").map_or(&*t.text, |(_, task)| task);
         let task = words(text.trim_end().strip_suffix(')').and_then(|s| s.rsplit_once('(')).map_or(text, |(s, _)| s));
         let shared = task.intersection(&wanted).count();
         let of = |n: usize| shared as f32 / n.max(1) as f32;
-        let same_place = Source::parse(id)
-            .is_some_and(|s| s.version == step.version && s.seqs.iter().any(|seq| step.seqs.contains(seq)));
+        let same_place = same_place(id);
         // At the same place, the longer one may have more to say.
         let sure = if same_place { of(task.len().min(wanted.len())) } else { of(task.len().max(wanted.len())) };
-        if shared > 1 && sure >= 0.75 { sure + same_place as u8 as f32 } else { 0.0 }
+        // The only task there: half of the words will do.
+        let enough = if same_place && here == 1 { 0.5 } else { 0.75 };
+        if shared > 1 && sure >= enough { sure + same_place as u8 as f32 } else { 0.0 }
     };
-    let all = tasks(edit).into_iter().filter_map(|t| {
-        let (_, id) = sources_at(edit, t.range.start).into_iter().next()?;
-        Some((likeness(&t, &id), t, id))
-    });
+    let all = all.into_iter().map(|(t, id)| (likeness(&t, &id), t, id));
     let best = all.filter(|(likeness, ..)| *likeness > 0.0).reduce(|a, b| if b.0 > a.0 { b } else { a });
     best.map(|(_, task, id)| (task, id))
 }
@@ -620,6 +620,14 @@ mod tests {
         assert_eq!(find("Set up the test environment for Northwind", 2, &[8]).as_deref(), Some("Me"));
         assert_eq!(find("Angebot schreiben", 2, &[9]).as_deref(), Some("Mia"));
         assert_eq!(find("Send certificates", 2, &[]).as_deref(), Some("Omar"), "the very same words");
+        // Half of the words, but at the place of a single task.
+        let texts = task("Me: Send the corrected panel texts (by Friday)", "8");
+        let find_in = |html: &str| {
+            let step = Step { title: "Correct the panel texts for Tidewater".into(), version: 2, seqs: vec![8] };
+            task_for(&load(html), &step, false).map(|(t, _)| t.text)
+        };
+        assert!(find_in(&texts).is_some());
+        assert_eq!(find_in(&(texts.clone() + &task("Mia: Print the texts", "8"))), None);
         for (title, version, seqs) in [
             ("Set up the test environment for Northwind", 1, &[8][..]),
             ("Set up the test environment for Northwind", 2, &[3]),

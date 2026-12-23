@@ -1,19 +1,15 @@
 //! A meeting's page: the summary as an editor, the transcript as a column next to it, references.
 
 use std::borrow::Cow;
-use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::ops::Range;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use rune::{
-    Block, Color, El, Icon, InlineImage, KeyEvent, LineLayout, Mark, Pixels, RichStyle, Span, TextEdit, TextHighlight,
-    Tx, col, el, row, text, text_input,
-};
+use rune::{Block, Color, Cx, El, Icon, Key, KeyEvent, Mark, TextEdit, TextStyle, Tx, col, el, row, text, text_input};
 use rune_kit::{
-    Button, ButtonVariant, Callout, ControlSize, IconButton, IconButtonVariant, Kit, Placement, Popover, Spinner,
-    TextInput, glyphs,
+    Button, ButtonVariant, Callout, ControlSize, IconButton, IconButtonVariant, Kit, Placement, Popover, TextInput,
+    glyphs, shell::toolbar_height,
 };
 
 use crate::ai;
@@ -24,9 +20,10 @@ use crate::db::{self, Meeting, Segment, Transcript};
 use crate::filing::{self, Choice};
 use crate::jobs::Wanted;
 use crate::jobs::{Progress, Run};
-use crate::manage::{self, Tick};
-use crate::summary::{self, Source, TaskKey};
-use crate::ui::{Answer, Axis, BODY, QUICK, State, TIME, TITLE, clock, fold, pressable, rows, scroller};
+use crate::lines::{self, INDENT};
+use crate::manage;
+use crate::summary::{self, TaskKey};
+use crate::ui::{Answer, Axis, BODY, COLUMN, QUICK, State, TIME, TITLE, TITLE_NARROW, clock, fold, rows, scrolls};
 use crate::unsaved::{self, Place};
 use crate::{find, first, from_notes, gate, listen, live, moment, names, passage, prep, record, search, steps, trash};
 
@@ -36,10 +33,9 @@ const MARK_SECONDS: f64 = 2.5;
 const SAVE_SECONDS: f64 = 0.6;
 pub const DOC: &str = "summary";
 /// The first word found in it.
-const LIT: &str = "found-here";
+pub const LIT: &str = "found-here";
 const TITLE_FIELD: &str = "title";
 const NAME_FIELD: &str = "speaker-name";
-const SYMBOL_WIDTH: f32 = 22.0;
 const WISH_FIELD: &str = "wish";
 const AGAIN: &str = "again";
 
@@ -78,7 +74,11 @@ pub static NOTES: Icon = line_icon(
 );
 static TRANSCRIPT: Icon = line_icon(
     "transcript",
-    r#"<path d="M2.5 4.5C2.5 3.4 3.4 2.5 4.5 2.5H11.5C12.6 2.5 13.5 3.4 13.5 4.5V11.5C13.5 12.6 12.6 13.5 11.5 13.5H4.5C3.4 13.5 2.5 12.6 2.5 11.5V4.5Z M9 2.75V13.25 M10.9 5.5H11.6 M10.9 8H11.6 M10.9 10.5H11.6" stroke="currentColor" stroke-linecap="round"/>"#,
+    r#"<path d="M2.5 3.5H4.5 M7 3.5H13.5 M2.5 8H4.5 M7 8H13.5 M2.5 12.5H4.5 M7 12.5H11" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/>"#,
+);
+static WARNING: Icon = line_icon(
+    "warning",
+    r#"<circle cx="8" cy="8" r="6" stroke="currentColor" stroke-width="1.4"/><path d="M8 4.8V8.5 M8 11H8.01" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>"#,
 );
 
 /// The open meeting.
@@ -91,7 +91,7 @@ pub struct Open {
     /// Result of the search still to jump to.
     pub seek: Option<search::Seek>,
     /// Words found in the text, and when their highlight fades again.
-    lit: Option<(Vec<Range<usize>>, f64)>,
+    pub lit: Option<(Vec<Range<usize>>, f64)>,
     /// Opened by click, so the page moves into place.
     pub slides: bool,
     /// All of what is known before an event, also in a low window.
@@ -132,7 +132,7 @@ pub struct Open {
     /// The notes as saved.
     pub written: Option<live::Notes>,
     /// Wording of the lines that come from the AI.
-    ai: HashSet<u32>,
+    pub ai: HashSet<u32>,
     pub summary: Option<Answer<db::Summary>>,
     title_changed: bool,
     doc_changed: bool,
@@ -140,8 +140,10 @@ pub struct Open {
     /// Counts edits and saves. Anything loaded that was requested before is outdated, also by an earlier visit.
     pub edits: u64,
     /// Position in the text under the pointer.
-    hover: Option<usize>,
+    pub hover: Option<usize>,
     pub overlay: Option<Overlay>,
+    /// Reference of the line whose passages are unfolded below it. Only ever drawn, never part of the text.
+    pub quoted: Option<String>,
     /// Events that can be assigned.
     pub choices: Vec<Choice>,
     /// A new AI version arrived while the user was writing.
@@ -158,15 +160,6 @@ pub struct Open {
 
 #[allow(clippy::large_enum_variant)] // There is only ever one.
 pub enum Overlay {
-    /// `id` identifies the reference in the text; `writing`: the cursor was in the text and should return there.
-    Sources {
-        rect: [f32; 4],
-        id: String,
-        source: Source,
-        /// The line no longer has the AI's wording.
-        changed: bool,
-        writing: bool,
-    },
     Rename {
         anchor: String,
         key: String,
@@ -240,6 +233,7 @@ impl Open {
             edits,
             hover: None,
             overlay: None,
+            quoted: None,
             choices: Vec::new(),
             fresh_version: false,
             loaded: false,
@@ -319,7 +313,7 @@ impl Open {
         doc.focused = old.focused;
         self.ai.extend(summary::ai_lines(html));
         (self.doc, self.doc_changed) = (doc, true);
-        (self.overlay, self.hover) = (None, None);
+        (self.overlay, self.quoted, self.hover) = (None, None, None);
     }
 
     /// The first line of the transcript in this second.
@@ -524,7 +518,7 @@ impl State {
             // Leave unchanged text alone: otherwise cursor and undo history would be gone.
             if summary::text_of(html) != open.doc.to_html() {
                 (open.doc, open.ai) = (summary::load(html), summary::ai_lines(html));
-                (open.overlay, open.hover, open.lit) = (None, None, None);
+                (open.overlay, open.quoted, open.hover, open.lit) = (None, None, None, None);
             }
         }
         if early {
@@ -815,17 +809,21 @@ impl State {
         self.reload();
     }
 
-    /// Shows the references of the line at `byte`.
-    fn show_sources(&mut self, byte: usize, rect: [f32; 4], tx: &mut Tx) {
+    /// Unfolds the passages the line at `byte` rests on, or folds them again.
+    pub fn toggle_sources(&mut self, byte: usize, tx: &mut Tx) {
         let Some(open) = &mut self.open else { return };
-        let mut found = summary::sources_at(&open.doc, byte);
-        // Only a merged line has several symbols; then the nearest one counts.
-        found.sort_by_key(|(range, _)| range.start.abs_diff(byte));
-        if let Some((id, source)) = found.iter().find_map(|(_, id)| Some((id, Source::parse(id)?))) {
-            let changed = !summary::is_ai(&open.doc, byte, &open.ai);
-            tx.instant();
-            let (id, writing) = (id.clone(), open.doc.focused);
-            open.overlay = Some(Overlay::Sources { rect, id, source, changed, writing });
+        let Some((_, id)) = summary::sources_at(&open.doc, byte).into_iter().next() else { return };
+        tx.instant();
+        open.quoted = if open.quoted.as_ref() == Some(&id) { None } else { Some(id) };
+        if open.quoted.is_some() {
+            tx.scroll_into_view(lines::QUOTED);
+        }
+    }
+
+    pub fn close_sources(&mut self, tx: &mut Tx) {
+        tx.instant();
+        if let Some(open) = &mut self.open {
+            open.quoted = None;
         }
     }
 
@@ -865,7 +863,7 @@ impl State {
         });
     }
 
-    fn toggle_transcript(&mut self, tx: &mut Tx) {
+    pub fn toggle_transcript(&mut self, tx: &mut Tx) {
         tx.instant();
         if let Some(why) = self.why_no_transcript() {
             return self.hint(why, tx);
@@ -919,26 +917,27 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     } else if ev.is_command('r') {
         s.regenerate(false, tx);
     } else if ev.is_command('e') {
-        // References of the line the cursor is in.
-        let Some((byte, at)) = s.open.as_ref().map(|o| (o.doc.range().1, moment::at(&o.doc, o.doc.range().1))) else {
-            return true;
-        };
-        if let Some(at) = at {
-            s.go_to_moment(at, tx);
-            return true;
+        // Of the line the cursor is in, else of the one under the pointer.
+        let line = s.open.as_ref().map(|o| if o.doc.focused { Some(o.doc.range().1) } else { o.hover });
+        let line = line.flatten().map(|byte| (byte, s.open.as_ref().and_then(|o| moment::at(&o.doc, byte))));
+        match line {
+            Some((_, Some(at))) => s.go_to_moment(at, tx),
+            Some((byte, None)) => s.toggle_sources(byte, tx),
+            None => s.close_sources(tx),
         }
-        tx.text_line(DOC, byte, move |s: &mut State, line, tx| {
-            if let Some(line) = line {
-                s.show_sources(byte, line.rect, tx);
-            }
-        });
+    } else if ev.key == Key::Escape
+        && !s.floating()
+        && s.floating_talk().is_none()
+        && s.open.as_ref().is_some_and(|o| o.quoted.is_some())
+    {
+        s.close_sources(tx);
     } else {
         return false;
     }
     true
 }
 
-fn doc_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
+pub fn doc_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if manage::on_key(s, ev, tx)
         || record::on_key(s, ev, tx)
         || moment::on_key(s, ev, tx)
@@ -972,15 +971,30 @@ pub fn line_key(seq: i64) -> String {
 const SPLIT_MIN: f32 = 700.0;
 
 /// `width` and `height` are those of the content card.
-pub fn view(s: &State, open: &Open, k: &Rc<Kit>, (width, height): (f32, f32), glass: bool, layer: &mut Vec<El>) -> El {
+/// Width of the transcript next to the text, if both have room.
+fn split(s: &State, width: f32) -> Option<f32> {
+    (s.shows_transcript() && width >= SPLIT_MIN).then(|| (width * 0.42).clamp(300.0, 440.0))
+}
+
+pub fn view(
+    s: &State,
+    open: &Open,
+    k: &Rc<Kit>,
+    (width, height): (f32, f32),
+    glass: bool,
+    layer: &mut Vec<El>,
+    cx: &Cx<State>,
+) -> El {
     // Missing while it is recorded and for notes whose recording came to nothing.
     let m = s.meetings.iter().find(|m| m.id == open.id);
     if let (Some(overlay), Some(m)) = (&open.overlay, m) {
         overlay_view(s, open, m, overlay, k, glass, layer);
     }
+    s.beside.set(width >= SPLIT_MIN);
+    let split = split(s, width);
+    let page_width = width - split.unwrap_or(0.0);
     let panel = || s.floating_talk().map(|talk| chat::panel(s, talk, height, 40.0, glass, k));
-    let beside = if s.shows_transcript() && width >= SPLIT_MIN { (width * 0.42).clamp(300.0, 440.0) } else { 0.0 };
-    let axis = Axis::text(width - beside, height);
+    let axis = Axis::text(page_width, height);
     let ask = || {
         if s.is_silent() {
             return chat::docked(gate::instead_of_chat(s, k), None, axis, k);
@@ -993,29 +1007,29 @@ pub fn view(s: &State, open: &Open, k: &Rc<Kit>, (width, height): (f32, f32), gl
         let main = col().key("text").w_full().grow(1.0).min_h(0.0).child(main).children(panel());
         col().w_full().h_full().child(main).child(ask())
     };
-    s.beside.set(width >= SPLIT_MIN);
-    let split = (s.shows_transcript() && width >= SPLIT_MIN).then(|| (width * 0.42).clamp(300.0, 440.0));
-    let page_width = width - split.unwrap_or(0.0);
     // So that a chat above the page never hides its end for good.
     let covered = s.floating_talk().map_or(0.0, |_| chat::panel_height(height));
     let below = 64.0 + covered;
-    let main = scroller(page_key(&open.page), summary_page(s, open, m, page_width, k).pb(below));
+    let main = scrolls(page_key(&open.page)).child(summary_page(s, open, m, (axis, page_width), k, cx).pb(below));
     let main = k.scroll_bar(main.scroll_margin(covered + 28.0));
     if !s.shows_transcript() {
         return above(main).key("page");
     }
     let column = |width: Option<f32>| {
-        let head = find::head(s, open, width.is_some(), k);
+        let head = find::head(s, open, k);
         // During the recording it moves along, as long as nobody has scrolled up or jumped to a passage.
         let finding = open.find.as_ref().is_some_and(find::Find::has_hits);
         let follow = s.record.is_open(&open.id) && open.marked.is_none() && !finding;
-        let list =
-            scroller(transcript_key(&open.page), transcript(s, open, k).pb(if split.is_none() { below } else { 64.0 }));
+        let below = if split.is_none() { below } else { 64.0 };
+        let list = col().w_full().max_w(COLUMN).px(12.0).pt(2.0).child(transcript(s, open, k)).pb(below);
+        // The latest is always at the same place, also before the column is full.
+        let list = if follow { list.grow(1.0).justify_end() } else { list };
+        let list = scrolls(transcript_key(&open.page)).child(list);
         let list = k.scroll_bar(list.scroll(rune::ScrollSpec { stick_bottom: follow }));
         // The people show the one about a voice themselves.
         let turn = m.is_none_or(|m| s.turn_of(m, open) == Some(manage::Offer::Name));
         let offer = names::offer(open, k).filter(|_| turn && !matches!(open.overlay, Some(Overlay::People)));
-        let offer = offer.map(|o| o.key("offer").pl(40.0).pr(34.0).pb(8.0));
+        let offer = offer.map(|o| o.key("offer").px(20.0).pb(8.0));
         let column = col()
             .key("transcript")
             .h_full()
@@ -1023,9 +1037,11 @@ pub fn view(s: &State, open: &Open, k: &Rc<Kit>, (width, height): (f32, f32), gl
             .children(offer)
             .child(col().key("lines").w_full().grow(1.0).min_h(0.0).child(list));
         match width {
+            // It has the full height of the card. The toolbar ends before it.
             Some(w) => row()
                 .w(w)
-                .h_full()
+                .mt(-toolbar_height(k))
+                .self_stretch()
                 .child(row().w(1.0).h_full().fill(k.c.border_muted))
                 .child(column.grow(1.0).min_w(0.0)),
             None => column.w_full(),
@@ -1042,6 +1058,8 @@ pub fn view(s: &State, open: &Open, k: &Rc<Kit>, (width, height): (f32, f32), gl
 
 pub fn toolbar(s: &State, width: f32, k: &Kit) -> El {
     let Some(open) = &s.open else { return row() };
+    let beside = split(s, width).unwrap_or(0.0);
+    let width = width - beside;
     let button = |icon: &'static Icon, help: &str, key: &str| {
         IconButton::new(icon)
             .variant(IconButtonVariant::GhostMuted)
@@ -1133,7 +1151,7 @@ pub fn toolbar(s: &State, width: f32, k: &Kit) -> El {
             .key("transcript-button")
             .on_press(|s: &mut State, tx: &mut Tx| s.toggle_transcript(tx))
     });
-    bar.children(transcript).child(manage::page_menu(&open.id, k))
+    bar.children(transcript).child(manage::page_menu(&open.id, k)).mr(beside)
 }
 
 /// The title for the toolbar while the heading is out of view.
@@ -1145,8 +1163,18 @@ fn is_live(s: &State, open: &Open) -> bool {
     s.live.as_ref().is_some_and(|l| l.id == open.id)
 }
 
-fn summary_page(s: &State, open: &Open, m: Option<&Meeting>, width: f32, k: &Rc<Kit>) -> El {
-    let title = text_input(&open.title, TITLE)
+/// `width`: of the card without the transcript.
+fn summary_page(
+    s: &State,
+    open: &Open,
+    m: Option<&Meeting>,
+    (axis, width): (Axis, f32),
+    k: &Rc<Kit>,
+    cx: &Cx<State>,
+) -> El {
+    let inner = width.min(COLUMN) - axis.at - axis.right;
+    let font = if axis.narrow { TITLE_NARROW } else { TITLE };
+    let title = text_input(&open.title, font)
         .key(TITLE_FIELD)
         .label("Title")
         .w_full()
@@ -1173,7 +1201,7 @@ fn summary_page(s: &State, open: &Open, m: Option<&Meeting>, width: f32, k: &Rc<
     // A field can’t end in "…", so the text to read lies above it until someone writes.
     let shown = (!open.title.focused && !open.title.text.is_empty()).then(|| {
         let shown = text(open.title.text.clone())
-            .font(TITLE)
+            .font(font)
             .color(k.c.text_base)
             .wrap_anywhere()
             .max_lines(2)
@@ -1183,25 +1211,26 @@ fn summary_page(s: &State, open: &Open, m: Option<&Meeting>, width: f32, k: &Rc<
     });
     let title = if shown.is_some() { title.color(Color::TRANSPARENT) } else { title };
     let title = el().w_full().child(rune::auto_grow(title, 1, 2)).children(shown);
-    let mut page = col()
-        .child(title)
-        .child(match m {
-            Some(m) => manage::meta(s, m, open, (width - 80.0).min(680.0), k),
-            None => prep::meta(s, open, width - 80.0, k).unwrap_or_else(|| record::meta(s, open, k)),
-        })
-        .child(el().h(10.0));
+    let meta = match m {
+        Some(m) => Some(manage::meta(s, m, open, inner, k)),
+        // What it is waiting for says more, right below the title.
+        None => prep::meta(s, open, inner, k).or_else(|| (!s.is_next(Some(open))).then(|| record::meta(s, open, k))),
+    };
+    let gap = if meta.is_some() { 18.0 } else { 8.0 };
+    let mut page =
+        col().w_full().max_w(COLUMN).pl(axis.at).pr(axis.right).child(title).children(meta).child(el().h(gap));
     if let Some(notice) = unsaved::notice(s, k) {
         page = page.child(notice.mb(16.0));
     }
     page = page.children(prep::offer(s, open, m, k));
     if m.is_none() {
-        page = page.children(prep::briefing(s, open, width - 80.0, k));
+        page = page.children(prep::briefing(s, open, inner, k));
     }
     let live = s.live.as_ref().filter(|l| l.id == open.id);
     if open.notes && !matches!(open.summary, Some(Ok(_))) {
         let status = record::status(s, open, k).filter(|_| m.is_none()).map(|el| el.key("status"));
         let make = from_notes::offer(s, open, k).filter(|_| !prep::asks(s, open, m)).map(|el| el.mt(20.0));
-        return page.children(status).child(editor(open, width, k)).children(make);
+        return page.children(status).child(lines::editor(s, open, (axis, width), k, cx)).children(make);
     }
     let summary = match &open.summary {
         None => return page,
@@ -1217,14 +1246,12 @@ fn summary_page(s: &State, open: &Open, m: Option<&Meeting>, width: f32, k: &Rc<
     match live.and_then(|l| l.text.as_ref()).filter(|_| !open.notes) {
         // As long as the user has written nothing, the AI's writing is visible. Progress is shown below it
         // so that nothing jumps at the end.
-        Some(text) if blank => {
-            page.child(doc_input(text, open, true, k).key("draft")).child(el().h(12.0)).children(status)
-        }
+        Some(text) if blank => page.child(lines::draft(text, open, axis, k, cx)).child(el().h(12.0)).children(status),
         _ if blank && !open.notes && (live.is_some() || summary.pending) => page.children(status),
         _ => {
-            let steps = if blank || open.notes { None } else { steps::section(s, open, k) };
+            let steps = if blank || open.notes { None } else { steps::section(s, open, axis, k) };
             let wish = if blank || open.notes { None } else { wish_line(summary, k) };
-            page.children(status).child(editor(open, width, k)).children(wish).children(steps)
+            page.children(status).child(lines::editor(s, open, (axis, width), k, cx)).children(wish).children(steps)
         }
     }
 }
@@ -1252,17 +1279,21 @@ fn wish_line(summary: &db::Summary, k: &Kit) -> Option<El> {
     Some(col().w_full().pt(20.0).items_start().child(line).children(refused))
 }
 
+/// A sentence of the page about itself: its sign in the column of signs, words, and what can be done about it.
+pub fn notice(sign: El, words: El, button: Option<El>) -> El {
+    let sign = row().w(INDENT).h(22.0).center_y().child(sign.ml(1.0));
+    let words = row().grow(1.0).min_w(0.0).flex_wrap().gap(10.0).center_y().child(words.shrink()).children(button);
+    row().w_full().items_center().pb(14.0).child(sign).child(words.min_h(32.0))
+}
+
+pub fn sentence(words: &str, k: &Kit) -> El {
+    text(words.to_owned()).font(BODY).color(k.c.text_base).wrap()
+}
+
 /// What is above the summary: progress, an error or an offer.
 fn status(open: &Open, summary: &db::Summary, live: bool, blank: bool, k: &Kit) -> Option<El> {
-    let line = |label: &str| {
-        row()
-            .w_full()
-            .gap(10.0)
-            .center_y()
-            .pb(16.0)
-            .min_h(28.0)
-            .child(text(label.to_owned()).font(BODY).color(k.c.text_muted).wrap().shrink())
-    };
+    let sign = |glyph| rune::icon(glyph, 14.0).color(k.c.icon_muted);
+    let line = |words: &str, button: Option<El>| Some(notice(sign(&glyphs::SPARKLE), sentence(words, k), button));
     let button = |label: &str, key: &str| {
         Button::new(label)
             .variant(ButtonVariant::Neutral)
@@ -1274,34 +1305,29 @@ fn status(open: &Open, summary: &db::Summary, live: bool, blank: bool, k: &Kit) 
         |label: &str| button(label, "start-summary").on_press(|s: &mut State, tx: &mut Tx| s.regenerate(true, tx));
     if live {
         let label = if blank { "Writing summary…" } else { "Writing new version…" };
-        let label = text(label).font(BODY).color(k.c.text_muted);
-        let cancel = Button::new("Cancel").variant(ButtonVariant::GhostMuted).build(k).key("cancel").on_press(
-            |s: &mut State, _: &mut Tx| {
-                if let Some(live) = &s.live {
-                    live.run.cancel.store(true, Ordering::Relaxed);
-                }
-            },
-        );
-        let spinner = Spinner::new().size(14.0).color(k.c.text_muted).build(k);
-        return Some(row().w_full().gap(10.0).center_y().pb(16.0).child(spinner).child(label).child(cancel));
+        let cancel = button("Cancel", "cancel").on_press(|s: &mut State, _: &mut Tx| {
+            if let Some(live) = &s.live {
+                live.run.cancel.store(true, Ordering::Relaxed);
+            }
+        });
+        return line(label, Some(cancel));
     }
     if let (true, Some(e)) = (summary.pending, &summary.error) {
         let label = if blank { "There is no summary yet." } else { "The new version isn’t there yet." };
-        let label =
-            line(&format!("{label} Meety will try again by itself.")).pb(0.0).child(start("Try now")).key("not-yet");
+        let label = line(&format!("{label} Meety will try again by itself."), Some(start("Try now")))?;
         let why = text(e.clone()).font(k.ty.ui).color(k.c.text_muted).wrap().key("why");
-        return Some(col().w_full().gap(4.0).pb(16.0).child(label).child(why));
+        return Some(col().w_full().pb(14.0).child(label.pb(0.0).key("not-yet")).child(why.pl(INDENT)));
     }
     if summary.pending {
-        return Some(line(if blank { "The summary is up next." } else { "A new version is up next." }));
+        return line(if blank { "The summary is up next." } else { "A new version is up next." }, None);
     }
     if open.fresh_version && summary.has_previous && summary.error.is_none() {
         let show = button("View", "view").on_press(|s: &mut State, _: &mut Tx| s.swap());
-        return Some(line("A new version is ready. Your text is unchanged.").child(show));
+        return line("A new version is ready. Your text is unchanged.", Some(show));
     }
     if let Some(left) = open.leftovers.as_ref().filter(|_| !open.notes && summary.error.is_none()) {
         let (label, button) = passage::offer(left, open.no_ai, k);
-        return Some(line(&label).child(button));
+        return line(&label, Some(button));
     }
     if open.notes && !blank && summary.error.is_none() {
         // Made without them, for example because they were written after the meeting.
@@ -1309,227 +1335,37 @@ fn status(open: &Open, summary: &db::Summary, live: bool, blank: bool, k: &Kit) 
             Some(n) if n.changed && summary.worthwhile => {
                 let again = button("Summarize again", "again-with-notes")
                     .on_press(|s: &mut State, tx: &mut Tx| s.regenerate(false, tx));
-                Some(line("The summary doesn’t know your latest notes yet.").child(again))
+                line("The summary doesn’t know your latest notes yet.", Some(again))
             }
             _ if open.wrote => {
                 let show = button("View", "view").on_press(|s: &mut State, tx: &mut Tx| s.toggle_notes(tx));
-                Some(line("The summary is ready.").child(show))
+                line("The summary is ready.", Some(show))
             }
             _ => None,
         };
     }
     match &summary.error {
-        Some(e) if e == ai::CANCELLED && blank => Some(line("Summary canceled.").child(start("Summarize"))),
+        Some(e) if e == ai::CANCELLED && blank => line("Summary canceled.", Some(start("Summarize"))),
         Some(e) if e == ai::CANCELLED => None,
-        Some(e) => Some(
-            col()
-                .w_full()
-                .gap(10.0)
-                .pb(16.0)
-                .items_start()
-                .child(Callout::danger().title("Couldn’t summarize this meeting").description(e.clone()).build(k))
-                .child(start("Try again")),
-        ),
-        None if blank && !summary.worthwhile => Some(line("Too little was said in this meeting to summarize it.")),
-        None if blank && open.no_ai => {
-            Some(line("Not sent to Claude, so there is no summary.").child(start("Summarize anyway…")))
+        Some(e) => {
+            let red = k.c.danger.fg;
+            let title = text("Couldn’t summarize this meeting").font(TextStyle { weight: 600.0, ..BODY }).color(red);
+            let words = col().items_start().min_w(0.0).child(title.wrap()).child(sentence(e, k));
+            let words = words.child(start("Try again").mt(9.0)).role("alert");
+            Some(notice(rune::icon(&WARNING, 14.0).color(red), words, None).items_start())
         }
-        None if blank => Some(line("No summary yet.").child(start("Summarize"))),
+        None if blank && !summary.worthwhile => line("Too little was said in this meeting to summarize it.", None),
+        None if blank && open.no_ai => {
+            let words = sentence("Not sent to Claude, so there is no summary.", k);
+            Some(notice(sign(&gate::SIGN), words, Some(start("Summarize anyway…"))))
+        }
+        None if blank => line("No summary yet.", Some(start("Summarize"))),
         None if summary.is_older() => {
             let show = button("Show current version", "show-current");
-            Some(line("This is an earlier version.").child(show.on_press(|s: &mut State, _: &mut Tx| s.show_current())))
+            line("This is an earlier version.", Some(show.on_press(|s: &mut State, _: &mut Tx| s.show_current())))
         }
         None => None,
     }
-}
-
-/// `width`: width of the card the reading column is centered in.
-fn editor(open: &Open, width: f32, k: &Kit) -> El {
-    let input = doc_input(&open.doc, open, false, k)
-        .key(DOC)
-        .placeholder(
-            match open.notes {
-                true if live::is_event(&open.id) => "Notes to prepare…",
-                true => "Write notes…",
-                false => "Your notes",
-            },
-            k.c.text_faint,
-        )
-        .return_inserts_newline(true)
-        .line_home_end(true)
-        .on_edit_opt(|s: &mut State| s.open.as_mut().map(|o| &mut o.doc))
-        .on_input_change(|s: &mut State, tx: &mut Tx| s.doc_edited(tx))
-        .on_key_preview(doc_key)
-        // Cutting takes the references along, as it usually is for moving a line.
-        .on_input_copy(|s: &mut State, cut, _: &mut Tx| {
-            let doc = &s.open.as_ref().filter(|o| !cut && !o.doc.has_extra_carets())?.doc;
-            let (start, end) = doc.range();
-            Some(summary::copied(doc, start..end))
-        })
-        .on_input_paste(|s: &mut State, content, tx: &mut Tx| {
-            let Some(open) = s.open.as_mut().filter(|_| content.has_own_pills()) else { return false };
-            open.doc.paste_html_with_pills(&summary::pasted(content.html().unwrap_or_default()), content.text());
-            s.doc_edited(tx);
-            true
-        })
-        .on_pill_press(|s: &mut State, id, at, tx| {
-            if let Some(at) = moment::parse(id) {
-                s.go_to_moment(at, tx);
-                return true;
-            }
-            if s.go_to_step_of(id, tx) {
-                return true;
-            }
-            let is_todo = !id.starts_with('q');
-            tx.text_offset_at(DOC, at.x, at.y, move |s: &mut State, byte, tx| {
-                let Some(byte) = byte else { return };
-                if !is_todo {
-                    return s.show_sources(byte, [at.x - 8.0, at.y - 8.0, 16.0, 16.0], tx);
-                }
-                let Some(open) = &mut s.open else { return };
-                if let Some(task) = summary::task_at(&open.doc, byte).filter(|_| !open.notes) {
-                    let (id, writing) = (open.id.clone(), open.doc.focused);
-                    s.tick_task(&id, task.key, !task.done, tx);
-                    // While writing, the text has an undo of its own.
-                    if !writing {
-                        s.ticked(Tick { id, task: task.key, done: !task.done, text: task.text }, tx);
-                    }
-                    return;
-                }
-                summary::toggle_todo(&mut open.doc, byte);
-                s.doc_edited(tx);
-            });
-            true
-        });
-    // Up to the edges of the card, so that the symbol appears across the full width of the line.
-    let margin = 40.0 + ((width - 760.0) / 2.0).max(0.0);
-    col()
-        .key("text-area")
-        .mx(-margin)
-        .px(margin)
-        .child(input)
-        .on_pointer_move_local(|_: &mut State, at, tx: &mut Tx| {
-            tx.text_offset_at(DOC, at.window_x, at.window_y, |s: &mut State, byte, _| {
-                if let Some(open) = &mut s.open {
-                    open.hover = byte;
-                }
-            });
-        })
-        .on_hover_change(|s: &mut State, inside, _: &mut Tx| {
-            if let Some(open) = s.open.as_mut().filter(|_| !inside) {
-                open.hover = None;
-            }
-        })
-}
-
-/// Text by the AI: subdued but easy to read, as it is most of what people read here.
-fn ai_text(k: &Kit) -> Color {
-    rune::hex(if k.dark { "#a3a3aa" } else { "#66666c" }).expect("valid color")
-}
-
-/// A symbol as an image, 22 by 16 points: only images take clicks inside text.
-fn symbol(icon: &'static Icon, color: Color) -> Pixels {
-    thread_local!(static DRAWN: RefCell<HashMap<(&'static str, [u8; 4]), Pixels>> = RefCell::default());
-    let byte = |v: f32| (v * 255.0).round() as u8;
-    let srgb = |v: f32| if v <= 0.0031308 { v * 12.92 } else { 1.055 * v.powf(1.0 / 2.4) - 0.055 };
-    let [r, g, b] = [color.r, color.g, color.b].map(|v| byte(srgb(v)));
-    let color = [r, g, b, byte(color.a)];
-    let draw = || {
-        let svg = format!(
-            r#"<svg xmlns="http://www.w3.org/2000/svg" width="22" height="16" viewBox="{} 0 22 16" fill="none">{}</svg>"#,
-            // A checkbox is flush left above the text, a reference follows it with a little distance.
-            if [BOX.name, BOX_DONE.name, moment::FLAG.name].contains(&icon.name) { 1 } else { -3 },
-            icon.body
-        );
-        let options = rune_svg::SvgOptions { current_color: color, ..Default::default() };
-        rune_svg::render_svg_rgba(svg.as_bytes(), 44, &options)
-            .map_or_else(|_| Pixels::new(), |(w, h, _, rgba)| Pixels::from_rgba(w, h, rgba))
-    };
-    DRAWN.with_borrow_mut(|drawn| drawn.entry((icon.name, color)).or_insert_with(draw).clone())
-}
-
-/// The laid out text: the AI's lines in gray, the user's own in the text color. The reference symbol only
-/// shows on the line under the pointer; it always keeps its space so that nothing jumps.
-fn doc_input(doc: &TextEdit, open: &Open, read_only: bool, k: &Kit) -> El {
-    let shown = open.overlay.as_ref().and_then(|o| match o {
-        Overlay::Sources { id, .. } => Some(id.clone()),
-        _ => None,
-    });
-    let near: Vec<String> = open
-        .hover
-        .into_iter()
-        .filter(|_| !read_only)
-        .flat_map(|byte| summary::sources_at(doc, byte))
-        .map(|(_, id)| id)
-        .chain(shown)
-        .collect();
-    let linked = if read_only { HashMap::new() } else { open.linked_tasks() };
-    let (strong, accent) = (k.c.text_muted, k.c.text_accent);
-    let paragraphs = doc.paragraphs();
-    let from_ai = |start| read_only || summary::is_ai(doc, start, &open.ai);
-    let mut spans = Vec::new();
-    for p in paragraphs.iter().filter(|p| !matches!(p.block, Block::Heading(_)) && from_ai(p.range.start)) {
-        spans.push(Span::new(p.range.start, p.range.end).color(ai_text(k)));
-    }
-    // Tasks: wrapped lines align after the checkbox, finished ones recede.
-    let mut layouts = vec![LineLayout::default(); paragraphs.len()];
-    for (range, id) in doc.pills().filter(|(_, id)| [summary::TODO, summary::DONE].contains(id)) {
-        let Some(p) = paragraphs.iter().find(|p| p.range.contains(&range.start)) else { continue };
-        layouts[p.index].wrap_x = SYMBOL_WIDTH;
-        if id == summary::DONE {
-            spans.push(Span::new(p.range.start, p.range.end).color(k.c.text_muted));
-        }
-    }
-    // A reference only wraps together with the word before it: alone it would look like an empty line.
-    let with_word = |start: usize| doc.text[..start].rfind(char::is_whitespace).map_or(0, |i| i + 1);
-    let glued: Vec<_> =
-        doc.pills().filter(|(_, id)| id.starts_with('q')).map(|(r, _)| with_word(r.start)..r.end).collect();
-    let lit = open.lit.iter().filter(|_| !read_only).flat_map(|(ranges, _)| ranges);
-    let lit = lit.enumerate().map(|(i, r)| {
-        let mark = TextHighlight::new(r.clone(), k.c.text_accent.alpha(0.3));
-        if i == 0 { mark.key(LIT) } else { mark }
-    });
-    let mut input = text_input(doc, BODY)
-        .no_wrap_ranges(glued)
-        .label(if open.notes { "Notes" } else { "Summary" })
-        .w_full()
-        .read_only(read_only)
-        .color(k.c.text_base)
-        .caret_color(k.c.text_accent)
-        .line_layouts(layouts)
-        .rich_style(RichStyle { marker: Some(k.c.text_faint), link: k.c.text_accent, ..RichStyle::default() })
-        .spans(spans)
-        .text_highlights(lit)
-        .pill_inline_image(move |id| {
-            if let Some((icon, card)) = linked.get(id) {
-                let (color, label, help) = match card {
-                    Some(_) => (accent, "Next step for this task", "Show the next step. References with ⌘E"),
-                    None => (strong, "Next step added", "Next step added. Show the references  ⌘E"),
-                };
-                return Some(InlineImage::new(symbol(icon, color), SYMBOL_WIDTH, 13.0, 3.0).label(label).help(help));
-            }
-            let (icon, color, label) = match id {
-                summary::TODO => (&BOX, strong, "To do"),
-                summary::DONE => (&BOX_DONE, accent, "Done"),
-                _ if moment::parse(id).is_some() => (&moment::FLAG, accent, "Show this moment in the transcript"),
-                _ if near.iter().any(|n| n == id) => (&QUOTE, strong, "References"),
-                _ => (&QUOTE, Color::TRANSPARENT, "References"),
-            };
-            let image = InlineImage::new(symbol(icon, color), SYMBOL_WIDTH, 13.0, 3.0).label(label);
-            Some(if label == "References" { image.help("References  ⌘E") } else { image })
-        })
-        .pill_copy_text(|id| {
-            Some(match id {
-                summary::TODO => "☐ ".into(),
-                summary::DONE => "☑ ".into(),
-                _ => String::new(),
-            })
-        });
-    // Space above every heading.
-    for p in paragraphs.iter().filter(|p| p.index > 0 && matches!(p.block, Block::Heading(_))) {
-        input = input.line_widget(p.range.start - 1, 14.0, el());
-    }
-    input
 }
 
 /// Glass above the content. It lies inside the window; native glass only exists behind the window.
@@ -1542,37 +1378,6 @@ fn overlay_view(s: &State, open: &Open, m: &Meeting, overlay: &Overlay, k: &Rc<K
     let popover = |key: &str, label: &str| popover(key, label, k, glass).on_close_tx(close_overlay);
     let note = |s: &str| text(s.to_owned()).font(k.ty.ui).color(k.c.text_muted).wrap().px(10.0).py(6.0);
     match overlay {
-        Overlay::Sources { rect, source, changed, writing, .. } => {
-            let mut body = col().w_full().gap(1.0);
-            let current = matches!(&open.transcript, Some(Ok(t)) if t.version == source.version);
-            if !current {
-                body = body.child(note(
-                    "This reference is outdated: the transcript has been recreated since, so the lines can no longer be \
-                     matched reliably.",
-                ));
-            } else if !source.seqs.iter().any(|seq| open.lines().iter().any(|l| l.seq == *seq)) {
-                body = body.child(note("You removed the passage this line rests on from the transcript."));
-            } else {
-                if *changed {
-                    body = body.child(note("You changed this line. The references are for the original wording."));
-                }
-                for l in source.seqs.iter().filter_map(|seq| open.lines().iter().find(|l| l.seq == *seq)) {
-                    let quote = quote(open, l, k);
-                    body = body.child(match listen::button(s, l.seq, k) {
-                        Some(button) => col().w_full().hover_group().child(quote).child(button.absolute(330.0, 6.0)),
-                        None => quote,
-                    });
-                    body = body.children(listen::below(s, l.seq, k).map(|b| b.px(10.0)));
-                }
-            }
-            popover("references", "References")
-                .anchor_rect(*rect)
-                .placement(Placement::BottomEnd)
-                .focus_return_key(if *writing { DOC } else { AGAIN })
-                .width(380.0)
-                .child(col().w_full().max_h(340.0).scroll(Default::default()).child(body))
-                .build_overlay(k, layer);
-        }
         Overlay::Rename { anchor, name, .. } => {
             let field = TextInput::new(name)
                 .label("Speaker name")
@@ -1708,27 +1513,6 @@ fn overlay_view(s: &State, open: &Open, m: &Meeting, overlay: &Overlay, k: &Rc<K
     }
 }
 
-/// A quoted statement; a click jumps to the transcript.
-fn quote(open: &Open, l: &Segment, k: &Kit) -> El {
-    let (id, seq) = (open.id.clone(), l.seq);
-    let head = row()
-        .gap(8.0)
-        .center_y()
-        .child(text(l.speaker.clone()).font(k.ty.ui_medium).color(color_of(open, l, k)))
-        .child(text(clock(l.start_ms)).font(TIME).color(k.c.text_muted));
-    pressable(col(), false, k)
-        .mx(0.0)
-        .py(7.0)
-        .gap(1.0)
-        .key(format!("reference-{seq}"))
-        .child(head)
-        .child(text(l.text.clone()).font(BODY).color(k.c.text_base).wrap())
-        .on_press(move |s: &mut State, tx: &mut Tx| {
-            close_overlay(s, tx);
-            s.open(id.clone(), Some(seq), tx);
-        })
-}
-
 /// A click opens renaming. "Me" stays "Me": that is how the AI knows who it is writing for.
 pub fn renamable(name: El, anchor: String, key: &str, k: &Kit) -> El {
     if key == db::ME {
@@ -1754,7 +1538,7 @@ fn transcript(s: &State, open: &Open, k: &Rc<Kit>) -> El {
             } else {
                 "Hex didn’t detect any speech in this meeting."
             };
-            text(label).font(BODY).color(k.c.text_muted).wrap()
+            text(label).font(BODY).color(k.c.text_muted).wrap().px(8.0)
         }
         Some(Ok(_)) => {
             let kit = k.clone();
@@ -1793,25 +1577,25 @@ fn line(s: &State, i: usize) -> Option<(&Open, &Segment, bool)> {
     Some((open, l, before.and_then(at).is_none_or(|before| before.speaker != l.speaker)))
 }
 
+/// The time in a column of its own at the left, as `width`.
+const TIMES: f32 = 40.0;
+const SAID: TextStyle = TextStyle::new(13.0, 400.0).lh(20.0);
+
 fn line_row(s: &State, open: &Open, l: &Segment, first: bool, k: &Kit) -> El {
     let live = matches!(&open.transcript, Some(Ok(t)) if t.version == 0);
+    let marked = open.marked.is_some_and(|(seq, _)| seq == l.seq);
     let speaker = first.then(|| {
         let anchor = format!("speaker-{}", l.seq);
-        let name = text(l.speaker.clone()).font(k.ty.ui_medium).color(color_of(open, l, k)).truncate();
-        let name = row().key(anchor.clone()).min_w(0.0).shrink().px(6.0).mx(-6.0).py(1.0).radius(7.0).child(name);
-        row()
-            .gap(8.0)
-            .pt(14.0)
-            .pb(2.0)
-            .center_y()
-            .child(if live { name } else { renamable(name, anchor, &l.key, k) })
-            .child(text(clock(l.start_ms)).font(TIME).color(k.c.text_muted).nowrap())
+        let bold = TextStyle { weight: 600.0, ..SAID };
+        let name = text(l.speaker.clone()).font(bold).color(speaker_color(&l.key, k)).truncate();
+        let name = row().key(anchor.clone()).min_w(0.0).shrink().px(4.0).mx(-4.0).radius(6.0).child(name);
+        // Room for the button at the right.
+        row().pr(28.0).child(if live { name } else { renamable(name, anchor, &l.key, k) })
     });
     let mut said = text(l.text.clone())
         .key(passage::text_key(l.seq))
-        .font(BODY)
+        .font(SAID)
         .color(k.c.text_base)
-        .py(1.0)
         .wrap_anywhere()
         .selectable(true);
     // As in the fields.
@@ -1819,11 +1603,15 @@ fn line_row(s: &State, open: &Open, l: &Segment, first: bool, k: &Kit) -> El {
     if let Some(find) = &open.find {
         said = said.text_highlights(find.highlights(l.seq, k));
     }
-    if open.marked.is_some_and(|(seq, _)| seq == l.seq) {
-        said = said.radius(8.0).px(8.0).mx(-8.0).fill(k.c.bg_accent.alpha(0.2));
-    }
-    let said = listen::beside(s, l.seq, said, k);
-    let line = col().w_full().children(speaker).child(said).children(listen::below(s, l.seq, k));
+    let time = TextStyle { size: 12.5, weight: if marked { 650.0 } else { 400.0 }, ..TIME };
+    let time = text(clock(l.start_ms)).font(time).color(if marked { k.c.text_accent } else { k.c.text_muted }).nowrap();
+    let words = col().grow(1.0).min_w(0.0).children(speaker).child(said).children(listen::below(s, l.seq, k));
+    let line = row().w_full().items_start().gap(12.0).px(8.0).radius(9.0).hover_group();
+    let line = line.pt(if first { 6.0 } else { 2.0 }).pb(if marked { 6.0 } else { 2.0 });
+    let line = line.child(row().w(TIMES).justify_end().child(time)).child(words);
+    let button = if marked { listen::shown(s, l.seq, k) } else { listen::button(s, l.seq, k) };
+    let line = line.children(button.map(|b| b.pin(None, Some(4.0), Some(4.0), None)));
+    let line = if marked { line.fill(k.c.layer_02) } else { line };
     if live {
         // What is new comes in calmly; scrolling back never shows it again.
         let fade = rune::Curve::tween(0.12, rune::Easing::EASE_OUT);
@@ -1832,24 +1620,19 @@ fn line_row(s: &State, open: &Open, l: &Segment, first: bool, k: &Kit) -> El {
     line
 }
 
-fn color_of(open: &Open, l: &Segment, k: &Kit) -> Color {
-    speaker_color(open.people.iter().position(|(key, _)| *key == l.key).unwrap_or(0), &l.key, k)
-}
-
-pub fn speaker_color(i: usize, key: &str, k: &Kit) -> Color {
+/// "Me" stands out, everybody else has the color of the text.
+pub fn speaker_color(key: &str, k: &Kit) -> Color {
     match key {
-        db::ME => return k.c.text_accent,
-        db::OTHERS => return k.c.text_muted,
-        _ => {}
+        db::ME => k.c.text_accent,
+        db::OTHERS => k.c.text_muted,
+        _ => k.c.text_base,
     }
-    const HUES: [f32; 5] = [250.0, 40.0, 320.0, 190.0, 85.0];
-    let (lightness, chroma) = if k.dark { (0.78, 0.09) } else { (0.5, 0.11) };
-    rune::oklch(lightness, chroma, HUES[i % HUES.len()])
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::manage::Tick;
     use crate::ui::tests::{opened, wait, write};
 
     const TWO: &str = "<h3>To-dos</h3>\

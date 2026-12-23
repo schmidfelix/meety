@@ -3,7 +3,7 @@
 
 use std::ops::Range;
 
-use rune::{Block, El, Icon, KeyEvent, TextEdit, Tx, icon, row, text};
+use rune::{Block, El, Icon, KeyEvent, TextEdit, TextStyle, Tx, icon, row, text};
 use rune_kit::Kit;
 
 use crate::db::Segment;
@@ -198,13 +198,17 @@ impl State {
 /// Where a mark was set, between the lines of the transcript.
 pub fn mark_row(ms: i64, k: &Kit) -> El {
     row()
-        .gap(5.0)
+        .w_full()
+        .gap(12.0)
+        .px(8.0)
         .py(5.0)
         .center_y()
         .role("note")
         .label(label(ms))
-        .child(icon(&FLAG, 13.0).color(k.c.text_accent))
-        .child(text(clock(ms)).font(TIME).color(k.c.text_accent).nowrap())
+        // Below the times of the lines.
+        .child(row().w(40.0).justify_end().child(icon(&FLAG, 14.0).color(k.c.text_accent)))
+        .child(text(clock(ms)).font(TextStyle { size: 12.5, weight: 600.0, ..TIME }).color(k.c.text_base).nowrap())
+        .child(rune::el().h(1.0).grow(1.0).fill(k.c.border_muted))
 }
 
 pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {

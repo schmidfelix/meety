@@ -3,7 +3,7 @@
 
 use std::rc::Rc;
 
-use rune::{Block, El, Tx, icon, row, text};
+use rune::{Block, El, Tx, col, icon, row, text};
 
 use rune_kit::{Button, ButtonVariant, ControlSize, Kit, glyphs};
 use rusqlite::{Connection, OptionalExtension};
@@ -12,9 +12,9 @@ use crate::briefing::{self, Upcoming};
 use crate::calendar::{self, Assignment, Event, Reply};
 use crate::chat::Scope;
 use crate::db::{Meeting, Result};
-use crate::detail::{DOC, Open};
+use crate::detail::{self, DOC, Open};
 use crate::live::{self, Loose, Status};
-use crate::ui::{BODY, State, card};
+use crate::ui::State;
 use crate::{ai, filing, folder, gate, manage, summary, today};
 
 /// A recording that starts this much earlier than planned may still be the one of the event.
@@ -258,7 +258,7 @@ pub fn meta(s: &State, open: &Open, width: f32, k: &Kit) -> Option<El> {
     let people = (!names.is_empty()).then(|| label(names).truncate().shrink().min_w(0.0));
     let day = u.day.as_ref().map(|day| manage::short_day(day, true) + ", ");
     let when = day.unwrap_or_default() + &u.when;
-    let line = row().key("meta").w_full().gap(14.0).py(5.0).center_y().child(label(when).nowrap());
+    let line = row().key("meta").w_full().gap(14.0).pt(7.0).pb(2.0).center_y().child(label(when).nowrap());
     Some(line.children(folder).children(gate::sign_of(s, &open.id, k)).children(people))
 }
 
@@ -270,13 +270,13 @@ pub fn briefing(s: &State, open: &Open, width: f32, k: &Rc<Kit>) -> Option<El> {
         let taken = open.doc.text.contains(&words);
         let (glyph, label) =
             if taken { (&glyphs::CHECK, "In your notes") } else { (&glyphs::PLUS, "Add to your notes") };
-        let add = manage::small(glyph, label, &format!("take-{i}"), k);
+        let add = manage::small(glyph, label, &format!("take-{i}"), k).mt(3.0);
         let add = match taken {
             true => add.focusable(false),
             false => add.on_press(move |s: &mut State, tx: &mut Tx| s.take_point(&words, tx)),
         };
         let line = today::point(s, u, i, p, width < 420.0, k).grow(1.0).min_w(0.0);
-        row().w_full().gap(6.0).items_start().child(line).child(add.mt(3.0)).key(format!("known-{i}"))
+        row().w_full().gap(6.0).items_start().child(line).child(add).key(format!("known-{i}"))
     });
     let mut points: Vec<El> = points.collect();
     let earlier = u.meetings.iter().filter_map(|id| s.meetings.iter().find(|m| m.id == *id));
@@ -311,7 +311,8 @@ pub fn briefing(s: &State, open: &Open, width: f32, k: &Rc<Kit>) -> Option<El> {
     });
     let head = text("From earlier meetings").font(k.ty.ui_medium).color(k.c.text_muted).role("heading");
     let links = (!earlier.is_empty()).then(|| row().w_full().ml(-8.0).gap(2.0).children(earlier));
-    let block = card(k).key("briefing").gap(2.0).px(14.0).py(10.0).mb(16.0);
+    // Its words line up with the title, the surface reaches beyond.
+    let block = col().key("briefing").mx(-14.0).gap(2.0).px(14.0).py(10.0).mb(16.0).radius(12.0).fill(k.c.layer_02);
     Some(block.child(head).children(points).children(more).children(links))
 }
 
@@ -335,13 +336,13 @@ pub fn offer(s: &State, open: &Open, m: Option<&Meeting>, k: &Kit) -> Option<El>
         .on_press(move |s: &mut State, tx: &mut Tx| s.use_notes(&id, of.clone(), tx));
     let decline = button("No", "leave-notes", ButtonVariant::GhostMuted)
         .on_press(move |s: &mut State, tx: &mut Tx| s.leave_notes(notes.clone(), recording.clone(), tx));
-    Some(question(words, k).child(accept).child(decline))
+    Some(question(&words, accept, decline, k))
 }
 
-fn question(words: String, k: &Kit) -> El {
-    let words = text(words).font(BODY).color(k.c.text_muted).wrap().shrink();
+fn question(words: &str, accept: El, decline: El, k: &Kit) -> El {
     let mark = icon(&crate::detail::NOTES, 14.0).color(k.c.icon_muted);
-    row().key("offer").w_full().gap(10.0).center_y().pb(16.0).child(mark).child(words)
+    let buttons = row().gap(4.0).child(accept).child(decline);
+    detail::notice(mark, detail::sentence(words, k), Some(buttons)).key("offer")
 }
 
 fn to_join<'a>(s: &'a State, m: &Meeting) -> Option<&'a Meeting> {
@@ -368,7 +369,7 @@ fn offer_to_join(s: &State, m: &Meeting, k: &Kit) -> Option<El> {
             s.meetings.iter_mut().filter(|n| n.id == id).for_each(|n| n.recording = None);
             s.change(move |conn| live::set_not_for(conn, &id, &recording), |_, (), _| {});
         });
-    Some(question(words.into(), k).child(accept).child(decline))
+    Some(question(words, accept, decline, k))
 }
 
 #[cfg(test)]

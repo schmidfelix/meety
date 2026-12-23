@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 
-use rune::{El, Icon, Key, KeyEvent, TextEdit, Tx, col, el, icon, row, text};
+use rune::{El, Icon, Key, KeyEvent, TextEdit, TextStyle, Tx, col, icon, row, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, Kit, Placement, TextArea, TextInput, glyphs};
 use rusqlite::{Connection, OptionalExtension};
 
@@ -11,10 +11,11 @@ use crate::actions::{self, Change, Draft, Recipient};
 use crate::calendar::{self, Access, Planner, Target};
 use crate::db::{self, Result};
 use crate::detail::{self, Open, Overlay, line_icon};
+use crate::lines::{INDENT, above_heading};
 use crate::manage::{Note, Revert, pressed_chip, short_day, small};
 use crate::settings::Area;
-use crate::summary;
-use crate::ui::{State, card, clock, duration};
+use crate::summary::{self, Source};
+use crate::ui::{Axis, HEADING, State, TIME, clock, duration};
 use crate::unsaved::Place;
 
 const FIELD: &str = "step-field";
@@ -86,6 +87,8 @@ struct Done {
     at: usize,
     title: String,
     text: String,
+    /// The task it is shown at.
+    about: summary::Step,
 }
 
 /// A draft with everything about it in words.
@@ -333,6 +336,23 @@ impl Open {
             lines.insert(done.at.min(lines.len()), Line::Done(done));
         }
         lines
+    }
+
+    /// Of the task it is shown at, if there is one: where that begins and the id of its reference.
+    fn place(&self, line: &Line) -> Option<(usize, String)> {
+        let about = match line {
+            Line::Card(c) => &c.about,
+            Line::Done(d) => &d.about,
+        };
+        self.task_for(about).filter(|_| !self.notes).map(|(task, id)| (task.range.start, id))
+    }
+
+    /// The suggestions from top to bottom of the page.
+    fn in_order(&self) -> Vec<i64> {
+        let place = |c: &Card| self.place(&Line::Card(c)).map_or(usize::MAX, |(at, _)| at);
+        let mut cards: Vec<_> = self.cards().map(|c| (place(c), c.id)).collect();
+        cards.sort_by_key(|(at, _)| *at);
+        cards.into_iter().map(|(_, id)| id).collect()
     }
 
     /// The tasks with a next step, by the id of their reference: its symbol, and its card unless it was added.
@@ -585,19 +605,10 @@ impl State {
 
     /// Moves the focus to the first suggestion.
     pub fn go_to_steps(&self, tx: &mut Tx) {
-        if let Some(card) = self.open.as_ref().filter(|o| !o.notes).and_then(|o| o.cards().next()) {
-            tx.scroll_into_view("steps");
-            tx.focus(format!("step-{}-title", card.id), true);
+        if let Some(card) = self.open.as_ref().filter(|o| !o.notes).and_then(|o| o.in_order().first().copied()) {
+            tx.scroll_into_view(format!("step-{card}"));
+            tx.focus(format!("step-{card}-title"), true);
         }
-    }
-
-    /// From a task to its next step. `false`: it has none that is open.
-    pub fn go_to_step_of(&self, reference: &str, tx: &mut Tx) -> bool {
-        let linked = self.open.as_ref().map(Open::linked_tasks).unwrap_or_default();
-        let Some((_, Some(card))) = linked.get(reference) else { return false };
-        tx.scroll_into_view(format!("step-{card}"));
-        tx.focus(format!("step-{card}-title"), true);
-        true
     }
 
     /// What the user changed stays, also when the page or the app closes.
@@ -830,10 +841,11 @@ impl State {
         let Some(open) = &mut self.open else { return false };
         let at = open.step_lines().iter().position(|l| matches!(l, Line::Card(c) if c.id == id));
         let Some(at) = at else { return false };
-        let next = open.cards().find(|c| c.id != id).map(|c| format!("step-{}-title", c.id));
+        let next = after(&open.in_order(), id).map(|next| format!("step-{next}-title"));
         let steps = &mut open.steps;
-        let draft = &steps.card(id).unwrap().shown.draft;
-        let done = Done { id, at, title: title(draft).to_owned(), text: text.to_owned() };
+        let card = steps.card(id).unwrap();
+        let draft = &card.shown.draft;
+        let done = Done { id, at, title: title(draft).to_owned(), text: text.to_owned(), about: card.about.clone() };
         steps.done.push(done);
         steps.done.sort_by_key(|d| d.at);
         steps.cards.retain(|c| c.id != id);
@@ -845,14 +857,13 @@ impl State {
         let Some(open) = &mut self.open else { return };
         let Some(i) = open.steps.cards.iter().position(|c| c.id == id) else { return };
         let at = open.step_lines().iter().position(|l| matches!(l, Line::Card(c) if c.id == id));
-        let shown: Vec<i64> = open.cards().map(|c| c.id).collect();
+        let next = after(&open.in_order(), id);
         if let Some(at) = at {
             open.steps.done.iter_mut().filter(|d| d.at > at).for_each(|d| d.at -= 1);
         }
         open.steps.cards.remove(i);
         open.steps.edits += 1;
         // The keyboard goes on with the next one.
-        let next = shown.iter().skip_while(|c| **c != id).nth(1).or(shown.iter().rfind(|c| **c != id));
         if let Some(next) = next {
             tx.focus(format!("step-{next}-title"), false);
         }
@@ -950,6 +961,11 @@ impl State {
     }
 }
 
+/// The suggestion below this one, else the one above.
+fn after(all: &[i64], id: i64) -> Option<i64> {
+    all.iter().skip_while(|c| **c != id).nth(1).or(all.iter().rfind(|c| **c != id)).copied()
+}
+
 fn addresses(draft: &Draft) -> String {
     let Draft::Mail { to, .. } = draft else { return String::new() };
     to.iter().filter_map(|r| r.email.as_deref()).collect::<Vec<_>>().join(", ")
@@ -1009,39 +1025,56 @@ impl Steps {
 
 // Views
 
-/// Below the summary, `None` if there is nothing to suggest.
-pub fn section(s: &State, open: &Open, k: &Kit) -> Option<El> {
+/// What stands right below the tasks, by the id of the reference of each.
+pub fn at_tasks(s: &State, open: &Open, axis: Axis, k: &Kit) -> HashMap<String, Vec<El>> {
+    let mut found: HashMap<String, Vec<El>> = HashMap::new();
+    if open.notes {
+        return found;
+    }
+    for line in open.step_lines() {
+        if let Some((_, id)) = open.place(&line) {
+            let seqs = Source::parse(&id).map(|s| s.seqs).unwrap_or_default();
+            let said = open.lines().iter().filter(|l| seqs.contains(&l.seq)).map(|l| l.start_ms).collect();
+            found.entry(id).or_default().push(line_view(s, open, &line, Some(said), axis, k));
+        }
+    }
+    found
+}
+
+/// `said`: times the task it stands below already shows; `None`: it stands for itself.
+fn line_view(s: &State, open: &Open, line: &Line, said: Option<Vec<i64>>, axis: Axis, k: &Kit) -> El {
+    match line {
+        Line::Card(c) => step(s, &open.steps, c, said, axis, k).key(format!("step-{}", c.id)),
+        Line::Done(d) => done(d, k).key(format!("step-{}-done", d.id)),
+    }
+}
+
+/// Below the summary: what belongs to none of its tasks. `None` if there is nothing to suggest.
+pub fn section(s: &State, open: &Open, axis: Axis, k: &Kit) -> Option<El> {
     let steps = &open.steps;
     let quiet = |s: &str| text(s.to_owned()).font(k.ty.ui).color(k.c.text_muted).wrap();
     let lines = open.step_lines();
-    let content = if !lines.is_empty() {
-        let mut list = card(k);
-        for (i, line) in lines.iter().enumerate() {
-            if i > 0 {
-                list = list.child(el().w_full().h(1.0).fill(k.c.border_muted));
-            }
-            list = list.child(match line {
-                Line::Card(c) => step(s, steps, c, k).key(format!("step-{}", c.id)),
-                Line::Done(d) => done(d, k).key(format!("step-{}-done", d.id)),
-            });
-        }
-        list.children(steps.asked.then(|| quiet("Looking for more…").px(14.0).py(10.0)))
-    } else if steps.asked {
-        quiet("Looking for something worth doing…").pt(8.0)
-    } else if let Some(actions::State::Failed(e)) = &steps.state {
+    let loose: Vec<_> = lines.iter().filter(|line| open.place(line).is_none()).collect();
+    let content = if !loose.is_empty() || steps.asked {
+        let looking = if lines.is_empty() { "Looking for something worth doing…" } else { "Looking for more…" };
+        let loose = loose.into_iter().map(|line| line_view(s, open, line, None, axis, k));
+        col().w_full().gap(8.0).children(loose.collect::<Vec<_>>()).children(steps.asked.then(|| quiet(looking)))
+    } else if let (true, Some(actions::State::Failed(e))) = (lines.is_empty(), &steps.state) {
         let again = Button::new("Try again").variant(ButtonVariant::Neutral).control_size(ControlSize::Small);
         let again = again.on_press(|s: &mut State, tx: &mut Tx| s.suggest_steps(tx)).build(k).key("steps-again");
-        row().w_full().pt(8.0).gap(10.0).center_y().child(quiet(e).shrink()).child(again)
+        row().w_full().gap(10.0).center_y().child(quiet(e).shrink()).child(again)
     } else {
         return None;
     };
-    let head = text("Next steps").font(k.ty.ui_medium).color(k.c.text_muted).role("heading");
-    Some(col().key("steps").w_full().pt(32.0).child(head).child(content))
+    let head = text("Next steps").font(HEADING).color(k.c.text_base).role("heading").pb(8.0);
+    Some(col().key("steps").w_full().pt(above_heading(axis) - 4.0).child(head).child(content.pl(INDENT)))
 }
+
+const STEP: TextStyle = TextStyle::new(13.0, 500.0).lh(20.0);
+const VALUE: TextStyle = TextStyle::new(12.5, 400.0).lh(20.0).features("\"tnum\"");
 
 fn done(d: &Done, k: &Kit) -> El {
     let id = d.id;
-    let line = |s: &str| text(s.to_owned()).font(k.ty.ui).color(k.c.text_muted).truncate();
     let undo = Button::new("Undo")
         .variant(ButtonVariant::GhostMuted)
         .control_size(ControlSize::Small)
@@ -1052,25 +1085,27 @@ fn done(d: &Done, k: &Kit) -> El {
         .build(k)
         .label(format!("Undo “{}”", d.title))
         .key(format!("step-{id}-undo"));
-    let words = col().grow(1.0).min_w(0.0).gap(2.0).child(line(&d.title)).child(line(&d.text));
-    let row = row().w_full().px(14.0).py(10.0).gap(12.0).center_y();
-    row.child(icon(&glyphs::CHECK, 16.0).color(k.c.icon_muted)).child(words).child(undo)
+    let line = |s: &str, font| text(s.to_owned()).font(font).color(k.c.text_muted).truncate();
+    let words = col().grow(1.0).min_w(0.0).child(line(&d.title, STEP)).child(line(&d.text, VALUE));
+    let row = row().w_full().pt(3.0).pb(5.0).gap(10.0).items_start();
+    row.child(icon(&glyphs::CHECK, 16.0).color(k.c.icon_muted).mt(2.0)).child(words).child(undo)
 }
 
-fn step(s: &State, steps: &Steps, c: &Card, k: &Kit) -> El {
+fn step(s: &State, steps: &Steps, c: &Card, near: Option<Vec<i64>>, axis: Axis, k: &Kit) -> El {
     let id = c.id;
     let shown = &c.shown;
     let key = |value: &str| format!("step-{id}-{value}");
     let value = |label: &str, missing: &str, value: Value, changed: bool, help: &'static str| {
         let set = !label.is_empty();
         let label = if set { label } else { missing };
-        let color = if set && !changed { k.c.text_base } else { k.c.text_accent };
-        let label = text(label.to_owned()).font(k.ty.ui).color(color).truncate().shrink();
-        let chip = pressed_chip(row().child(label), false, k).max_w(220.0);
-        let chip = if set { chip.fill(k.c.layer_02) } else { chip.fill(k.c.text_accent.alpha(0.1)) };
+        let color = if set && !changed { k.c.text_muted } else { k.c.text_accent };
+        let label = text(label.to_owned()).font(VALUE).color(color).truncate().shrink();
+        let chip = pressed_chip(row().child(label), false, k).px(5.0).py(0.0).radius(5.0).max_w(220.0);
+        let chip = if set { chip } else { chip.fill(k.c.text_accent.alpha(0.1)) };
         chip.key(key(value.name())).help(help).on_press(move |s: &mut State, tx: &mut Tx| s.edit_step(id, value, tx))
     };
-    let mut values = row().w_full().flex_wrap().gap(6.0).center_y().pt(6.0);
+    let dot = || text("·").font(VALUE).color(k.c.text_muted).a11y_hidden();
+    let mut values = row().w_full().flex_wrap().gap(1.0).center_y().ml(-5.0);
     let mut hints: Vec<String> = Vec::new();
     match &shown.draft {
         Draft::Block { minutes, .. } => {
@@ -1090,13 +1125,16 @@ fn step(s: &State, steps: &Steps, c: &Card, k: &Kit) -> El {
                     .key(key("connect"));
                 values = values
                     .child(value(&length(*minutes), "", Value::Minutes, false, "Change the duration"))
-                    .child(connect);
+                    .child(connect.ml(6.0));
             } else {
                 let calendar = steps.calendar(&shown.draft).unwrap_or_default();
                 values = values
                     .child(value(&shown.day, "Choose day", Value::Day, shown.moved, "Change the day"))
+                    .child(dot())
                     .child(value(&shown.time, "Choose time", Value::Time, shown.moved, "Change the time"))
+                    .child(dot())
                     .child(value(&length(*minutes), "", Value::Minutes, false, "Change the duration"))
+                    .child(dot())
                     .child(value(&calendar, "Choose calendar", Value::Calendar, false, "Change the calendar"));
                 if steps.targets.is_empty() {
                     hints.push("There is no calendar Meety can add something to.".into());
@@ -1110,41 +1148,57 @@ fn step(s: &State, steps: &Steps, c: &Card, k: &Kit) -> El {
             }
         }
         Draft::Reminder { .. } => {
-            values = values.child(value(&shown.day, "Choose day", Value::Day, false, "Change the day")).child(value(
-                &shown.time,
-                "Choose time",
-                Value::Time,
-                false,
-                "Change the time",
-            ));
+            values = values
+                .child(value(&shown.day, "Choose day", Value::Day, false, "Change the day"))
+                .child(dot())
+                .child(value(&shown.time, "Choose time", Value::Time, false, "Change the time"));
             // Not known before macOS has allowed it, and nothing to choose with only one.
             if steps.lists.len() > 1 {
                 let list = steps.calendar(&shown.draft).unwrap_or_default();
-                values = values.child(value(&list, "Choose list", Value::Calendar, false, "Change the list"));
+                values =
+                    values.child(dot()).child(value(&list, "Choose list", Value::Calendar, false, "Change the list"));
             }
         }
         Draft::Mail { to, .. } => {
             let to = recipients(to);
-            let line = text(to.clone()).font(k.ty.ui).color(k.c.text_muted).wrap().max_lines(2);
+            let line = text(to.clone()).font(VALUE).color(k.c.text_muted).wrap().max_lines(2);
             let line = col().key(key("to")).help(to).min_w(0.0).shrink().child(line);
-            values = row().w_full().gap(6.0).items_start().pt(6.0).child(line);
+            values = row().w_full().gap(6.0).items_start().child(line);
         }
     };
     hints.extend(shown.moved.then(|| "Moved to the next free time that is long enough.".into()));
     hints.extend(shown.overlaps.then(|| "Something else is in your calendar at that time.".into()));
     hints.extend(shown.late.then(|| "Later than mentioned in the meeting.".into()));
-    let said = c.sources.iter().take(2).enumerate().map(|(i, (link, ms))| {
+    let link = |i: usize, (link, ms): &(String, i64), chip: El| {
         let link = link.clone();
-        let label = row().child(text(clock(*ms)).font(k.ty.small).color(k.c.text_muted));
-        let chip = pressed_chip(label, false, k).px(5.0).key(key(&format!("said-{i}")));
-        chip.help("Show where this was said")
+        k.focus_ring(k.interactive(chip.role("button").focusable(true)), 2.0, 0.0)
+            .group_opacity(0.0, 1.0)
+            .key(key(&format!("said-{i}")))
+            .help("Show where this was said")
             .label(format!("Show where this was said, at {}", clock(*ms)))
             .on_press(move |s: &mut State, tx: &mut Tx| s.open_reference(&link, tx))
+    };
+    let time = |ms: i64, color| text(clock(ms)).color(color).nowrap();
+    let alone = near.is_none();
+    let near = near.unwrap_or_default();
+    let said = c.sources.iter().filter(|(_, ms)| !near.contains(ms)).take(2).enumerate();
+    let mut said: Vec<_> = said.collect();
+    // Where a line has its time, if there is no line above that shows it.
+    let margin = (alone && !said.is_empty()).then(|| {
+        let (i, source) = said.remove(0);
+        let label = time(source.1, k.c.text_muted).font(TIME);
+        let button = link(i, source, row().px(6.0).py(5.0).radius(7.0).child(label));
+        let (left, right) = (axis.at + INDENT, axis.gap + INDENT);
+        row().w(left).justify_end().absolute(-right - left, -2.0).child(button)
+    });
+    let said = said.into_iter().map(|(i, source)| {
+        let label = time(source.1, k.c.text_accent).font(VALUE);
+        link(i, source, row().px(4.0).radius(5.0).child(label))
     });
     values = values.children(said.collect::<Vec<_>>());
 
     let mail = matches!(shown.draft, Draft::Mail { .. });
-    let name = text(title(&shown.draft).to_owned()).font(k.ty.ui_medium).color(k.c.text_base).wrap().max_lines(2);
+    let name = text(title(&shown.draft).to_owned()).font(STEP).color(k.c.text_base).wrap().max_lines(2);
     let name = col().radius(6.0).px(4.0).mx(-4.0).child(name);
     let name = k.focus_ring(k.interactive(name.role("button").focusable(true)), 2.0, 0.0).key(key("title"));
     let name = name.help(if mail { "Review the mail" } else { "Change the title" }).on_press(
@@ -1163,26 +1217,26 @@ fn step(s: &State, steps: &Steps, c: &Card, k: &Kit) -> El {
     let no = small(&glyphs::CLOSE, "Dismiss", &key("dismiss"), k)
         .label(format!("Dismiss “{}”", title(&shown.draft)))
         .on_press(move |s: &mut State, tx: &mut Tx| s.dismiss_step(id, tx));
-    let hint = |s: &str| text(s.to_owned()).font(k.ty.ui).color(k.c.text_muted).wrap().pt(6.0);
-    let buttons = row().gap(4.0).center_y().child(add).child(no);
-    // The values have the full width below the buttons, so that they stay in one line next to the transcript.
-    let head = row().w_full().gap(12.0).items_start();
-    let head = head.child(row().grow(1.0).min_w(0.0).child(name.shrink().min_w(0.0))).child(buttons);
+    let hint = |s: &str| text(s.to_owned()).font(k.ty.ui).color(k.c.text_muted).wrap().pt(4.0);
+    let buttons = row().gap(10.0).center_y().mr(-2.0).child(add).child(no);
     let main = col()
         .grow(1.0)
         .min_w(0.0)
-        .child(head)
+        .child(row().w_full().child(name.shrink().min_w(0.0)))
         .child(values)
         .children(hints.iter().map(|h| hint(h)))
         .children(c.error.as_ref().map(|e| hint(e).color(k.c.danger.fg).key(key("error"))));
     row()
         .w_full()
-        .px(14.0)
-        .py(12.0)
-        .gap(12.0)
+        .pt(3.0)
+        .pb(5.0)
+        .gap(10.0)
         .items_start()
+        .hover_group()
+        .children(margin)
         .child(icon(glyph(&shown.draft), 16.0).color(k.c.icon_muted).mt(2.0))
         .child(main)
+        .child(buttons)
 }
 
 impl Value {
@@ -1493,6 +1547,12 @@ pub mod tests {
             linked.into_iter().map(|(id, (icon, card))| (id, icon.name, card)).collect::<Vec<_>>()
         };
         assert_eq!(linked(&rt.state), [(own.clone(), glyphs::CALENDAR.name, Some(1))]);
+        // It stands right below its task, the others below the summary, and none of it is text.
+        (0..3).for_each(|_| _ = rt.frame(1.0 / 60.0));
+        let top = |rt: &Runtime<State>, key: &str| rt.find(key).map(|at| at.1).unwrap();
+        assert!(top(&rt, "step-1") < top(&rt, "steps") && top(&rt, "steps") < top(&rt, "step-2"));
+        assert_eq!(rt.state.open.as_ref().unwrap().in_order(), [1, 2, 3]);
+        assert!(!rt.state.open.as_ref().unwrap().doc.to_html().contains("Write offer"));
 
         // Changed, then ticked off and open again.
         enter(&mut rt, "step-1-title", " for Anna");

@@ -23,6 +23,7 @@ mod hotkey;
 mod hud;
 mod jobs;
 mod language;
+mod lines;
 mod listen;
 mod live;
 mod login;

@@ -314,7 +314,7 @@ pub enum What {
     Folder(i64),
 }
 
-static SIGN: Icon = line_icon(
+pub static SIGN: Icon = line_icon(
     "no-ai",
     r#"<path d="M5.2 5.6Q3.7 7 1.5 8Q6 10 8 14.5Q9 12.3 10.4 10.8 M12.1 9.2Q13.2 8.5 14.5 8Q10 6 8 1.5Q7.5 2.7 6.9 3.6 M2.5 2.5L13.5 13.5" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/>"#,
 );
