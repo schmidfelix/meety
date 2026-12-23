@@ -1750,7 +1750,8 @@ pub fn folder_of(s: &State, m: &Meeting, chosen: bool, axis: Axis, k: &Kit) -> E
         chip = chip.group_opacity(0.0, 1.0);
     }
     let place = if axis.narrow { place } else { place.w(FOLDER) };
-    place.child(chip.ml(-8.0))
+    // Only the symbol: it ends where the buttons above do.
+    if axis.narrow { place.child(chip.mr(-8.0)) } else { place.child(chip.ml(-8.0)) }
 }
 
 /// Makes a row of the list draggable and gives it the context menu.

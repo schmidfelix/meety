@@ -1181,7 +1181,7 @@ fn problems(s: &State, k: &Kit) -> Option<El> {
 fn home(s: &State, k: &Rc<Kit>, (width, height): (f32, f32), glass: bool) -> El {
     let axis = Axis::of(width, height);
     let mut nothing = None;
-    let block = today::block(s, axis, height, k);
+    let block = today::block(s, axis, k);
     let empty = s.meetings.is_empty() && s.home.is_empty() && s.at_all();
     if empty {
         let first = first_steps(s, axis, k);

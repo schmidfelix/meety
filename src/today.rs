@@ -13,7 +13,7 @@ use crate::{call, manage, record, summary};
 
 /// A window this low has no room for lists above what matters.
 pub const LOW: f32 = 520.0;
-/// Events shown before "more".
+/// Events shown before "more". In the smallest window as well: there each is one line, so the list stays in view.
 const SHOWN: usize = 3;
 
 #[derive(Default)]
@@ -34,15 +34,13 @@ pub struct Today {
 
 impl Today {
     /// Of the events of today and those of the next day, how many show at first. 0: that day is folded.
-    fn few(&self, height: f32) -> (usize, usize) {
-        // The list has to stay in view, also in the smallest window.
-        let few = if height < LOW { 1 } else { SHOWN };
+    fn few(&self) -> (usize, usize) {
         let now = self.list.iter().filter(|u| u.day.is_none()).count();
         let day = self.list.iter().find_map(|u| u.day.as_ref());
         // Today comes first. The next day only takes room once today has little left to say, or on request.
         let unfolded = self.ahead.as_ref().filter(|(of, _)| Some(of) == day);
         let unfolded = unfolded.map_or(now == 0 || self.over, |(_, open)| *open);
-        (few, if unfolded { few.saturating_sub(now).max(1) } else { 0 })
+        (SHOWN, if unfolded { SHOWN.saturating_sub(now).max(1) } else { 0 })
     }
 }
 
@@ -52,7 +50,7 @@ impl State {
         if !self.at_all() || self.manage.tag.is_some() {
             return Vec::new();
         }
-        let (few, ahead) = self.today.few(self.height.get());
+        let (few, ahead) = self.today.few();
         let shown = |few: usize| if self.today.all && few > 0 { usize::MAX } else { few };
         let of = |ahead: bool| self.today.list.iter().filter(move |u| u.day.is_some() == ahead);
         of(false).take(shown(few)).chain(of(true).take(shown(ahead))).collect()
@@ -99,13 +97,13 @@ pub fn is_shown(s: &State) -> bool {
 }
 
 /// What is still to come, on a surface of its own from edge to edge of the card. The list of what has been begins below.
-pub fn block(s: &State, axis: Axis, height: f32, k: &Kit) -> Option<El> {
+pub fn block(s: &State, axis: Axis, k: &Kit) -> Option<El> {
     let today = &s.today;
     if !is_shown(s) {
         return None;
     }
     let (zone, k) = (tones(k), &zone_kit(k, false));
-    let (few, ahead_few) = today.few(height);
+    let (few, ahead_few) = today.few();
     let unfolded = ahead_few > 0;
     // Only the next one that has something to say, and not where the list would go out of view.
     let (now, ahead): (Vec<&Upcoming>, Vec<&Upcoming>) = today.list.iter().partition(|u| u.day.is_none());
