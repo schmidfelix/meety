@@ -73,10 +73,10 @@ Closing the window leaves Meety running, so imports, summaries and answers go on
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/overlay-dark.webp">
-  <img src="docs/overlay-light.webp" width="560" alt="The recording overlay: a small black capsule with the time, and the same capsule opened with Leave me out, Copy notice for chat, Mark this moment and Stop">
+  <img src="docs/overlay-light.webp" width="560" alt="The recording overlay: a small capsule with the time and a red seal with an M, and the same capsule opened with Leave me out, Copy notice for chat, Mark this moment and Stop">
 </picture>
 
-While Hex records, a small capsule with the time stays above all windows, also with the window of Meety closed and no matter where the recording was started. A click on the time opens the meeting, everything around it drags the capsule. Under the pointer it opens and offers Stop, which asks once more.
+While Hex records, a small capsule with the time and a red seal stays above all windows, also with the window of Meety closed and no matter where the recording was started. A click on the time opens the meeting, everything around it drags the capsule. Under the pointer it opens and offers Stop, which asks once more. The seal tells what goes on: filled while everything is recorded, only a ring while your microphone is left out, turning while a recording starts or stops.
 
 - **Leave me out** keeps your own microphone out of the recording, for a word with someone in the room. It does not mute you in the call; the others still hear you. The button needs a version of Hex with `hex meetings mute`. The first time, Meety turns on "Mute the microphone while recording" in Hex, under Labs.
 - **Mark this moment** (also ⌘D in the window) puts a line with a flag and the time into your notes, also if the page is not open or there are no notes yet. The summary then takes care to cover what was said in the minute before it, without making more of it than was said. A click on the flag leads to that place in the transcript, where a small flag with the time stands at the moment itself, already during the recording. Delete the line and the mark is gone; what you write next to it is a note like any other.
@@ -337,7 +337,7 @@ Meety is a personal project, made for one Mac and shared as it is. Bugs and idea
 
 Meety is not affiliated with Hex, Anthropic or Google. It runs the unmodified `claude` command you installed, with your own account and under your agreement with Anthropic, and stores no login.
 
-[MIT License](LICENSE). What the app contains besides is in [THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt), which is also in the app. The look of the recording overlay follows the capsule of Hex.
+[MIT License](LICENSE). What the app contains besides is in [THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt), which is also in the app.
 
 ## Development
 
