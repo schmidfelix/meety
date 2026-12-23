@@ -272,7 +272,7 @@ pub fn is_blank(edit: &TextEdit) -> bool {
 }
 
 /// The line containing `byte`. Positions from the pointer arrive late, so the text may have changed since.
-fn paragraph(edit: &TextEdit, byte: usize) -> Range<usize> {
+pub fn paragraph(edit: &TextEdit, byte: usize) -> Range<usize> {
     let text = &edit.text;
     let byte = text.floor_char_boundary(byte);
     let start = text[..byte].rfind('\n').map_or(0, |i| i + 1);

@@ -22,7 +22,7 @@ use crate::db::{self, Meeting, Segment, Transcript};
 use crate::filing::{self, Choice};
 use crate::jobs::Wanted;
 use crate::jobs::{Progress, Run};
-use crate::lines::{self, INDENT};
+use crate::lines::{self, INDENT, Passage};
 use crate::manage;
 use crate::summary::{self, TaskKey};
 use crate::ui::{Answer, Axis, BODY, COLUMN, QUICK, State, TIME, TITLE, TITLE_NARROW, clock, fold, rows, scrolls};
@@ -147,7 +147,7 @@ pub struct Open {
     pub hover: Option<usize>,
     pub overlay: Option<Overlay>,
     /// References of the lines whose passages are unfolded below them. Only ever drawn, never part of the text.
-    pub quoted: HashSet<String>,
+    pub quoted: HashSet<Passage>,
     /// Events that can be assigned.
     pub choices: Vec<Choice>,
     /// A new AI version arrived while the user was writing.
@@ -644,6 +644,7 @@ impl State {
         let Some(open) = &mut self.open else { return };
         open.doc_changed = true;
         (open.overlay, open.hover, open.lit) = (None, None, None);
+        open.quoted.retain(|p| p.still(&open.doc));
         open.wrote |= open.notes && !self.record.is_open(&open.id);
         if let Some(live) = self.live.as_ref().filter(|l| l.id == open.id && !open.notes) {
             live.run.touched.store(true, Ordering::SeqCst);
@@ -863,8 +864,9 @@ impl State {
         let Some((_, id)) = summary::sources_at(&open.doc, byte).into_iter().next() else { return };
         tx.instant();
         // The other passages stay open: with one gone from above, the line under the pointer would move up.
-        if !open.quoted.remove(&id) {
-            open.quoted.insert(id);
+        let passage = Passage::of(&open.doc, byte, &id);
+        if !open.quoted.remove(&passage) {
+            open.quoted.insert(passage);
         }
     }
 

@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::ops::Range;
 
 use rune::{
-    Anim, Block, Color, Cx, El, Icon, InlineImage, LineLayout, Pixels, RichStyle, Span, SpanStyle, TextEdit,
+    Anim, Block, Color, Cx, El, Icon, InlineImage, LineLayout, Pixels, RichStyle, Side, Span, SpanStyle, TextEdit,
     TextHighlight, TextStyle, Tx, col, el, row, text, text_input,
 };
 use rune_kit::{Kit, glyphs};
@@ -58,6 +58,29 @@ struct Line {
     sign: Sign,
     /// Its first reference.
     source: Option<String>,
+}
+
+/// What a line rests on, unfolded below it. Halves of a line that was split have the same reference, so it takes its
+/// place among those as well.
+#[derive(PartialEq, Eq, Hash)]
+pub struct Passage {
+    pub id: String,
+    nth: usize,
+    count: usize,
+}
+
+impl Passage {
+    /// `line`: any place in it.
+    pub fn of(doc: &TextEdit, line: usize, id: &str) -> Self {
+        let start = summary::paragraph(doc, line).start;
+        let same = || doc.pills().filter(|(_, other)| *other == id);
+        Passage { id: id.to_owned(), nth: same().filter(|(r, _)| r.start < start).count(), count: same().count() }
+    }
+
+    /// With one more or one less of them, nobody knows which one it was.
+    pub fn still(&self, doc: &TextEdit) -> bool {
+        doc.pills().filter(|(_, id)| *id == self.id).count() == self.count
+    }
 }
 
 fn lines(doc: &TextEdit, own: impl Fn(usize) -> bool) -> Vec<Line> {
@@ -281,7 +304,9 @@ fn laid_out(
 
     // What stands between the lines. Its height is measured with the text, so nothing overlaps.
     let mut cards = s.map(|s| steps::at_tasks(s, open, axis, k)).unwrap_or_default();
-    let shown = |l: &Line| s.is_some() && l.source.as_ref().is_some_and(|id| open.quoted.contains(id));
+    let shown = |l: &Line| {
+        s.is_some() && l.source.as_ref().is_some_and(|id| open.quoted.contains(&Passage::of(doc, l.range.start, id)))
+    };
     for (i, line) in lines.iter().enumerate() {
         let below = s.and_then(|s| {
             let quoted = shown(line).then(|| {
@@ -369,7 +394,7 @@ fn signs(s: Option<&State>, open: &Open, lines: &[Line], key: &str, axis: Axis, 
             Sign::None | Sign::Own => {}
         }
         if let (Some(_), Some(id)) = (s, &line.source) {
-            let quoted = open.quoted.contains(id);
+            let quoted = open.quoted.contains(&Passage::of(&open.doc, line.range.start, id));
             if quoted {
                 let end = place(format!("quoted-{i}")).map_or(after.0, |q| q.1);
                 let (left, right) = (if axis.narrow { 62.0 } else { 70.0 }, 12.0);
@@ -415,7 +440,7 @@ fn time_of(open: &Open, line: &Line, i: usize, on: bool, shows: bool, k: &Kit) -
     let said = start.map_or("References".into(), |l| format!("References, from {}", clock(l.start_ms)));
     let button = row().h(30.0).min_w(44.0).px(6.0).radius(7.0).center_y().justify_end().role("button").focusable(true);
     let button = if on { button } else { k.interactive(button) };
-    let button = k.focus_ring(button, 2.0, -2.0).label(said).help("References  ⌘E").child(label);
+    let button = k.focus_ring(button, 2.0, -2.0).label(said).help("References  ⌘E").help_side(Side::Left).child(label);
     let button = button
         .key(format!("cite-{i}"))
         .preserve_focus_on_press(true)
@@ -605,6 +630,45 @@ mod tests {
         rt.click("quoted-close-0");
         frames(&mut rt);
         assert!(rt.find("reference-0").is_none());
+    }
+
+    #[test]
+    fn of_two_halves_only_one_unfolds() {
+        let (mut rt, _dir) = setup("lines-halves");
+        rt.update(|s, _| {
+            let doc = &mut s.open.as_mut().unwrap().doc;
+            *doc = summary::load(&format!("<ul><li>Above</li></ul>{}", doc.to_html()));
+        });
+        write(&mut rt, "");
+        let caret = |rt: &mut Runtime<State>, before: &str| {
+            let at = doc(rt).text.find(before).unwrap();
+            rt.update(move |s, _| s.open.as_mut().unwrap().doc.set_caret(at));
+        };
+        let shown = |rt: &Runtime<State>| -> Vec<usize> {
+            (0..6).filter(|i| rt.find(&format!("quoted-{i}")).is_some()).collect()
+        };
+        caret(&mut rt, "rst");
+        press(&mut rt, Key::Enter, Mods::default());
+        assert!(rt.find("cite-1").is_some() && rt.find("cite-2").is_some(), "both have the reference");
+        // The cursor is in the second one.
+        press(&mut rt, Key::Command('e'), Mods { cmd: true, ..Mods::default() });
+        assert_eq!(shown(&rt), [2]);
+        rt.click("cite-1");
+        frames(&mut rt);
+        assert_eq!(shown(&rt), [1, 2]);
+        rt.click("cite-1");
+        frames(&mut rt);
+        assert_eq!(shown(&rt), [2]);
+        // It moves along with what is written above it.
+        caret(&mut rt, "Above");
+        press(&mut rt, Key::Text("New".into()), Mods::default());
+        press(&mut rt, Key::Enter, Mods::default());
+        assert_eq!(shown(&rt), [3], "{:?}", doc(&rt).text);
+        // The other half is gone: nobody knows which one was meant.
+        let (from, to) = (doc(&rt).text.find("Fi").unwrap(), doc(&rt).text.find("rst").unwrap());
+        rt.update(move |s, _| s.open.as_mut().unwrap().doc.set_selection(from, to));
+        press(&mut rt, Key::Backspace, Mods::default());
+        assert_eq!(shown(&rt), [0; 0], "{:?}", doc(&rt).text);
     }
 
     #[test]
