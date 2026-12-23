@@ -220,7 +220,7 @@ fn event(s: &State, u: &Upcoming, open: bool, now: bool, axis: Axis, k: &Kit) ->
     });
     let record = record.map(|r| if now { r } else { r.group_opacity(0.0, 1.0) });
     let record = record.or_else(|| call.then(|| call::join_button(s, &u.event, k)).flatten());
-    let buttons = row().h(if now { 26.0 } else { 22.0 }).gap(6.0).center_y();
+    let buttons = row().h(if now { 26.0 } else { 22.0 }).gap(if now && !axis.narrow { 16.0 } else { 6.0 }).center_y();
     // The one that only shows under the pointer leaves no gap at the edge.
     let buttons =
         if now { buttons.children(fold).children(record) } else { buttons.mr(-3.0).children(record).children(fold) };

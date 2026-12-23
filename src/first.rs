@@ -2,12 +2,12 @@
 //! What the user asks for with a click does. Only a new database gets the question (`db::open_new`): whoever had Meety
 //! before this never sees it.
 
-use rune::{El, Tx, col, row, text};
+use rune::{El, Tx, row, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, Kit};
 use rusqlite::Connection;
 
 use crate::db::{self, Result};
-use crate::ui::{BODY, State};
+use crate::ui::{BODY, State, card};
 
 /// Setting: `ASK` until there is an answer. Afterwards nothing, or with "Only new ones" the time of the answer in
 /// milliseconds.
@@ -77,7 +77,7 @@ pub fn question(s: &State, k: &Kit) -> Option<El> {
         .pt(8.0)
         .child(yes.on_press(|s: &mut State, tx: &mut Tx| s.answer_first(true, tx)))
         .child(new.on_press(|s: &mut State, tx: &mut Tx| s.answer_first(false, tx)));
-    let card = col().gap(4.0).mx(-14.0).px(14.0).py(12.0).radius(14.0).fill(k.c.layer_01).key("first");
+    let card = card(k).gap(4.0).px(14.0).py(12.0).mb(22.0).key("first");
     Some(
         card.child(text(title).font(k.ty.ui_medium).color(k.c.text_base).wrap().role("heading"))
             .child(text(body).font(BODY).color(k.c.text_muted).wrap())

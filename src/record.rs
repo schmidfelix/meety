@@ -581,7 +581,7 @@ pub fn toolbar(s: &State, k: &Kit) -> Option<El> {
     };
     let here = here(&r.id);
     let state = match s.record.elapsed(&r.id) {
-        Some(ms) => vec![ring(Ring::On, k), time(ms, k)],
+        Some(ms) => vec![ring(Ring::On, k), time(ms, k).mt(2.0)],
         None => vec![text("Transcribing…").font(k.ty.ui).color(k.c.text_muted)],
     };
     if !here {

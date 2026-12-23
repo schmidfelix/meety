@@ -184,8 +184,6 @@ pub struct State {
 /// Colors the `Kit` has no name for. See `tones`.
 #[derive(Clone, Copy)]
 pub struct Tones {
-    /// The color of the icon, for surfaces and marks; as text it is `text_accent`.
-    pub coral: Color,
     /// Behind a word that was found.
     pub hit: Color,
     /// What is still to come lies on this, with the line at its edge and the hover and the button on it.
@@ -227,7 +225,7 @@ const LIGHT: Colors = Colors {
     fill: "#f6efee",
     chosen: "#e8dfde",
     track: "#cfc2c0",
-    ink: ("#5a140f", 0.045, 0.10),
+    ink: ("#5a140f", 0.06, 0.10),
     accent: "#9f4326",
     red: "#c4122f",
     on_hit: "#3a1410",
@@ -273,6 +271,7 @@ fn kit(colors: Colors) -> Rc<Kit> {
         layer_04: c(colors.track),
         bg_button_neutral: fill,
         text_muted: muted,
+        text_faint: muted,
         icon_muted: muted,
         border_muted: c(colors.line),
         border_base: c(colors.border),
@@ -297,7 +296,7 @@ fn kit(colors: Colors) -> Rc<Kit> {
         danger: StateColors { fg: red, icon: red, ..kit.c.danger },
         ..kit.c
     };
-    kit.extensions.insert(Tones { coral, hit, zone, zone_line, zone_hover, zone_button });
+    kit.extensions.insert(Tones { hit, zone, zone_line, zone_hover, zone_button });
     kit.radius = Radius { xs: 6.0, sm: 7.0, md: 9.0, lg: 14.0, xl: 14.0 };
     kit.ty.ui_medium = TextStyle { weight: 600.0, ..kit.ty.ui };
     kit.ty.small = TextStyle::new(12.0, 400.0).lh(16.0).features("\"tnum\"");
@@ -1077,6 +1076,7 @@ pub fn zone_kit(k: &Kit, bar: bool) -> Kit {
     kit.c.bg_base = zone;
     kit.c.hover = zone_hover;
     kit.c.layer_02 = if bar { zone.alpha(0.0) } else { zone_hover };
+    kit.c.bg_button_neutral = kit.c.layer_02;
     (kit.c.bg_contrast, kit.c.white) = (zone_button, zone_button);
     kit
 }
@@ -1778,10 +1778,11 @@ pub mod tests {
     }
 
     #[test]
-    fn a_narrow_window_has_the_search_on_the_page() {
+    fn a_narrow_window_has_the_search_above_the_list() {
         let (mut rt, _dir, _say) = opened("narrow-search", "Text");
         rt.set_viewport((480.0, 620.0), 1.0);
         rt.frame(1.0 / 60.0);
+        assert!(rt.find(SEARCH_HERE).is_none(), "not on the page of a meeting");
         rt.key(KeyEvent { key: Key::Command('k'), mods: rune::Mods { cmd: true, ..Default::default() } });
         (0..3).for_each(|_| _ = rt.frame(1.0 / 60.0));
         assert!(rt.state.open.is_none() && rt.find(SEARCH_HERE).is_some());
@@ -1790,7 +1791,7 @@ pub mod tests {
         assert_eq!((rt.state.query.text.as_str(), rt.find(SEARCH_HERE).is_some()), ("zz", true), "also without hits");
         rt.key(KeyEvent { key: Key::Escape, mods: Default::default() });
         rt.frame(1.0 / 60.0);
-        assert!(rt.find(SEARCH_HERE).is_none() && !rt.state.searching());
+        assert!(rt.find(SEARCH_HERE).is_some() && !rt.state.searching());
     }
 
     #[test]

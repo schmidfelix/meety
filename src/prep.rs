@@ -3,7 +3,7 @@
 
 use std::rc::Rc;
 
-use rune::{Block, El, Tx, col, icon, row, text};
+use rune::{Block, El, Tx, icon, row, text};
 
 use rune_kit::{Button, ButtonVariant, ControlSize, Kit, glyphs};
 use rusqlite::{Connection, OptionalExtension};
@@ -14,7 +14,7 @@ use crate::chat::Scope;
 use crate::db::{Meeting, Result};
 use crate::detail::{DOC, Open};
 use crate::live::{self, Loose, Status};
-use crate::ui::{BODY, State};
+use crate::ui::{BODY, State, card};
 use crate::{ai, filing, folder, gate, manage, summary, today};
 
 /// A recording that starts this much earlier than planned may still be the one of the event.
@@ -276,7 +276,7 @@ pub fn briefing(s: &State, open: &Open, width: f32, k: &Rc<Kit>) -> Option<El> {
             false => add.on_press(move |s: &mut State, tx: &mut Tx| s.take_point(&words, tx)),
         };
         let line = today::point(s, u, i, p, width < 420.0, k).grow(1.0).min_w(0.0);
-        row().w_full().gap(6.0).items_start().child(line).child(add).key(format!("known-{i}"))
+        row().w_full().gap(6.0).items_start().child(line).child(add.mt(3.0)).key(format!("known-{i}"))
     });
     let mut points: Vec<El> = points.collect();
     let earlier = u.meetings.iter().filter_map(|id| s.meetings.iter().find(|m| m.id == *id));
@@ -311,7 +311,7 @@ pub fn briefing(s: &State, open: &Open, width: f32, k: &Rc<Kit>) -> Option<El> {
     });
     let head = text("From earlier meetings").font(k.ty.ui_medium).color(k.c.text_muted).role("heading");
     let links = (!earlier.is_empty()).then(|| row().w_full().ml(-8.0).gap(2.0).children(earlier));
-    let block = col().key("briefing").w_full().gap(2.0).px(14.0).py(10.0).mb(16.0).radius(14.0).fill(k.c.layer_01);
+    let block = card(k).key("briefing").gap(2.0).px(14.0).py(10.0).mb(16.0);
     Some(block.child(head).children(points).children(more).children(links))
 }
 

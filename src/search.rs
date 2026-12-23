@@ -665,7 +665,7 @@ pub fn result(s: &State, found: &Found, chosen: bool, axis: Axis, k: &Kit) -> El
     let terms = &s.inside.now.terms;
     let line = excerpt(&found.line, terms);
     let color = tones(k).hit;
-    let marked = marks(&line, terms).into_iter().map(|r| TextHighlight::new(r, color));
+    let marked = marks(&line, terms).into_iter().map(|r| TextHighlight::new(r, color).color(k.c.text_base));
     let folded: Vec<_> = terms.iter().map(|t| find::folded(t)).collect();
     let speaker = match &found.spot {
         Spot::Said { speaker, .. } => speaker.as_str(),
@@ -692,7 +692,9 @@ pub fn result(s: &State, found: &Found, chosen: bool, axis: Axis, k: &Kit) -> El
             false if whole => label,
             false => label.truncate().min_w(100.0).max_w(180.0),
         };
-        label.text_highlights(marked.into_iter().map(|r| TextHighlight::new(r, color))).key("people")
+        label
+            .text_highlights(marked.into_iter().map(|r| TextHighlight::new(r, color).color(k.c.text_base)))
+            .key("people")
     });
     let who = match &found.spot {
         Spot::Said { speaker, start_ms, .. } => Some(format!("{speaker} {}", clock(*start_ms))),
@@ -714,7 +716,7 @@ pub fn result(s: &State, found: &Found, chosen: bool, axis: Axis, k: &Kit) -> El
         .children(who.map(|who| {
             let marked: Vec<_> = folded.iter().filter_map(|t| in_name(speaker, t)).collect();
             let who = text(who).font(k.ty.ui_medium).color(k.c.text_muted).key("who");
-            who.text_highlights(marked.into_iter().map(|r| TextHighlight::new(r, color)))
+            who.text_highlights(marked.into_iter().map(|r| TextHighlight::new(r, color).color(k.c.text_base)))
         }))
         .children((!alone).then(|| said.text_highlights(marked).key("line")))
         .children(people)

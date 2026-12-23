@@ -1494,6 +1494,8 @@ pub fn field(s: &State, hint: &str, k: &Kit) -> El {
         .control_size(ControlSize::Large)
         .build(k)
         .key("send");
+    let mut large = k.clone();
+    large.metrics.text_area = Some(rune_kit::TextAreaMetrics { style: BODY.lh(20.0), padding: 8.0 });
     let input = TextArea::new(draft)
         .plain()
         .width(None)
@@ -1503,7 +1505,7 @@ pub fn field(s: &State, hint: &str, k: &Kit) -> El {
         .on_edit(|s: &mut State| s.draft())
         .on_submit(|s: &mut State, tx: &mut Tx| s.ask(tx))
         .on_key(field_key)
-        .build(k)
+        .build(&large)
         .key(FIELD);
     let saved = button(&SAVED, "Saved questions  /", "saved", k);
     let mut line = row()
@@ -1513,16 +1515,16 @@ pub fn field(s: &State, hint: &str, k: &Kit) -> El {
         .gap(2.0)
         // What is typed begins at the axis, not the box around it.
         .child(input.grow(1.0).min_w(0.0).ml(-8.0))
-        .child(saved.mb(1.5).on_press(|s: &mut State, tx: &mut Tx| s.pick_question(tx)));
+        .child(saved.mb(3.0).on_press(|s: &mut State, tx: &mut Tx| s.pick_question(tx)));
     if s.chats().next().is_some() {
-        line = line.child(button(&glyphs::CLOCK, "Earlier chats", HISTORY, k).mb(1.5).on_press(
+        line = line.child(button(&glyphs::CLOCK, "Earlier chats", HISTORY, k).mb(3.0).on_press(
             |s: &mut State, tx: &mut Tx| {
                 let ids = vec![s.open.as_ref().map_or_else(String::new, |o| o.id.clone())];
                 s.pick(Pick::Chats, ids, None, tx);
             },
         ));
     }
-    line.child(send.mb(1.5).mr(-8.0))
+    line.child(send.mb(3.0).mr(-8.0))
 }
 
 /// During a meeting: questions one has no time to type.
@@ -1546,7 +1548,7 @@ pub fn quick(s: &State, k: &Kit) -> Option<El> {
 pub fn docked(field: El, above: Option<El>, axis: Axis, k: &Kit) -> El {
     let sign = icon(&SAY, 16.0).color(k.c.icon_muted).a11y_hidden();
     let sign = row().absolute(axis.at - axis.gap - 16.0, if axis.low { 13.0 } else { 16.0 }).child(sign);
-    let foot = axis.column(field).py(if axis.low { 4.5 } else { 7.0 }).child(sign);
+    let foot = axis.column(field).py(if axis.low { 3.0 } else { 5.5 }).child(sign);
     let foot = foot.fill(k.c.bg_base).border_sides([1.0, 0.0, 0.0, 0.0], k.c.border_muted);
     col().key("dock").w_full().children(above.map(|a| axis.column(a))).child(foot)
 }

@@ -241,7 +241,7 @@ impl Calls {
 pub fn join_button(s: &State, event: &Event, k: &Kit) -> Option<El> {
     calendar::join_link(event).filter(|_| !s.records(event))?;
     let of = event.clone();
-    let button = Button::new("Join").variant(ButtonVariant::Neutral).control_size(ControlSize::Small);
+    let button = Button::new("Join").variant(ButtonVariant::Neutral).control_size(ControlSize::Regular);
     let button = button.on_press(move |s: &mut State, tx: &mut Tx| s.join(&of, tx)).build(k);
     let button =
         button.label(format!("Join “{}”", event.title)).help("Open the call in your browser, without recording");

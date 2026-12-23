@@ -1806,7 +1806,7 @@ pub fn overlays(s: &State, k: &Rc<Kit>, (left, height): (f32, f32), glass: bool,
                 .pr(8.0)
                 .py(6.0)
                 .min_h(44.0)
-                .radius(22.0)
+                .radius(14.0)
                 .center_y()
                 .border(1.0, k.c.border_base)
                 .shadow(8.0, 28.0, rune::Color::BLACK.alpha(if k.dark { 0.45 } else { 0.16 }));
@@ -2230,8 +2230,8 @@ pub fn connect_offer(s: &State, k: &Kit) -> Option<El> {
     let denied = m.access == Some(Access::Denied);
     (denied || m.access == Some(Access::NotAsked) && !m.connecting).then(|| {
         let what = text(connect_text(denied)).font(k.ty.ui).color(k.c.text_muted);
-        let what = what.align(rune::Align::Center).wrap().max_w(420.0);
-        col().gap(10.0).pt(28.0).items_center().child(what).child(connect_button(denied, m.asking, k)).key("connect")
+        let what = what.wrap().max_w(430.0);
+        col().gap(12.0).pt(20.0).items_start().child(what).child(connect_button(denied, m.asking, k)).key("connect")
     })
 }
 
