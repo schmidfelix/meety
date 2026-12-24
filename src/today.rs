@@ -8,7 +8,7 @@ use rune_kit::{Button, ButtonVariant, ControlSize, Kit, glyphs};
 use crate::briefing::{Point, Upcoming};
 use crate::calendar::{self, Event};
 use crate::detail::NOTES;
-use crate::ui::{self, Axis, BODY, EVENT, EVENT_NARROW, State, TIME, clock, tones, zone_kit};
+use crate::ui::{self, Axis, BODY, EVENT, EVENT_NARROW, HEADING, State, TIME, clock, tones, zone_kit};
 use crate::{call, manage, record, summary};
 
 /// A window this low has no room for lists above what matters.
@@ -104,6 +104,11 @@ pub fn is_shown(s: &State) -> bool {
     s.today.near().next().is_some() && s.at_all()
 }
 
+/// Names what is ahead, as "Meetings" names what has been.
+pub fn heading(k: &Kit) -> El {
+    text("Upcoming").font(HEADING).color(k.c.text_muted).role("heading").key("upcoming")
+}
+
 /// What is still to come, on a surface of its own from edge to edge of the card. The list of what has been begins below.
 pub fn block(s: &State, axis: Axis, k: &Kit) -> Option<El> {
     let today = &s.today;
@@ -155,8 +160,17 @@ pub fn block(s: &State, axis: Axis, k: &Kit) -> Option<El> {
     });
     let later: Vec<El> = ahead.iter().take(if unfolded { shown(ahead_few) } else { 0 }).map(line).collect();
     let (before, after) = if unfolded { (None, more) } else { (more, None) };
-    let rows =
-        col().w_full().items_start().children(events).children(before).children(next).children(later).children(after);
+    // With the sidebar gone, the search takes the toolbar, where this stands otherwise (`ui::home`).
+    let head = (!s.wide.get() && !axis.low).then(|| heading(k).mb(4.0));
+    let rows = col()
+        .w_full()
+        .items_start()
+        .children(head)
+        .children(events)
+        .children(before)
+        .children(next)
+        .children(later)
+        .children(after);
     let zoned = axis
         .column(rows)
         .pt(2.0)
@@ -164,7 +178,7 @@ pub fn block(s: &State, axis: Axis, k: &Kit) -> Option<El> {
         .border_sides([0.0, 0.0, 1.0, 0.0], zone.zone_line);
     // Goes on above, for when the list is pulled down past its beginning.
     let above = el().absolute(0.0, -400.0).w_full().h(400.0).fill(zone.zone);
-    Some(zoned.fill(zone.zone).role("group").label("Coming up").child(above).key("today"))
+    Some(zoned.fill(zone.zone).role("group").label("Upcoming").child(above).key("today"))
 }
 
 pub fn points(u: &Upcoming) -> &[Point] {
@@ -455,6 +469,7 @@ pub mod tests {
         });
         assert_eq!(show(&mut rt, &["a", "b"], false), "a b", "only its line");
         assert!(rt.find("point-x-0").is_none() && rt.find("today-more").is_none());
+        assert!(rt.find("upcoming").is_some());
         assert_eq!(show(&mut rt, &["a", "b"], true), "a b x", "work is over");
         assert_eq!(show(&mut rt, &[], false), "x y z", "nothing left today");
         assert!(rt.find("record-x").is_none() && rt.find("point-x-0").is_some());
@@ -489,7 +504,7 @@ pub mod tests {
             }]);
         });
         rt.frame(1.0 / 60.0);
-        assert!(["today", "today-next", "event-x"].iter().all(|key| rt.find(key).is_none()));
+        assert!(["today", "upcoming", "today-next", "event-x"].iter().all(|key| rt.find(key).is_none()));
         assert!(rt.state.shown_events().is_empty());
         // Prepared earlier: the notes are in the list, and their page still knows the event.
         let page = crate::live::event_notes("x");
