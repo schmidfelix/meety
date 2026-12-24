@@ -46,16 +46,18 @@ brew update && brew upgrade --cask meety              # update
 brew uninstall --cask meety                           # remove the app
 ```
 
-Before you remove the app, click "Put back" next to everything under "Recording" in its settings, in "Changed in Hex", or Hex keeps its own indicator and reminder turned off. If you use names from Google Meet, turn that off too and remove the extension in the browser. Your meetings stay on the Mac, see [Backups and removing everything](#backups-and-removing-everything).
+Before you remove the app, click "Put back" next to everything under "Recording" in its settings, in "Changed in Hex", or Hex keeps its own indicator and reminder turned off. What else you let Meety set up in Hex, such as how long it keeps transcripts, you change back in Hex. If you use names from Google Meet, turn that off too and remove the extension in the browser. Your meetings stay on the Mac, see [Backups and removing everything](#backups-and-removing-everything).
 
 With nix-darwin and `homebrew.onActivation.cleanup = "zap"`, declare the tap and the cask, or the next `darwin-rebuild` removes the app again.
 
 ## First steps
 
-1. Open Hex once, sign in to Claude Code, and only then start Meety. It imports the meetings Hex still has and asks once whether to summarize them, which sends their transcripts to Anthropic: "Summarize" does all of them, newest first, "Only new ones" those from then on. A meeting or folder you set to "Never send to Claude" before you answer stays out.
-2. Click "Connect calendar" if you want titles, guests and the next events from your calendar.
-3. Open the settings (⌘,) and write a few lines about yourself: name, role, company, names that are often misspelled.
-4. Press ⌘N to record a meeting, or record in Hex as before. Both show up in Meety.
+1. Open Hex once, sign in to Claude Code, and only then start Meety.
+2. Meety looks at the settings of Hex and shows which ones it would change for you, each from what to what and why: record meetings, keep transcripts, tell voices apart, the switch behind "Leave me out", and Hex's own indicator and reminder off. Untick what should stay and click "Set up Hex", or "Leave Hex as it is". Nothing in Hex changes before that. "Check" in the settings under "Recording" opens the page again.
+3. Meety imports the meetings Hex still has and asks once whether to summarize them, which sends their transcripts to Anthropic: "Summarize" does all of them, newest first, "Only new ones" those from then on. A meeting or folder you set to "Never send to Claude" before you answer stays out.
+4. Click "Connect calendar" if you want titles, guests and the next events from your calendar.
+5. Open the settings (⌘,) and write a few lines about yourself: name, role, company, names that are often misspelled.
+6. Press ⌘N to record a meeting, or record in Hex as before. Both show up in Meety.
 
 ## Features
 
@@ -78,14 +80,14 @@ Closing the window leaves Meety running, so imports, summaries and answers go on
 
 While Hex records, a small capsule with the time and a red seal stays above all windows, also with the window of Meety closed and no matter where the recording was started. A click on the time opens the meeting, everything around it drags the capsule. Under the pointer it opens and offers Stop, which asks once more. The seal tells what goes on: filled while everything is recorded, only a ring while your microphone is left out, turning while a recording starts or stops.
 
-- **Leave me out** keeps your own microphone out of the recording, for a word with someone in the room. It does not mute you in the call; the others still hear you. The button needs a version of Hex with `hex meetings mute`. The first time, Meety turns on "Mute the microphone while recording" in Hex, under Labs.
+- **Leave me out** keeps your own microphone out of the recording, for a word with someone in the room. It does not mute you in the call; the others still hear you. The button needs a version of Hex with `hex meetings mute`. It also needs "Mute the microphone while recording" in Hex, under Labs; if that is still off after the [setup](#first-steps), Meety turns it on with your first click.
 - **Mark this moment** (also ⌘D in the window) puts a line with a flag and the time into your notes, also if the page is not open or there are no notes yet. The summary then takes care to cover what was said in the minute before it, without making more of it than was said. A click on the flag leads to that place in the transcript, where a small flag with the time stands at the moment itself, already during the recording. Delete the line and the mark is gone; what you write next to it is a note like any other.
   In a call, the browser is in front and ⌘D goes there. For that you can choose a shortcut of your own that works in every app, in the settings under "Recording". It is off at first and needs no permission. The capsule confirms the mark, Meety stays in the background. Meety only takes the shortcut while Hex records; before and after, it belongs to your other apps. If macOS reports it as taken, Meety says so, and it warns you if Hex dictates with it. It can't notice every app that listens for the same keys.
 - **Copy notice for chat** copies a sentence that tells your guests about the recording, see [Telling your guests](#telling-your-guests).
 - **If someone is missing**, the capsule says so once and calmly, instead of the summary after the call: the others for five minutes although you keep waiting for an answer, you for fifteen minutes (ten if you never said a word) or at once if Hex reports a silent microphone, or nobody for ten. It goes by what Hex has transcribed so far, so a late transcript or a microphone you left out raises nothing, and it goes away by itself as soon as they are heard, or with a click. Around one table, where only your microphone hears everyone, it can be wrong.
 - **When the call is over** and the recording is not, the capsule says "Call seems over" and stops it a minute later. "Keep recording" settles it for the rest of this recording, and it takes the question back by itself as soon as somebody speaks or the call goes on. It never goes by one sign alone: the app or browser of the call has let go of microphone and sound for one and a half minutes (three while the event is still planned to go on) and nobody has spoken for one, or, around a table, nobody has spoken for ten minutes and the event ended five minutes ago. A page like that of Google Meet can keep the microphone after you have left; then it takes fifteen minutes in which nobody speaks, and either no sound from the browser all that time or an event that ended five minutes ago. In doubt it keeps recording, for example while another app uses the microphone. macOS tells which apps use the microphone without asking you, and nothing is listened to. Recordings Hex stops by itself are left to Hex. You can turn this off in the settings; without the capsule it does nothing.
 - **When the summary of a call is there**, the capsule says "Summary ready" for eight seconds, with the number of next steps if there are any. A click opens the meeting. It makes no sound, names nothing, and keeps quiet during a recording, within five minutes before an event, for older meetings and if you are looking at the summary already.
-- **Hex's own indicator** is replaced by the capsule: Meety turns it off once and puts it back when you turn off the overlay in the settings under "Recording". If you change it in Hex yourself, Meety leaves it alone from then on. While Meety is not running, neither shows.
+- **Hex's own indicator** is replaced by the capsule: Meety turns it off once, on a new installation only if you agree, and puts it back when you turn off the overlay in the settings under "Recording". If you change it in Hex yourself, Meety leaves it alone from then on. While Meety is not running, neither shows.
 - **Screen sharing**: the capsule asks macOS to stay out of it, which not every app respects, so it never shows a title.
 
 ### Telling your guests
@@ -269,7 +271,7 @@ Claude Code sends whatever it reads through the [MCP server](#meetings-in-claude
 
 - **Calendar and Reminders**: only what you click to add, after you have seen all of it: a block of time in a calendar you choose, without guests, or a reminder. Undo removes it again unless it has been changed since. Other events and reminders are never changed. Connecting the calendar allows Meety to read all calendars in the Calendar app.
 - **Mail**: opens as a draft in your mail program. Meety never sends any.
-- **Hex**: Meety only reads the Hex folder and never writes to it. Everything else goes through the `hex` CLI: starting and stopping a recording and leaving out your microphone when you click it, stopping a recording [after its call](#recording-overlay) unless you object, adding a name to the vocabulary if "Teach Hex" is on, and changing three settings of Hex, each only once: its own recording indicator and [its reminder of calls](#before-a-call) go off, and "Leave me out" turns on the switch it needs. The settings of Meety list them under "Recording", with "Put back". The indicator, the reminder and that stop happen without a click.
+- **Hex**: Meety only reads the Hex folder and never writes to it. Everything else goes through the `hex` CLI: starting and stopping a recording and leaving out your microphone when you click it, stopping a recording [after its call](#recording-overlay) unless you object, adding a name to the vocabulary if "Teach Hex" is on, changing what you ticked on the [first page](#first-steps), and three settings of Hex, each only once: its own recording indicator and [its reminder of calls](#before-a-call) go off, and "Leave me out" turns on the switch it needs. The settings of Meety list these three under "Recording", with "Put back". A new installation changes nothing in Hex before you have answered the first page, and leaves the indicator and the reminder alone for good if you unticked them there or left Hex as it is. Otherwise the two, and that stop, happen without a click: after an update from a version without that page, and for the reminder if you connect the calendar only later.
 - **Browsers**: only if you turn on [names from Google Meet](#names-from-google-meet): a file `NativeMessagingHosts/de.felix_schmid.meety.json` in the folder of each Chromium browser on this Mac, by which the extension finds Meety. Turning it off removes the file. The extension stays in the browser until you remove it there: it is still loaded into pages of Google Meet and asks for Meety when a call begins and every five minutes from then on, but gets no answer and passes nothing on. If there is one that is not from Meety, it stays and the switch stays off. Remove the extension itself in the browser.
 - **Other services** and **Claude Code**: nothing, both can only read.
 
@@ -407,7 +409,7 @@ MEETY_DATA_DIR=/tmp/meety-test target/debug/meety --snap home.png --theme dark
 MEETY_DATA_DIR=/tmp/meety-test target/debug/meety --snap search.png --script input.json --realtime --at 1.8
 ```
 
-`input.json` is a list such as `[{"t":0.6,"type":"key","name":"k","cmd":true},{"t":0.8,"type":"type","text":"plan"}]`. `--realtime` is needed as soon as the import or background queries are involved. Without `MEETY_TEST_ANSWER`, every run with `--realtime` really calls the AI for meetings that are due, and without `MEETY_HEX_DIR` these are your real ones. Build with `--release --features rune/tooling` to measure. Native glass is not visible this way; an opaque color stands in for it.
+`input.json` is a list such as `[{"t":0.6,"type":"key","name":"k","cmd":true},{"t":0.8,"type":"type","text":"plan"}]`. `--realtime` is needed as soon as the import or background queries are involved. Without `MEETY_TEST_ANSWER`, every run with `--realtime` really calls the AI for meetings that are due, and without `MEETY_HEX_DIR` these are your real ones. Build with `--release --features rune/tooling` to measure. Native glass is not visible this way; an opaque color stands in for it. A new folder starts with the [setup of Hex](#first-steps), until a click in the script answers it; without `MEETY_HEX_DIR`, a copy like this changes nothing in Hex.
 
 The recording overlay is a window of its own: `--window recording` instead of the home page, with a made-up recording in `MEETY_HEX_DIR` and a script for `MEETY_HEX_CLI`.
 
@@ -426,7 +428,8 @@ Real meeting content does not belong in the repository, not even as a screenshot
 - `src/call.rs`: the reminder before a call, joining and recording it
 - `src/ready.rs`: "Summary ready" after a call
 - `src/login.rs`: opening Meety at login, in the background. With `MEETY_TEST_LOGIN`, a debug build reads and writes "on", "off" or "denied" in that file; it never touches the real login items
-- `src/takeover.rs`: the settings of Hex that Meety changes, and putting them back
+- `src/setup.rs`: the first page of a new installation, which sets up Hex after a click
+- `src/takeover.rs`: the settings of Hex that Meety changes by itself, and putting them back
 - `src/hotkey.rs`: the shortcut that marks a moment from any app, registered only while Hex records
 - `src/moment.rs`: moments marked during the recording, as lines in the notes. `live_marked` in `src/jobs.rs` checks them with the real AI, only on request
 - `src/spelling.rs`: teaches misheard names to Hex and corrects them in existing meetings; the database keeps what Hex wrote
