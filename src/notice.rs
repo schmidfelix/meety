@@ -394,6 +394,8 @@ mod tests {
         assert_eq!(kept("day"), Some(Kept::Days(1)));
         assert_eq!(kept("none"), Some(Kept::Days(7)), "follows the meetings, which stay a week by default");
         assert_eq!(kept("forever"), Some(Kept::Forever));
+        answer(&hex, 0, r#"{"status":"settings","settings":[{"value":null}]}"#);
+        assert_eq!(hex.keeps_sound(), Some(Kept::Days(7)), "the same without a value");
         assert_eq!(kept("fortnight"), None);
         answer(&hex, 3, "");
         assert_eq!(hex.keeps_sound(), None);

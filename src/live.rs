@@ -52,6 +52,21 @@ pub enum Kept {
     Forever,
 }
 
+impl Kept {
+    /// A value of Hex. `default`: what holds without one. `None`: one of a later version, about which nobody knows.
+    pub fn read(value: &Value, default: Kept) -> Option<Kept> {
+        match value.as_str() {
+            None if value.is_null() => Some(default),
+            Some("none") => Some(default),
+            Some("day") => Some(Kept::Days(1)),
+            Some("week") => Some(Kept::Days(7)),
+            Some("month") => Some(Kept::Days(30)),
+            Some("forever") => Some(Kept::Forever),
+            _ => None,
+        }
+    }
+}
+
 /// Refused because a switch in Labs is off.
 pub const DISABLED: &str = "disabled";
 
@@ -249,20 +264,13 @@ impl Hex {
     /// How long Hex keeps the sound of a recording from now on, after which it goes to the Trash. `None`: no clear answer.
     /// Runs the CLI, so not for the UI thread.
     pub fn keeps_sound(&self) -> Option<Kept> {
-        let kept = |key: &str, default: Option<Kept>| {
+        let kept = |key: &str, default: Kept| {
             let reply = self.call(&["settings", "get", key, "--json"]).ok()?;
-            match reply["settings"][0]["value"].as_str()? {
-                "day" => Some(Kept::Days(1)),
-                "week" => Some(Kept::Days(7)),
-                "month" => Some(Kept::Days(30)),
-                "forever" => Some(Kept::Forever),
-                "none" => default,
-                _ => None,
-            }
+            Kept::read(reply["settings"][0].get("value")?, default)
         };
         // With the whole recording, its sound goes as well.
-        let all = kept("meetings.retention", Some(Kept::Days(7)))?;
-        let sound = kept("meetings.audio_retention", Some(all))?;
+        let all = kept("meetings.retention", Kept::Days(7))?;
+        let sound = kept("meetings.audio_retention", all)?;
         Some(if sound < all { sound } else { all })
     }
 
@@ -320,7 +328,10 @@ impl Hex {
     }
 
     pub fn set(&self, key: &str, on: bool) -> std::result::Result<(), String> {
-        let value = if on { "true" } else { "false" };
+        self.set_to(key, if on { "true" } else { "false" })
+    }
+
+    pub fn set_to(&self, key: &str, value: &str) -> std::result::Result<(), String> {
         self.call(&["settings", "set", key, value, "--json"]).map(|_| ()).map_err(|e| e.message)
     }
 
