@@ -569,6 +569,19 @@ pub mod tests {
     }
 
     #[test]
+    fn only_lists_have_signs_among_notes() {
+        let (mut rt, _dir) = start("prep-signs");
+        tap(&mut rt, "event-a");
+        write(&mut rt, "mine");
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("sign-0").is_none(), "it is all the user's");
+        rt.update(|s, tx| s.take_point("One thing", tx));
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("sign-0").is_none() && rt.find("sign-1").is_some(), "a dot");
+    }
+
+    #[test]
     fn a_point_never_sticks_to_what_the_user_writes() {
         let (mut rt, _dir) = start("prep-point");
         tap(&mut rt, "event-a");

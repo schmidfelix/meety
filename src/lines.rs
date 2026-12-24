@@ -124,10 +124,11 @@ fn lines(doc: &TextEdit, own: impl Fn(usize) -> bool) -> Vec<Line> {
 }
 
 /// Where the text of a line begins, so that all of it stands in one column.
-fn layout(line: &Line, marked: bool) -> LineLayout {
+fn layout(line: &Line, marked: bool, notes: bool) -> LineLayout {
     let at = |first_line_x, wrap_x| LineLayout { first_line_x, wrap_x, nowrap: false };
     match line.block {
         Block::Paragraph if marked => at(0.0, INDENT),
+        Block::Paragraph if notes => at(0.0, 0.0),
         Block::Paragraph => at(INDENT, INDENT),
         // Its own indentation is 20 for each level.
         Block::Bullet(_) | Block::Numbered(_) => at(INDENT - 20.0, INDENT - 20.0),
@@ -244,14 +245,19 @@ fn laid_out(
     with: impl FnOnce(El) -> El,
 ) -> El {
     let from_ai = |at| s.is_none() || summary::is_ai(doc, at, &open.ai);
-    let lines = lines(doc, |at| !from_ai(at));
+    // On a page of notes everything is the user's, so nothing has to say it and plain text needs no column for signs.
+    let notes = s.is_some() && open.notes;
+    let mut lines = lines(doc, |at| !notes && !from_ai(at));
+    for line in lines.iter_mut().filter(|l| notes && l.block == Block::Paragraph) {
+        line.sign = Sign::None;
+    }
     // Only those that say so at the end of their line; the others have their suggestion below them.
     let mut added = if s.is_some() { open.linked_tasks() } else { HashMap::new() };
     added.retain(|_, (_, card)| card.is_none());
     let pills: Vec<_> = doc.pills().collect();
     let layouts: Vec<_> = lines
         .iter()
-        .map(|l| layout(l, pills.iter().any(|(r, id)| r.start == l.range.start && !id.starts_with('q'))))
+        .map(|l| layout(l, pills.iter().any(|(r, id)| r.start == l.range.start && !id.starts_with('q')), notes))
         .collect();
     let lit = open.lit.iter().filter(|_| s.is_some()).flat_map(|(ranges, _)| ranges);
     let lit = lit.enumerate().map(|(i, r)| {
