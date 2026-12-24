@@ -1600,6 +1600,15 @@ pub fn info(s: &State, m: &Meeting, k: &Kit) -> El {
     list.child(entry(&TAG, tags, String::new(), "info-tags", Pick::Tags))
 }
 
+/// The guests who are not already there as a speaker. If several share the name, nobody knows which one it is, and all
+/// of them stay.
+fn not_speaking<'a>(guests: &'a [String], people: &[(String, String)]) -> Vec<&'a String> {
+    let name = |raw: &str| names::person(raw).map(|n| n.to_lowercase());
+    let speaks = |n: &str| people.iter().any(|(_, p)| name(p).as_deref() == Some(n));
+    let alone = |n: &str| guests.iter().filter(|g| name(g).as_deref() == Some(n)).count() == 1;
+    guests.iter().filter(|g| !name(g).is_some_and(|n| speaks(&n) && alone(&n))).collect()
+}
+
 /// Behind the people: who spoke, with names to correct, and who was invited.
 pub fn people(s: &State, m: &Meeting, open: &Open, k: &Kit) -> El {
     let heading = |s: &str| text(s.to_owned()).font(k.ty.ui).color(k.c.text_muted).px(10.0).pt(6.0).pb(2.0);
@@ -1622,10 +1631,11 @@ pub fn people(s: &State, m: &Meeting, open: &Open, k: &Kit) -> El {
             .child(text(name.clone()).font(k.ty.ui).color(detail::speaker_color(key, k)).truncate());
         list = list.child(detail::renamable(line, PEOPLE_KEY.into(), key, k));
     }
-    if !m.attendees.is_empty() {
+    let silent = not_speaking(&m.attendees, &open.people);
+    if !silent.is_empty() {
         list = list.child(heading("Invited"));
     }
-    for raw in &m.attendees {
+    for raw in silent {
         let (name, domain) = filing::guest(raw);
         let mut line = row()
             .key(format!("invited-{raw}"))
@@ -2339,6 +2349,20 @@ mod tests {
         crate::steps::tests::click(&mut rt, "decline-m1");
         wait(&mut rt, |s| s.meetings.iter().all(|m| m.suggested.is_none()));
         assert_eq!(shown(&mut rt), (Some(Offer::Name), false, false));
+    }
+
+    #[test]
+    fn a_guest_with_a_voice_is_not_listed_twice() {
+        let guests =
+            ["weber@nordwind.example", "Anna Hoffmann", "Mia <mia@a.example>", "ben@a.example", "ben@b.example"]
+                .map(str::to_owned);
+        let left = |people: &[&str]| {
+            let people: Vec<_> = people.iter().map(|p| (String::new(), (*p).to_owned())).collect();
+            not_speaking(&guests, &people).into_iter().map(String::as_str).collect::<Vec<_>>()
+        };
+        assert_eq!(left(&["Me", "Others", "Speaker 2"]), guests);
+        assert_eq!(left(&["Me", "Weber", "anna hoffmann", "Mia <mia@a.example>"]), ["ben@a.example", "ben@b.example"]);
+        assert_eq!(left(&["Anna", "Ben"]), guests, "it could be somebody else");
     }
 
     #[test]
