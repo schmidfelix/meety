@@ -21,6 +21,7 @@ mod gate;
 mod hex;
 mod hotkey;
 mod hud;
+mod intro;
 mod jobs;
 mod language;
 mod lines;

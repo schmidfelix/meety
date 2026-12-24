@@ -576,8 +576,8 @@ pub fn page(s: &State, settings: &Settings, sidebar: bool, k: &Rc<Kit>, layer: &
         ]
         .into_iter()
         .chain({
-            let (words, button) = setup::setting(k);
-            [heading("Hex setup"), line(words, Some(button))]
+            let [check, show] = setup::setting(k).map(|(words, button)| line(words, Some(button)));
+            [heading("Setup"), check, show]
         })
         .chain(takeover::setting(s, k).into_iter().flat_map(|changed| [heading("Changed in Hex"), changed]))
         .collect(),

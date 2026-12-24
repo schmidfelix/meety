@@ -1630,7 +1630,7 @@ fn line(s: &State, i: usize) -> Option<(&Open, &Segment, bool)> {
 
 /// The time in a column of its own at the left, as `width`.
 const TIMES: f32 = 40.0;
-const SAID: TextStyle = TextStyle::new(13.0, 400.0).lh(20.0);
+pub const SAID: TextStyle = TextStyle::new(13.0, 400.0).lh(20.0);
 
 fn line_row(s: &State, open: &Open, l: &Segment, first: bool, k: &Kit) -> El {
     let live = matches!(&open.transcript, Some(Ok(t)) if t.version == 0);

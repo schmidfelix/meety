@@ -83,7 +83,7 @@ const LINE_STEP: f64 = 66.0;
 pub const COLUMN: f32 = 832.0;
 /// Duration of the motion with which a view appears after a click.
 const OPEN_SECONDS: f32 = 0.11;
-const CARD_RADIUS: f32 = 12.0;
+pub const CARD_RADIUS: f32 = 12.0;
 /// For color changes such as the selection in the sidebar.
 pub const QUICK: Spring = Spring::new(0.1, 0.0);
 pub const BODY: TextStyle = TextStyle::new(14.0, 400.0).lh(22.0);
@@ -163,7 +163,7 @@ pub struct State {
     pub chat: chat::Chats,
     /// Covers everything else while open.
     pub settings: Option<Settings>,
-    /// The setup of Hex. See `State::at_setup`.
+    /// Stands above everything else in the window, and takes all keys.
     pub setup: Option<Setup>,
     /// Scroll position of the list, for the way back from a meeting.
     pub list_offset: Rc<Cell<f32>>,
@@ -299,6 +299,8 @@ fn kit(colors: Colors) -> Rc<Kit> {
         white: hit,
         knob: Color::WHITE,
         knob_on: Color::WHITE,
+        // Warm like the rest, or the app behind the setup looks turned off.
+        scrim: c(if kit.dark { "#0a0606" } else { "#3a2622" }).alpha(if kit.dark { 0.6 } else { 0.34 }),
         danger: StateColors { fg: red, icon: red, ..kit.c.danger },
         ..kit.c
     };
@@ -419,7 +421,7 @@ impl State {
                 // A small table, read once before the first frame, so the app starts filled.
                 let conn = reader.lock().unwrap();
                 let read = chat::purge(&conn).and_then(|()| {
-                    s.setup = setup::is_waiting(&conn)?.then(|| Setup::new(true));
+                    s.setup = setup::is_waiting(&conn)?.then(Setup::first);
                     Ok((filing::library(&conn)?, chat::list(&conn)?, db::setting(&conn, questions::KEY)?))
                 });
                 drop(conn);
@@ -481,7 +483,7 @@ impl State {
 
     /// No meeting, event, chat or setting covers the list.
     pub fn at_list(&self) -> bool {
-        self.open.is_none() && self.settings.is_none() && self.full_talk().is_none() && self.at_setup().is_none()
+        self.open.is_none() && self.settings.is_none() && self.full_talk().is_none()
     }
 
     /// The search field is in the toolbar, as the sidebar has no room.
@@ -817,14 +819,15 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         s.transcript_loaded(&id, transcript, tx);
     }
     let changed = s.looked_inside(tx) | s.notice_format(tx) | changed;
+    let changed = s.show_setup(now, tx) | changed;
     s.settings_tick(now);
     s.retry(now);
     s.tick(now) | s.copied_faded(now) | s.note_faded(now) | s.record_tick(tx) | s.listen_tick(tx) | changed
 }
 
 fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
-    if s.at_setup().is_some() && !ev.is_command(',') {
-        return setup::on_key(s, ev, tx) || record::on_key(s, ev, tx);
+    if s.setup.is_some() {
+        return setup::on_key(s, ev, tx);
     }
     if shell::is_sidebar_toggle(ev) {
         s.sidebar.toggle();
@@ -912,8 +915,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     // Without the room for both, Rune hides it by itself.
     // ponytail: opened again in spite of that, it does not count here, and Rune does not tell.
     s.wide.set(cx.window_width() >= s.sidebar.width() + MAIN_MIN);
-    let setup = s.at_setup().filter(|_| s.fatal.is_none());
-    let docked = s.sidebar.is_open() && s.wide.get() && setup.is_none();
+    let docked = s.sidebar.is_open() && s.wide.get();
     let sidebar_width = if docked { s.sidebar.width() } else { 0.0 };
     let main = if let Some(error) = &s.fatal {
         message(
@@ -924,8 +926,6 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             false,
             None,
         )
-    } else if let Some(setup) = setup {
-        setup::page(setup, (cx.window_width(), cx.window_height()), k)
     } else if let Some(settings) = &s.settings {
         settings::page(s, settings, docked, k, &mut layer)
     } else if let Some(talk) = s.full_talk() {
@@ -946,10 +946,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             .children([record::toolbar(s, bar), rest.map(|r| r.key("page-actions"))].into_iter().flatten())
             .key("trailing")
     };
-    if setup.is_some() {
-        // Nothing to begin with here, but what is being recorded can be stopped.
-        toolbar = toolbar.trailing(if s.record.idle() { el() } else { trailing(None) });
-    } else if s.settings.is_some() {
+    if s.settings.is_some() {
         toolbar = toolbar.trailing(trailing(None));
     } else if let Some(talk) = s.full_talk() {
         toolbar = toolbar.title(chat::place_name(s, talk)).trailing(trailing(Some(chat::actions(true, k))));
@@ -961,7 +958,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     } else {
         toolbar = toolbar.trailing(trailing(None));
     }
-    if setup.is_none() && (s.settings.is_some() || s.open.is_some() || s.full_talk().is_some()) {
+    if s.settings.is_some() || s.open.is_some() || s.full_talk().is_some() {
         toolbar = toolbar.leading(
             IconButton::new(&glyphs::CHEVRON_LEFT)
                 .variant(IconButtonVariant::GhostMuted)
@@ -988,17 +985,16 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     if s.open.as_ref().is_some_and(|o| o.selected.is_some()) {
         layer.extend(passage::bar(s, &cx.selection_rects(), (cx.window_width(), cx.window_height()), k));
     }
+    if let Some(setup) = s.setup.as_ref().filter(|_| s.fatal.is_none()) {
+        let size = (cx.window_width(), cx.window_height());
+        setup::window(setup, size, cx.is_reduced_motion(), k, &mut layer);
+    }
     manage::overlays(s, k, (sidebar_width, cx.window_height()), glass, &mut layer);
     let slides = s.settings.is_none() && s.open.as_ref().is_some_and(|o| o.slides);
     let main = if slides { slide_in(main) } else { main };
     let ms = Duration::from_millis;
-    let shell = SplitView::new(main);
-    // The first page is only about Hex.
-    let shell = match setup {
-        Some(_) => shell,
-        None => shell.sidebar(&s.sidebar, |s: &mut State| &mut s.sidebar, sidebar(s, k)),
-    };
-    let shell = shell
+    let shell = SplitView::new(main)
+        .sidebar(&s.sidebar, |s: &mut State| &mut s.sidebar, sidebar(s, k))
         .main_min_width(MAIN_MIN)
         .toolbar(toolbar)
         .toolbar_in_panel()

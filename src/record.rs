@@ -407,24 +407,30 @@ impl State {
     }
 }
 
-/// What Meety adds to the menu bar. It also works while the window is closed.
+/// What Meety adds to the menu bar. It also works while the window is closed. Nothing begins behind the setup.
 pub fn menu(recording: bool) -> [MenuItem<State>; 5] {
     let keys = |keys: &str| keys.parse().expect("valid shortcut");
     [
         MenuItem::new("Settings…", |s: &mut State, tx| {
             s.show_window();
-            s.open_settings(tx);
+            if s.setup.is_none() {
+                s.open_settings(tx);
+            }
         })
         .key_equivalent(keys("cmd+,")),
         MenuItem::new("New Meeting", |s: &mut State, tx| {
             s.show_window();
-            s.record(tx);
+            if s.setup.is_none() {
+                s.record(tx);
+            }
         })
         .menu("File")
         .key_equivalent(keys("cmd+n")),
         MenuItem::new("New Notes Without Recording", |s: &mut State, tx| {
             s.show_window();
-            s.take_notes(tx);
+            if s.setup.is_none() {
+                s.take_notes(tx);
+            }
         })
         .menu("File")
         .key_equivalent(keys("cmd+alt+n")),

@@ -54,7 +54,7 @@ const HISTORY_CHARS: usize = 20_000;
 /// About 130,000 tokens; a meeting of six hours.
 const TRANSCRIPT_CHARS: usize = 400_000;
 
-static SEND: Icon = line_icon(
+pub static SEND: Icon = line_icon(
     "send",
     r#"<path d="M8 13V3 M4.3 6.7L8 3L11.7 6.7" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>"#,
 );
