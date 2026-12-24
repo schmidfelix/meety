@@ -1343,10 +1343,7 @@ fn home(s: &State, k: &Rc<Kit>, (width, height): (f32, f32)) -> El {
     let tone =
         (zoned && !s.past_zone).then(|| el().absolute(0.0, 0.0).w_full().h(24.0).fill(tones(k).zone).key("tone"));
     let list = col().key("list").w_full().grow(1.0).min_h(0.0).children(tone).child(k.scroll_bar(list));
-    // In the toolbar, on the axis of the list.
-    let ahead = (zoned && !s.past_zone && s.wide.get())
-        .then(|| axis.column(today::heading(&zone_kit(k, false))).absolute(0.0, -36.0).key("ahead"));
-    let page = col().w_full().h_full().fill(k.c.bg_base).children(ahead);
+    let page = col().w_full().h_full().fill(k.c.bg_base);
     // Without a meeting there is nothing to ask about.
     if s.searching() || empty {
         return page.child(list);

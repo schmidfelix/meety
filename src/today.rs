@@ -104,11 +104,6 @@ pub fn is_shown(s: &State) -> bool {
     s.today.near().next().is_some() && s.at_all()
 }
 
-/// Names what is ahead, as "Meetings" names what has been.
-pub fn heading(k: &Kit) -> El {
-    text("Upcoming").font(HEADING).color(k.c.text_muted).role("heading").key("upcoming")
-}
-
 /// What is still to come, on a surface of its own from edge to edge of the card. The list of what has been begins below.
 pub fn block(s: &State, axis: Axis, k: &Kit) -> Option<El> {
     let today = &s.today;
@@ -160,8 +155,9 @@ pub fn block(s: &State, axis: Axis, k: &Kit) -> Option<El> {
     });
     let later: Vec<El> = ahead.iter().take(if unfolded { shown(ahead_few) } else { 0 }).map(line).collect();
     let (before, after) = if unfolded { (None, more) } else { (more, None) };
-    // With the sidebar gone, the search takes the toolbar, where this stands otherwise (`ui::home`).
-    let head = (!s.wide.get() && !axis.low).then(|| heading(k).mb(4.0));
+    // Names what is ahead, as "Meetings" names what has been.
+    let head = text("Upcoming").font(HEADING).color(k.c.text_muted).role("heading").key("upcoming").mb(10.0);
+    let head = (!axis.low).then_some(head);
     let rows = col()
         .w_full()
         .items_start()
@@ -173,8 +169,8 @@ pub fn block(s: &State, axis: Axis, k: &Kit) -> Option<El> {
         .children(after);
     let zoned = axis
         .column(rows)
-        .pt(2.0)
-        .pb(if axis.low { 8.0 } else { 14.0 })
+        .pt(if axis.low { 2.0 } else { 14.0 })
+        .pb(if axis.low { 8.0 } else { 20.0 })
         .border_sides([0.0, 0.0, 1.0, 0.0], zone.zone_line);
     // Goes on above, for when the list is pulled down past its beginning.
     let above = el().absolute(0.0, -400.0).w_full().h(400.0).fill(zone.zone);
