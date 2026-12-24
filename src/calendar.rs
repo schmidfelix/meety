@@ -253,6 +253,14 @@ unsafe fn convert(e: &EKEvent) -> Option<Event> {
             }
         }
         let url = e.URL().and_then(|u| u.absoluteString());
+        let link = [text(url), text(e.location()), text(e.notes())].iter().find_map(|t| meeting_link(t));
+        // The address that was invited, or else the account of the calendar. One that can't be changed may be a
+        // colleague's, and is named after them.
+        let account = calendar.as_ref().and_then(|c| c.source()).map(|s| s.title().to_string());
+        let own = calendar.as_ref().filter(|c| c.allowsContentModifications());
+        let own = own.map(|c| text(msg_send![&**c, title]));
+        let me = attendees.iter().find(|a| a.is_me).and_then(|a| a.email.clone());
+        let me = me.or_else(|| [account, own].into_iter().flatten().find(|name| is_address(name)));
         Some(Event {
             id,
             series,
@@ -262,7 +270,7 @@ unsafe fn convert(e: &EKEvent) -> Option<Event> {
             all_day: e.isAllDay(),
             canceled: e.status() == EKEventStatus::Canceled,
             attendees,
-            link: [text(url), text(e.location()), text(e.notes())].iter().find_map(|t| meeting_link(t)),
+            link: link.map(|link| as_account(link, me.as_deref())),
             calendar: text(calendar.and_then(|c| msg_send![&c, title])),
             copies: Vec::new(),
         })
@@ -501,6 +509,30 @@ fn is_copy(a: &Event, b: &Event, my_emails: &HashSet<String>) -> bool {
         && title(a) == title(b)
         && !other_guests
         && !other_link
+}
+fn is_address(text: &str) -> bool {
+    text.split_once('@').is_some_and(|(name, host)| !name.is_empty() && host.contains('.'))
+        && !text.contains(char::is_whitespace)
+}
+
+/// Google Meet opens with the first account of the browser unless the link names another one. A number that is in it
+/// already counts the accounts of whoever sent it.
+fn as_account(link: String, me: Option<&str>) -> String {
+    let Some(me) = me.filter(|_| service_of_link(&link) == Some("google meet")) else { return link };
+    let page = link.split('#').next().unwrap_or_default();
+    let (page, query) = page.split_once('?').unwrap_or((page, ""));
+    let mut to = format!("{page}?");
+    for part in query.split('&').filter(|part| !part.is_empty() && !part.starts_with("authuser=")) {
+        to += &format!("{part}&");
+    }
+    to += "authuser=";
+    for b in me.bytes() {
+        match b {
+            b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'.' | b'-' | b'_' | b'@' => to.push(b as char),
+            _ => to += &format!("%{b:02X}"),
+        }
+    }
+    to
 }
 
 fn merge(into: &mut Event, copy: Event, my_emails: &HashSet<String>) {
@@ -1295,6 +1327,25 @@ mod tests {
         let reversed = distinct(events.iter().rev().cloned().collect());
         assert_eq!(format!("{result:?}"), format!("{reversed:?}"), "independent of the order");
         result
+    }
+
+    #[test]
+    fn meet_opens_with_the_account_that_was_invited() {
+        let to = |link: &str, me| as_account(link.into(), me);
+        let me = Some("lena.mueller@nordwind.example");
+        let meet = "https://meet.google.com/abc-defg-hij";
+        let mine = format!("{meet}?authuser=lena.mueller@nordwind.example");
+        assert_eq!(to(meet, me), mine);
+        assert_eq!(to(&format!("{meet}?authuser=2#x"), me), mine, "that was the account of somebody else");
+        assert_eq!(
+            to(&format!("{meet}?hs=1&authuser=0"), Some("a+b&c@d.example")),
+            format!("{meet}?hs=1&authuser=a%2Bb%26c@d.example")
+        );
+        assert_eq!(to(meet, None), meet);
+        let zoom = "https://zoom.us/j/1?pwd=x";
+        assert_eq!(to(zoom, me), zoom);
+        assert!(service_of_link(&mine).is_some(), "it still gets opened");
+        assert!(is_address("a@b.example") && !is_address("Google") && !is_address("Work @ home.example"));
     }
 
     #[test]

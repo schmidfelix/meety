@@ -113,7 +113,7 @@ People choose their names in Meet themselves, so a name can be wrong. Several pe
 
 ### Before a call
 
-One minute before an event with guests or a link to a call, the capsule offers "Join & record", "Join" and "Not now". Joining opens the link in your browser, recording uses the notes and the folder of that event. The same is on the page of the event, and as "Join & record" on the home page from ten minutes before the start. In the settings under "Recording" you can choose five minutes or turn it off.
+One minute before an event with guests or a link to a call, the capsule offers "Join & record", "Join" and "Not now". Joining opens the link in your browser, a Google Meet with the account the invitation went to, recording uses the notes and the folder of that event. The same is on the page of the event, and as "Join & record" on the home page from ten minutes before the start. In the settings under "Recording" you can choose five minutes or turn it off.
 
 - Nothing starts, stops or opens without a click. The reminder makes no sound, never takes the focus, comes once per event, also after a restart or if the event is in several calendars, and goes five minutes after the start.
 - **While something is being recorded**, it says "Next call" without the name, as your screen may be shared. "Join" leaves the recording alone; "Stop, then record the next" ends it, and the next one begins once Hex has transcribed the last.
