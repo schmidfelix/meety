@@ -237,7 +237,7 @@ def morning():
     wait(says('Until you decide, nothing is sent'))
     assert not requests(), 'nothing goes to Claude before the user allows it'
     a.click('first-all')
-    wait(says('Coming up', 'Du hast das Angebot zugesagt.'), 900)
+    wait(says('Upcoming', 'Du hast das Angebot zugesagt.'), 900)
     a.click('Nordwind')
     a.notes('Budget ansprechen')
     until('08:58')
@@ -384,7 +384,7 @@ def evening_and_morning():
     jump(at('08:59', 1) / 1000 - ms() / 1000, asleep=True)
     log('MAC', 'awake')
     wait(asks('Nordwind', 'Join & record'), 15)
-    wait(says('Coming up'), 15)
+    wait(says('Upcoming'), 15)
 
 
 app = []
