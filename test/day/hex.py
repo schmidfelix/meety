@@ -60,7 +60,7 @@ def stop(s, id):
 
 def command(s, args):
     option = lambda name: next((a.split('=', 1)[1] for a in args if a.startswith(name + '=')), None)
-    if args[0] != 'status' and args[:2] != ['settings', 'get']:
+    if args[0] != 'status' and args[:2] not in (['settings', 'get'], ['settings', 'list']):
         log('HEX', ' '.join(args))
     if args[:2] == ['meetings', 'record']:
         return record(s, option('--title'))
@@ -73,8 +73,11 @@ def command(s, args):
         return dict(status='done', changed=True)
     if args[:2] == ['settings', 'get']:
         return dict(status='settings', settings=[{'value': s['settings'].get(args[2], False)}])
+    if args[:2] == ['settings', 'list']:
+        return dict(status='settings', settings=[
+            dict(key=k, value=v, available=True, writable=True) for k, v in s['settings'].items()])
     if args[:2] == ['settings', 'set']:
-        s['settings'][args[2]] = args[3] == 'true'
+        s['settings'][args[2]] = {'true': True, 'false': False}.get(args[3], args[3])
         return dict(status='done')
     if args[0] == 'status':
         state = next((k for k in ('recording', 'transcribing') if s[k]), None)

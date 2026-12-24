@@ -200,7 +200,8 @@ def set_up():
     # A Wednesday.
     jump(datetime.datetime(2027, 1, 13, 7, 10).timestamp() - time.time(), asleep=True)
     settings = {'meetings.calendar.connected': True, 'meetings.calendar.remind': True,
-                'meetings.show_recording_indicator': True}
+                'meetings.show_recording_indicator': True, 'meetings.enabled': False, 'meetings.retention': None,
+                'meetings.audio_retention': None, 'labs.meeting_microphone_mute': False}
     write(STATE, dict(recording=None, transcribing=None, said=0, muted=False, talk=True, takes=60, settings=settings))
     in_call(False)
     with open(DIR + '/login', 'w') as f:
@@ -220,6 +221,15 @@ def set_up():
 
 def morning():
     a = app[0]
+    wait(says('Welcome to Meety', 'Record meetings'))
+    before = json.load(open(STATE))['settings']
+    assert before['meetings.show_recording_indicator'] and before['meetings.calendar.remind'], 'nobody has agreed yet'
+    a.click('setup-apply')
+    wait(says('All set'))
+    after = json.load(open(STATE))['settings']
+    assert after['meetings.enabled'] and after['meetings.retention'] == 'forever'
+    assert not after['meetings.show_recording_indicator'] and not after['meetings.calendar.remind']
+    a.click('setup-leave')
     wait(says('Until you decide, nothing is sent'))
     assert not requests(), 'nothing goes to Claude before the user allows it'
     a.click('first-all')
