@@ -53,7 +53,7 @@ With nix-darwin and `homebrew.onActivation.cleanup = "zap"`, declare the tap and
 ## First steps
 
 1. Open Hex once, sign in to Claude Code, and only then start Meety.
-2. Meety looks at the settings of Hex and shows which ones it would change for you, each from what to what and why: record meetings, keep transcripts, tell voices apart, the switch behind "Leave me out", and Hex's own indicator and reminder off. Untick what should stay and click "Set up Hex", or "Leave Hex as it is". Nothing in Hex changes before that. "Check" in the settings under "Recording" opens the page again.
+2. A window says in two pages what Meety does and what goes to Claude; "Skip" passes over them. On the third, Meety looks at the settings of Hex and shows which ones it would change for you, each from what to what and why: record meetings, keep transcripts, tell voices apart, the switch behind "Leave me out", and Hex's own indicator and reminder off. Untick what should stay and click "Set up Hex", or "Leave Hex as it is". Nothing in Hex changes before that. In the settings under "Recording", "Check" opens this page again and "Show" all three.
 3. Meety imports the meetings Hex still has and asks once whether to summarize them, which sends their transcripts to Anthropic: "Summarize" does all of them, newest first, "Only new ones" those from then on. A meeting or folder you set to "Never send to Claude" before you answer stays out.
 4. Click "Connect calendar" if you want titles, guests and the next events from your calendar.
 5. Open the settings (⌘,) and write a few lines about yourself: name, role, company, names that are often misspelled.
@@ -428,7 +428,7 @@ Real meeting content does not belong in the repository, not even as a screenshot
 - `src/call.rs`: the reminder before a call, joining and recording it
 - `src/ready.rs`: "Summary ready" after a call
 - `src/login.rs`: opening Meety at login, in the background. With `MEETY_TEST_LOGIN`, a debug build reads and writes "on", "off" or "denied" in that file; it never touches the real login items
-- `src/setup.rs`: the first page of a new installation, which sets up Hex after a click
+- `src/setup.rs`: the window of the first start, which sets up Hex after a click; `src/intro.rs` has its first two pages and their pictures
 - `src/takeover.rs`: the settings of Hex that Meety changes by itself, and putting them back
 - `src/hotkey.rs`: the shortcut that marks a moment from any app, registered only while Hex records
 - `src/moment.rs`: moments marked during the recording, as lines in the notes. `live_marked` in `src/jobs.rs` checks them with the real AI, only on request

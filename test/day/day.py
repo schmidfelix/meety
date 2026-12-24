@@ -221,7 +221,11 @@ def set_up():
 
 def morning():
     a = app[0]
-    wait(says('Welcome to Meety', 'Record meetings'))
+    wait(says('Welcome to Meety', 'Hex records your calls'))
+    a.click('setup-next')
+    wait(says('Notes you can check', 'only once you agree'))
+    a.click('setup-next')
+    wait(says('Set up Hex', 'Record meetings'))
     before = json.load(open(STATE))['settings']
     assert before['meetings.show_recording_indicator'] and before['meetings.calendar.remind'], 'nobody has agreed yet'
     a.click('setup-apply')
