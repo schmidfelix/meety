@@ -203,11 +203,16 @@ pub fn sync(conn: &Connection, hex: &Hex) -> Result<(i64, Who)> {
     settle(conn, hex, calendar::access() == Access::Granted)
 }
 
+/// Meety itself is able to remind.
+pub fn can_remind(conn: &Connection, granted: bool) -> Result<bool> {
+    Ok(granted && lead(db::setting(conn, LEAD)?.as_deref()) > 0 && hud::is_on(conn)?)
+}
+
 fn settle(conn: &Connection, hex: &Hex, granted: bool) -> Result<(i64, Who)> {
     let _one = ONE_AT_A_TIME.lock();
     let (minutes, overlay) = (lead(db::setting(conn, LEAD)?.as_deref()), hud::is_on(conn)?);
     // Only while Meety is able to remind, or nobody would.
-    let done = take_over(conn, hex, &REMINDER, minutes > 0 && granted && overlay);
+    let done = take_over(conn, hex, &REMINDER, can_remind(conn, granted)?);
     let who = match done {
         _ if !granted => Who::NoAccess,
         _ if !overlay => Who::NoOverlay,
@@ -361,15 +366,18 @@ impl State {
 
     /// The capsule stays, and offers to record as soon as Hex can.
     pub fn open_hex(&mut self, _: &Event, tx: &mut Tx) {
+        if let Err(e) = self.launch_hex() {
+            self.record.hud.failed(&e);
+            self.failed(e, tx);
+        }
+    }
+
+    pub fn launch_hex(&self) -> std::result::Result<(), String> {
         let cli = self.back.as_ref().and_then(|b| b.hex.cli()).and_then(|cli| cli.canonicalize().ok());
         let app =
             cli.and_then(|cli| cli.ancestors().find(|p| p.extension() == Some("app".as_ref())).map(Path::to_owned));
         let app = app.unwrap_or_else(|| "/Applications/Hex.app".into());
-        if let Err(e) = steps::open_outside(&app.to_string_lossy()) {
-            let e = format!("Hex could not be opened: {e}");
-            self.record.hud.failed(&e);
-            self.failed(e, tx);
-        }
+        steps::open_outside(&app.to_string_lossy()).map_err(|e| format!("Hex could not be opened: {e}"))
     }
 
     pub fn dismiss_call(&mut self, event: &Event) {

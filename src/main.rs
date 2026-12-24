@@ -43,6 +43,7 @@ mod record;
 mod reply_mail;
 mod search;
 mod settings;
+mod setup;
 mod spelling;
 mod steps;
 mod suggest;
@@ -167,6 +168,7 @@ fn main() {
         let Some((requests, changed)) = channels.take() else { return };
         handle.update(|s: &mut ui::State, _| {
             s.sync_hex();
+            s.look_at_hex();
             s.check_login();
         });
         let (app, dir) = (handle.clone(), data_dir.clone());
@@ -252,6 +254,7 @@ fn main() {
         .on_visibility(|s, visible, tx| {
             if visible {
                 s.check_hex();
+                s.look_at_hex();
                 s.check_login();
                 s.record_tick(tx);
                 s.listen_tick(tx);

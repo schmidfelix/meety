@@ -13,6 +13,7 @@ use crate::call;
 use crate::db;
 use crate::hud;
 use crate::live::{self, Hex};
+use crate::setup;
 use crate::ui::{BODY, State, card};
 
 #[derive(Debug, PartialEq)]
@@ -53,19 +54,24 @@ pub const MUTE: Change = Change {
     what: "Mute the microphone while recording",
     why: "Turned on under Labs, for “Leave me out”.",
 };
-const ALL: [&Change; 3] = [&INDICATOR, &REMINDER, &MUTE];
+pub const ALL: [&Change; 3] = [&INDICATOR, &REMINDER, &MUTE];
 
 /// Held from reading what the user wants until Hex has it.
 pub static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
 
-/// Changes it in Hex once and remembers how it was, or puts it back.
-pub fn take_over(conn: &Connection, hex: &Hex, change: &Change, on: bool) -> Result<(), String> {
-    // A copy for trying things out must not touch the settings of the real Hex.
+/// A copy for trying things out must not touch the settings of the real Hex.
+pub fn is_trial() -> bool {
     let set = |name| std::env::var_os(name).is_some();
-    if set("MEETY_DATA_DIR") && !set("MEETY_HEX_DIR") {
+    set("MEETY_DATA_DIR") && !set("MEETY_HEX_DIR")
+}
+
+/// Changes it in Hex once and remembers how it was, or puts it back. Nothing before the user has agreed to it on the
+/// first page.
+pub fn take_over(conn: &Connection, hex: &Hex, change: &Change, on: bool) -> Result<(), String> {
+    let text = |e: Box<dyn std::error::Error + Send + Sync>| e.to_string();
+    if is_trial() || setup::is_waiting(conn).map_err(text)? {
         return Ok(());
     }
-    let text = |e: Box<dyn std::error::Error + Send + Sync>| e.to_string();
     let Change { key, note, to, .. } = *change;
     match (on, db::setting(conn, note).map_err(text)?) {
         (true, before) if before.as_deref().is_none_or(|b| b == "trying") => {

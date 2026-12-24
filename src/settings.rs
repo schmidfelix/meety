@@ -24,6 +24,7 @@ use crate::meet::{self, Meet};
 use crate::notice;
 use crate::questions::{self, Editing};
 use crate::record::RECORD;
+use crate::setup;
 use crate::steps;
 use crate::takeover;
 use crate::ui::{BODY, State, TITLE, card, card_row, row_kit, row_label, scroller};
@@ -574,6 +575,10 @@ pub fn page(s: &State, settings: &Settings, sidebar: bool, k: &Rc<Kit>, layer: &
             meet::setting(&settings.meet, s.back.as_ref().map(|b| b.dir.as_path()), k),
         ]
         .into_iter()
+        .chain({
+            let (words, button) = setup::setting(k);
+            [heading("Hex setup"), line(words, Some(button))]
+        })
         .chain(takeover::setting(s, k).into_iter().flat_map(|changed| [heading("Changed in Hex"), changed]))
         .collect(),
         Area::Calendar => {

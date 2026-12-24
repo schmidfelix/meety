@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, Transaction, TransactionBehavior, params};
 
-use crate::{ai, first, gate, language, spelling, summary, trash};
+use crate::{ai, first, gate, language, setup, spelling, summary, trash};
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
@@ -539,9 +539,13 @@ pub fn open(data_dir: &Path) -> Result<Connection> {
     open_or_create(data_dir, |_| Ok(()))
 }
 
-/// The same for the first one when Meety starts: a database that is new gets the question before the first summary.
+/// The same for the first one when Meety starts: a database that is new gets the setup of Hex and the question before
+/// the first summary.
 pub fn open_new(data_dir: &Path) -> Result<Connection> {
-    open_or_create(data_dir, first::ask_later)
+    open_or_create(data_dir, |conn| {
+        first::ask_later(conn)?;
+        setup::ask_later(conn)
+    })
 }
 
 fn open_or_create(data_dir: &Path, created: fn(&Connection) -> Result<()>) -> Result<Connection> {
