@@ -1275,7 +1275,9 @@ fn home(s: &State, k: &Rc<Kit>, (width, height): (f32, f32)) -> El {
                     0 if axis.low => 6.0,
                     0 if zoned => 11.0,
                     0 => 20.0,
-                    _ => 12.0,
+                    // The days stand apart, more than their meetings do.
+                    _ if axis.low => 20.0,
+                    _ => 32.0,
                 };
                 text(label.to_owned()).font(kit.ty.ui_medium).color(kit.c.text_muted).pt(above).pb(2.0).role("heading")
             };
