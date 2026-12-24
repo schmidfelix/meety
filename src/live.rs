@@ -7,6 +7,7 @@ use std::io::{Read, Seek, SeekFrom};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
@@ -15,6 +16,9 @@ use serde_json::Value;
 
 use crate::db::{self, Result, Segment, Transcript};
 use crate::{ai, calendar, ending, gate, hex, summary, trash};
+
+/// The setting with the `hex` the user chose.
+pub const CHOSEN: &str = "hex_cli";
 
 pub const NOT_RUNNING: &str = "Hex is not running. Open Hex and try again.";
 
@@ -173,8 +177,9 @@ pub struct Hex {
 
 #[derive(Clone)]
 pub enum Cli {
-    /// The one of the Hex on this Mac, looked up for every call as it may be installed while Meety runs.
-    Installed,
+    /// The one of the Hex on this Mac, looked up for every call as it may be installed while Meety runs. First the one
+    /// the user chose, if any; all copies share it.
+    Installed(Arc<Mutex<Option<PathBuf>>>),
     /// Only for trying things out. `None`: as if there was no Hex.
     Instead(Option<PathBuf>),
 }
@@ -182,24 +187,40 @@ pub enum Cli {
 impl Hex {
     /// With a folder that is not Hex's own (`MEETY_HEX_DIR`), the real Hex is out of reach, so that trying things out
     /// never records anything. `MEETY_HEX_CLI` then names a stand-in, only in debug builds.
-    pub fn new(dir: &Path) -> Self {
+    pub fn new(dir: &Path, chosen: Option<PathBuf>) -> Self {
         let set = |name| std::env::var_os(name).map(PathBuf::from);
         let cli = if set("MEETY_HEX_DIR").is_some() {
             Cli::Instead(set("MEETY_HEX_CLI").filter(|_| cfg!(debug_assertions)))
         } else {
-            Cli::Installed
+            Cli::Installed(Arc::new(Mutex::new(chosen)))
         };
         Hex { dir: dir.to_owned(), cli }
     }
 
     pub fn cli(&self) -> Option<PathBuf> {
         match &self.cli {
-            Cli::Installed => {
+            Cli::Installed(chosen) => {
+                let chosen = chosen.lock().unwrap().clone().filter(|p| p.is_file());
                 let app = PathBuf::from("/Applications/Hex.app/Contents/MacOS/hex");
-                ai::find_cli("hex").or(Some(app).filter(|p| p.is_file()))
+                chosen.or_else(|| ai::find_cli("hex")).or(Some(app).filter(|p| p.is_file()))
             }
             Cli::Instead(cli) => cli.clone(),
         }
+    }
+
+    /// From now on this one, an app or the command itself, if it is Hex. Returns the command, to be remembered.
+    pub fn choose(&self, picked: &Path) -> std::result::Result<PathBuf, String> {
+        let is_app = picked.extension() == Some("app".as_ref());
+        let cli = if is_app { picked.join("Contents/MacOS/hex") } else { picked.to_owned() };
+        let says = run(Command::new(&cli).arg("--version"));
+        if !says.is_ok_and(|(status, output)| status.success() && output.starts_with(b"hex ")) {
+            let name = picked.file_name().unwrap_or_default().to_string_lossy();
+            return Err(format!("“{name}” is not Hex. Choose Hex.app, or the hex command."));
+        }
+        if let Cli::Installed(chosen) = &self.cli {
+            *chosen.lock().unwrap() = Some(cli.clone());
+        }
+        Ok(cli)
     }
 
     /// Starts a recording and returns its id. `None`: Hex is still at it, the id then comes from `watch`.
@@ -974,6 +995,32 @@ pub mod tests {
         fs::set_permissions(&cli, fs::Permissions::from_mode(0o755)).unwrap();
         fs::create_dir(root.join("meetings")).unwrap();
         Hex { dir: root.join("meetings"), cli: Cli::Instead(Some(cli)) }
+    }
+
+    #[test]
+    fn takes_the_hex_that_was_chosen_and_nothing_else() {
+        let fake = fake("live-choose");
+        let cli = fake.cli().unwrap();
+        let hex = Hex { cli: Cli::Installed(Arc::default()), ..fake.clone() };
+        let copy = hex.clone();
+        answer(&fake, 0, "something else 1.0");
+        assert!(hex.choose(&cli).unwrap_err().contains("is not Hex"));
+        assert!(hex.choose(Path::new("/nowhere/Hex.app")).is_err());
+        assert_ne!(copy.cli(), Some(cli.clone()));
+        answer(&fake, 0, "hex 1.0");
+        assert_eq!(hex.choose(&cli), Ok(cli.clone()));
+        assert_eq!(copy.cli(), Some(cli.clone()), "the reminders and the recorder use it, too");
+        // The app stands for the command in it.
+        let app = cli.with_file_name("My Hex.app");
+        let inner = app.join("Contents/MacOS/hex");
+        fs::create_dir_all(inner.parent().unwrap()).unwrap();
+        fs::write(inner.with_file_name("reply"), "hex 1.0").unwrap();
+        fs::write(inner.with_file_name("code"), "0").unwrap();
+        fs::copy(&cli, &inner).unwrap();
+        assert_eq!(hex.choose(&app), Ok(inner.clone()));
+        // Gone again: back to looking for it.
+        fs::remove_dir_all(&app).unwrap();
+        assert_ne!(hex.cli(), Some(inner));
     }
 
     pub fn answer(hex: &Hex, code: i32, reply: &str) {

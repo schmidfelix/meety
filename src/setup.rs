@@ -124,6 +124,8 @@ pub struct Setup {
     number: u64,
     busy: bool,
     applied: bool,
+    /// Why what was chosen as Hex is not taken.
+    refused: Option<String>,
 }
 
 impl Setup {
@@ -145,6 +147,7 @@ impl Setup {
             number: 0,
             busy: false,
             applied: false,
+            refused: None,
         }
     }
 
@@ -378,6 +381,16 @@ impl State {
         tx.announce(format!("Step {} of {}. {}", step + 1, HEX + 1, title(setup)), LiveRegion::Polite);
     }
 
+    /// Says in the window what became of the choice, as a message would cover the buttons. `Err`: there is no window.
+    pub fn chose_hex(&mut self, refused: Option<String>, tx: &mut Tx) -> std::result::Result<(), String> {
+        let Some(setup) = self.setup.as_mut().filter(|s| s.shows) else { return refused.map_or(Ok(()), Err) };
+        if let Some(e) = &refused {
+            tx.announce(e.clone(), LiveRegion::Polite);
+        }
+        setup.refused = refused;
+        Ok(())
+    }
+
     /// Reads what Hex has, and goes on by itself until there is something to show.
     pub fn look_at_hex(&mut self) {
         self.look_after(Duration::ZERO);
@@ -454,7 +467,9 @@ impl State {
             |s, (), _| s.sync_hex(),
         );
         if declined {
-            self.hint("Hex stays as it is. The setup is in the settings, under “Recording”.", tx);
+            let gone = matches!(setup.look, Look::Missing);
+            let stays = if gone { "" } else { "Hex stays as it is. " };
+            self.hint(&format!("{stays}The setup of Hex is in the settings, under “Recording”."), tx);
         }
     }
 }
@@ -495,9 +510,9 @@ fn words(setup: &Setup) -> (&'static str, String) {
     match &setup.look {
         Look::Looking => (hello, "Looking at how Hex is set up…".into()),
         Look::Missing => (
-            hello,
-            "Meety needs Hex, the app that records and transcribes your meetings. Get it and open it once. Meety goes on \
-             by itself as soon as Hex is there."
+            "Hex wasn’t found",
+            "Meety needs Hex, the app that records and transcribes your meetings. Get it and open it once, and Meety \
+             goes on by itself. If Hex is already on this Mac, choose where it is."
                 .into(),
         ),
         Look::Closed(e) if e == NOT_RUNNING => (
@@ -624,7 +639,12 @@ fn hex_page(setup: &Setup, full: bool, k: &Rc<Kit>) -> El {
         }
         _ => None,
     };
-    let words = col().w_full().gap(6.0).items_start().child(title).child(body);
+    let missing = matches!(setup.look, Look::Missing);
+    let figure = missing.then(|| icon(&FIGURE, 41.0).mb(8.0).a11y_hidden());
+    let refused = setup.refused.as_ref().filter(|_| missing);
+    let refused = refused.map(|e| text(e.clone()).font(k.ty.ui).color(k.c.danger.fg).wrap_anywhere().mt(8.0));
+    let refused = refused.map(|e| e.key("setup-refused"));
+    let words = col().w_full().gap(6.0).items_start().children(figure).child(title).child(body).children(refused);
     let page = col().w_full().px(edge(full)).pt(if full { 44.0 } else { 30.0 }).pb(20.0);
     let page = page.child(words).children(list).children(folder);
     col().child(k.scroll_bar(scrolls("setup".into()).child(page)))
@@ -691,9 +711,9 @@ fn buttons(setup: &Setup, k: &Kit) -> Vec<El> {
     match &setup.look {
         Look::Looking => vec![without],
         Look::Missing => {
-            // The page behind has the same.
-            let [get, check] = hex_buttons(true, k);
-            vec![get.key("setup-get"), check.key("setup-check"), without]
+            // The page behind has the same. This one checks again by itself.
+            let [get, choose, _] = hex_buttons(true, k);
+            vec![get.key("setup-get"), choose.key("setup-choose"), without]
         }
         Look::Closed(_) => {
             let open = button("Open Hex", "setup-open", ButtonVariant::Contrast);
@@ -1084,7 +1104,7 @@ echo ']}'
         rt.update(|s, _| s.look_at_hex());
         wait(&mut rt, |s| matches!(s.setup.as_ref().unwrap().look, Look::Missing));
         tap(&mut rt, "setup-skip");
-        assert!(rt.find("setup-get").is_some());
+        assert!(rt.find("setup-get").is_some() && rt.find("setup-choose").is_some());
         rt.state.back.as_mut().unwrap().hex.cli = cli;
         wait(&mut rt, |s| matches!(s.setup.as_ref().unwrap().look, Look::Closed(_)));
         assert!(rt.find("setup-open").is_some() && rt.find("setup-get").is_none());

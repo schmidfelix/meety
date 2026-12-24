@@ -128,6 +128,8 @@ fn main() {
     let (wanted, requests) = channel();
     let (today, changed) = channel();
     let mut channels = Some((requests, changed));
+    let chosen = db::open(&data_dir).ok().and_then(|conn| db::setting(&conn, live::CHOSEN).ok().flatten());
+    let hex = live::Hex::new(&hex_dir, chosen.map(Into::into));
     let store = db::open(&data_dir).ok().map(Store::start);
     if let Some(store) = &store {
         // Deleted right before the last quit; there is no undo anymore.
@@ -146,7 +148,7 @@ fn main() {
         wanted,
         today,
         dir: data_dir.clone(),
-        hex: live::Hex::new(&hex_dir),
+        hex: hex.clone(),
         ask: Arc::new(jobs::ask_claude),
         planner: Arc::new(calendar::Planner::current()),
     });
@@ -209,17 +211,17 @@ fn main() {
             }),
             Err(e) => eprintln!("Cannot suggest actions: {e}"),
         });
-        let (app, dir, hex) = (handle.clone(), data_dir.clone(), live::Hex::new(&hex_dir));
+        let (app, dir, watched) = (handle.clone(), data_dir.clone(), hex.clone());
         std::thread::spawn(move || match db::open(&dir) {
             Ok(conn) => {
                 let synced = || app.update(|s: &mut ui::State, _| s.sync_hex());
-                call::watch(&conn, &hex, synced, |due, trouble| {
+                call::watch(&conn, &watched, synced, |due, trouble| {
                     app.update(move |s: &mut ui::State, _| s.remind(due, trouble));
                 })
             }
             Err(e) => eprintln!("Cannot remind of calls: {e}"),
         });
-        let (app, recorder) = (handle.clone(), live::Hex::new(&hex_dir));
+        let (app, recorder) = (handle.clone(), hex.clone());
         std::thread::spawn(move || {
             live::watch(recorder, |event| app.update(move |s: &mut ui::State, tx| s.recorded(event, tx)))
         });

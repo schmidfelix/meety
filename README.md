@@ -52,7 +52,7 @@ With nix-darwin and `homebrew.onActivation.cleanup = "zap"`, declare the tap and
 
 ## First steps
 
-1. Open Hex once, sign in to Claude Code, and only then start Meety.
+1. Open Hex once, sign in to Claude Code, and only then start Meety. If Meety can't find Hex, it says so: "Get Hex" opens its website, and "Choose…" takes a Hex.app or `hex` command from another place.
 2. A window says in two pages what Meety does and what goes to Claude; "Skip" passes over them. On the third, Meety looks at the settings of Hex and shows which ones it would change for you, each from what to what and why: record meetings, keep transcripts, tell voices apart, the switch behind "Leave me out", and Hex's own indicator and reminder off. Untick what should stay and click "Set up Hex", or "Leave Hex as it is". Nothing in Hex changes before that. In the settings under "Recording", "Check" opens this page again and "Show" all three.
 3. Meety imports the meetings Hex still has and asks once whether to summarize them, which sends their transcripts to Anthropic: "Summarize" does all of them, newest first, "Only new ones" those from then on. A meeting or folder you set to "Never send to Claude" before you answer stays out.
 4. Click "Connect calendar" if you want titles, guests and the next events from your calendar.

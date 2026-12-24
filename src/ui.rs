@@ -11,8 +11,8 @@ use std::time::Duration;
 
 use rune::tok::{Family, TextStyle};
 use rune::{
-    Anim, AppHandle, AppSpec, Color, Curve, Cx, Easing, El, GrowthSpec, Key, KeyEvent, Latest, ScrollSpec, Shadow,
-    Spring, SystemMaterial, TextEdit, Transition, Tx, col, el, hex, icon, row, text,
+    Anim, AppHandle, AppSpec, Color, Curve, Cx, Easing, El, FileDialogOptions, GrowthSpec, Key, KeyEvent, Latest,
+    ScrollSpec, Shadow, Spring, SystemMaterial, TextEdit, Transition, Tx, col, el, hex, icon, row, text,
 };
 use rune_kit::shell::{
     self, PaneMotion, PaneState, Sidebar, SidebarPeek, SidebarRow, SidebarToggle, SplitView, Toolbar,
@@ -611,6 +611,26 @@ impl State {
 
     pub fn check_hex(&mut self) {
         self.no_hex = self.back.as_ref().is_some_and(|b| b.hex.cli().is_none());
+    }
+
+    /// Asks the chosen file whether it is Hex, which can take a moment.
+    fn choose_hex(&mut self, picked: PathBuf) {
+        let Some(back) = &self.back else { return };
+        let (app, hex, dir) = (back.app.clone(), back.hex.clone(), back.dir.clone());
+        std::thread::spawn(move || {
+            let chosen = hex.choose(&picked).and_then(|cli| {
+                let save = |conn| db::set_setting(&conn, live::CHOSEN, Some(&cli.to_string_lossy()));
+                db::open(&dir).and_then(save).map_err(|e| format!("The choice could not be saved: {e}"))
+            });
+            app.update(move |s: &mut State, tx: &mut Tx| {
+                if let Err(e) = s.chose_hex(chosen.err(), tx) {
+                    s.failed(e, tx);
+                }
+                tx.instant();
+                s.check_hex();
+                s.look_at_hex();
+            });
+        });
     }
 
     pub fn load_transcript(&mut self, tx: &mut Tx) {
@@ -1359,7 +1379,7 @@ fn ask(s: &State, empty: bool, k: &Kit) -> Option<El> {
         return None;
     }
     let no_hex = || {
-        let line = text("Meety needs Hex to record").font(k.ty.ui).color(k.c.text_muted).grow(1.0);
+        let line = text("Meety needs Hex to record").font(k.ty.ui).color(k.c.text_muted).wrap().grow(1.0).min_w(0.0);
         row().w_full().gap(8.0).pt(10.0).center_y().child(line).children(hex_buttons(false, k)).key("no-hex")
     };
     first::question(s, k)
@@ -1393,7 +1413,7 @@ fn first_steps(s: &State, axis: Axis, k: &Kit) -> El {
 }
 
 /// `alone` on the first page, where getting Hex is all there is to do.
-pub fn hex_buttons(alone: bool, k: &Kit) -> [El; 2] {
+pub fn hex_buttons(alone: bool, k: &Kit) -> [El; 3] {
     let button = |label: &str, key: &str| {
         let (variant, size) = match (alone, key) {
             (true, "get-hex") => (ButtonVariant::Contrast, ControlSize::Regular),
@@ -1407,6 +1427,18 @@ pub fn hex_buttons(alone: bool, k: &Kit) -> [El; 2] {
             if let Err(e) = steps::open_outside("https://anoma.ly/hex") {
                 s.failed(format!("https://anoma.ly/hex can’t be opened: {e}"), tx);
             }
+        }),
+        button("Choose…", "choose-hex").label("Choose Hex on this Mac").on_press(|_: &mut State, tx: &mut Tx| {
+            let options = FileDialogOptions {
+                title: "Choose Hex".into(),
+                message: Some("Choose Hex.app, or the hex command.".into()),
+                ..FileDialogOptions::new()
+            };
+            tx.open_file(options, |s: &mut State, picked, tx| match picked {
+                Ok(Some(path)) => s.choose_hex(path),
+                Ok(None) => {}
+                Err(e) => s.failed(e.to_string(), tx),
+            });
         }),
         button("Check again", "check-hex").on_press(|s: &mut State, tx: &mut Tx| {
             tx.instant();
@@ -1756,7 +1788,7 @@ pub mod tests {
         let mut rt = app.headless_runtime((1080.0, 720.0), Env { system_dark: false, scale: 1.0 });
         rt.update(|s, tx| s.imported(None, Access::NotAsked, false, vec![], tx));
         rt.frame(0.0);
-        assert!(["get-hex", "check-hex"].iter().all(|key| rt.find(key).is_some()));
+        assert!(["get-hex", "choose-hex", "check-hex"].iter().all(|key| rt.find(key).is_some()));
         assert!(rt.find("connect-calendar").is_none(), "one step at a time");
         // Installed in the meantime.
         rt.state.back.as_mut().unwrap().hex.cli = live::Cli::Instead(Some("/hex".into()));
