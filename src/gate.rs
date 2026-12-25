@@ -1,4 +1,4 @@
-//! Meetings and folders without AI, and the only way to Claude for everything else.
+//! Meetings and folders without AI, and the only way to an AI for everything else.
 //!
 //! The table `no_ai` is what counts, for meetings as well as for recordings and notes that are none yet: by id, so it
 //! holds whatever happens to the rest. A meeting stays in there when it leaves a folder without AI or the folder is
@@ -23,11 +23,11 @@ use crate::manage::{Note, Place};
 use crate::ui::{BODY, State};
 use crate::{ai, calendar, filing, live};
 
-pub const OFF: &str = "This meeting is not sent to Claude.";
-const EARLIER: &str = "An earlier meeting this is about is not sent to Claude.";
+pub const OFF: &str = "This meeting is not sent to the AI.";
+const EARLIER: &str = "An earlier meeting this is about is not sent to the AI.";
 /// The user has chosen another AI meanwhile. The one that was at work gets nothing more.
 pub const SWITCHED: &str = "Another AI was chosen while this one was at work. Please try again.";
-const CHANGED: &str = "A meeting was excluded from Claude while it was at work, so the answer was dropped. Please try \
+const CHANGED: &str = "A meeting was excluded from the AI while it was at work, so the answer was dropped. Please try \
     again.";
 
 /// How often a running call looks whether AI has been turned off meanwhile.
@@ -203,7 +203,7 @@ pub fn set_meeting(conn: &Connection, id: &str, off: bool) -> Result<()> {
     let sql = format!("SELECT name FROM folders WHERE no_ai AND id = (SELECT folder FROM ({}) WHERE id = ?1)", filed());
     let folder: Option<String> = tx.query_row(&sql, [id], |r| r.get(0)).optional()?;
     if let (Some(name), false) = (folder, off) {
-        return Err(format!("Nothing in “{name}” is sent to Claude.").into());
+        return Err(format!("Nothing in “{name}” is sent to the AI.").into());
     }
     match off {
         true => tx.execute("INSERT OR REPLACE INTO no_ai VALUES (?1, 0)", [id])?,
@@ -298,7 +298,7 @@ impl State {
         }
     }
 
-    /// Out at once. Back in only after a question, as Claude then gets right away what is missing.
+    /// Out at once. Back in only after a question, as the AI then gets right away what is missing.
     fn exclude(&mut self, what: What, at: (f32, f32), tx: &mut Tx) {
         self.dismiss();
         tx.instant();
@@ -306,7 +306,7 @@ impl State {
             self.manage.allowing = Some((what, at));
             return;
         }
-        let text = "No longer sent to Claude. What was sent before can’t be taken back.".into();
+        let text = "No longer sent to the AI. What was sent before can’t be taken back.".into();
         self.note(Note { text, undo: None, instead: None, next: None, until: 0.0 }, tx);
         self.set(what, true);
     }
@@ -336,7 +336,7 @@ pub static SIGN: Icon = line_icon(
 
 /// The quiet sign for it.
 pub fn sign(k: &Kit) -> El {
-    icon(&SIGN, 14.0).color(k.c.icon_muted).label("Not sent to Claude").help("Not sent to Claude")
+    icon(&SIGN, 14.0).color(k.c.icon_muted).label("Not sent to the AI").help("Not sent to the AI")
 }
 
 /// In the line below the title.
@@ -346,7 +346,7 @@ pub fn sign_of(s: &State, page: &str, k: &Kit) -> Option<El> {
 
 /// In a menu; `at` is where the question opens.
 pub fn menu_item(s: &State, what: What, at: (f32, f32)) -> MenuItem {
-    let mut item = MenuItem::new("Never send to Claude").checked(s.is_excluded(&what));
+    let mut item = MenuItem::new("Never send to the AI").checked(s.is_excluded(&what));
     let mut locked = None;
     if let What::Page(id) = &what {
         (item, locked) = (item.icon(&SIGN), s.locked_by(id));
@@ -362,7 +362,7 @@ pub fn menu_item(s: &State, what: What, at: (f32, f32)) -> MenuItem {
 
 /// In the place of the field for questions.
 pub fn instead_of_chat(s: &State, k: &Kit) -> El {
-    let what = if s.open.is_some() { "Not sent to Claude" } else { "Nothing in this folder is sent to Claude" };
+    let what = if s.open.is_some() { "Not sent to the AI" } else { "Nothing in this folder is sent to the AI" };
     let line = |line: String| text(line).font(BODY).color(k.c.text_muted).wrap();
     let lines = col()
         .shrink()
@@ -394,12 +394,12 @@ pub fn instead_of_chat(s: &State, k: &Kit) -> El {
 pub fn allow_view(s: &State, (what, (x, y)): &(What, (f32, f32)), k: &Kit, glass: bool, layer: &mut Vec<El>) {
     let (title, about) = match what {
         What::Page(_) => (
-            "Send this meeting to Claude again?".to_owned(),
+            "Send this meeting to the AI again?".to_owned(),
             "Meety then does what is missing right away. For a summary it sends the transcript and your notes, and it may \
              suggest a folder and next steps.",
         ),
         What::Folder(id) => (
-            format!("Send “{}” to Claude again?", s.folder(Some(*id)).map_or("", |f| &f.name)),
+            format!("Send “{}” to the AI again?", s.folder(Some(*id)).map_or("", |f| &f.name)),
             "Meety then does what is missing right away: it sends the transcripts and notes of all meetings in this folder \
              without a summary. Meetings you excluded one by one stay out.",
         ),
@@ -416,7 +416,7 @@ pub fn allow_view(s: &State, (what, (x, y)): &(What, (f32, f32)), k: &Kit, glass
     };
     let no = Button::new("Cancel").variant(ButtonVariant::Ghost).on_press(close).build(k);
     let line = |t: String| text(t).font(k.ty.ui).wrap().px(10.0);
-    detail::popover("allow-ai", "Send to Claude again", k, glass)
+    detail::popover("allow-ai", "Send to the AI again", k, glass)
         .on_close_tx(close)
         .at(*x, *y)
         .placement(if let What::Page(_) = what { Placement::BottomEnd } else { Placement::BottomStart })
@@ -511,9 +511,9 @@ mod tests {
         chat::answer(conn, (dir, hex), (id, id + 1), ask, &AtomicBool::new(false), |_, _| {}).unwrap()
     }
 
-    /// Every way to Claude there is. One that is new belongs in here as well, see the test below.
+    /// Every way to the AI there is. One that is new belongs in here as well, see the test below.
     #[test]
-    fn nothing_without_ai_reaches_claude() {
+    fn nothing_without_ai_reaches_one() {
         let dir = temp_dir("gate-all");
         let mut conn = db::open(&dir).unwrap();
         add(&mut conn, "secret", 2, RARE, true);
@@ -707,10 +707,10 @@ mod tests {
         }
     }
 
-    /// `ai::run` and `ai::bare` are the only ways to start Claude. `Checked` can’t be made elsewhere, so whoever calls
-    /// Claude with it went through `ask`.
+    /// `ai::run` and `ai::bare` are the only ways to an AI, whichever it is. `Checked` can’t be made elsewhere, so
+    /// whoever calls one with it went through `ask`. `ai::check` has nothing in it from the user.
     #[test]
-    fn every_way_to_claude_is_known() {
+    fn every_way_to_an_ai_is_known() {
         let of = |needle: &str| {
             let mut found = Vec::new();
             for file in std::fs::read_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("src")).unwrap() {
@@ -735,7 +735,7 @@ mod tests {
         assert_eq!(of("ai::bare("), ["connectors"], "asks which services are there, without any content");
         assert_eq!(of("jobs::ask_ai"), ["main", "quality"], "the second only in tests, with made-up meetings");
         let known = ["actions", "briefing", "chat", "jobs", "suggest"];
-        assert_eq!(of("gate::ask("), known, "a new one has to be in `nothing_without_ai_reaches_claude` as well");
+        assert_eq!(of("gate::ask("), known, "a new one has to be in `nothing_without_ai_reaches_one` as well");
         assert_eq!(of("db::briefs("), ["mcp"], "what other programs get to see");
     }
 

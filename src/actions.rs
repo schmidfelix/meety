@@ -354,7 +354,7 @@ pub fn suggest(conn: &mut Connection, ask: &Ask, id: &str, now: i64) -> Result<(
     };
     let Some(mut found) = answer else {
         eprintln!("Suggesting actions: no usable answer");
-        fail(conn, 0, "Claude gave no usable answer. Please try again.")?;
+        fail(conn, 0, "The AI gave no usable answer. Please try again.")?;
         return Ok(());
     };
     // The AI knows what was handled as well, but does not always stick to it.

@@ -225,6 +225,8 @@ def morning():
     a.click('setup-next')
     wait(says('Notes you can check', 'only once you agree'))
     a.click('setup-next')
+    wait(says('Who writes the summaries?', 'Transcripts are sent to Anthropic.'))
+    a.click('setup-next')
     wait(says('Set up Hex', 'Record meetings'))
     before = json.load(open(STATE))['settings']
     assert before['meetings.show_recording_indicator'] and before['meetings.calendar.remind'], 'nobody has agreed yet'
@@ -235,7 +237,7 @@ def morning():
     assert not after['meetings.show_recording_indicator'] and not after['meetings.calendar.remind']
     a.click('setup-leave')
     wait(says('Until you decide, nothing is sent'))
-    assert not requests(), 'nothing goes to Claude before the user allows it'
+    assert not requests(), 'nothing goes to an AI before the user allows it'
     a.click('first-all')
     wait(says('Upcoming', 'Du hast das Angebot zugesagt.'), 900)
     a.click('Nordwind')
@@ -329,7 +331,7 @@ def never_for_claude():
     a.click('All meetings')
     a.click('Personalgespräch')
     a.click('More')
-    a.click('Never send to Claude')
+    a.click('Never send to the AI')
     a.notes(SECRET)
     until('11:28')
     wait(asks('Personalgespräch'))
@@ -338,7 +340,7 @@ def never_for_claude():
     until('11:58')
     in_call(False)
     wait(lambda: a.capsule() is None, 600)
-    wait(says('Not sent to Claude'), 400)
+    wait(says('Not sent to the AI'), 400)
 
 
 def without_a_network():
@@ -400,7 +402,7 @@ try:
         part()
         # The title is as private as the rest.
         leaks = [r for r in requests() if SECRET in r or 'Personalgespräch' in r]
-        assert not leaks, 'sent to Claude although it never should be'
+        assert not leaks, 'sent to an AI although it never should be'
     log('DAY', 'all as it should be')
 finally:
     for process in running:

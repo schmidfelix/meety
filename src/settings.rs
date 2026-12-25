@@ -10,9 +10,10 @@ use rune_kit::{
 };
 
 use crate::actions::{self, WorkHours};
-use crate::ai::{self, Account, Prompt};
+use crate::ai::{self, Prompt, Which};
 use crate::calendar::{Access, Target};
 use crate::call;
+use crate::choice;
 use crate::connectors::{self, Chosen, SERVICES, Status};
 use crate::db;
 use crate::detail::{QUOTE, line_icon};
@@ -55,11 +56,11 @@ pub enum Area {
     Calendar,
     Templates,
     Chat,
-    Claude,
+    Ai,
 }
 
 impl Area {
-    const ALL: [Area; 6] = [Area::General, Area::Recording, Area::Calendar, Area::Templates, Area::Chat, Area::Claude];
+    const ALL: [Area; 6] = [Area::General, Area::Recording, Area::Calendar, Area::Templates, Area::Chat, Area::Ai];
 
     fn name(self) -> &'static str {
         match self {
@@ -68,7 +69,7 @@ impl Area {
             Area::Calendar => "Calendar & next steps",
             Area::Templates => "Templates",
             Area::Chat => "Chat",
-            Area::Claude => "Claude",
+            Area::Ai => "AI",
         }
     }
 
@@ -79,7 +80,7 @@ impl Area {
             Area::Calendar => &glyphs::CALENDAR,
             Area::Templates => &glyphs::FILE_TEXT,
             Area::Chat => &QUOTE,
-            Area::Claude => &glyphs::SPARKLE,
+            Area::Ai => &glyphs::SPARKLE,
         }
     }
 
@@ -101,8 +102,6 @@ pub struct Settings {
     save_at: Option<f64>,
     /// The templates could not be read.
     error: Option<String>,
-    /// `None`: still looking.
-    account: Option<Account>,
     copied: bool,
     /// What the user wrote about themselves, as saved and as being edited. `None`: not read yet.
     about: Option<(String, TextEdit)>,
@@ -156,6 +155,7 @@ impl State {
     fn show_area(&mut self, area: Area, tx: &mut Tx) {
         tx.instant();
         self.save_template();
+        self.ai.close_list();
         if let Some(settings) = &mut self.settings {
             settings.close_lists();
             settings.area = area;
@@ -171,7 +171,7 @@ impl State {
         // Added the last time, but never written.
         self.questions.retain(|q| !q.is_blank());
         self.dismiss();
-        self.check_account();
+        self.look_at_ai();
         self.check_services();
         self.load_places();
         self.follow_meet();
@@ -233,6 +233,7 @@ impl State {
         tx.instant();
         self.save_template();
         self.settings = None;
+        self.ai.close_list();
         self.dismiss();
         // Hours of work may be others now.
         self.load_steps();
@@ -266,25 +267,11 @@ impl State {
         self.change(move |conn| actions::set_fixed(conn, reminders, new.as_ref()), |_, (), _| {});
     }
 
-    fn check_account(&mut self) {
-        let (Some(settings), Some(back)) = (&mut self.settings, &self.back) else { return };
-        settings.account = None;
-        let app = back.app.clone();
-        std::thread::spawn(move || {
-            let account = ai::account(&Default::default());
-            app.update(move |s: &mut State, _: &mut Tx| {
-                if let Some(settings) = &mut s.settings {
-                    settings.account = Some(account);
-                }
-            });
-        });
-    }
-
-    fn check_services(&mut self) {
+    pub fn check_services(&mut self) {
         let (Some(settings), Some(back)) = (&mut self.settings, &self.back) else { return };
         settings.found = None;
-        // Tests must not depend on the account of whoever runs them.
-        if cfg!(test) {
+        // They belong to the Claude account. And tests must not depend on that of whoever runs them.
+        if cfg!(test) || self.ai.choice.which != Which::Claude {
             return;
         }
         let app = back.app.clone();
@@ -440,6 +427,9 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         settings.close_lists();
         return true;
     }
+    if ev.key == Key::Escape && s.ai.close_list() {
+        return true;
+    }
     if ev.key == Key::Escape || ev.is_command('[') {
         s.close_settings(tx);
         return true;
@@ -491,22 +481,6 @@ pub fn page(s: &State, settings: &Settings, sidebar: bool, k: &Rc<Kit>, layer: &
             row().w_full().px(14.0).py(10.0).gap(12.0).center_y().child(content.grow(1.0).min_w(0.0)).children(action),
         )
     };
-    let (claude, again) = match &settings.account {
-        None => ("Checking…".into(), false),
-        Some(Account::Ready(name)) => {
-            (format!("Signed in{}.", name.iter().map(|n| format!(" as {n}")).collect::<String>()), false)
-        }
-        Some(Account::SignedOut) => {
-            ("Not signed in. Run “claude auth login” in Terminal, then check again.".into(), true)
-        }
-        Some(Account::Missing) => (
-            "Claude Code is not installed. Get it at claude.com/claude-code and sign in there once, then check again."
-                .into(),
-            true,
-        ),
-        Some(Account::Unknown(e)) => (format!("Couldn’t check the sign-in: {e}"), true),
-    };
-    let check = button("Check again", "check-claude").on_press(|s: &mut State, _: &mut Tx| s.check_account());
     let command = mcp_command();
     let copy = {
         let command = command.clone();
@@ -544,10 +518,10 @@ pub fn page(s: &State, settings: &Settings, sidebar: bool, k: &Rc<Kit>, layer: &
             line(text(status).font(BODY).color(k.c.text_base), Some(button))
         }
     };
-    let sections = match settings.area {
+    let sections: Vec<El> = match settings.area {
         Area::General => vec![
             heading("About you"),
-            note("Your name, role, company and how names are spelled, as background for Claude."),
+            note("Your name, role, company and how names are spelled, as background for the AI."),
             col().w_full().children(settings.about.as_ref().map(|(_, edit)| about(edit, k))),
         ]
         .into_iter()
@@ -565,12 +539,9 @@ pub fn page(s: &State, settings: &Settings, sidebar: bool, k: &Rc<Kit>, layer: &
             call::setting(s, k),
             heading("Notice for guests"),
             note("To copy from “…” on the page or from the overlay. Meety sends nothing, and this is no legal advice."),
-            el().key("notices").w_full().children(
-                settings
-                    .notices
-                    .as_ref()
-                    .map(|n| notice::setting(n, settings.facts, settings.meet.on == Some(true), k)),
-            ),
+            el().key("notices").w_full().children(settings.notices.as_ref().map(|n| {
+                notice::setting(n, settings.facts.as_ref(), s.ai.choice.receiver(), settings.meet.on == Some(true), k)
+            })),
             heading("Names from Google Meet"),
             meet::setting(&settings.meet, s.back.as_ref().map(|b| b.dir.as_path()), k),
         ]
@@ -601,34 +572,48 @@ pub fn page(s: &State, settings: &Settings, sidebar: bool, k: &Rc<Kit>, layer: &
         }
         Area::Templates => failed
             .into_iter()
-            .chain([note("Your instructions to Claude. Existing summaries stay.").pt(12.0), prompts])
+            .chain([note("Your instructions to the AI. Existing summaries stay.").pt(12.0), prompts])
             .collect(),
-        Area::Chat => vec![
-            heading("Saved questions"),
-            note("Type / in a chat to pick one."),
-            questions::section(s, settings.question.as_ref(), k),
-            heading("Other services in the chat"),
-            note(
-                "From your Claude account. Claude can only look things up there, and what it finds is sent to Anthropic.",
-            ),
-            services(settings, k),
-        ],
-        Area::Claude => vec![
-            heading("Account"),
-            note("Writes the summaries and answers your questions. Transcripts are sent to Anthropic for that."),
-            line(text(claude).font(BODY).color(k.c.text_base).wrap(), again.then_some(check)),
-            heading("Meetings in Claude Code"),
-            note("Run this once in Terminal, and Claude Code can read your meetings but not change them."),
-            line(
-                text(command)
-                    .font(mono)
-                    .color(k.c.text_base)
-                    .wrap_anywhere()
-                    .selectable(true)
-                    .selection_color(k.selection()),
-                Some(copy),
-            ),
-        ],
+        Area::Chat => {
+            let claude = s.ai.choice.which == Which::Claude;
+            let about = if claude {
+                "From your Claude account. Claude can only look things up there, and what it finds is sent to Anthropic."
+            } else {
+                "Only with Claude, as they belong to a Claude account. With the AI you chose, the chat knows your meetings \
+                 and nothing else."
+            };
+            [
+                heading("Saved questions"),
+                note("Type / in a chat to pick one."),
+                questions::section(s, settings.question.as_ref(), k),
+                heading("Other services in the chat"),
+                note(about),
+            ]
+            .into_iter()
+            .chain(claude.then(|| services(settings, k)))
+            .collect()
+        }
+        Area::Ai => {
+            let about = "Writes the summaries and answers your questions. It gets the transcripts for that, and nobody else does.";
+            let page = [note(about).pt(12.0), choice::section(s, k, layer)].into_iter();
+            // Only for those who have it anyway.
+            let server = (s.ai.choice.which == Which::Claude).then(|| {
+                [
+                    heading("Meetings in Claude Code"),
+                    note("Run this once in Terminal, and Claude Code can read your meetings but not change them."),
+                    line(
+                        text(command)
+                            .font(mono)
+                            .color(k.c.text_base)
+                            .wrap_anywhere()
+                            .selectable(true)
+                            .selection_color(k.selection()),
+                        Some(copy),
+                    ),
+                ]
+            });
+            page.chain(server.into_iter().flatten()).collect()
+        }
     };
     // Without the sidebar, the areas are a line at the top.
     let areas = (!sidebar).then(|| {
@@ -1033,7 +1018,7 @@ mod tests {
             press(&mut rt, Key::Down);
         }
         assert_eq!(seen, all, "each once, none lost");
-        assert_eq!(rt.state.settings.as_ref().unwrap().area, Area::Claude, "stays at the last one");
+        assert_eq!(rt.state.settings.as_ref().unwrap().area, Area::Ai, "stays at the last one");
         rt.click("area-General");
         rt.frame(1.0 / 60.0);
         // In a field, the arrows belong to the text, and leaving the area saves it.

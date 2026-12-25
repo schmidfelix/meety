@@ -98,7 +98,7 @@ pub struct Manage {
     pub asking: bool,
     /// The overview of all suggested folders is open.
     pub reviewing: bool,
-    /// The question before Claude gets something again, and where it opens.
+    /// The question before the AI gets something again, and where it opens.
     pub allowing: Option<(What, (f32, f32))>,
     /// Meetings deleted since the start. A list that was read right before may still have them.
     pub deleted: HashSet<String>,
@@ -2208,7 +2208,7 @@ pub fn connect_text(denied: bool) -> &'static str {
     } else {
         "With your calendar, meetings get the title, guests and series of their event, and Meety finds free time for \
          your next steps. It never changes your events and only adds a block when you click. Titles and guests are \
-         sent to Anthropic along with the transcript."
+         sent to the AI along with the transcript."
     }
 }
 

@@ -7,6 +7,7 @@ mod briefing;
 mod calendar;
 mod call;
 mod chat;
+mod choice;
 mod codex;
 mod connectors;
 mod copy;

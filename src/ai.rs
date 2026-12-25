@@ -75,8 +75,22 @@ impl Choice {
         Ok(serde_json::from_str(&json).map_err(|e| format!("The choice of the AI can’t be read: {e}"))?)
     }
 
+    #[cfg(test)]
     pub fn save(&self, conn: &Connection) -> db::Result<()> {
         db::set_setting(conn, Self::KEY, Some(&serde_json::to_string(self)?))
+    }
+
+    pub fn receiver(&self) -> Receiver {
+        match self.which {
+            Which::Claude => Receiver::Anthropic,
+            Which::ChatGpt => Receiver::OpenAi,
+            Which::OpenCode => {
+                let provider = self.opencode.split_once('/').map(|(provider, _)| provider);
+                Receiver::Provider(provider.map(|p| if p == "opencode" { "OpenCode" } else { p }.to_owned()))
+            }
+            Which::Endpoint if self.endpoint.is_local() => Receiver::ThisMac,
+            Which::Endpoint => Receiver::Server(Some(self.endpoint.host().to_owned()).filter(|h| !h.is_empty())),
+        }
     }
 
     /// Requests go to the same place, whatever was changed for the others.
@@ -88,6 +102,32 @@ impl Choice {
                 Which::OpenCode => self.opencode == other.opencode,
                 Which::Endpoint => self.endpoint.is_same(&other.endpoint),
             }
+    }
+}
+
+/// Who gets what is sent. As text it stands behind “sent to”.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Receiver {
+    Anthropic,
+    OpenAi,
+    /// `None`: no model chosen yet.
+    Provider(Option<String>),
+    /// `None`: no address yet.
+    Server(Option<String>),
+    ThisMac,
+}
+
+impl std::fmt::Display for Receiver {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        match self {
+            Receiver::Anthropic => f.write_str("Anthropic"),
+            Receiver::OpenAi => f.write_str("OpenAI"),
+            Receiver::Provider(None) => f.write_str("the provider of its model"),
+            Receiver::Provider(Some(name)) => write!(f, "{name}, the provider of its model"),
+            Receiver::Server(None) => f.write_str("its server"),
+            Receiver::Server(Some(host)) => f.write_str(host),
+            Receiver::ThisMac => f.write_str("a program on this Mac"),
+        }
     }
 }
 
@@ -493,8 +533,49 @@ pub fn account(choice: &Choice) -> Account {
         Which::Claude => claude_account(),
         Which::ChatGpt => codex::account(),
         Which::OpenCode => opencode::account(&choice.opencode),
-        Which::Endpoint => endpoint::account(&choice.endpoint),
+        Which::Endpoint => endpoint::look(&choice.endpoint).0,
     }
+}
+
+/// The account and the models to choose from, empty if that is not known.
+pub fn look(choice: &Choice) -> (Account, Vec<String>) {
+    match choice.which {
+        Which::Claude => (claude_account(), Vec::new()),
+        Which::ChatGpt => (codex::account(), codex::models()),
+        // Also with a free model, which would do without.
+        Which::OpenCode => (opencode::account(""), opencode::models()),
+        Which::Endpoint => endpoint::look(&choice.endpoint),
+    }
+}
+
+/// Whether the program for it is on this Mac. An endpoint needs none.
+pub fn is_installed(which: Which) -> bool {
+    match which {
+        Which::Claude => find_cli("claude").is_some(),
+        Which::ChatGpt => codex::is_installed(),
+        Which::OpenCode => opencode::is_installed(),
+        Which::Endpoint => true,
+    }
+}
+
+/// Tries it with a small request that has nothing in it from the user.
+pub fn check(choice: &Choice, cancel: &AtomicBool) -> Report {
+    if choice.which == Which::Endpoint {
+        return endpoint::check(&choice.endpoint, cancel);
+    }
+    let system = "You are being tested. Answer with one word.";
+    let req =
+        Request { system, input: "Does it work? Answer with “Yes”.", model: "sonnet", effort: "low", mcp: None };
+    Report { models: Vec::new(), works: run(&req, choice, cancel, |_| {}).map(|_| Some(true)) }
+}
+
+/// What `check` found out.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Report {
+    /// To choose from; empty if that is not known.
+    pub models: Vec<String>,
+    /// Whether it can search the meetings, `None` without a model; or why nothing works.
+    pub works: Result<Option<bool>, String>,
 }
 
 fn claude_account() -> Account {

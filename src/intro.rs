@@ -1,4 +1,4 @@
-//! The two pages before the setup of Hex that say what Meety is. Their pictures are made of what the app itself is made
+//! The two pages of the first start that say what Meety is. Their pictures are made of what the app itself is made
 //! of: lines of a transcript, a summary, a passage that unfolds. All of it is invented and hidden from accessibility.
 
 use std::rc::Rc;
@@ -32,8 +32,7 @@ pub fn words(step: usize) -> (&'static str, &'static str, Option<&'static str>) 
             "A line of the summary leads back to what was said, and what you write yourself stays marked as yours. Ask \
              about one meeting, or about all of them.",
             Some(
-                "Claude writes the summaries, through the claude program on this Mac. For that, transcripts are sent to \
-                 Anthropic, but only once you agree.",
+                "An AI of your choice writes the summaries. For that, transcripts are sent to it, but only once you agree.",
             ),
         ),
     }

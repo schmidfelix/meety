@@ -1,4 +1,4 @@
-//! Before anything is sent to Claude for the first time, Meety asks once, and until then nothing goes there by itself.
+//! Before anything is sent to an AI for the first time, Meety asks once, and until then nothing goes there by itself.
 //! What the user asks for with a click does. Only a new database gets the question (`db::open_new`): whoever had Meety
 //! before this never sees it.
 
@@ -6,7 +6,9 @@ use rune::{El, Tx, row, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, Kit};
 use rusqlite::Connection;
 
+use crate::ai;
 use crate::db::{self, Result};
+use crate::settings::Area;
 use crate::ui::{BODY, State, card};
 
 /// Setting: `ASK` until there is an answer. Afterwards nothing, or with "Only new ones" the time of the answer in
@@ -18,7 +20,7 @@ pub fn ask_later(conn: &Connection) -> Result<()> {
     db::set_setting(conn, KEY, Some(ASK))
 }
 
-/// Nothing may go to Claude by itself yet.
+/// Nothing may go to the AI by itself yet.
 pub fn is_waiting(conn: &Connection) -> Result<bool> {
     Ok(db::setting(conn, KEY)?.as_deref() == Some(ASK))
 }
@@ -65,18 +67,24 @@ pub fn question(s: &State, k: &Kit) -> Option<El> {
         1 => "Summarize your meeting from Hex?".to_owned(),
         n => format!("Summarize your {n} meetings from Hex?"),
     };
-    let body = "Claude writes the summaries, so transcripts are sent to Anthropic, from then on after each meeting. To keep \
-                one out, first choose “Never send to Claude” in its menu. Until you decide, nothing is sent by itself.";
+    let (name, to) = (ai::begin(s.ai.choice.which.name()), s.ai.choice.receiver());
+    let body = format!(
+        "{name} writes the summaries, so transcripts are sent to {to}, from then on after each meeting. To keep one out, \
+         first choose “Never send to the AI” in its menu. Until you decide, nothing is sent by itself."
+    );
     let button = |label: &str, key: &str, variant| {
         Button::new(label).variant(variant).control_size(ControlSize::Regular).build(k).key(key.to_owned())
     };
     let yes = button("Summarize", "first-all", ButtonVariant::Contrast);
     let new = button("Only new ones", "first-new", ButtonVariant::Neutral);
+    let other = button("Other AI…", "first-ai", ButtonVariant::Ghost);
     let buttons = row()
+        .flex_wrap()
         .gap(8.0)
         .pt(8.0)
         .child(yes.on_press(|s: &mut State, tx: &mut Tx| s.answer_first(true, tx)))
-        .child(new.on_press(|s: &mut State, tx: &mut Tx| s.answer_first(false, tx)));
+        .child(new.on_press(|s: &mut State, tx: &mut Tx| s.answer_first(false, tx)))
+        .child(other.on_press(|s: &mut State, tx: &mut Tx| s.open_settings_at(Area::Ai, tx)));
     let card = card(k).gap(4.0).px(14.0).py(12.0).mb(22.0).key("first");
     Some(
         card.child(text(title).font(k.ty.ui_medium).color(k.c.text_base).wrap().role("heading"))
@@ -100,13 +108,13 @@ mod tests {
     use crate::jobs::{Wanted, summarize};
     use crate::today::tests::upcoming;
     use crate::ui::tests::{wait, with_ai_after};
-    use crate::{actions, ai, briefing, filing, suggest};
+    use crate::{actions, briefing, filing, suggest};
 
     fn pending(conn: &Connection) -> Vec<String> {
         db::all_pending(conn).unwrap().into_iter().map(|(id, _)| id).collect()
     }
 
-    /// Runs the queue for a moment and counts what goes to Claude.
+    /// Runs the queue for a moment and counts what goes to the AI.
     fn sent(conn: &mut Connection, wanted: &[&str]) -> usize {
         let count = Mutex::new(0);
         let (tx, requests) = channel();

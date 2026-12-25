@@ -1,5 +1,5 @@
-//! What a new installation begins with, in a window above the app: two pages on what Meety is (`intro`), then what it
-//! would set in Hex, and only after a click it does. Until there is an answer, nothing in Hex is changed
+//! What a new installation begins with, in a window above the app: two pages on what Meety is (`intro`), which
+//! AI does the work (`choice`), then what it would set in Hex, and only after a click it does. Until there is an answer, nothing in Hex is changed
 //! (`takeover::take_over` waits as well). Only a new database gets it by itself (`db::open_new`), and the settings open it
 //! again.
 
@@ -19,7 +19,7 @@ use crate::detail::{BOX, BOX_DONE};
 use crate::live::{Hex, Kept, NOT_RUNNING};
 use crate::takeover::{self, INDICATOR, MUTE, ONE_AT_A_TIME, REMINDER, USER};
 use crate::ui::{BODY, FIGURE, State, TITLE, TITLE_NARROW, card, card_row, hex_buttons, scrolls};
-use crate::{call, hud, intro};
+use crate::{call, choice, hud, intro};
 
 /// Setting: `ASK` until the page was answered, afterwards nothing.
 const KEY: &str = "hex_setup";
@@ -27,8 +27,10 @@ const ASK: &str = "ask";
 /// So often it looks whether Hex is there by now.
 const LOOK: Duration = Duration::from_millis(if cfg!(test) { 20 } else { 2000 });
 
+/// Which AI does the work.
+const AI: usize = 2;
 /// The last page.
-const HEX: usize = 2;
+const HEX: usize = 3;
 /// The app is there first, so one sees what the window stands above.
 const ARRIVES: f64 = if cfg!(test) { 0.0 } else { 0.35 };
 const ARRIVE: WakeKey = WakeKey::new(3);
@@ -111,7 +113,7 @@ pub struct Setup {
     look: Look,
     /// The question of a new installation. Otherwise opened from the settings, and above them.
     first: bool,
-    /// The page: 0 and 1 are those of `intro`, `HEX` is the setup.
+    /// The page: 0 and 1 are those of `intro`, then `AI`, and `HEX` is the setup.
     step: usize,
     /// All of them can be reached. Otherwise only the setup of Hex.
     tour: bool,
@@ -378,6 +380,10 @@ impl State {
         setup.turned = if step > setup.step { 1.0 } else { -1.0 };
         setup.step = step;
         tx.focus(page_key(step), false);
+        if step == AI {
+            self.look_at_ai();
+        }
+        let Some(setup) = &self.setup else { return };
         tx.announce(format!("Step {} of {}. {}", step + 1, HEX + 1, title(setup)), LiveRegion::Polite);
     }
 
@@ -479,6 +485,7 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     let Some(setup) = s.setup.as_ref().filter(|setup| setup.shows) else { return true };
     let (step, plain) = (setup.step, ev.mods == Mods::default());
     match ev.key {
+        Key::Escape if s.ai.close_list() => {}
         // A held key turns one page, not all of them.
         Key::Enter | Key::Right if plain && step < HEX => {
             if !tx.key_repeat() {
@@ -499,8 +506,14 @@ fn page_key(step: usize) -> String {
     format!("setup-step-{step}")
 }
 
+const WHO: &str = "Who writes the summaries?";
+
 fn title(setup: &Setup) -> &'static str {
-    if setup.step < HEX { intro::words(setup.step).0 } else { words(setup).0 }
+    match setup.step {
+        HEX => words(setup).0,
+        AI => WHO,
+        step => intro::words(step).0,
+    }
 }
 
 /// Title of the setup of Hex and what stands below it.
@@ -539,7 +552,7 @@ fn words(setup: &Setup) -> (&'static str, String) {
 }
 
 /// The window above the app. `width` and `height` are those of the app, `still`: nothing moves.
-pub fn window(setup: &Setup, (width, height): (f32, f32), still: bool, k: &Rc<Kit>, layer: &mut Vec<El>) {
+pub fn window(s: &State, setup: &Setup, (width, height): (f32, f32), still: bool, k: &Rc<Kit>, layer: &mut Vec<El>) {
     if !setup.shows {
         return;
     }
@@ -550,8 +563,10 @@ pub fn window(setup: &Setup, (width, height): (f32, f32), still: bool, k: &Rc<Ki
     let look = rune_kit::DialogMetrics::kit(k);
     let radius = if full { 0.0 } else { ROUND };
     kit.metrics.dialog = Some(rune_kit::DialogMetrics { radius, fill: Some(k.c.bg_base), ..look });
+    let mut lists = Vec::new();
     let page = match setup.step {
         HEX => hex_page(setup, full, k),
+        AI => ai_page(s, full, k, &mut lists),
         // On the way back, the pictures are at rest.
         step => intro_page(step, (w, picture_height(h, full)), full, still || setup.turned < 0.0, k),
     };
@@ -566,7 +581,7 @@ pub fn window(setup: &Setup, (width, height): (f32, f32), still: bool, k: &Rc<Ki
             .enter_in_instant()
     };
     // The ground stays while the pages come and go on it.
-    let ground = (setup.step < HEX).then(|| intro::ground((w, picture_height(h, full)), radius, k)).flatten();
+    let ground = (setup.step < AI).then(|| intro::ground((w, picture_height(h, full)), radius, k)).flatten();
     let body = col().w_full().h(h).children(ground).child(page).child(foot(setup, w, k));
     let window = Dialog::new("setup", title(setup));
     // The question of a new installation can't be closed by accident.
@@ -595,6 +610,7 @@ pub fn window(setup: &Setup, (width, height): (f32, f32), still: bool, k: &Rc<Ki
         };
         e.transition(from).transition_motion(Curve::tween(0.24, intro::EASE), Anim::INSTANT)
     }));
+    layer.extend(lists);
     // The app can still be moved by its upper edge.
     layer.push(el().key("setup-drag").absolute(0.0, 0.0).w_full().h(28.0).window_drag().modal_exempt(true));
 }
@@ -609,6 +625,15 @@ fn intro_page(step: usize, (width, height): (f32, f32), full: bool, still: bool,
     let words = words.children(figure).child(heading).child(text(body).font(BODY).color(k.c.text_muted).wrap());
     let words = words.children(small.map(|s| text(s).font(k.ty.ui).color(k.c.text_muted).wrap().mt(4.0)));
     col().child(k.scroll_bar(scrolls("setup-words".into()).children(picture).child(words)))
+}
+
+fn ai_page(s: &State, full: bool, k: &Rc<Kit>, lists: &mut Vec<El>) -> El {
+    let title = text(WHO).font(if full { TITLE_NARROW } else { TITLE }).color(k.c.text_base).wrap().role("heading");
+    let body = "This AI also answers your questions. It gets the transcripts for that, but only once you agree. You can \
+                change it at any time in the settings.";
+    let words = col().w_full().gap(6.0).child(title).child(text(body).font(BODY).color(k.c.text_muted).wrap());
+    let page = col().w_full().px(edge(full)).pt(if full { 44.0 } else { 30.0 }).pb(20.0).child(words);
+    col().child(k.scroll_bar(scrolls("setup-ai".into()).child(page.child(choice::section(s, k, lists)))))
 }
 
 /// What the words leave. Those of both pages take the same room, so the pictures are of the same size.
@@ -678,10 +703,10 @@ fn foot(setup: &Setup, width: f32, k: &Kit) -> El {
             let button = Button::new(label).variant(variant).control_size(ControlSize::Regular).build(k);
             button.key(key.to_owned()).on_press(move |s: &mut State, tx: &mut Tx| s.turn_to(to, tx))
         };
-        vec![
-            button("Skip", "setup-skip", ButtonVariant::Ghost, HEX),
-            button("Continue", "setup-next", ButtonVariant::Contrast, step + 1),
-        ]
+        // Whoever skips the pictures still chooses.
+        let skip = (step < AI).then(|| button("Skip", "setup-skip", ButtonVariant::Ghost, AI));
+        let next = button("Continue", "setup-next", ButtonVariant::Contrast, step + 1);
+        skip.into_iter().chain([next]).collect()
     } else {
         // The main one comes first in there, and stands last here.
         buttons(setup, k).into_iter().rev().collect()
@@ -1026,6 +1051,12 @@ echo ']}'
         rt.state.setup.as_ref().unwrap().step
     }
 
+    fn to_hex(rt: &mut Runtime<State>) {
+        tap(rt, "setup-skip");
+        assert!(step(rt) == AI && rt.find("ai-claude").is_some() && rt.find("setup-skip").is_none());
+        tap(rt, "setup-next");
+    }
+
     fn press(rt: &mut Runtime<State>, key: Key) {
         rt.key(KeyEvent { key, mods: Mods::default() });
         rt.frame(1.0 / 60.0);
@@ -1049,8 +1080,8 @@ echo ']}'
             s.look_at_hex();
         });
         wait(&mut rt, is_found);
-        assert!(rt.find("setup-apply").is_none(), "two pages come before it");
-        tap(&mut rt, "setup-skip");
+        assert!(rt.find("setup-apply").is_none(), "three pages come before it");
+        to_hex(&mut rt);
         assert!(rt.find("setup-apply").is_some(), "what is skipped is not the question");
         assert_eq!(sets(&root), [] as [&str; 0], "looking changes nothing");
         // With the keyboard, too.
@@ -1087,7 +1118,7 @@ echo ']}'
         let (mut rt, dir, root) = started("setup-skip");
         rt.update(|s, _| s.look_at_hex());
         wait(&mut rt, is_found);
-        tap(&mut rt, "setup-skip");
+        to_hex(&mut rt);
         tap(&mut rt, "setup-leave");
         rt.state.back.as_ref().unwrap().store.flush();
         let conn = db::open(&dir).unwrap();
@@ -1103,7 +1134,7 @@ echo ']}'
         let cli = std::mem::replace(&mut rt.state.back.as_mut().unwrap().hex.cli, Cli::Instead(None));
         rt.update(|s, _| s.look_at_hex());
         wait(&mut rt, |s| matches!(s.setup.as_ref().unwrap().look, Look::Missing));
-        tap(&mut rt, "setup-skip");
+        to_hex(&mut rt);
         assert!(rt.find("setup-get").is_some() && rt.find("setup-choose").is_some());
         rt.state.back.as_mut().unwrap().hex.cli = cli;
         wait(&mut rt, |s| matches!(s.setup.as_ref().unwrap().look, Look::Closed(_)));
@@ -1197,6 +1228,26 @@ echo ']}'
         assert!(rt.state.setup.is_none());
     }
 
+    /// Without Claude: chosen right there, and Return in a field belongs to the field.
+    #[test]
+    fn another_ai_is_chosen_on_the_way() {
+        let (mut rt, dir, _root) = started("setup-ai");
+        tap(&mut rt, "setup-skip");
+        tap(&mut rt, "ai-endpoint");
+        rt.update(|_, tx| tx.focus("ai-address", true));
+        rt.frame(1.0 / 60.0);
+        press(&mut rt, Key::Text("a b".into()));
+        for key in [Key::Left, Key::Right, Key::Enter] {
+            press(&mut rt, key);
+            assert_eq!(step(&rt), AI);
+        }
+        tap(&mut rt, "setup-next");
+        assert_eq!(step(&rt), HEX);
+        rt.state.back.as_ref().unwrap().store.flush();
+        let which = crate::ai::Choice::of(&db::open(&dir).unwrap()).unwrap().which;
+        assert_eq!(which, crate::ai::Which::Endpoint);
+    }
+
     #[test]
     fn a_held_key_turns_one_page() {
         let (mut rt, _dir, root) = started("setup-held");
@@ -1209,6 +1260,9 @@ echo ']}'
         press(&mut rt, Key::Enter);
         (0..20).for_each(|_| held(&mut rt));
         assert_eq!(step(&rt), 1);
+        press(&mut rt, Key::Enter);
+        (0..20).for_each(|_| held(&mut rt));
+        assert_eq!(step(&rt), AI);
         press(&mut rt, Key::Enter);
         (0..20).for_each(|_| held(&mut rt));
         assert!(step(&rt) == HEX && sets(&root).is_empty());

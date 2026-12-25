@@ -23,9 +23,11 @@ use rune_kit::{
 };
 use rusqlite::Connection;
 
+use crate::ai;
 use crate::calendar::{Access, Planner};
 use crate::call::Calls;
 use crate::chat;
+use crate::choice;
 use crate::copy;
 use crate::db::{self, Meeting, Transcript};
 use crate::detail::{self, Live, Open, page_key, transcript_key};
@@ -130,7 +132,7 @@ pub struct State {
     pub front: Cell<bool>,
     /// The first import pass is done.
     scanned: bool,
-    /// What Hex itself sends to a service, for pages that Claude never gets.
+    /// What Hex itself sends to a service, for pages that the AI never gets.
     pub elsewhere: Option<&'static str>,
     /// There is no Hex on this Mac.
     pub no_hex: bool,
@@ -160,6 +162,8 @@ pub struct State {
     pub changed: Changed,
     pub login: Login,
     pub trouble: Option<Trouble>,
+    /// Which AI does the work, and the choice of another one.
+    pub ai: choice::Ai,
     pub chat: chat::Chats,
     /// Covers everything else while open.
     pub settings: Option<Settings>,
@@ -401,6 +405,7 @@ impl State {
             changed: Changed::default(),
             login: Login::default(),
             trouble: None,
+            ai: choice::Ai::default(),
             chat: chat::Chats::default(),
             settings: None,
             setup: None,
@@ -420,6 +425,7 @@ impl State {
             Ok(reader) => {
                 // A small table, read once before the first frame, so the app starts filled.
                 let conn = reader.lock().unwrap();
+                s.ai = choice::Ai::of(&conn);
                 let read = chat::purge(&conn).and_then(|()| {
                     s.setup = setup::is_waiting(&conn)?.then(Setup::first);
                     Ok((filing::library(&conn)?, chat::list(&conn)?, db::setting(&conn, questions::KEY)?))
@@ -1007,7 +1013,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     }
     if let Some(setup) = s.setup.as_ref().filter(|_| s.fatal.is_none()) {
         let size = (cx.window_width(), cx.window_height());
-        setup::window(setup, size, cx.is_reduced_motion(), k, &mut layer);
+        setup::window(s, setup, size, cx.is_reduced_motion(), k, &mut layer);
     }
     manage::overlays(s, k, (sidebar_width, cx.window_height()), glass, &mut layer);
     let slides = s.settings.is_none() && s.open.as_ref().is_some_and(|o| o.slides);
@@ -1244,7 +1250,7 @@ fn home(s: &State, k: &Rc<Kit>, (width, height): (f32, f32)) -> El {
         // Typed as a question, which this search can't answer.
         let asks = s.query.text.split_whitespace().nth(2).is_some() && s.back.is_some();
         let ask = asks.then(|| {
-            let ask = Button::new("Ask Claude").variant(ButtonVariant::Neutral).control_size(ControlSize::Regular);
+            let ask = Button::new("Ask the AI").variant(ButtonVariant::Neutral).control_size(ControlSize::Regular);
             let ask = ask.help("Asks about all your meetings, in the chat").build(k).key("ask-instead").mt(8.0);
             ask.on_press(|s: &mut State, tx: &mut Tx| s.ask_instead(tx))
         });
@@ -1402,16 +1408,21 @@ fn first_steps(s: &State, axis: Axis, k: &Kit) -> El {
     if !s.scanned {
         return say("Importing meetings", "This only takes a moment.", None);
     }
+    let (name, to) = (ai::begin(s.ai.choice.which.name()), s.ai.choice.receiver());
     if s.no_hex {
-        let body = "Hex records and transcribes your meetings. Meety has Claude summarize them, so their transcripts are sent \
-                    to Anthropic. It asks before the first time.";
+        let body = format!(
+            "Hex records and transcribes your meetings. {name} summarizes them, so their transcripts are sent to {to}. \
+             Meety asks before the first time."
+        );
         let buttons = row().gap(8.0).pt(8.0).children(hex_buttons(true, k)).key("no-hex");
         // One step at a time.
-        return say("Meety needs Hex to record", body, Some(buttons));
+        return say("Meety needs Hex to record", &body, Some(buttons));
     }
-    let body = "Record one with ⌘N. Meetings from Hex appear here too. Claude summarizes them, so their \
-                transcripts are sent to Anthropic. Meety asks before the first time.";
-    say("No meetings yet", body, manage::connect_offer(s, k))
+    let body = format!(
+        "Record one with ⌘N. Meetings from Hex appear here too. {name} summarizes them, so their transcripts are sent \
+         to {to}. Meety asks before the first time."
+    );
+    say("No meetings yet", &body, manage::connect_offer(s, k))
 }
 
 /// `alone` on the first page, where getting Hex is all there is to do.

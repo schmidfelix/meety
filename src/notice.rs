@@ -1,10 +1,11 @@
 //! A few words for the guests that the call is recorded and transcribed, for the invitation or the chat of the call. The
 //! user pastes them, Meety sends nothing. They only say what is known: how long Hex keeps the sound comes from Hex, and
-//! Claude is not named where it gets nothing. That names are noted they say in doubt as well.
+//! the AI is not named where it gets nothing. That names are noted they say in doubt as well.
 
 use rune::{ClipboardContent, El, TextEdit, Tx, col, text};
 use rune_kit::{Kit, TextArea};
 
+use crate::ai::Receiver;
 use crate::calendar::{self, Attendee};
 use crate::db;
 use crate::language;
@@ -23,12 +24,12 @@ pub enum Notice {
 pub const ALL: [Notice; 2] = [Notice::Invitation, Notice::Chat];
 
 /// What becomes of a recording.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Facts {
     /// `None`: Hex does not say.
     sound: Option<Kept>,
-    /// Claude gets the transcript.
-    claude: bool,
+    /// Who gets the transcript for the summary, if anybody.
+    ai: Option<Receiver>,
     /// Hex sends it to a service of its own. `None`: it does not say.
     hex: Option<bool>,
     /// The browser may say who speaks: it does so for every call in Google Meet, whatever Meety knows of the call.
@@ -37,11 +38,11 @@ pub struct Facts {
 
 impl Facts {
     /// As long as Hex has not answered.
-    pub const UNKNOWN: Facts = Facts { sound: None, claude: true, hex: None, names: false };
+    pub const UNKNOWN: Facts = Facts { sound: None, ai: None, hex: None, names: false };
 
     /// Runs the CLI, so not for the UI thread.
-    pub fn of(hex: &Hex, claude: bool, names: bool) -> Self {
-        Facts { sound: hex.keeps_sound(), claude, hex: hex.sends(), names }
+    pub fn of(hex: &Hex, ai: Option<Receiver>, names: bool) -> Self {
+        Facts { sound: hex.keeps_sound(), ai, hex: hex.sends(), names }
     }
 }
 
@@ -62,7 +63,7 @@ impl Notice {
     }
 
     /// What the user must know the words leave out, as Hex did not say.
-    fn left_out(self, facts: Facts) -> Option<&'static str> {
+    fn left_out(self, facts: &Facts) -> Option<&'static str> {
         match (self == Notice::Invitation && facts.sound.is_none(), facts.hex.is_none()) {
             (true, true) => Some(
                 "Hex didn’t say how long it keeps the audio, or whether it sends the transcript to an AI service. The \
@@ -76,7 +77,9 @@ impl Notice {
         }
     }
 
-    fn standard(self, facts: Facts, german: bool) -> String {
+    fn standard(self, facts: &Facts, german: bool) -> String {
+        let to = facts.ai.as_ref().map(|ai| receiver(ai, german)).unwrap_or_default();
+        let sent = facts.ai.is_some();
         match (self, german) {
             (Notice::Invitation, true) => {
                 let sound = match facts.sound {
@@ -86,8 +89,8 @@ impl Notice {
                     Some(Kept::Forever) => "Die Tonaufnahme bleibt dort, bis ich sie lösche, das",
                     None => "Das",
                 };
-                let claude = if facts.claude { "; zur Zusammenfassung geht es an Anthropic (Claude)" } else { "" };
-                let hex = match (facts.hex == Some(true), facts.claude) {
+                let summary = if sent { format!("; zur Zusammenfassung geht es {to}") } else { String::new() };
+                let hex = match (facts.hex == Some(true), sent) {
                     (true, true) => " Mein Aufnahmeprogramm Hex schickt es außerdem an einen weiteren KI-Dienst.",
                     (true, false) => " Mein Aufnahmeprogramm Hex schickt es an einen KI-Dienst.",
                     _ => "",
@@ -97,7 +100,7 @@ impl Notice {
                     false => "aufzeichnen und automatisch mitschreiben lassen",
                 };
                 format!(
-                    "Ich möchte dieses Gespräch auf meinem Mac {record}. {sound} Transkript behalte ich{claude}.{hex} \
+                    "Ich möchte dieses Gespräch auf meinem Mac {record}. {sound} Transkript behalte ich{summary}.{hex} \
                      Wer das nicht möchte, sagt mir bitte vorher oder im Gespräch Bescheid, dann zeichne ich nicht auf."
                 )
             }
@@ -109,8 +112,8 @@ impl Notice {
                     Some(Kept::Forever) => "The audio stays there until I delete it, and I keep",
                     None => "I keep",
                 };
-                let claude = if facts.claude { "; it goes to Anthropic (Claude) for a summary" } else { "" };
-                let hex = match (facts.hex == Some(true), facts.claude) {
+                let summary = if sent { format!("; it goes {to} for a summary") } else { String::new() };
+                let hex = match (facts.hex == Some(true), sent) {
                     (true, true) => " Hex, the app I record with, also sends it to another AI service.",
                     (true, false) => " Hex, the app I record with, sends it to an AI service.",
                     _ => "",
@@ -121,7 +124,7 @@ impl Notice {
                 };
                 format!(
                     "I would like to record this meeting {record}. {sound} the \
-                     transcript{claude}.{hex} If you would rather not be recorded, please tell me beforehand or during \
+                     transcript{summary}.{hex} If you would rather not be recorded, please tell me beforehand or during \
                      the meeting, and I will not record."
                 )
             }
@@ -130,40 +133,57 @@ impl Notice {
                     true => "auf, lasse es automatisch mitschreiben und halte fest, wer spricht",
                     false => "auf und lasse es automatisch mitschreiben",
                 };
-                let sent = match (facts.claude, facts.hex == Some(true)) {
+                let sent = match (sent, facts.hex == Some(true)) {
                     (true, true) => {
-                        "das Transkript geht zur Zusammenfassung an Anthropic (Claude) und über Hex an einen weiteren \
-                         KI-Dienst"
+                        format!("das Transkript geht zur Zusammenfassung {to} und über Hex an einen weiteren KI-Dienst")
                     }
-                    (true, false) => "das Transkript geht zur Zusammenfassung an Anthropic (Claude)",
-                    (false, true) => "das Transkript geht über mein Aufnahmeprogramm Hex an einen KI-Dienst",
-                    (false, false) => "",
+                    (true, false) => format!("das Transkript geht zur Zusammenfassung {to}"),
+                    (false, true) => "das Transkript geht über mein Aufnahmeprogramm Hex an einen KI-Dienst".into(),
+                    (false, false) => String::new(),
                 };
                 let first = format!("Ich zeichne dieses Gespräch auf meinem Mac {record}");
-                chat(facts, first, ", ", sent, "wer das nicht möchte, sagt bitte kurz Bescheid.")
+                chat(facts, first, ", ", &sent, "wer das nicht möchte, sagt bitte kurz Bescheid.")
             }
             (Notice::Chat, false) => {
                 let record = match facts.names {
                     true => "on my Mac, having it transcribed automatically and noting who speaks",
                     false => "on my Mac and having it transcribed automatically",
                 };
-                let sent = match (facts.claude, facts.hex == Some(true)) {
+                let sent = match (sent, facts.hex == Some(true)) {
                     (true, true) => {
-                        "the transcript goes to Anthropic (Claude) for a summary and through Hex to another AI service"
+                        format!("the transcript goes {to} for a summary and through Hex to another AI service")
                     }
-                    (true, false) => "the transcript goes to Anthropic (Claude) for a summary",
-                    (false, true) => "Hex, the app I record with, sends the transcript to an AI service",
-                    (false, false) => "",
+                    (true, false) => format!("the transcript goes {to} for a summary"),
+                    (false, true) => "Hex, the app I record with, sends the transcript to an AI service".into(),
+                    (false, false) => String::new(),
                 };
                 let first = format!("I am recording this meeting {record}");
-                chat(facts, first, ", and ", sent, "if you would rather not be recorded, please say so.")
+                chat(facts, first, ", and ", &sent, "if you would rather not be recorded, please say so.")
             }
         }
     }
 }
 
+/// With its “to”, for the words of the guests.
+fn receiver(ai: &Receiver, german: bool) -> String {
+    match (ai, german) {
+        (Receiver::Anthropic, true) => "an Anthropic (Claude)".into(),
+        (Receiver::Anthropic, false) => "to Anthropic (Claude)".into(),
+        (Receiver::OpenAi, true) => "an OpenAI (ChatGPT)".into(),
+        (Receiver::OpenAi, false) => "to OpenAI (ChatGPT)".into(),
+        (Receiver::ThisMac, true) => "an ein KI-Programm auf meinem Mac".into(),
+        (Receiver::ThisMac, false) => "to an AI program on my Mac".into(),
+        (Receiver::Provider(None) | Receiver::Server(None), true) => "an einen KI-Dienst".into(),
+        (Receiver::Provider(None) | Receiver::Server(None), false) => "to an AI service".into(),
+        (Receiver::Provider(Some(name)), true) => format!("an den KI-Anbieter {name}"),
+        (Receiver::Provider(Some(name)), false) => format!("to the AI provider {name}"),
+        (Receiver::Server(Some(host)), true) => format!("an den KI-Server {host}"),
+        (Receiver::Server(Some(host)), false) => format!("to the AI server {host}"),
+    }
+}
+
 /// One sentence, or two if it also says that the names are noted: that would be too long for one.
-fn chat(facts: Facts, first: String, and: &str, sent: &str, end: &str) -> String {
+fn chat(facts: &Facts, first: String, and: &str, sent: &str, end: &str) -> String {
     let rest = if sent.is_empty() { end.to_owned() } else { format!("{sent}; {end}") };
     match (facts.names, sent.is_empty()) {
         (true, _) => format!("{first}. {}{}", rest[..1].to_uppercase(), &rest[1..]),
@@ -207,7 +227,8 @@ impl State {
         let (title, guests, link) =
             event.map(|e| (e.title.clone(), e.attendees.clone(), e.link.clone())).unwrap_or_default();
         let recording = self.record.is_current(page).then(|| page.to_owned());
-        let (claude, Some(back)) = (!self.no_ai(page), &self.back) else { return };
+        let ai = (!self.no_ai(page)).then(|| self.ai.choice.receiver());
+        let Some(back) = &self.back else { return };
         let (app, hex) = (back.app.clone(), back.hex.clone());
         // On the writer, so that what was just typed in the settings counts.
         back.store.run(move |conn| {
@@ -218,8 +239,8 @@ impl State {
                     own.map(|own| (own, None)).unwrap_or_else(|| {
                         let app = recording.and_then(|id| hex.app(&id)).flatten();
                         let names = names && calendar::may_be_meet(app.as_deref(), link.as_deref());
-                        let facts = Facts::of(&hex, claude, names);
-                        let words = which.standard(facts, german(&title, &guests, language::mac_is_german()));
+                        let facts = Facts::of(&hex, ai, names);
+                        let words = which.standard(&facts, german(&title, &guests, language::mac_is_german()));
                         (words, Some(facts))
                     })
                 });
@@ -233,7 +254,7 @@ impl State {
 
     fn notice_ready(&mut self, which: Notice, words: String, facts: Option<Facts>, tx: &mut Tx) {
         self.copy(which.key().into(), ClipboardContent::new(words), tx);
-        let left_out = facts.and_then(|facts| which.left_out(facts));
+        let left_out = facts.and_then(|facts| which.left_out(&facts));
         if which == Notice::Chat && self.record.hud.notice_copied(left_out) {
             return;
         }
@@ -252,7 +273,7 @@ impl State {
         let Some(back) = &self.back else { return };
         let (app, hex) = (back.app.clone(), back.hex.clone());
         std::thread::spawn(move || {
-            let facts = Facts::of(&hex, true, false);
+            let facts = Facts::of(&hex, None, false);
             app.update(move |s: &mut State, _: &mut Tx| {
                 if let Some(settings) = &mut s.settings {
                     settings.facts = Some(facts);
@@ -267,8 +288,8 @@ impl State {
 }
 
 /// The part of the settings page. `facts`: `None` as long as Hex has not answered. `names`: these are noted.
-pub fn setting(edits: &[(String, TextEdit); 2], facts: Option<Facts>, names: bool, k: &Kit) -> El {
-    let shown = Facts { names, ..facts.unwrap_or(Facts::UNKNOWN) };
+pub fn setting(edits: &[(String, TextEdit); 2], facts: Option<&Facts>, ai: Receiver, names: bool, k: &Kit) -> El {
+    let shown = Facts { ai: Some(ai), names, ..facts.cloned().unwrap_or(Facts::UNKNOWN) };
     let german = language::mac_is_german();
     let field = |i: usize, name: &str| {
         let which = ALL[i];
@@ -280,7 +301,7 @@ pub fn setting(edits: &[(String, TextEdit); 2], facts: Option<Facts>, names: boo
             .line_home_end(true)
             .scroll_bar(true)
             .label(name)
-            .placeholder(which.standard(shown, german))
+            .placeholder(which.standard(&shown, german))
             .on_edit_opt(move |s: &mut State| Some(&mut s.settings.as_mut()?.notices.as_mut()?[i].1))
             .on_change(move |s: &mut State, tx: &mut Tx| s.settings_changed(which.key(), tx))
             .build(k)
@@ -301,25 +322,26 @@ mod tests {
     use super::*;
     use crate::live::tests::{answer, fake};
 
-    const FACTS: Facts = Facts { sound: Some(Kept::Days(7)), claude: true, hex: Some(false), names: false };
+    const FACTS: Facts =
+        Facts { sound: Some(Kept::Days(7)), ai: Some(Receiver::Anthropic), hex: Some(false), names: false };
 
     #[test]
     fn says_only_what_is_true() {
         for german in [true, false] {
-            let words = |which: Notice, facts| which.standard(facts, german);
+            let words = |which: Notice, facts| which.standard(&facts, german);
             for which in ALL {
                 let all = words(which, FACTS);
                 assert!(all.contains("Anthropic") && !all.contains("Hex"), "{all}");
-                assert!(!words(which, Facts { claude: false, ..FACTS }).contains("Anthropic"));
-                let both = words(which, Facts { hex: Some(true), claude: false, ..FACTS });
+                assert!(!words(which, Facts { ai: None, ..FACTS }).contains("Anthropic"));
+                let both = words(which, Facts { hex: Some(true), ai: None, ..FACTS });
                 assert!(both.contains("Hex") && !both.contains("Anthropic"), "{both}");
             }
             assert_eq!(words(Notice::Invitation, FACTS).matches(". ").count(), 2, "three sentences");
             assert_eq!(words(Notice::Chat, FACTS).matches(". ").count(), 0, "one");
             for (which, sentences) in [(Notice::Invitation, 2), (Notice::Chat, 1)] {
-                for (claude, hex) in [(true, false), (true, true), (false, true), (false, false)] {
-                    let plain = Facts { claude, hex: Some(hex), ..FACTS };
-                    let names = words(which, Facts { names: true, ..plain });
+                for (sent, hex) in [(true, false), (true, true), (false, true), (false, false)] {
+                    let plain = Facts { ai: sent.then_some(Receiver::Anthropic), hex: Some(hex), ..FACTS };
+                    let names = words(which, Facts { names: true, ..plain.clone() });
                     let noted = |words: &str| words.contains("wer spricht") || words.contains("who speaks");
                     assert!(noted(&names) && !noted(&words(which, plain)), "{names}");
                     let extra = usize::from(which == Notice::Invitation && hex);
@@ -333,14 +355,28 @@ mod tests {
     }
 
     #[test]
+    fn names_who_gets_it() {
+        let words = |ai, german| Notice::Chat.standard(&Facts { ai: Some(ai), ..FACTS }, german);
+        let host = || Receiver::Server(Some("ai.nordwind.example".into()));
+        assert!(words(host(), true).contains("geht zur Zusammenfassung an den KI-Server ai.nordwind.example"));
+        assert!(words(host(), false).contains("goes to the AI server ai.nordwind.example for a summary"));
+        for german in [true, false] {
+            assert!(words(Receiver::OpenAi, german).contains("OpenAI"));
+            for ai in [Receiver::OpenAi, Receiver::ThisMac, Receiver::Provider(Some("acme".into())), host()] {
+                assert!(!words(ai, german).contains("Anthropic"));
+            }
+        }
+    }
+
+    #[test]
     fn says_what_is_left_out() {
         let silent = Facts { sound: None, hex: None, ..FACTS };
         for which in ALL {
-            assert_eq!(which.left_out(FACTS), None);
-            assert!(which.left_out(Facts { hex: None, ..FACTS }).unwrap().contains("AI service"));
-            assert!(which.left_out(silent).unwrap().contains("AI service"));
+            assert_eq!(which.left_out(&FACTS), None);
+            assert!(which.left_out(&Facts { hex: None, ..FACTS }).unwrap().contains("AI service"));
+            assert!(which.left_out(&silent).unwrap().contains("AI service"));
         }
-        assert!(Notice::Invitation.left_out(silent).unwrap().contains("audio"));
+        assert!(Notice::Invitation.left_out(&silent).unwrap().contains("audio"));
         // On the page, although there is an Undo.
         let (mut rt, _dir) = crate::prep::tests::start("notice-silent");
         let hex = fake("notice-silent-hex");

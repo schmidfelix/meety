@@ -180,7 +180,7 @@ fn line(i: usize, q: &Question, editing: Option<&Editing>, k: &Kit) -> El {
         .line_home_end(true)
         .scroll_bar(true)
         .label("Question")
-        .placeholder("What Claude is asked. Without this, the question is not offered.")
+        .placeholder("What the AI is asked. Without this, the question is not offered.")
         .on_edit_opt(|s: &mut State| Some(&mut s.settings.as_mut()?.question.as_mut()?.2))
         .on_change(|s: &mut State, tx: &mut Tx| s.question_changed(tx))
         .build(k)

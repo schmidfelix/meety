@@ -23,7 +23,7 @@ pub struct Folder {
     pub context: Option<String>,
     /// Takes the place of the general template for summaries.
     pub template: Option<String>,
-    /// Nothing in it goes to Claude; see gate.rs.
+    /// Nothing in it goes to the AI; see gate.rs.
     pub no_ai: bool,
 }
 

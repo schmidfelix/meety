@@ -573,7 +573,7 @@ fn listed(names: &[String]) -> String {
 /// Above the transcript or at the people.
 pub fn speaker_offer(open: &Open, k: &Kit) -> Option<El> {
     if !open.offers.meet.is_empty() {
-        // They come from other people and go to Claude with the transcript, so nobody takes one unseen.
+        // They come from other people and go to the AI with the transcript, so nobody takes one unseen.
         let all = &open.offers.meet;
         let short = listed(all);
         let hidden = open.offers.meet_all.is_none() && all.len() > 3;

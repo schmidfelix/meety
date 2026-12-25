@@ -415,7 +415,7 @@ pub fn correct_view(c: &Correcting, k: &Kit, glass: bool, layer: &mut Vec<El>) {
 pub fn offer(left: &Leftovers, no_ai: bool, k: &Kit) -> (String, El) {
     let label = match left.summary {
         Some(_) if no_ai => "Written before you removed a passage.",
-        Some(_) => "Written before you removed a passage, and Claude still gets it.",
+        Some(_) => "Written before you removed a passage, and the AI still gets it.",
         None if left.versions + left.own_versions > 0 => "Earlier versions still have the removed passage.",
         None => "You changed a next step before you removed a passage.",
     };

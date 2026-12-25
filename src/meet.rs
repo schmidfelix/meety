@@ -257,7 +257,7 @@ fn is_label(name: &str) -> bool {
         || matches!(words[..], ["die" | "the", "andere" | "anderen" | "others", ..])
 }
 
-/// People choose their names in Meet themselves, and those end up in transcripts that Claude reads. So: one line, only
+/// People choose their names in Meet themselves, and those end up in transcripts that the AI reads. So: one line, only
 /// characters names are made of, and not long. No markup, and nothing that looks like somebody else speaking.
 fn clean(name: &str, max: usize) -> String {
     // Letters that are only another look of the Latin ones: small, mathematical, circled, wide.

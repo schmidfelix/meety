@@ -333,6 +333,10 @@ fn message(error: &Value) -> String {
     with_detail(hint, &short)
 }
 
+pub fn is_installed() -> bool {
+    ai::find_cli("opencode").is_some()
+}
+
 fn signed_in(folder: &Path) -> Result<bool, String> {
     let (code, said) = short(folder, &["auth", "list"])?;
     match code {
@@ -343,7 +347,7 @@ fn signed_in(folder: &Path) -> Result<bool, String> {
 
 /// Asks the CLI who is signed in for Meety. Costs nothing.
 pub fn account(model: &str) -> Account {
-    if ai::find_cli("opencode").is_none() {
+    if !is_installed() {
         return Account::Missing;
     }
     match check_version(&folder()).and_then(|()| signed_in(&folder())) {

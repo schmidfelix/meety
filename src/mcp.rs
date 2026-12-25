@@ -511,7 +511,7 @@ fn snippet(conn: &Connection, rowid: i64, query: &[&str]) -> Result<Value> {
     });
     let (before, after) = text.split_at(at.unwrap_or(0));
     let (at, text) = if kind == "participants" {
-        // One guest per line; the index has their addresses, Claude does not get those.
+        // One guest per line; the index has their addresses, the AI does not get those.
         let start = before.rfind('\n').map_or(0, |i| i + 1);
         let end = after.find('\n').map_or(text.len(), |i| before.len() + i);
         (0, filing::guest_for_ai(&text[start..end].replace(MARK, "")))

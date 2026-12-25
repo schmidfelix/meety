@@ -6,8 +6,9 @@ use std::time::{Duration, Instant};
 use rune::{El, Tx, row, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, Kit, glyphs};
 
-use crate::ai::Outage;
+use crate::ai::{Outage, Which};
 use crate::jobs::Wanted;
+use crate::settings::Area;
 use crate::ui::State;
 use crate::{manage, steps};
 
@@ -15,7 +16,6 @@ use crate::{manage, steps};
 const LONG: Duration = Duration::from_secs(30 * 60);
 /// So often the queue looks whether the user has helped.
 const LOOK: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 60 });
-const LOGIN: &str = "claude auth login";
 const GET: &str = "https://claude.com/claude-code";
 const COPY: &str = "trouble-copy";
 
@@ -24,7 +24,7 @@ pub struct Outlasting {
     pub outage: Outage,
     since: Instant,
     looked: Instant,
-    /// Claude Code was ready at the last look. `None` if that says nothing about this outage.
+    /// The AI was ready at the last look. `None` if that says nothing about this outage.
     ready: Option<bool>,
     pub told: bool,
 }
@@ -49,7 +49,7 @@ impl Outlasting {
         may
     }
 
-    /// The user has installed Claude Code or signed in. If it claimed to be ready all along, that means nothing.
+    /// The user has installed what was missing or signed in. If it claimed to be ready all along, that means nothing.
     pub fn is_solved(&mut self, ready: impl Fn() -> bool) -> bool {
         let Some(before) = self.ready.filter(|r| !r) else { return false };
         self.ready = Some(ready());
@@ -91,13 +91,19 @@ impl State {
     fn help(&mut self, tx: &mut Tx) {
         tx.instant();
         let Some(trouble) = &mut self.trouble else { return };
+        let which = self.ai.choice.which;
         match trouble.outage {
-            Outage::Missing => {
+            Outage::Missing if which == Which::Claude => {
                 if let Err(e) = steps::open_outside(GET) {
                     self.failed(format!("{GET} can’t be opened: {e}"), tx);
                 }
             }
-            Outage::SignedOut => self.copy(COPY.into(), rune::ClipboardContent::new(LOGIN), tx),
+            Outage::Missing | Outage::SignedOut => match login(which) {
+                Some(login) if trouble.outage == Outage::SignedOut => {
+                    self.copy(COPY.into(), rune::ClipboardContent::new(login), tx);
+                }
+                _ => self.open_settings_at(Area::Ai, tx),
+            },
             Outage::Account | Outage::Limit | Outage::Offline | Outage::Overloaded => {
                 if let Some(back) = &self.back {
                     trouble.trying = back.wanted.send(Wanted { id: trouble.id.clone(), confirmed: false }).is_ok();
@@ -107,22 +113,43 @@ impl State {
     }
 }
 
+/// Short enough for the line. The settings have the rest.
+fn login(which: Which) -> Option<&'static str> {
+    match which {
+        Which::Claude => Some("claude auth login"),
+        Which::ChatGpt => Some("codex login"),
+        Which::OpenCode | Which::Endpoint => None,
+    }
+}
+
 pub fn notice(s: &State, k: &Kit) -> Option<El> {
     let trouble = s.trouble.as_ref().filter(|t| !t.is_hidden())?;
-    let words = match trouble.outage {
-        Outage::Missing => "Summaries are waiting: Meety needs Claude Code for them.",
-        Outage::SignedOut => {
-            "Summaries are waiting: Claude Code is not signed in. Run “claude auth login” in Terminal."
+    let which = s.ai.choice.which;
+    let name = which.name();
+    let words = match (trouble.outage, which) {
+        (Outage::Missing, Which::Claude) => "Meety needs Claude Code for them.".into(),
+        (Outage::Missing, Which::ChatGpt) => "Meety needs Codex and a model it knows for them.".into(),
+        (Outage::Missing, Which::OpenCode) => "Meety needs OpenCode and a model you chose for them.".into(),
+        (Outage::Missing, Which::Endpoint) => "your endpoint is not set up right.".into(),
+        (Outage::SignedOut, Which::Claude) => {
+            "Claude Code is not signed in. Run “claude auth login” in Terminal.".into()
         }
-        Outage::Account => "Summaries are waiting: your Claude account doesn’t allow requests right now.",
-        Outage::Limit => "Summaries are waiting: your Claude limit is reached. Meety keeps trying.",
-        Outage::Offline => "Summaries are waiting: no connection to Claude. Meety keeps trying.",
-        Outage::Overloaded => "Summaries are waiting: Claude is overloaded. Meety keeps trying.",
+        (Outage::SignedOut, Which::ChatGpt) => "Codex is not signed in. Run “codex login” in Terminal.".into(),
+        (Outage::SignedOut, Which::OpenCode) => "OpenCode is not signed in for Meety.".into(),
+        (Outage::SignedOut, Which::Endpoint) => "your endpoint did not accept the key.".into(),
+        (Outage::Account, Which::Endpoint) => "your account there doesn’t allow requests right now.".into(),
+        (Outage::Account, _) => format!("your {name} account doesn’t allow requests right now."),
+        (Outage::Limit, Which::Endpoint) => "the limit of your endpoint is reached. Meety keeps trying.".into(),
+        (Outage::Limit, _) => format!("your {name} limit is reached. Meety keeps trying."),
+        (Outage::Offline, _) => format!("no connection to {name}. Meety keeps trying."),
+        (Outage::Overloaded, _) => format!("{name} is overloaded. Meety keeps trying."),
     };
+    let words = format!("Summaries are waiting: {words}");
     let label = match trouble.outage {
-        Outage::Missing => "Get Claude Code",
+        Outage::Missing if which == Which::Claude => "Get Claude Code",
         Outage::SignedOut if s.copied.as_ref().is_some_and(|(key, _)| key == COPY) => "Copied",
-        Outage::SignedOut => "Copy command",
+        Outage::SignedOut if login(which).is_some() => "Copy command",
+        Outage::Missing | Outage::SignedOut => "Open settings",
         _ if trouble.trying => "Trying…",
         _ => "Try now",
     };

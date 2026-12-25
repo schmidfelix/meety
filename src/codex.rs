@@ -155,7 +155,7 @@ fn command(req: &Request, model: &str, home: &Path) -> Result<Command, String> {
 pub fn run(req: &Request, model: &str, cancel: &AtomicBool, on_event: &mut dyn FnMut(Event)) -> Result<String, String> {
     let home = home().map_err(|e| format!("{}: {e}", say(Problem::NoStart)))?;
     // Without the login, Codex would try for a while and then blame the server.
-    if !home.join("auth.json").exists() && ai::find_cli("codex").is_some() {
+    if !home.join("auth.json").exists() && is_installed() {
         return Err(signed_out(""));
     }
     ask(command(req, model, &home)?, req.input, cancel, on_event)
@@ -240,9 +240,13 @@ fn message(detail: &str) -> String {
     with_detail(hint, &short)
 }
 
+pub fn is_installed() -> bool {
+    ai::find_cli("codex").is_some()
+}
+
 /// Asks the CLI. Costs nothing and needs no network.
 pub fn account() -> Account {
-    if ai::find_cli("codex").is_none() {
+    if !is_installed() {
         return Account::Missing;
     }
     let command = home().map_err(|e| e.to_string()).and_then(|home| bare(&home));

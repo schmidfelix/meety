@@ -302,7 +302,7 @@ impl Hex {
     }
 
     /// Where Hex sends every transcript for notes of its own, if that leaves this Mac: a sentence for where the user keeps
-    /// something from Claude, as Meety can't prevent it for a single meeting. Runs the CLI, so not for the UI thread.
+    /// something from the AI, as Meety can't prevent it for a single meeting. Runs the CLI, so not for the UI thread.
     pub fn sends_elsewhere(&self) -> Option<&'static str> {
         (self.sends() == Some(true)).then_some(ELSEWHERE)
     }

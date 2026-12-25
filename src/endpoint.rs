@@ -16,7 +16,7 @@ use std::{env, io::Write};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::ai::{self, Account, End, Event, Mcp, Problem, Request, Which, with_detail};
+use crate::ai::{self, Account, End, Event, Mcp, Problem, Report, Request, Which, with_detail};
 use crate::mcp;
 
 /// A model on this Mac may read a long transcript for minutes before its first word.
@@ -623,29 +623,17 @@ fn models(server: &Server) -> Result<Option<Vec<String>>, String> {
     Ok(Some(names))
 }
 
-/// Whether requests can work, without any content and without waking the model.
-pub fn account(e: &Endpoint) -> Account {
+/// Whether requests can work, without any content and without waking the model. And the models there are.
+pub fn look(e: &Endpoint) -> (Account, Vec<String>) {
     if e.address.is_empty() || e.model.is_empty() {
-        return Account::Missing;
+        return (Account::Missing, Vec::new());
     }
-    let key = match key(e) {
-        Ok(key) => key,
-        Err(_) => return Account::SignedOut,
-    };
+    let Ok(key) = key(e) else { return (Account::SignedOut, Vec::new()) };
     match models(&Server { address: &e.address, key, cancel: &AtomicBool::new(false) }) {
-        Ok(_) => Account::Ready(None),
-        Err(e) if ai::outage(&e) == Some(ai::Outage::SignedOut) => Account::SignedOut,
-        Err(e) => Account::Unknown(e),
+        Ok(models) => (Account::Ready(None), models.unwrap_or_default()),
+        Err(e) if ai::outage(&e) == Some(ai::Outage::SignedOut) => (Account::SignedOut, Vec::new()),
+        Err(e) => (Account::Unknown(e), Vec::new()),
     }
-}
-
-/// What `check` found out.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Report {
-    /// To choose from; empty if the server does not say.
-    pub models: Vec<String>,
-    /// Whether it can search the meetings, `None` without a model; or why nothing works.
-    pub works: Result<Option<bool>, String>,
 }
 
 /// Tries it with a request that has nothing in it from the user.

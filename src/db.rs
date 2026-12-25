@@ -492,7 +492,7 @@ pub struct Meeting {
     pub suggested: Option<String>,
     /// Open suggestions for what to do next.
     pub steps: usize,
-    /// Nothing of it goes to Claude; see gate.rs.
+    /// Nothing of it goes to the AI; see gate.rs.
     pub no_ai: bool,
     /// Made from the user's notes, without a recording; see from_notes.rs.
     pub from_notes: bool,
@@ -1247,7 +1247,7 @@ pub fn turned_key(id: &str) -> String {
 
 /// Below this (about 20 seconds of talking) there is nothing to summarize.
 const MIN_CHARS: i64 = 250;
-/// So often Meety asks by itself about the same transcript, whether the app quit meanwhile or Claude gave no answer.
+/// So often Meety asks by itself about the same transcript, whether the app quit meanwhile or the AI gave no answer.
 const MAX_ATTEMPTS: i64 = 3;
 
 fn worthwhile() -> String {
