@@ -820,11 +820,13 @@ mod tests {
         assert!(!ai.contains("newsletter") && !ai.contains("anwalt"), "nobody said that");
     }
 
-    /// Asks the real AI, so it costs one call: `cargo test -- --ignored --nocapture live_marked`
+    /// Asks the real AI, so it costs one call: `cargo test -- --ignored --nocapture live_marked`. Another one than Claude
+    /// is asked with `MEETY_LIVE_AI='{"which":"endpoint","endpoint":{"address":"http://127.0.0.1:8080/v1","model":"x"}}'`.
     #[test]
     #[ignore]
     fn live_marked() {
         let mut conn = db::open(&crate::hex::tests::temp_dir("live-marken")).unwrap();
+        db::set_setting(&conn, ai::Choice::KEY, std::env::var("MEETY_LIVE_AI").ok().as_deref()).unwrap();
         // Ten seconds each. The first mark is on a side issue, the second one on small talk.
         let talk = [
             "system|Guten Morgen. Heute geht es um den neuen Webshop der Gärtnerei.",

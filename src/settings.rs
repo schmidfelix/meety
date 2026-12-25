@@ -594,7 +594,7 @@ pub fn page(s: &State, settings: &Settings, sidebar: bool, k: &Rc<Kit>, layer: &
             .collect()
         }
         Area::Ai => {
-            let about = "Writes the summaries and answers your questions. It gets the transcripts for that, and nobody else does.";
+            let about = "Writes the summaries and answers your questions. It gets the transcripts for that.";
             let page = [note(about).pt(12.0), choice::section(s, k, layer)].into_iter();
             // Only for those who have it anyway.
             let server = (s.ai.choice.which == Which::Claude).then(|| {

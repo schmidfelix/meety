@@ -987,7 +987,7 @@ mod tests {
         assert_eq!(out[11]["result"]["isError"], false);
     }
 
-    /// Asks the real AI through the built program, so it costs calls:
+    /// Asks the AI chosen in that database through the built program, so it costs calls:
     /// `MEETY_MCP_TEST=/tmp/x MEETY_QUESTION="…" cargo test --release -- --ignored --nocapture live_question`
     #[test]
     #[ignore]
@@ -995,7 +995,9 @@ mod tests {
         let exe = concat!(env!("CARGO_MANIFEST_DIR"), "/target/release/meety");
         let dir = std::env::var("MEETY_MCP_TEST").unwrap();
         let prompt = crate::ai::Prompt::AllMeetingsChat;
-        let own = db::setting(&db::open_read_only(Path::new(&dir)).unwrap(), prompt.key()).unwrap();
+        let conn = db::open_read_only(Path::new(&dir)).unwrap();
+        let own = db::setting(&conn, prompt.key()).unwrap();
+        let choice = crate::ai::Choice::of(&conn).unwrap();
         let env = json!({ "MEETY_DATA_DIR": dir });
         let config = json!({ "mcpServers": { "meety": { "command": exe, "args": ["mcp"], "env": env } } }).to_string();
         let tools = ["search_meetings", "list_meetings", "get_transcript", "get_summary"];
@@ -1013,7 +1015,7 @@ mod tests {
             }),
         };
         let t = Instant::now();
-        let answer = crate::ai::run(&request, &Default::default(), &Default::default(), |e| {
+        let answer = crate::ai::run(&request, &choice, &Default::default(), |e| {
             if let crate::ai::Event::Tool(name) = e {
                 println!("[{name}]");
             }
