@@ -375,6 +375,10 @@ impl State {
         if step == setup.step {
             return;
         }
+        // What was typed would not count. If it doesn't work, the page says why, and the next click goes on.
+        if setup.step == AI && step > AI && self.ai.is_untried() {
+            return self.try_ai(tx);
+        }
         // What was there is gone at once, only the new page moves.
         tx.instant();
         setup.turned = if step > setup.step { 1.0 } else { -1.0 };
@@ -1241,6 +1245,9 @@ echo ']}'
             press(&mut rt, key);
             assert_eq!(step(&rt), AI);
         }
+        press(&mut rt, Key::Text("c".into()));
+        tap(&mut rt, "setup-next");
+        assert!(step(&rt) == AI && rt.find("ai-status").is_some(), "what was typed is not dropped");
         tap(&mut rt, "setup-next");
         assert_eq!(step(&rt), HEX);
         rt.state.back.as_ref().unwrap().store.flush();

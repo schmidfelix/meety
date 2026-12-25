@@ -63,6 +63,11 @@ impl Ai {
         !same || typed(MODEL) != e.model || !typed(KEY).is_empty()
     }
 
+    /// Typed for the endpoint, but neither saved nor refused yet.
+    pub fn is_untried(&self) -> bool {
+        self.choice.which == Which::Endpoint && self.report.is_none() && self.running.is_none() && self.is_typing()
+    }
+
     fn stop(&mut self) {
         self.number += 1;
         self.report = None;
