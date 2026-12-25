@@ -726,6 +726,10 @@ mod tests {
         };
         assert_eq!(of("find_cli(\"claude\")"), ["ai"]);
         assert_eq!(of("ai::run("), ["jobs"], "in `ask_ai`");
+        assert_eq!(of("find_cli(\"codex\")"), ["codex"]);
+        assert_eq!(of("find_cli(\"opencode\")"), ["opencode"]);
+        assert_eq!(of("codex::run("), ["ai"]);
+        assert_eq!(of("opencode::run("), ["ai"]);
         assert_eq!(of("endpoint::run("), ["ai"], "in `ai::run`");
         assert_eq!(of("\"/usr/bin/curl\""), ["endpoint"]);
         assert_eq!(of("ai::bare("), ["connectors"], "asks which services are there, without any content");
@@ -788,7 +792,7 @@ mod tests {
             add(&mut conn, id, i as i64 + 2, "Garden", i == 0);
         }
         let endpoint = Endpoint { address: "https://ai.nordwind.example/v1".into(), ..Default::default() };
-        let new = Choice { which: Which::Endpoint, endpoint };
+        let new = Choice { which: Which::Endpoint, endpoint, ..Default::default() };
         let (path, to, asked) = (dir.clone(), new, Arc::new(Mutex::new(Vec::new())));
         let calls = asked.clone();
         let ask = move |request: &Checked, cancel: &AtomicBool, _: &mut dyn FnMut(ai::Event)| {

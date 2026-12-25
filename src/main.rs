@@ -7,6 +7,7 @@ mod briefing;
 mod calendar;
 mod call;
 mod chat;
+mod codex;
 mod connectors;
 mod copy;
 mod db;
@@ -35,6 +36,7 @@ mod meet;
 mod moment;
 mod names;
 mod notice;
+mod opencode;
 mod passage;
 mod prep;
 #[cfg(test)]
@@ -70,6 +72,7 @@ use crate::jobs::Store;
 fn main() {
     let data_dir = dir("MEETY_DATA_DIR", "Meety");
     let hex_dir = dir("MEETY_HEX_DIR", "hex/meetings");
+    let _ = ai::FOLDER.set(std::path::absolute(&data_dir).unwrap_or(data_dir.clone()));
 
     let args: Vec<String> = env::args().skip(1).collect();
     let command = args.first().map(String::as_str);
@@ -170,6 +173,7 @@ fn main() {
             s.look_at_hex();
             s.check_login();
         });
+        std::thread::spawn(opencode::tidy);
         let (app, dir) = (handle.clone(), data_dir.clone());
         std::thread::spawn(move || match db::open(&dir).and_then(|conn| Ok((conn, db::open(&dir)?))) {
             Ok((mut conn, looks)) => {

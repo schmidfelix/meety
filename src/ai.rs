@@ -1,5 +1,5 @@
-//! Calls the AI the user has chosen as a pure text function: the installed `claude` CLI, or an endpoint (`endpoint.rs`).
-//! Puts prompts together and takes answers apart. Blocks, so it belongs in a thread of its own.
+//! Calls the AI the user has chosen as a pure text function: the installed `claude` CLI here, the
+//! others in `codex.rs`, `opencode.rs` and `endpoint.rs`. Puts prompts together and takes answers apart. Blocks, so it belongs in a thread of its own.
 
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
@@ -8,14 +8,16 @@ use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
 use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{RecvTimeoutError, channel};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use std::{env, fs, thread};
 
+use crate::codex;
 use crate::db;
 use crate::endpoint::{self, Endpoint};
+use crate::opencode;
 
 /// How long the CLI may stay silent. Events keep coming even while it thinks.
 pub const IDLE_TIMEOUT: Duration = Duration::from_secs(180);
@@ -30,16 +32,21 @@ pub const NO_NOTES: &str = "There is nothing in your notes to summarize.";
 pub enum Which {
     #[default]
     Claude,
+    /// Through the `codex` CLI.
+    ChatGpt,
+    OpenCode,
     Endpoint,
 }
 
 impl Which {
-    pub const ALL: [Which; 2] = [Which::Claude, Which::Endpoint];
+    pub const ALL: [Which; 4] = [Which::Claude, Which::ChatGpt, Which::OpenCode, Which::Endpoint];
 
     /// In the middle of a sentence.
     pub fn name(self) -> &'static str {
         match self {
             Which::Claude => "Claude",
+            Which::ChatGpt => "ChatGPT",
+            Which::OpenCode => "OpenCode",
             Which::Endpoint => "your endpoint",
         }
     }
@@ -50,6 +57,10 @@ impl Which {
 #[serde(default)]
 pub struct Choice {
     pub which: Which,
+    /// The model for ChatGPT. Empty: the one Codex takes by itself.
+    pub chatgpt: String,
+    /// The model for OpenCode, such as `company/model`. Empty: none chosen yet.
+    pub opencode: String,
     pub endpoint: Endpoint,
 }
 
@@ -73,6 +84,8 @@ impl Choice {
         self.which == other.which
             && match self.which {
                 Which::Claude => true,
+                Which::ChatGpt => self.chatgpt == other.chatgpt,
+                Which::OpenCode => self.opencode == other.opencode,
                 Which::Endpoint => self.endpoint.is_same(&other.endpoint),
             }
     }
@@ -120,9 +133,11 @@ impl Problem {
             (Problem::CutOff, _) => "The answer got too long and was cut off.".into(),
             (Problem::TooLong, _) => format!("The text is too long for {name}."),
             (Problem::Missing, Which::Claude) => "The program “claude” was not found.".into(),
+            (Problem::Missing, Which::ChatGpt) => "The program “codex” was not found.".into(),
+            (Problem::Missing, Which::OpenCode) => "The program “opencode” was not found.".into(),
             (Problem::Missing, Which::Endpoint) => "Your endpoint is not set up yet.".into(),
             (Problem::NoAddress, _) => format!("The address of {name} does not lead to an AI."),
-            (Problem::NoModel, _) => format!("The selected model is not available at {name}."),
+            (Problem::NoModel, _) => format!("The selected model is not available with {name}."),
             (Problem::NoStart, _) => format!("{} could not be started", begin(name)),
             (Problem::SignedOut, Which::Endpoint) => "Your endpoint did not accept the key.".into(),
             (Problem::SignedOut, _) => format!("{name} is not signed in."),
@@ -258,23 +273,34 @@ pub fn run(
 ) -> Result<String, String> {
     let result = match choice.which {
         Which::Claude => {
-            command(req).and_then(|c| ask(choice.which, c, req.input, cancel, &mut Parser::default(), &mut on_event))
+            let mut read = Parser::default();
+            command(req).and_then(|c| ask(choice.which, c, req.input, IDLE_TIMEOUT, cancel, &mut read, &mut on_event))
         }
+        Which::ChatGpt => codex::run(req, &choice.chatgpt, cancel, &mut on_event),
+        Which::OpenCode => opencode::run(req, &choice.opencode, cancel, &mut on_event),
         Which::Endpoint => endpoint::run(req, &choice.endpoint, cancel, &mut on_event),
     };
     if RUNNING.lock().unwrap().is_none() { wait_for_the_end() } else { result }
 }
 
-/// One call of a CLI that says what it does line by line.
-fn ask(
+/// Makes sense of what a CLI says.
+pub trait Reader {
+    fn line(&mut self, line: &str) -> Step;
+    /// It ended by itself and no line was the last word. `detail`: what it wrote to stderr.
+    fn end(&mut self, code: Option<i32>, detail: &str) -> Result<String, String>;
+}
+
+/// One call of a CLI that says line by line what it does.
+pub fn ask(
     which: Which,
     command: Command,
     input: &str,
+    patience: Duration,
     cancel: &AtomicBool,
-    parser: &mut Parser,
+    read: &mut dyn Reader,
     on_event: &mut dyn FnMut(Event),
 ) -> Result<String, String> {
-    let end = talk(command, input.to_owned(), IDLE_TIMEOUT, cancel, |line| match parser.line(line) {
+    let end = talk(command, input.to_owned(), patience, cancel, |line| match read.line(line) {
         Step::Event(e) => {
             on_event(e);
             None
@@ -282,13 +308,12 @@ fn ask(
         Step::Done(result) => Some(result),
         Step::Skip => None,
     });
-    let name = begin(which.name());
     match end {
         End::Done(result) => result,
         End::Cancelled => Err(CANCELLED.into()),
         End::NoStart(e) => Err(format!("{}: {e}", Problem::NoStart.of(which))),
-        End::Silent => Err(format!("{name} stopped responding. Please try again.")),
-        End::Quit(_, detail) => Err(format!("{name} quit unexpectedly. {detail}").trim().to_owned()),
+        End::Silent => Err(format!("{} stopped responding. Please try again.", begin(which.name()))),
+        End::Quit(code, detail) => read.end(code, &detail),
     }
 }
 
@@ -420,6 +445,14 @@ fn command(req: &Request) -> Result<Command, String> {
     Ok(c)
 }
 
+/// The folder of the data, once the app runs.
+pub static FOLDER: OnceLock<PathBuf> = OnceLock::new();
+
+/// A folder there for one of the CLIs. Backups only have the database, so what is in it never gets into one.
+pub fn place(name: &str) -> PathBuf {
+    FOLDER.get().cloned().unwrap_or_else(|| env::temp_dir().join("meety-ai-tests")).join(name)
+}
+
 /// An app started from Finder only has a minimal PATH, hence the usual places first.
 pub fn find_cli(name: &str) -> Option<PathBuf> {
     let home = PathBuf::from(env::var_os("HOME")?);
@@ -427,6 +460,7 @@ pub fn find_cli(name: &str) -> Option<PathBuf> {
     let mut dirs = vec![
         home.join(".local/bin"),
         home.join(".claude/local"),
+        home.join(".opencode/bin"),
         home.join(".nix-profile/bin"),
         format!("/etc/profiles/per-user/{user}/bin").into(),
         "/run/current-system/sw/bin".into(),
@@ -457,6 +491,8 @@ pub fn is_ready(conn: &Connection) -> bool {
 pub fn account(choice: &Choice) -> Account {
     match choice.which {
         Which::Claude => claude_account(),
+        Which::ChatGpt => codex::account(),
+        Which::OpenCode => opencode::account(&choice.opencode),
         Which::Endpoint => endpoint::account(&choice.endpoint),
     }
 }
@@ -543,7 +579,8 @@ fn stop(child: &mut Child, grace: Duration) -> Option<i32> {
     None
 }
 
-enum Step {
+/// What a line of a CLI means.
+pub enum Step {
     Event(Event),
     Done(Result<String, String>),
     Skip,
@@ -555,7 +592,11 @@ struct Parser {
     error: String,
 }
 
-impl Parser {
+impl Reader for Parser {
+    fn end(&mut self, _: Option<i32>, detail: &str) -> Result<String, String> {
+        Err(format!("Claude quit unexpectedly. {detail}").trim().to_owned())
+    }
+
     fn line(&mut self, line: &str) -> Step {
         let Ok(v) = serde_json::from_str::<Value>(line) else { return Step::Skip };
         let s = |p: &str| v.pointer(p).and_then(Value::as_str).unwrap_or_default();
@@ -1108,7 +1149,7 @@ mod tests {
         let of = || Choice::of(&conn);
         assert_eq!(of().unwrap(), Choice::default());
         let endpoint = Endpoint { address: "https://ai.nordwind.example/v1".into(), ..Default::default() };
-        let mut choice = Choice { which: Which::Endpoint, endpoint };
+        let mut choice = Choice { which: Which::Endpoint, endpoint, ..Default::default() };
         choice.save(&conn).unwrap();
         assert_eq!(of().unwrap(), choice);
         let mut other = choice.clone();
@@ -1141,8 +1182,9 @@ mod tests {
             c.args(["-c", script]);
             c
         };
-        let talk =
-            |c: Command, cancel: &AtomicBool| ask(Which::Claude, c, "", cancel, &mut Parser::default(), &mut |_| {});
+        let talk = |c: Command, cancel: &AtomicBool| {
+            ask(Which::Claude, c, "", IDLE_TIMEOUT, cancel, &mut Parser::default(), &mut |_| {})
+        };
         let cancel = AtomicBool::new(false);
         // Something left behind holds on to stderr.
         let start = Instant::now();
