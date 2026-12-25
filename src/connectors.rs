@@ -190,6 +190,8 @@ pub fn check() -> Result<Vec<Status>, String> {
         .env("MCP_CONNECT_TIMEOUT_MS", "10000")
         .args(["--input-format", "stream-json"])
         .args(["--settings", &settings(SERVICES.iter().map(|s| s.host), std::iter::empty())])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
         .map_err(|e| e.to_string())?;
@@ -344,7 +346,7 @@ mod tests {
         };
         let start = Instant::now();
         let mut tried = Vec::new();
-        let answer = ai::run(&request, &Default::default(), |e| {
+        let answer = ai::run(&request, &Default::default(), &Default::default(), |e| {
             if let Event::Tool(name) = e {
                 println!("{:.1?} {name}", start.elapsed());
                 tried.push(name);

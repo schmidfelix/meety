@@ -1062,7 +1062,7 @@ mod tests {
         }
         let h = gather(&conn, std::slice::from_ref(&e), NOW).unwrap().remove(0).1;
         println!("{}\n---", h.text);
-        assert!(write(&mut conn, &jobs::ask_claude, &e, &h).unwrap());
+        assert!(write(&mut conn, &jobs::ask_ai, &e, &h).unwrap());
         let points = only(&conn, &e).points;
         for p in &points {
             println!("{} {:?}", p.text, p.sources.iter().map(Source::link).collect::<Vec<_>>());

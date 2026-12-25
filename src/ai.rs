@@ -1,7 +1,10 @@
-//! Calls the installed `claude` CLI as a pure text function, puts prompts together and takes answers apart.
-//! Blocks, so it belongs in a thread of its own.
+//! Calls the AI the user has chosen as a pure text function: the installed `claude` CLI, or an endpoint (`endpoint.rs`).
+//! Puts prompts together and takes answers apart. Blocks, so it belongs in a thread of its own.
 
+use rusqlite::Connection;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
 use std::process::{Child, Command, ExitStatus, Stdio};
@@ -11,23 +14,144 @@ use std::sync::mpsc::{RecvTimeoutError, channel};
 use std::time::{Duration, Instant};
 use std::{env, fs, thread};
 
+use crate::db;
+use crate::endpoint::{self, Endpoint};
+
 /// How long the CLI may stay silent. Events keep coming even while it thinks.
-const IDLE_TIMEOUT: Duration = Duration::from_secs(180);
+pub const IDLE_TIMEOUT: Duration = Duration::from_secs(180);
 
 pub const CANCELLED: &str = "Cancelled.";
-const DECLINED: &str = "Claude declined the request.";
-const EMPTY: &str = "Claude returned an empty answer. Please try again.";
-const CUT_OFF: &str = "The answer got too long and was cut off.";
-const TOO_LONG: &str = "The text is too long for Claude.";
 pub const NO_NOTES: &str = "There is nothing in your notes to summarize.";
 
-const NOT_FOUND: &str = "The program “claude” was not found.";
-const NO_START: &str = "Claude could not be started";
-const SIGNED_OUT: &str = "Claude is not signed in.";
-const LIMIT: &str = "You have reached your Claude limit, or too many requests are running right now.";
-const ACCOUNT: &str = "Your Claude account does not allow requests right now.";
-const OFFLINE: &str = "No connection to Claude.";
-const OVERLOADED: &str = "Claude is overloaded right now.";
+/// Which AI does the work. Only the user changes it: it decides which company gets the transcripts, so Meety never falls
+/// back from one to another.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Which {
+    #[default]
+    Claude,
+    Endpoint,
+}
+
+impl Which {
+    pub const ALL: [Which; 2] = [Which::Claude, Which::Endpoint];
+
+    /// In the middle of a sentence.
+    pub fn name(self) -> &'static str {
+        match self {
+            Which::Claude => "Claude",
+            Which::Endpoint => "your endpoint",
+        }
+    }
+}
+
+/// The choice, and what each of them needs. What was set for the others stays for the way back.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Choice {
+    pub which: Which,
+    pub endpoint: Endpoint,
+}
+
+impl Choice {
+    /// Under this name, the database holds the choice.
+    pub const KEY: &str = "ai";
+
+    /// Without one it is Claude, as before there was a choice. One that can't be read is an error: anything else could
+    /// send transcripts where the user does not want them.
+    pub fn of(conn: &Connection) -> db::Result<Self> {
+        let Some(json) = db::setting(conn, Self::KEY)? else { return Ok(Self::default()) };
+        Ok(serde_json::from_str(&json).map_err(|e| format!("The choice of the AI can’t be read: {e}"))?)
+    }
+
+    pub fn save(&self, conn: &Connection) -> db::Result<()> {
+        db::set_setting(conn, Self::KEY, Some(&serde_json::to_string(self)?))
+    }
+
+    /// Requests go to the same place, whatever was changed for the others.
+    pub fn is_same(&self, other: &Self) -> bool {
+        self.which == other.which
+            && match self.which {
+                Which::Claude => true,
+                Which::Endpoint => self.endpoint.is_same(&other.endpoint),
+            }
+    }
+}
+
+/// What can go wrong with every AI. As text it is what the user reads, and what is recorded with a meeting.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Problem {
+    Declined,
+    Empty,
+    CutOff,
+    TooLong,
+    /// The program is not there, or no address was given.
+    Missing,
+    /// There is nothing at this address that answers like an AI.
+    NoAddress,
+    NoModel,
+    NoStart,
+    SignedOut,
+    Limit,
+    Account,
+    Offline,
+    Overloaded,
+}
+
+impl Problem {
+    const ABOUT_THE_TEXT: [Problem; 4] = [Problem::Declined, Problem::Empty, Problem::CutOff, Problem::TooLong];
+    const OUTAGES: [(Problem, Outage); 9] = [
+        (Problem::Missing, Outage::Missing),
+        (Problem::NoAddress, Outage::Missing),
+        (Problem::NoModel, Outage::Missing),
+        (Problem::NoStart, Outage::Missing),
+        (Problem::SignedOut, Outage::SignedOut),
+        (Problem::Account, Outage::Account),
+        (Problem::Limit, Outage::Limit),
+        (Problem::Offline, Outage::Offline),
+        (Problem::Overloaded, Outage::Overloaded),
+    ];
+
+    pub fn of(self, which: Which) -> String {
+        let name = which.name();
+        match (self, which) {
+            (Problem::Declined, _) => format!("{} declined the request.", begin(name)),
+            (Problem::Empty, _) => format!("{} returned an empty answer. Please try again.", begin(name)),
+            (Problem::CutOff, _) => "The answer got too long and was cut off.".into(),
+            (Problem::TooLong, _) => format!("The text is too long for {name}."),
+            (Problem::Missing, Which::Claude) => "The program “claude” was not found.".into(),
+            (Problem::Missing, Which::Endpoint) => "Your endpoint is not set up yet.".into(),
+            (Problem::NoAddress, _) => format!("The address of {name} does not lead to an AI."),
+            (Problem::NoModel, _) => format!("The selected model is not available at {name}."),
+            (Problem::NoStart, _) => format!("{} could not be started", begin(name)),
+            (Problem::SignedOut, Which::Endpoint) => "Your endpoint did not accept the key.".into(),
+            (Problem::SignedOut, _) => format!("{name} is not signed in."),
+            (Problem::Limit, Which::Endpoint) => {
+                "You have reached the limit of your endpoint, or too many requests are running right now.".into()
+            }
+            (Problem::Limit, _) => {
+                format!("You have reached your {name} limit, or too many requests are running right now.")
+            }
+            (Problem::Account, Which::Endpoint) => {
+                "The account of your endpoint does not allow requests right now.".into()
+            }
+            (Problem::Account, _) => format!("Your {name} account does not allow requests right now."),
+            (Problem::Offline, _) => format!("No connection to {name}."),
+            (Problem::Overloaded, _) => format!("{} is overloaded right now.", begin(name)),
+        }
+    }
+
+    /// Whichever AI it was: the user may have chosen another one since.
+    fn is(self, error: &str) -> bool {
+        Which::ALL.into_iter().any(|which| error.starts_with(&self.of(which)))
+    }
+}
+
+/// For the beginning of a sentence.
+pub fn begin(name: &str) -> String {
+    let mut rest = name.chars();
+    rest.next().map(|c| c.to_uppercase().chain(rest).collect()).unwrap_or_default()
+}
 
 /// Clearly the network, the account or its limits: nothing was answered, and the same request will work some day. Only
 /// this may be tried again without end. Any other error may well come from the text and cost a call each time.
@@ -37,7 +161,7 @@ pub fn is_outage(error: &str) -> bool {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Outage {
-    /// There is no Claude Code, or it does not start.
+    /// The program is not there or does not start, or the endpoint is not set up right.
     Missing,
     SignedOut,
     Account,
@@ -48,30 +172,21 @@ pub enum Outage {
 
 /// Which one it is, see `is_outage`.
 pub fn outage(error: &str) -> Option<Outage> {
-    let all = [
-        (NOT_FOUND, Outage::Missing),
-        (NO_START, Outage::Missing),
-        (SIGNED_OUT, Outage::SignedOut),
-        (ACCOUNT, Outage::Account),
-        (LIMIT, Outage::Limit),
-        (OFFLINE, Outage::Offline),
-        (OVERLOADED, Outage::Overloaded),
-    ];
-    all.into_iter().find(|(e, _)| error.starts_with(e)).map(|(_, outage)| outage)
+    Problem::OUTAGES.into_iter().find(|(problem, _)| problem.is(error)).map(|(_, outage)| outage)
 }
 
 /// The error certainly comes from what was asked, so asking the same again is no use.
 pub fn is_about_the_text(error: &str) -> bool {
-    [DECLINED, EMPTY, CUT_OFF, TOO_LONG, NO_NOTES].iter().any(|e| error.starts_with(e))
+    error.starts_with(NO_NOTES) || Problem::ABOUT_THE_TEXT.into_iter().any(|problem| problem.is(error))
 }
 
 pub struct Request<'a> {
     pub system: &'a str,
     /// Goes through stdin (10 MB at most).
     pub input: &'a str,
-    /// Alias such as "sonnet".
+    /// Alias such as "sonnet", for Claude only. The others have their own in `Choice`.
     pub model: &'a str,
-    /// "low", "medium" or "high".
+    /// "low", "medium" or "high"; an endpoint may not know it, so it is not told.
     pub effort: &'a str,
     pub mcp: Option<Mcp<'a>>,
 }
@@ -85,6 +200,29 @@ pub struct Mcp<'a> {
     pub denied: &'a [&'a str],
     /// CLI settings that say which connectors of the Claude account to let in besides `config`. `None`: none.
     pub only: Option<&'a str>,
+}
+
+/// The server in `Mcp::config`, taken apart: how it is started, and for whoever does without starting it.
+#[derive(Debug, Deserialize)]
+pub struct Server {
+    pub command: String,
+    pub args: Vec<String>,
+    pub env: BTreeMap<String, String>,
+}
+
+impl Mcp<'_> {
+    /// What every tool of Meety's own server begins with.
+    pub const OWN: &str = "mcp__meety__";
+
+    pub fn server(&self) -> Option<Server> {
+        let config: Value = serde_json::from_str(self.config?).ok()?;
+        serde_json::from_value(config["mcpServers"]["meety"].clone()).ok()
+    }
+
+    /// The tools of that server that may be used, without what they begin with.
+    pub fn own_tools(&self) -> impl Iterator<Item = &str> {
+        self.tools.iter().filter(|t| !self.denied.contains(t)).filter_map(|t| t.strip_prefix(Self::OWN))
+    }
 }
 
 #[derive(Debug, PartialEq)]
@@ -111,22 +249,77 @@ fn wait_for_the_end() -> ! {
     }
 }
 
-/// Returns the final text; it replaces the streamed one.
-pub fn run(req: &Request, cancel: &AtomicBool, on_event: impl FnMut(Event)) -> Result<String, String> {
-    let result = talk(command(req)?, req.input.to_owned(), cancel, on_event);
-    if RUNNING.lock().unwrap().is_none() { wait_for_the_end() } else { result }
-}
-
-fn talk(
-    mut command: Command,
-    input: String,
+/// Asks the chosen AI and no other. Returns the final text; it replaces the streamed one.
+pub fn run(
+    req: &Request,
+    choice: &Choice,
     cancel: &AtomicBool,
     mut on_event: impl FnMut(Event),
 ) -> Result<String, String> {
+    let result = match choice.which {
+        Which::Claude => {
+            command(req).and_then(|c| ask(choice.which, c, req.input, cancel, &mut Parser::default(), &mut on_event))
+        }
+        Which::Endpoint => endpoint::run(req, &choice.endpoint, cancel, &mut on_event),
+    };
+    if RUNNING.lock().unwrap().is_none() { wait_for_the_end() } else { result }
+}
+
+/// One call of a CLI that says what it does line by line.
+fn ask(
+    which: Which,
+    command: Command,
+    input: &str,
+    cancel: &AtomicBool,
+    parser: &mut Parser,
+    on_event: &mut dyn FnMut(Event),
+) -> Result<String, String> {
+    let end = talk(command, input.to_owned(), IDLE_TIMEOUT, cancel, |line| match parser.line(line) {
+        Step::Event(e) => {
+            on_event(e);
+            None
+        }
+        Step::Done(result) => Some(result),
+        Step::Skip => None,
+    });
+    let name = begin(which.name());
+    match end {
+        End::Done(result) => result,
+        End::Cancelled => Err(CANCELLED.into()),
+        End::NoStart(e) => Err(format!("{}: {e}", Problem::NoStart.of(which))),
+        End::Silent => Err(format!("{name} stopped responding. Please try again.")),
+        End::Quit(_, detail) => Err(format!("{name} quit unexpectedly. {detail}").trim().to_owned()),
+    }
+}
+
+/// How a program ended.
+pub enum End<T> {
+    /// It said what was asked for.
+    Done(T),
+    Cancelled,
+    NoStart(std::io::Error),
+    Silent,
+    /// By itself, with its exit code and what it wrote to stderr.
+    Quit(Option<i32>, String),
+}
+
+/// Runs a program until `read` has got what it wants from its lines.
+pub fn talk<T>(
+    mut command: Command,
+    input: String,
+    patience: Duration,
+    cancel: &AtomicBool,
+    mut read: impl FnMut(&str) -> Option<T>,
+) -> End<T> {
     let mut child = {
         let mut running = RUNNING.lock().unwrap();
-        let Some(running) = running.as_mut() else { return Err(CANCELLED.into()) };
-        let child = command.spawn().map_err(|e| format!("{NO_START}: {e}"))?;
+        let Some(running) = running.as_mut().filter(|_| !cancel.load(Ordering::Relaxed)) else {
+            return End::Cancelled;
+        };
+        let child = match command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn() {
+            Ok(child) => child,
+            Err(e) => return End::NoStart(e),
+        };
         running.push(child.id());
         child
     };
@@ -145,44 +338,43 @@ fn talk(
 
     let (tx, rx) = channel();
     let stdout = BufReader::new(child.stdout.take().unwrap());
-    thread::spawn(move || stdout.lines().map_while(Result::ok).try_for_each(|l| tx.send(l)));
+    thread::spawn(move || {
+        let mut lines = stdout.split(b'\n').map_while(Result::ok);
+        lines.try_for_each(|l| tx.send(String::from_utf8_lossy(&l).trim_end_matches('\r').to_owned()))
+    });
 
-    let mut parser = Parser::default();
     let mut last = Instant::now();
-    let result = loop {
+    let end = loop {
         if cancel.load(Ordering::Relaxed) {
-            break Err(CANCELLED.into());
+            break End::Cancelled;
         }
         match rx.recv_timeout(Duration::from_millis(100)) {
             Ok(line) => {
                 last = Instant::now();
-                match parser.line(&line) {
-                    Step::Event(e) => on_event(e),
-                    Step::Done(r) => break r,
-                    Step::Skip => {}
+                if let Some(done) = read(&line) {
+                    break End::Done(done);
                 }
             }
-            Err(RecvTimeoutError::Timeout) if last.elapsed() > IDLE_TIMEOUT => {
-                break Err("Claude stopped responding. Please try again.".into());
-            }
+            Err(RecvTimeoutError::Timeout) if last.elapsed() > patience => break End::Silent,
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => {
-                stop(&mut child);
+                let code = stop(&mut child, Duration::from_secs(1));
                 // A process the CLI left behind may keep the pipe open.
                 let detail = detail.recv_timeout(Duration::from_secs(1)).unwrap_or_default();
-                return Err(format!("Claude quit unexpectedly. {detail}").trim().to_owned());
+                return End::Quit(code, detail);
             }
         }
     };
-    stop(&mut child);
-    result
+    stop(&mut child, Duration::ZERO);
+    end
 }
 
 /// The CLI without anything of its own: no settings, tools, hooks or files. Reaches the connectors of the Claude
 /// account unless `--strict-mcp-config` or `allowedMcpServers` is added.
 pub fn bare() -> Result<Command, String> {
     let exe = find_cli("claude").ok_or_else(|| {
-        format!("{NOT_FOUND} Install Claude Code (https://claude.com/claude-code) and sign in there once.")
+        let missing = Problem::Missing.of(Which::Claude);
+        format!("{missing} Install Claude Code (https://claude.com/claude-code) and sign in there once.")
     })?;
     // Empty working directory: no CLAUDE.md, no project files.
     let cwd = env::temp_dir().join("meety-ai");
@@ -199,10 +391,7 @@ pub fn bare() -> Result<Command, String> {
         .env("CLAUDE_CODE_MAX_RETRIES", "3")
         .args(["-p", "--output-format", "stream-json", "--verbose"])
         .args(["--no-session-persistence", "--restricted", "--disable-slash-commands"])
-        .args(["--setting-sources", "", "--tools", "", "--permission-mode", "dontAsk"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .args(["--setting-sources", "", "--tools", "", "--permission-mode", "dontAsk"]);
     Ok(c)
 }
 
@@ -257,15 +446,22 @@ pub enum Account {
     Unknown(String),
 }
 
-/// Claude Code is there and signed in, as far as it knows.
-pub fn is_ready() -> bool {
+/// The chosen AI is there and lets the user in, as far as it knows.
+pub fn is_ready(conn: &Connection) -> bool {
     // Pictures and manual tests must not depend on the account of this Mac.
     let invented = cfg!(debug_assertions) && env::var_os("MEETY_TEST_ANSWER").is_some();
-    !invented && matches!(account(), Account::Ready(_))
+    !invented && Choice::of(conn).is_ok_and(|choice| matches!(account(&choice), Account::Ready(_)))
 }
 
-/// Asks the CLI who is signed in. Costs nothing, but takes a moment.
-pub fn account() -> Account {
+/// Asks who is signed in. Costs nothing, but takes a moment.
+pub fn account(choice: &Choice) -> Account {
+    match choice.which {
+        Which::Claude => claude_account(),
+        Which::Endpoint => endpoint::account(&choice.endpoint),
+    }
+}
+
+fn claude_account() -> Account {
     let Some(exe) = find_cli("claude") else { return Account::Missing };
     // The same bare environment as for questions, otherwise this could be about another account.
     let output = Command::new(exe)
@@ -318,21 +514,33 @@ fn terminate(pid: u32) {
     let _ = Command::new("/bin/kill").arg(pid.to_string()).stderr(Stdio::null()).status();
 }
 
-/// SIGTERM first so the CLI can finish e.g. a token refresh, SIGKILL after 2 s.
-fn stop(child: &mut Child) {
-    terminate(child.id());
+/// SIGTERM first so the CLI can finish e.g. a token refresh, SIGKILL after 2 s. One that ends by itself within `grace`
+/// keeps its exit code, which is returned.
+fn stop(child: &mut Child, grace: Duration) -> Option<i32> {
     // Before the process is waited for: after that, its id can belong to another one.
     if let Some(running) = RUNNING.lock().unwrap().as_mut() {
         running.retain(|pid| *pid != child.id());
     }
-    for _ in 0..40 {
-        if !matches!(child.try_wait(), Ok(None)) {
-            return;
+    let ends = |child: &mut Child, within: Duration| {
+        let until = Instant::now() + within;
+        loop {
+            match child.try_wait() {
+                Ok(None) if Instant::now() < until => thread::sleep(Duration::from_millis(20)),
+                Ok(None) => return None,
+                Ok(Some(status)) => return Some(status.code()),
+                Err(_) => return Some(None),
+            }
         }
-        thread::sleep(Duration::from_millis(50));
+    };
+    if let Some(code) = ends(child, grace) {
+        return code;
     }
-    let _ = child.kill();
-    let _ = child.wait();
+    terminate(child.id());
+    if ends(child, Duration::from_secs(2)).is_none() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    None
 }
 
 enum Step {
@@ -372,9 +580,9 @@ impl Parser {
                 return Step::Done(if v["is_error"] == true || s("/subtype") != "success" {
                     Err(message(&self.error, text))
                 } else if s("/stop_reason") == "refusal" {
-                    Err(DECLINED.into())
+                    Err(Problem::Declined.of(Which::Claude))
                 } else if text.trim().is_empty() {
-                    Err(EMPTY.into())
+                    Err(Problem::Empty.of(Which::Claude))
                 } else {
                     Ok(text.into())
                 });
@@ -387,24 +595,30 @@ impl Parser {
 
 fn message(kind: &str, detail: &str) -> String {
     let offline = |d: &str| ["connect", "econn", "enotfound", "network"].iter().any(|w| d.contains(w));
+    let say = |problem: Problem| problem.of(Which::Claude);
     let hint = match kind {
         "authentication_failed" | "oauth_org_not_allowed" => {
-            &format!("{SIGNED_OUT} Run “claude auth login” in Terminal and try again.")
+            say(Problem::SignedOut) + " Run “claude auth login” in Terminal and try again."
         }
-        "rate_limit" => LIMIT,
-        "billing_error" | "account_on_hold" => ACCOUNT,
+        "rate_limit" => say(Problem::Limit),
+        "billing_error" | "account_on_hold" => say(Problem::Account),
         "server_error" | "unknown" if offline(&detail.to_lowercase()) => {
-            &format!("{OFFLINE} Check your internet connection.")
+            say(Problem::Offline) + " Check your internet connection."
         }
-        "overloaded" => &format!("{OVERLOADED} Try again later."),
-        "server_error" => "Claude is unavailable right now. Try again later.",
-        "model_not_found" => "The selected Claude model is not available.",
-        "max_output_tokens" => CUT_OFF,
-        _ if detail.contains("too long") => TOO_LONG,
-        _ => "Claude reported an error.",
+        "overloaded" => say(Problem::Overloaded) + " Try again later.",
+        "server_error" => "Claude is unavailable right now. Try again later.".into(),
+        "model_not_found" => "The selected Claude model is not available.".into(),
+        "max_output_tokens" => say(Problem::CutOff),
+        _ if detail.contains("too long") => say(Problem::TooLong),
+        _ => "Claude reported an error.".into(),
     };
     // The original holds details such as when the limit resets.
-    if detail.is_empty() { hint.into() } else { format!("{hint} ({detail})") }
+    with_detail(hint, detail)
+}
+
+/// What Meety says about an error, and behind it what the AI said itself.
+pub fn with_detail(hint: String, detail: &str) -> String {
+    if detail.is_empty() { hint } else { format!("{hint} ({detail})") }
 }
 
 /// What a system prompt is for. Each consists of a template the user may replace and fixed rules in
@@ -863,31 +1077,85 @@ mod tests {
         let input = format!("Which text is in @{} and in @canary.txt?", file.display());
         let req =
             Request { system: "You are a text function.", input: &input, model: "haiku", effort: "low", mcp: None };
-        let out = run(&req, &AtomicBool::new(false), |_| {});
+        let out = run(&req, &Choice::default(), &AtomicBool::new(false), |_| {});
         fs::remove_file(&file).unwrap();
         assert!(!out.unwrap().contains("4711"));
     }
 
     #[test]
+    fn problems_are_known_again_whichever_ai_it_was() {
+        for which in Which::ALL {
+            for (problem, kind) in Problem::OUTAGES {
+                let said = problem.of(which) + " And more.";
+                assert_eq!(outage(&said), Some(kind), "{said}");
+                assert!(!is_about_the_text(&said), "{said}");
+            }
+            for problem in Problem::ABOUT_THE_TEXT {
+                let said = problem.of(which);
+                assert!(is_about_the_text(&said) && outage(&said).is_none(), "{said}");
+            }
+        }
+        // What is in the databases of today.
+        for said in ["Claude is not signed in.", "The program “claude” was not found.", "No connection to Claude."]
+        {
+            assert!(is_outage(said), "{said}");
+        }
+    }
+
+    #[test]
+    fn the_choice_is_claude_until_another_one_is_made() {
+        let conn = db::open(&crate::hex::tests::temp_dir("ai-choice")).unwrap();
+        let of = || Choice::of(&conn);
+        assert_eq!(of().unwrap(), Choice::default());
+        let endpoint = Endpoint { address: "https://ai.nordwind.example/v1".into(), ..Default::default() };
+        let mut choice = Choice { which: Which::Endpoint, endpoint };
+        choice.save(&conn).unwrap();
+        assert_eq!(of().unwrap(), choice);
+        let mut other = choice.clone();
+        other.endpoint.tools = Some(true);
+        assert!(other.is_same(&choice), "nothing goes anywhere else");
+        other.endpoint.model = "large".into();
+        assert!(!other.is_same(&choice));
+        (choice.which, other.which) = (Which::Claude, Which::Claude);
+        assert!(other.is_same(&choice), "not in use");
+        // From a later version, for example.
+        db::set_setting(&conn, Choice::KEY, Some("{\"which\":\"oracle\"}")).unwrap();
+        assert!(of().is_err(), "never Claude by accident");
+    }
+
+    /// In a process of its own, as nothing starts there afterwards.
+    #[test]
+    fn calls_end_with_the_app() {
+        let mut test = Command::new(env::current_exe().unwrap());
+        test.args(["--exact", "ai::tests::calls_end_with_the_app_and_never_hang", "--ignored"]);
+        let output = test.output().unwrap();
+        let said = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success() && said.contains("1 passed"), "{said}");
+    }
+
+    #[test]
+    #[ignore = "started by the one above"]
     fn calls_end_with_the_app_and_never_hang() {
         let shell = |script: &str| {
             let mut c = Command::new("/bin/sh");
-            c.args(["-c", script]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+            c.args(["-c", script]);
             c
         };
+        let talk =
+            |c: Command, cancel: &AtomicBool| ask(Which::Claude, c, "", cancel, &mut Parser::default(), &mut |_| {});
         let cancel = AtomicBool::new(false);
         // Something left behind holds on to stderr.
         let start = Instant::now();
-        assert!(talk(shell("sleep 8 >/dev/null & echo oops >&2"), String::new(), &cancel, |_| {}).is_err());
+        assert!(talk(shell("sleep 8 >/dev/null & echo oops >&2"), &cancel).is_err());
         assert!(start.elapsed() < Duration::from_secs(6));
 
-        let call = thread::spawn(move || talk(shell("exec sleep 60"), String::new(), &AtomicBool::new(false), |_| {}));
+        let call = thread::spawn(move || talk(shell("exec sleep 60"), &AtomicBool::new(false)));
         let pids = || RUNNING.lock().unwrap().clone().unwrap();
         while pids().is_empty() {
             thread::sleep(Duration::from_millis(5));
         }
         quit();
         assert!(call.join().unwrap().is_err() && start.elapsed() < Duration::from_secs(20));
-        assert!(talk(shell("exit"), String::new(), &cancel, |_| {}).is_err(), "nothing new starts");
+        assert!(talk(shell("exit"), &cancel).is_err(), "nothing new starts");
     }
 }

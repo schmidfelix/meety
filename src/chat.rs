@@ -706,7 +706,11 @@ pub fn answer(
         Scope::Meeting(id) => folder::of_meeting(conn, id)?,
     };
     let (context, _) = folder::for_ai(conn, folder)?;
-    let services = connectors::chosen(db::setting(conn, connectors::KEY)?.as_deref());
+    // They belong to the Claude account.
+    let services = match ai::Choice::of(conn)?.which {
+        ai::Which::Claude => connectors::chosen(db::setting(conn, connectors::KEY)?.as_deref()),
+        _ => connectors::Chosen::new(),
+    };
     // The chat about one meeting has its transcript in the input, so it needs no server for meetings.
     let (config, mut allowed) = match prompt {
         Prompt::AllMeetingsChat => {

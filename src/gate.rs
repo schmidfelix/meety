@@ -15,6 +15,7 @@ use rune::{El, Icon, Tx, col, icon, row, text};
 use rune_kit::{Button, ButtonVariant, Kit, MenuItem, Placement};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params};
 
+use crate::ai::Choice;
 use crate::db::{self, Result};
 use crate::detail::{self, line_icon};
 use crate::filing::Folder;
@@ -24,19 +25,24 @@ use crate::{ai, calendar, filing, live};
 
 pub const OFF: &str = "This meeting is not sent to Claude.";
 const EARLIER: &str = "An earlier meeting this is about is not sent to Claude.";
+/// The user has chosen another AI meanwhile. The one that was at work gets nothing more.
+pub const SWITCHED: &str = "Another AI was chosen while this one was at work. Please try again.";
 const CHANGED: &str = "A meeting was excluded from Claude while it was at work, so the answer was dropped. Please try \
     again.";
 
 /// How often a running call looks whether AI has been turned off meanwhile.
 const LOOK: Duration = Duration::from_millis(200);
 
-/// Only `ask` makes these, and the call to Claude takes nothing else.
-pub struct Checked<'a>(ai::Request<'a>);
+/// Only `ask` makes these, and the call to the AI takes nothing else. With the choice as it was right before the call.
+pub struct Checked<'a> {
+    request: ai::Request<'a>,
+    pub to: Choice,
+}
 
 impl<'a> Deref for Checked<'a> {
     type Target = ai::Request<'a>;
     fn deref(&self) -> &ai::Request<'a> {
-        &self.0
+        &self.request
     }
 }
 
@@ -56,8 +62,9 @@ pub struct About<'a> {
     pub confirmed: bool,
 }
 
-/// Asks Claude unless AI is off for something in the request. If it is turned off before the answer is there, the call
-/// ends and the answer is dropped. `OFF` and `CHANGED` are no errors of the network or the account.
+/// Asks the chosen AI unless AI is off for something in the request. If it is turned off before the answer is there, the
+/// call ends and the answer is dropped. It also ends if another AI is chosen, though an answer that is there by then
+/// counts. `OFF`, `CHANGED` and `SWITCHED` are no errors of the network or the account.
 pub fn ask(
     call: &Call,
     conn: &Connection,
@@ -82,6 +89,9 @@ pub fn ask(
         }
     };
     check(&marked(conn)?)?;
+    let to = Choice::of(conn).map_err(|e| e.to_string())?;
+    let chosen = to.clone();
+    let switched = &AtomicBool::new(false);
     let path = conn.path().map(str::to_owned);
     let answer = std::thread::scope(|scope| {
         let (running, over) = channel::<()>();
@@ -93,19 +103,24 @@ pub fn ask(
                 if marked(&conn).is_ok_and(|now| check(&now).is_err()) {
                     return cancel.store(true, Ordering::Relaxed);
                 }
+                if Choice::of(&conn).is_ok_and(|now| !now.is_same(&chosen)) {
+                    // Unless the user has stopped it just before.
+                    return switched.store(!cancel.swap(true, Ordering::Relaxed), Ordering::Relaxed);
+                }
             }
         });
-        let answer = call(&Checked(request), cancel, on_event);
+        let answer = call(&Checked { request, to }, cancel, on_event);
         drop(running);
         answer
     });
     check(&marked(conn)?)?;
-    answer
+    let stopped = answer.as_ref().is_err_and(|e| e == ai::CANCELLED);
+    if stopped && switched.load(Ordering::Relaxed) { Err(SWITCHED.into()) } else { answer }
 }
 
 /// The answer was refused or dropped here, so nothing is wrong.
 pub fn is_refusal(error: &str) -> bool {
-    [OFF, EARLIER, CHANGED].contains(&error)
+    [OFF, EARLIER, CHANGED, SWITCHED].contains(&error)
 }
 
 pub fn key(folder: i64) -> String {
@@ -425,7 +440,7 @@ mod tests {
     use crate::ui::tests::{opened, wait};
     use crate::{actions, briefing, suggest, summary, trash};
     use std::path::Path;
-    use std::sync::Mutex;
+    use std::sync::{Arc, Mutex};
 
     /// Only in what is without AI.
     const RARE: &str = "Quastenflosser";
@@ -710,9 +725,11 @@ mod tests {
             found
         };
         assert_eq!(of("find_cli(\"claude\")"), ["ai"]);
-        assert_eq!(of("ai::run("), ["jobs"], "in `ask_claude`");
+        assert_eq!(of("ai::run("), ["jobs"], "in `ask_ai`");
+        assert_eq!(of("endpoint::run("), ["ai"], "in `ai::run`");
+        assert_eq!(of("\"/usr/bin/curl\""), ["endpoint"]);
         assert_eq!(of("ai::bare("), ["connectors"], "asks which services are there, without any content");
-        assert_eq!(of("jobs::ask_claude"), ["main", "quality"], "the second only in tests, with made-up meetings");
+        assert_eq!(of("jobs::ask_ai"), ["main", "quality"], "the second only in tests, with made-up meetings");
         let known = ["actions", "briefing", "chat", "jobs", "suggest"];
         assert_eq!(of("gate::ask("), known, "a new one has to be in `nothing_without_ai_reaches_claude` as well");
         assert_eq!(of("db::briefs("), ["mcp"], "what other programs get to see");
@@ -758,6 +775,46 @@ mod tests {
             set_meeting(&conn, "m", false).unwrap();
             assert!(db::summary(&conn, "m").unwrap().pending, "now the AI may");
         }
+    }
+
+    /// What is running ends, what waits goes to the new one, and what the old one has done stays done.
+    #[test]
+    fn a_new_ai_gets_what_is_left_and_the_old_one_nothing_more() {
+        use crate::ai::{Choice, Which};
+        use crate::endpoint::Endpoint;
+        let dir = temp_dir("gate-switched");
+        let mut conn = db::open(&dir).unwrap();
+        for (i, id) in ["done", "running", "waiting"].into_iter().enumerate() {
+            add(&mut conn, id, i as i64 + 2, "Garden", i == 0);
+        }
+        let endpoint = Endpoint { address: "https://ai.nordwind.example/v1".into(), ..Default::default() };
+        let new = Choice { which: Which::Endpoint, endpoint };
+        let (path, to, asked) = (dir.clone(), new, Arc::new(Mutex::new(Vec::new())));
+        let calls = asked.clone();
+        let ask = move |request: &Checked, cancel: &AtomicBool, _: &mut dyn FnMut(ai::Event)| {
+            calls.lock().unwrap().push(request.to.which);
+            if request.to.which == Which::Claude {
+                to.save(&db::open(&path).unwrap()).unwrap();
+                while !cancel.load(Ordering::Relaxed) {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                return Err(ai::CANCELLED.into());
+            }
+            Ok("TITLE: New\n\n- New".into())
+        };
+        summarize(&mut conn, &[], &ask);
+        assert_eq!(asked.lock().unwrap()[..], [Which::Claude, Which::Endpoint, Which::Endpoint]);
+        assert!(db::all_pending(&conn).unwrap().is_empty());
+        assert!(db::summary(&conn, "done").unwrap().html.unwrap().contains("Garden"), "not once more");
+
+        // In the chat, the user decides whether to ask again. And who was asked about one meeting is asked again.
+        Choice::default().save(&conn).unwrap();
+        assert_eq!(chat(&conn, &dir, "all", None, None, &ask), Said::Failed(SWITCHED.into()));
+        Choice::default().save(&conn).unwrap();
+        set_meeting(&conn, "running", true).unwrap();
+        asked.lock().unwrap().clear();
+        summarize(&mut conn, &[("running", true)], &ask);
+        assert_eq!(asked.lock().unwrap()[..], [Which::Claude]);
     }
 
     /// Summaries that failed without network are caught up on by themselves, but not where AI was turned off since.

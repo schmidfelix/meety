@@ -144,7 +144,7 @@ impl Asker {
             return Err(e.clone());
         }
         self.calls.fetch_add(1, Ordering::Relaxed);
-        let answer = jobs::ask_claude(request, &AtomicBool::new(false), &mut |_| {});
+        let answer = jobs::ask_ai(request, &AtomicBool::new(false), &mut |_| {});
         match &answer {
             Ok(answer) => std::fs::write(file, answer).unwrap(),
             Err(e) if ai::is_about_the_text(e) => {}

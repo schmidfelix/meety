@@ -12,6 +12,7 @@ mod copy;
 mod db;
 mod detail;
 mod ending;
+mod endpoint;
 mod filing;
 mod find;
 mod first;
@@ -88,15 +89,10 @@ fn main() {
         }
         // Check calendar access, also without a window.
         Some("calendar") => return calendar::diagnose(args.get(1).is_some_and(|a| a == "request")),
-        // Read access for Claude over stdin and stdout, without a window and without importing.
-        Some("mcp") if args.len() == 1 => return serve(mcp::Only::All),
-        // The same for a chat about one folder. Anything unclear must not widen it to all meetings.
-        Some("mcp") if args.len() == 3 && args[1] == "--folder" && args[2].parse::<i64>().is_ok() => {
-            return serve(mcp::Only::Folder(args[2].parse().expect("checked above")));
-        }
-        // Or about the earlier meetings of an event.
-        Some("mcp") if args.len() > 2 && args[1] == "--meetings" => {
-            return serve(mcp::Only::Meetings(&args[2..]));
+        // Read access for an AI over stdin and stdout, without a window and without importing. For a chat only about a
+        // folder or the earlier meetings of an event.
+        Some("mcp") if mcp::Only::from_args(&args[1..]).is_some() => {
+            return serve(mcp::Only::from_args(&args[1..]).expect("checked above"));
         }
         // The browser starts this for its extension, see meet.rs.
         origin if meet::started_by_browser(origin) => {
@@ -149,7 +145,7 @@ fn main() {
         today,
         dir: data_dir.clone(),
         hex: hex.clone(),
-        ask: Arc::new(jobs::ask_claude),
+        ask: Arc::new(jobs::ask_ai),
         planner: Arc::new(calendar::Planner::current()),
     });
     let overlay = back.as_ref().map(|back| hud::Overlay::new(&mut app, back)).unwrap_or_default();
@@ -175,24 +171,24 @@ fn main() {
             s.check_login();
         });
         let (app, dir) = (handle.clone(), data_dir.clone());
-        std::thread::spawn(move || match db::open(&dir) {
-            Ok(mut conn) => {
+        std::thread::spawn(move || match db::open(&dir).and_then(|conn| Ok((conn, db::open(&dir)?))) {
+            Ok((mut conn, looks)) => {
                 let notify = |id: &str, progress| {
                     let id = id.to_owned();
                     app.update(move |s: &mut ui::State, _| s.progress(&id, progress));
                 };
-                jobs::summarize_with(&mut conn, &requests, jobs::ask_claude, notify, ai::is_ready);
+                jobs::summarize_with(&mut conn, &requests, jobs::ask_ai, notify, || ai::is_ready(&looks));
             }
             Err(e) => eprintln!("Cannot summarize: {e}"),
         });
         let (app, dir) = (handle.clone(), data_dir.clone());
         std::thread::spawn(move || match db::open(&dir) {
-            Ok(mut conn) => suggest::watch(&mut conn, &jobs::ask_claude, || app.update(|s, _| s.reload())),
+            Ok(mut conn) => suggest::watch(&mut conn, &jobs::ask_ai, || app.update(|s, _| s.reload())),
             Err(e) => eprintln!("Cannot suggest folders: {e}"),
         });
         let (app, dir) = (handle.clone(), data_dir.clone());
         std::thread::spawn(move || match db::open(&dir) {
-            Ok(mut conn) => briefing::watch(&mut conn, &jobs::ask_claude, &changed, |list, over| {
+            Ok(mut conn) => briefing::watch(&mut conn, &jobs::ask_ai, &changed, |list, over| {
                 app.update(move |s: &mut ui::State, _| {
                     s.today.over = over;
                     s.set_today(list);
@@ -202,7 +198,7 @@ fn main() {
         });
         let (app, dir) = (handle.clone(), data_dir.clone());
         std::thread::spawn(move || match db::open(&dir) {
-            Ok(mut conn) => actions::watch(&mut conn, &jobs::ask_claude, |id| {
+            Ok(mut conn) => actions::watch(&mut conn, &jobs::ask_ai, |id| {
                 let id = id.to_owned();
                 app.update(move |s: &mut ui::State, tx| {
                     s.steps_changed(&id);

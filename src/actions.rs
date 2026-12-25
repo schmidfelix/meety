@@ -1988,7 +1988,7 @@ mod tests {
         let met = s.at("2026-05-05", "14:00");
         add(&mut s.conn, "m", met, spoken);
         s.conn.execute("UPDATE summaries SET html = ?1", [notes]).unwrap();
-        suggest(&mut s.conn, &jobs::ask_claude, "m", s.now).unwrap();
+        suggest(&mut s.conn, &jobs::ask_ai, "m", s.now).unwrap();
         let list = s.list();
         println!("{list:#?}");
         assert_eq!(list.state, State::Ready);

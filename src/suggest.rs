@@ -582,7 +582,7 @@ mod tests {
                 filing::place(&mut conn, &[id], Some(folder), Scope::Auto).unwrap();
             }
         }
-        suggest(&mut conn, &crate::jobs::ask_claude).unwrap();
+        suggest(&mut conn, &crate::jobs::ask_ai).unwrap();
         let got = open(&conn);
         let mut right = 0;
         for (i, m) in list.iter().enumerate() {

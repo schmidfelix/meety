@@ -271,7 +271,7 @@ impl State {
         settings.account = None;
         let app = back.app.clone();
         std::thread::spawn(move || {
-            let account = ai::account();
+            let account = ai::account(&Default::default());
             app.update(move |s: &mut State, _: &mut Tx| {
                 if let Some(settings) = &mut s.settings {
                     settings.account = Some(account);

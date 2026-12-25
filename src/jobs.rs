@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 use rune::TextEdit;
 use rusqlite::Connection;
 
+use crate::ai::Choice;
 use crate::db::{self, Result};
 use crate::gate::{self, About, Checked};
 use crate::trouble::Outlasting;
@@ -122,7 +123,7 @@ const POLL: Duration = Duration::from_secs(3);
 
 /// Summarizes whatever is due, one after another; requests from `wanted` first. Returns once nobody
 /// can send requests anymore.
-/// `ready`: Claude Code is installed and signed in.
+/// `ready`: the AI is there and lets the user in.
 pub fn summarize_with(
     conn: &mut Connection,
     wanted: &Receiver<Wanted>,
@@ -135,7 +136,17 @@ pub fn summarize_with(
     let (mut requests, mut last) = (VecDeque::new(), None);
     // Not in the database: a new start is a good time to try again.
     let mut failed: Vec<(String, Instant)> = Vec::new();
+    let mut choice = Choice::of(conn).unwrap_or_default();
     loop {
+        // What failed with one AI says nothing about another.
+        if let Some(now) = Choice::of(conn).ok().filter(|now| !now.is_same(&choice)) {
+            choice = now;
+            failed.clear();
+            (failures, rest_until, last) = (0, Instant::now(), None);
+            if trouble.take().is_some() {
+                notify("", Progress::Trouble(None));
+            }
+        }
         let next = requests.pop_front().map_or_else(|| wanted.recv_timeout(wait), Ok);
         let id = match next {
             Ok(wanted) => Some(wanted),
@@ -350,6 +361,9 @@ fn generate(
             live::notes_used(conn, id, &written)?;
             Ok(true)
         }
+        // The one chosen now gets it instead. Only the user can say so again if they were asked about this meeting: that
+        // was about the other one.
+        Err(e) if e == gate::SWITCHED && !confirmed => generate(conn, id, confirmed, ask, notify),
         Err(e) if gate::is_refusal(&e) => {
             db::drop_summary(conn, id)?;
             Ok(true)
@@ -393,7 +407,7 @@ fn prompt(m: &db::Meeting, lines: &[db::Segment]) -> String {
 }
 
 /// The real call.
-pub fn ask_claude(
+pub fn ask_ai(
     request: &Checked,
     cancel: &AtomicBool,
     on_event: &mut dyn FnMut(ai::Event),
@@ -418,7 +432,7 @@ pub fn ask_claude(
         }
         return answer.strip_prefix("ERROR").map_or(Ok(answer.clone()), |e| Err(e.trim().into()));
     }
-    ai::run(request, cancel, on_event)
+    ai::run(request, &request.to, cancel, on_event)
 }
 
 #[cfg(test)]
@@ -789,7 +803,7 @@ mod tests {
         live::save_notes(&conn, "m1", notes).unwrap();
         live::adopt_draft(&conn, "event-e1", "m1").unwrap();
         db::save(&mut conn, &meeting).unwrap();
-        assert!(generate(&mut conn, "m1", false, &ask_claude, &|_, _| {}).unwrap());
+        assert!(generate(&mut conn, "m1", false, &ask_ai, &|_, _| {}).unwrap());
         let lines = marked(&conn, "m1");
         println!("{}\n{}", db::meetings(&conn).unwrap()[0].title, lines.join("\n"));
         let own = ["Geld", "max 42k!!", "schulung -> später", "Start 1. März", "winkler bilder", "#1 Hund heißt Bruno"];
@@ -846,7 +860,7 @@ mod tests {
         db::save(&mut conn, &db::NewMeeting { segments: segments.collect(), ..db::tests::meeting("m1", 1) }).unwrap();
         let mark = |s: i64| format!("<p><span data-pill=\"m{}\">\u{2060}</span>Marked at x</p>", s * 1000 + 1);
         live::save_notes(&conn, "m1", &(mark(113) + &mark(238)).replace("at x", "at 1:00")).unwrap();
-        assert!(generate(&mut conn, "m1", false, &ask_claude, &|_, _| {}).unwrap());
+        assert!(generate(&mut conn, "m1", false, &ask_ai, &|_, _| {}).unwrap());
         let text = marked(&conn, "m1").join("\n");
         println!("{}\n{text}", db::meetings(&conn).unwrap()[0].title);
         assert!(text.contains("Tor 3"));
@@ -866,7 +880,7 @@ mod tests {
         db::set_setting(&conn, ai::ABOUT, std::env::var("MEETY_LIVE_ABOUT").ok().as_deref()).unwrap();
         let ask = |request: &Checked, cancel: &AtomicBool, on_event: &mut dyn FnMut(ai::Event)| {
             println!("{}\n", request.input.lines().take(5).collect::<Vec<_>>().join("\n"));
-            ask_claude(request, cancel, on_event)
+            ask_ai(request, cancel, on_event)
         };
         let done = generate(&mut conn, &id, false, &ask, &|_, _| {}).unwrap();
         let summary = db::summary(&conn, &id).unwrap();
