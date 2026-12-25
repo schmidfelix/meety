@@ -20,13 +20,17 @@ Meety is a Mac app that turns the meetings [Hex](https://anoma.ly/hex) records i
 - **Before a call**, a reminder that joins and records it with one click
 - **MCP server** so that Claude Code can read your meetings
 
-Transcripts are stored on your Mac, but the AI is Claude: summaries and answers mean that transcripts go to Anthropic. [Privacy](#privacy) lists what is sent, and when. All pictures show made-up meetings.
+Transcripts are stored on your Mac, but an AI writes the summaries and answers, and it gets the transcripts for that. You choose which one: Claude, ChatGPT, a model through OpenCode, or a server of your own, which may run on this Mac. [Privacy](#privacy) lists what is sent, and when. All pictures show made-up meetings.
 
 ## Requirements
 
 - A Mac with Apple silicon and macOS 14 or later. Hex may need a newer one; its documentation currently says macOS 15.
 - [Hex](https://anoma.ly/hex), which records and transcribes. Meety has no recorder of its own.
-- [Claude Code](https://claude.com/claude-code), signed in once with `claude auth login`. Meety uses its `claude` command and your account.
+- One AI, chosen at the first start and in the settings under "AI":
+  - **Claude**: [Claude Code](https://claude.com/claude-code), signed in once with `claude auth login`. Meety uses its `claude` command and your account.
+  - **ChatGPT**: [Codex](https://developers.openai.com/codex), signed in once with `codex login`. The sign-in has to be in its file, which is the default; Meety can't see one that Codex keeps in the keychain.
+  - **OpenCode**: [OpenCode](https://opencode.ai) 2.6 or a later 2.x, with a provider and a model of your choice. Meety has a sign-in of its own there; it shows the command for it.
+  - **Your own endpoint**: any server with an API like that of OpenAI (`/chat/completions`), such as one of your company, Ollama or LM Studio on this Mac, or a provider with a key. You enter address, model and, if it needs one, the key.
 - Optional: calendars in the Calendar app of macOS, for titles, guests, series and what is coming up. For Google Calendar, add the account in the Calendar app.
 
 ## Install
@@ -52,9 +56,9 @@ With nix-darwin and `homebrew.onActivation.cleanup = "zap"`, declare the tap and
 
 ## First steps
 
-1. Open Hex once, sign in to Claude Code, and only then start Meety. If Meety can't find Hex, it says so: "Get Hex" opens its website, and "Choose…" takes a Hex.app or `hex` command from another place.
-2. A window says in two pages what Meety does and what goes to Claude; "Skip" passes over them. On the third, Meety looks at the settings of Hex and shows which ones it would change for you, each from what to what and why: record meetings, keep transcripts, tell voices apart, the switch behind "Leave me out", and Hex's own indicator and reminder off. Untick what should stay and click "Set up Hex", or "Leave Hex as it is". Nothing in Hex changes before that. In the settings under "Recording", "Check" opens this page again and "Show" all three.
-3. Meety imports the meetings Hex still has and asks once whether to summarize them, which sends their transcripts to Anthropic: "Summarize" does all of them, newest first, "Only new ones" those from then on. A meeting or folder you set to "Never send to Claude" before you answer stays out.
+1. Open Hex once, and only then start Meety. If Meety can't find Hex, it says so: "Get Hex" opens its website, and "Choose…" takes a Hex.app or `hex` command from another place.
+2. A window says in two pages what Meety does; "Skip" passes over them. On the third, you choose the AI. "Check" sends it a small made-up request, so that the first real one isn't a meeting. On the last, Meety looks at the settings of Hex and shows which ones it would change for you, each from what to what and why: record meetings, keep transcripts, tell voices apart, the switch behind "Leave me out", and Hex's own indicator and reminder off. Untick what should stay and click "Set up Hex", or "Leave Hex as it is". Nothing in Hex changes before that. In the settings under "Recording", "Check" opens this page again and "Show" all four.
+3. Meety imports the meetings Hex still has and asks once whether to summarize them, which sends their transcripts to the AI you chose, "Other AI…" changes it: "Summarize" does all of them, newest first, "Only new ones" those from then on. A meeting or folder you set to "Never send to the AI" before you answer stays out.
 4. Click "Connect calendar" if you want titles, guests and the next events from your calendar.
 5. Open the settings (⌘,) and write a few lines about yourself: name, role, company, names that are often misspelled.
 6. Press ⌘N to record a meeting, or record in Hex as before. Both show up in Meety.
@@ -94,7 +98,7 @@ While Hex records, a small capsule with the time and a red seal stays above all 
 
 Meety can't know whether your guests agree, so tell them. It has two notices to copy, and you paste them yourself; Meety sends nothing. "Copy notice for invitation" (three sentences) and "Copy notice for chat" (one or two) are behind "…" on the page of an event, the latter also on the page of a running recording and in the overlay.
 
-- **What they say**: that you record on your Mac and have it transcribed, that the transcript goes to Anthropic for the summary, and that whoever minds should say so. The one for the invitation adds after which time Hex moves the audio to the Trash. Meety reads that from Hex and leaves it out if Hex doesn't say. For a meeting set to "Never send to Claude", Anthropic is not mentioned. If Hex itself sends transcripts to an AI service, they say that. If Hex doesn't say whether it does, they can't either; Meety then tells you so when you copy, and in the settings. If "Names from Google Meet" is on, they also say that you note who speaks, unless the call is surely in another service, going by the app Hex names or the link of the event.
+- **What they say**: that you record on your Mac and have it transcribed, to whom the transcript goes for the summary, and that whoever minds should say so. The one for the invitation adds after which time Hex moves the audio to the Trash. Meety reads that from Hex and leaves it out if Hex doesn't say. For a meeting set to "Never send to the AI", that is not mentioned, and neither is a server on this Mac. If Hex itself sends transcripts to an AI service, they say that. If Hex doesn't say whether it does, they can't either; Meety then tells you so when you copy, and in the settings. If "Names from Google Meet" is on, they also say that you note who speaks, unless the call is surely in another service, going by the app Hex names or the link of the event.
 - **Language**: German or English, going by the title of the event and the country in the guests' addresses, in doubt that of your Mac. This is worked out on the Mac.
 - **Your own words**: in the settings under "Recording". They are copied as they are, for every meeting, so check that they are true. Empty the field to go back to those of Meety.
 
@@ -107,7 +111,7 @@ Off by default. Hex can tell voices apart, but not who they are. An extension fo
 "Turn on" in the settings under "Recording", in "Names from Google Meet", puts the extension into `~/Library/Application Support/Meety/extension` and says how to load it. For every further browser: turn on "Developer mode" on its Extensions page, choose "Load unpacked" and then that folder, and reload the tab with the call. Updates of Meety bring a new version along, which the browser uses after a restart. The settings show when the extension was last heard from and how many voices have no name yet. "Copy status" copies the same in numbers, without names, in case something does not work.
 
 - **What it passes on**: only while Hex records, the names in the call and when each voice was audible. No sound, no text, no picture, no address or title of the call. Without a recording, just a few numbers such as how many voices it could hear.
-- **Where to**: to Meety on this Mac, and nowhere else. The extension may talk to Meety and look at meet.google.com, nothing more. Once you accept the names, they are part of the transcript, and [Claude gets that](#what-is-sent-to-anthropic).
+- **Where to**: to Meety on this Mac, and nowhere else. The extension may talk to Meety and look at meet.google.com, nothing more. Once you accept the names, they are part of the transcript, and [the AI gets that](#what-is-sent-to-the-ai).
 - **What you see**: "Meety notes who speaks" in the upper left corner of the call while it does. If you turned the names on during the call, it asks you to reload the page instead, as nothing can be noted before that. A click hides either.
 - **What the others see**: nothing, unless you share that tab. Tell them that you record and note who said what, and ask whether that is all right.
 
@@ -160,7 +164,7 @@ Ask about one meeting, a folder or all meetings, for example "What is still open
 
 The chat floats above the page: ⇧⌘J makes it large and small again, Esc hides it, ⌘J brings it back. The bookmark in the field, or "/" while it is empty, offers saved questions such as "Follow-up email"; they are answered in the language of the meeting and can be changed in the settings under "Chat". Two of them are about several meetings and only offered in the chat about a folder or all meetings: "What did I promise today?" and "Where did I leave off?", with one sentence for every client on the last two weeks that had meetings. Nothing asks them for you. Once you have changed the questions, yours stay as they are and new ones of Meety do not appear. The answer to "Follow-up email" has a button "Review as email": it becomes a card under "Next steps" with the guests as recipients, to check and open in your mail program. If you edited the summary, the draft says so: Claude does not get your changes for an email, so a corrected date or number may be missing. Your own questions can do that as well, with the check mark below their text.
 
-If you turn it on, the chat also looks things up in Missive, Gmail, Google Calendar, Google Drive, Notion and Asana, as far as they are connected to your Claude account; the settings list those and keep the rest behind "More". For example: "What did the client write after the call?" It can only read there, see [Other services in the chat](#other-services-in-the-chat).
+With Claude as the AI, and if you turn it on, the chat also looks things up in Missive, Gmail, Google Calendar, Google Drive, Notion and Asana, as far as they are connected to your Claude account; the settings list those and keep the rest behind "More". For example: "What did the client write after the call?" It can only read there, see [Other services in the chat](#other-services-in-the-chat).
 
 ### Folders, tags and series
 
@@ -168,7 +172,7 @@ A meeting is in one folder at most and can have several tags; the home page offe
 
 ### Search
 
-⌘K finds meetings by title as you type. In a narrow window, the field is above the list instead of in the sidebar. From three letters on, "In meetings" below them lists others in which the words occur in the summary, your notes or the transcript, each with the best line and, for the transcript, who said it and when. Return or a click opens that very place. All words have to occur in the meeting; "quotes" keep words together, parts of words count, and case and accents do not matter. The search always covers all folders and stays on this Mac. If you type a whole question and nothing matches, "Ask Claude" takes it to the chat.
+⌘K finds meetings by title as you type. In a narrow window, the field is above the list instead of in the sidebar. From three letters on, "In meetings" below them lists others in which the words occur in the summary, your notes or the transcript, each with the best line and, for the transcript, who said it and when. Return or a click opens that very place. All words have to occur in the meeting; "quotes" keep words together, parts of words count, and case and accents do not matter. The search always covers all folders and stays on this Mac. If you type a whole question and nothing matches, "Ask the AI" takes it to the chat.
 
 Guests of the event and speakers you gave a name count as well, together with other words or alone: "anna price" finds the meeting Anna was invited to in which the price came up, and the row says who matches. Names match from the start of a word.
 
@@ -235,29 +239,40 @@ While the settings are open, ↑ and ↓ change between their areas, and of the 
 
 ## Privacy
 
-Meety keeps its data in `~/Library/Application Support/Meety` on this Mac and has no server of its own. Two things leave the Mac: what the AI needs goes to Anthropic, and if you turn on other services for the chat, search terms go to those.
+Meety keeps its data in `~/Library/Application Support/Meety` on this Mac and has no server of its own. Two things leave the Mac: what the AI needs goes to the one you chose, and if you turn on other services for the chat, search terms go to those.
 
-### What is sent to Anthropic
+### What is sent to the AI
 
-Everything goes through the `claude` CLI and its account. Without a signed-in CLI, nothing is sent. Meety runs it without your Claude Code settings, tools, hooks and project files, and tells it not to save the session.
+Everything goes to the one AI chosen in the settings, and never to another by itself, also not when the chosen one fails. If you change it, whatever is running is stopped: a summary goes to the new one instead, and a question you ask again. Finished summaries stay as they are. Without a sign-in or an address, nothing is sent.
+
+| AI | Who gets it | How |
+| --- | --- | --- |
+| Claude | Anthropic | the `claude` command with your account |
+| ChatGPT | OpenAI | the `codex` command with your account |
+| OpenCode | whoever provides the model you chose | the `opencode` command with a sign-in only for Meety |
+| Your own endpoint | whoever runs the server; if it is on this Mac, nothing leaves it unless that program sends it on | `curl`, straight to the address you entered |
+
+Meety runs the three commands without your own settings, tools, hooks, plugins and project files. The AI can't run commands, open files or look at the web; in the chat it can search your meetings, and with Claude the services you turned on. Claude Code and Codex are told not to save the session. OpenCode always saves it, so Meety gives it a folder of its own, `opencode` in its data folder, and deletes the session after every request; if Meety crashes, the next start does it. Models marked "(free)" in OpenCode may use what you send for training; none is ever chosen for you.
+
+The key of an endpoint is kept in the keychain of this Mac, not in Meety's database or its backups. Other programs that run as you can ask macOS for it as well. Meety follows no redirects and warns if the address is not https and not this Mac. A model that can't use tools still writes summaries and answers about one meeting; the chat then says that it can't search.
 
 **By itself, without a click**, Meety sends summaries, folder suggestions, briefings and suggested actions as listed below. On a new installation it asks before the first time, and until you answer, only what you click is sent. After "Only new ones", older meetings get a summary only if you ask for it, and nothing of their content is sent before that, though their titles can go along with folder suggestions as below. Whoever used Meety before it had this question is not asked.
 
-**Never send to Claude** in the "…" menu of a meeting or a folder keeps it out of all of this: no summary, suggestions or briefing by itself, no questions about it, and nothing of it in questions about other meetings or in the MCP server. It also works during a recording and on the page of an event. A folder decides for everything in it, and a meeting that leaves such a folder stays out. It holds from then on; what was sent before can't be taken back. Turning it off again asks first, because Meety then sends right away what is missing. The only exception is a summary you ask for on such a meeting: Meety says what it would send, and after your click sends it that one time.
+**Never send to the AI** in the "…" menu of a meeting or a folder keeps it out of all of this: no summary, suggestions or briefing by itself, no questions about it, and nothing of it in questions about other meetings or in the MCP server. It also works during a recording and on the page of an event. A folder decides for everything in it, and a meeting that leaves such a folder stays out. It holds from then on; what was sent before can't be taken back. Turning it off again asks first, because Meety then sends right away what is missing. The only exception is a summary you ask for on such a meeting: Meety says what it would send, and after your click sends it that one time.
 
 - **Summary**, once per transcript, and again if you ask for it, also after changing your notes: transcript with speaker names, date, event title, people invited, your notes from the meeting, your template, the tasks you ticked off if there was a summary before, and what you asked to be different this time. Recordings with less than about 20 seconds of talking are left out. A meeting you make from your notes has no transcript, so once you click the button, the notes take its place here, for next steps, in chats and in Claude Code.
 - **Folder suggestion**, once per meeting without a folder: its title, event title, people invited and their web domains, tags, search terms and the start of the summary; besides that the names of your folders with up to five meeting titles each, the folder names already suggested and the web domain of your own company. No transcript.
 - **Briefing**, for events of today within the next three hours that have earlier meetings, and for one of another day only when you open its page: title, date and guests of the event, and the summaries of its last three meetings with their titles, dates and the transcript lines they refer to. Once per event, at most three times if those meetings change.
 - **Suggested actions** (next steps), once per transcript after the summary of a meeting of the last 24 hours and otherwise on request: title, date, transcript and summary without your own notes and lines in it, names of the people invited, and the titles of suggestions already dealt with. What you wrote about the folder stays out, as the same answer has the emails. Free time, calendars and addresses are looked up on this Mac and never sent.
 
-If a request was interrupted or its answer cannot be used, Meety may repeat it by itself, at most three times in all. Without network, without a signed-in account or at its limit, it goes on trying every 15 minutes or, for folders, every hour. If Claude Code is missing or signed out, a line on the home page says so at once, and Meety goes on within a minute after you signed in; if the network or your limit holds summaries up for more than half an hour, it says that as well. The line goes by itself.
+If a request was interrupted or its answer cannot be used, Meety may repeat it by itself, at most three times in all. Without network, without a signed-in account, with an endpoint that isn't set up or at its limit, it goes on trying every 15 minutes or, for folders, every hour. If the AI is missing or signed out, a line on the home page says so at once, and Meety goes on within a minute after you signed in; if the network or your limit holds summaries up for more than half an hour, it says that as well. The line goes by itself.
 
 **Only when you ask a question:**
 
 - **About one meeting**: its title, date, event title, people invited, transcript and summary, your notes, the chat so far, your template. While it is being recorded: the transcript up to that moment and your notes. For a question marked as an email, such as "Follow-up email", only title, date, event title, people invited, transcript and your template go along: what was just for you should not get into a mail. Without a recording, your notes go in place of the transcript, except those from before the meeting.
-- **Before an event**: its title, time and guests, your notes for it, the chat so far, your template, and what Claude looks up in its last three meetings.
-- **About a folder or all meetings**: the question, the name of the folder, the chat so far, your template, and whatever Claude looks up for it: titles, dates, guests, folders, tags, summaries and transcripts.
-- **Other services**, off by default: what Claude finds in the services you turned on. Its search terms go to the service. Opening the settings connects to all six through the CLI to see which are set up; that reads no content.
+- **Before an event**: its title, time and guests, your notes for it, the chat so far, your template, and what the AI looks up in its last three meetings.
+- **About a folder or all meetings**: the question, the name of the folder, the chat so far, your template, and whatever the AI looks up for it: titles, dates, guests, folders, tags, summaries and transcripts.
+- **Other services**, only with Claude and off by default: what Claude finds in the services you turned on. Its search terms go to the service. With Claude chosen, opening the settings connects to all six through the CLI to see which are set up; that reads no content.
 
 **About people, you and your folders:**
 
@@ -265,7 +280,7 @@ If a request was interrupted or its answer cannot be used, Meety may repeat it b
 - What you wrote under "About you" goes along with every request.
 - What you wrote about a folder goes along, with its name, for summaries of its meetings and for questions about the folder, one of its meetings or an event of a series in it; never for other meetings, questions about all meetings, briefings, suggested actions or folder suggestions.
 
-Claude Code sends whatever it reads through the [MCP server](#meetings-in-claude-code-mcp) as well, if you connect it. What was sent cannot be taken back by deleting it in Meety.
+Claude Code sends whatever it reads to Anthropic through the [MCP server](#meetings-in-claude-code-mcp) as well, if you connect it. What was sent cannot be taken back by deleting it in Meety.
 
 ### What Meety changes elsewhere
 
@@ -290,13 +305,13 @@ Select it in the transcript and choose "Remove line from transcript" (⌘⌫). T
 
 Besides Hex and backups, these can still contain it, and Meety does not change them on its own: the summary, its earlier versions, title and search keywords, the name of a suggested folder, next steps you changed, your notes, and chat answers. "Clean up…" above the summary writes summary, title and keywords again and removes the earlier versions by the AI and the suggested name; versions and next steps with your own changes only if you tick them. Your notes, a title of your own and chats stay as they are.
 
-Until you clean up, the old summary still goes to Claude with questions in the chat, and to programs that use the MCP server; a briefing for the next meeting gets it without the lines that rest on the passage. New next steps do without it, and a folder suggestion for the meeting waits. Earlier questions and answers go to Claude again with the next question in the same chat, also after cleaning up; a new chat starts without them.
+Until you clean up, the old summary still goes to the AI with questions in the chat, and to programs that use the MCP server; a briefing for the next meeting gets it without the lines that rest on the passage. New next steps do without it, and a folder suggestion for the meeting waits. Earlier questions and answers go to the AI again with the next question in the same chat, also after cleaning up; a new chat starts without them.
 
 ### Backups and removing everything
 
 Before an update changes the database, Meety saves a copy in `~/Library/Application Support/Meety/backups` and keeps the last three. Meety makes no other backups. To go back, quit Meety, install the older version, delete `meety.db-wal` and `meety.db-shm`, and put the copy in the place of `meety.db`.
 
-Homebrew never touches your meetings, not even with `--zap`. To delete all of them along with the backups, quit Meety and move `~/Library/Application Support/Meety` to the Trash yourself.
+Homebrew never touches your meetings, not even with `--zap`. To delete all of them along with the backups, quit Meety and move `~/Library/Application Support/Meety` to the Trash yourself. With it goes the sign-in for OpenCode. The key of an endpoint is removed with "Remove" next to it in the settings.
 
 ## Meetings in Claude Code (MCP)
 
@@ -316,11 +331,11 @@ claude mcp add --scope user meety -- /Applications/Meety.app/Contents/MacOS/meet
 | `get_transcript` | `id`, `start`, `end`; from about 40,000 characters in parts with `next_start` |
 | `get_summary` | `id` |
 
-Whatever Claude reads this way goes to Anthropic. After an app update that changes the database, an open Claude session needs a restart. `live_question` and `tool_times` in `src/mcp.rs` check answers of the real AI and response times, both only on request.
+This is for Claude Code itself and works whichever AI you chose for Meety; the settings show the command while that is Claude. Whatever Claude reads this way goes to Anthropic. After an app update that changes the database, an open Claude session needs a restart. `live_question` and `tool_times` in `src/mcp.rs` check answers of the real AI and response times, both only on request.
 
 ## Other services in the chat
 
-They come from the connectors of the Claude account (claude.ai, Customize > Connectors); the CLI signs in to them. Servers added with `claude mcp add` cannot be used: their configuration would have to be read from `~/.claude.json`, credentials included, and nobody has checked which of their tools only read.
+Only with Claude as the AI. They come from the connectors of the Claude account (claude.ai, Customize > Connectors); the CLI signs in to them. Servers added with `claude mcp add` cannot be used: their configuration would have to be read from `~/.claude.json`, credentials included, and nobody has checked which of their tools only read.
 
 What keeps this read-only does not depend on the prompt:
 
@@ -337,7 +352,7 @@ What remains: text in a mail or transcript can still mislead the AI into a wrong
 
 Meety is a personal project, made for one Mac and shared as it is. Bugs and ideas are welcome as [issues](https://github.com/schmidfelix/meety/issues); please leave real meetings, names and transcripts out of them. There is no promise of support, and a pull request may stay unmerged, so ask in an issue before a larger one. Report a security problem [privately](https://github.com/schmidfelix/meety/security/advisories/new).
 
-Meety is not affiliated with Hex, Anthropic or Google. It runs the unmodified `claude` command you installed, with your own account and under your agreement with Anthropic, and stores no login.
+Meety is not affiliated with Hex, Anthropic, OpenAI, OpenCode or Google. It runs the unmodified `claude`, `codex` or `opencode` command you installed, with your own account and under your agreement with its provider. It never sees your password; the sign-in for OpenCode is in Meety's folder because OpenCode writes it there.
 
 [MIT License](LICENSE). What the app contains besides is in [THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt), which is also in the app.
 
@@ -392,7 +407,7 @@ It can't tell whether the real Meet still works the same way.
 
 ### A whole day of work
 
-`test/day/` plays a day from 07:10 to the next morning in the finished app: calls back to back and around a table, Hex still busy with the last one, a crash, no network, sleep, a meeting that never goes to Claude. The clock runs faster than the real one, everything is made up and in a temporary folder, there is no window, and Hex, Claude, calendar and sound are stand-ins. It needs the debug build, macOS and about 25 minutes, and stops at the first thing that is wrong.
+`test/day/` plays a day from 07:10 to the next morning in the finished app: calls back to back and around a table, Hex still busy with the last one, a crash, no network, sleep, a meeting that never goes to the AI. The clock runs faster than the real one, everything is made up and in a temporary folder, there is no window, and Hex, the `claude` command, calendar and sound are stand-ins. It needs the debug build, macOS and about 25 minutes, and stops at the first thing that is wrong.
 
 ```sh
 nix develop -c cargo build && python3 test/day/day.py
@@ -428,7 +443,7 @@ Real meeting content does not belong in the repository, not even as a screenshot
 - `src/call.rs`: the reminder before a call, joining and recording it
 - `src/ready.rs`: "Summary ready" after a call
 - `src/login.rs`: opening Meety at login, in the background. With `MEETY_TEST_LOGIN`, a debug build reads and writes "on", "off" or "denied" in that file; it never touches the real login items
-- `src/setup.rs`: the window of the first start, which sets up Hex after a click; `src/intro.rs` has its first two pages and their pictures
+- `src/setup.rs`: the window of the first start, which lets the user choose the AI and sets up Hex after a click; `src/intro.rs` has its first two pages and their pictures
 - `src/takeover.rs`: the settings of Hex that Meety changes by itself, and putting them back
 - `src/hotkey.rs`: the shortcut that marks a moment from any app, registered only while Hex records
 - `src/moment.rs`: moments marked during the recording, as lines in the notes. `live_marked` in `src/jobs.rs` checks them with the real AI, only on request
@@ -437,8 +452,11 @@ Real meeting content does not belong in the repository, not even as a screenshot
 - `src/names.rs`: finds misheard names of guests and terms on this Mac, one suggestion per meeting, and the name for the only other voice
 - `extension/`, `src/meet.rs`: the browser extension for names from Google Meet, and the receiver the browser starts for it. Its version follows from its files
 - `src/voices.rs`: works out who said which line, from what the browser heard in Google Meet and the voices of Hex
-- `src/gate.rs`: meetings and folders without AI, and the check every request to Claude passes. Whoever adds one adds it to the tests there
-- `src/ai.rs`, `prompts/`: calling the `claude` CLI and taking its answer apart. Each purpose has a template (`*.md`) the user can replace and fixed rules (`*.rules.md`) that are always added; `about.rules.md` says what may become of the lines about the user, `mail.rules.md` what may be in a text for others, `wish.rules.md` how far a wish for a summary goes
+- `src/gate.rs`: meetings and folders without AI, and the check every request to an AI passes. Whoever adds one adds it to the tests there
+- `src/ai.rs`, `prompts/`: which AI does the work, calling the `claude` CLI and taking its answer apart. Each purpose has a template (`*.md`) the user can replace and fixed rules (`*.rules.md`) that are always added; `about.rules.md` says what may become of the lines about the user, `mail.rules.md` what may be in a text for others, `wish.rules.md` how far a wish for a summary goes
+- `src/codex.rs`, `src/opencode.rs`: calling these two CLIs, closed off from the rest of the Mac. `live_closed` in each tries that with the real CLI against a stand-in for the server, only on request
+- `src/endpoint.rs`: any server with an API like that of OpenAI, through `curl`, with Meety's own search and the key in the keychain
+- `src/choice.rs`: the choice of the AI in the settings and at the first start
 - `src/summary.rs`: the summary as editor text, references and checkboxes
 - `src/mcp.rs`: MCP server `meety mcp`, search for the AI
 - `src/filing.rs`: folders, tags, assignment to events and series

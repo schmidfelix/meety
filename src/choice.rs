@@ -394,6 +394,8 @@ fn details(ai: &Ai, s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
         let key = row().w_full().gap(8.0).items_end().child(field(KEY, "API key", hint, "ai-key").grow(1.0).min_w(0.0));
         let model = field(MODEL, "Model", "As the server calls it", "ai-model").grow(1.0).min_w(0.0);
         let pick = (!ai.models.is_empty()).then(|| models(ai, &ai.edits[MODEL].text, k, layer));
+        // As high as the field next to it.
+        let pick = pick.map(|pick| row().h(32.0).center_y().child(pick));
         let model = row().w_full().gap(8.0).items_end().child(model).children(pick);
         let fields = col().w_full().px(14.0).pt(10.0).pb(12.0).gap(10.0);
         let fields = fields.child(field(ADDRESS, "Address", "https://ai.example.org/v1", "ai-address")).children(open);
