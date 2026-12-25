@@ -19,7 +19,7 @@ use crate::detail::{BOX, BOX_DONE};
 use crate::live::{Hex, Kept, NOT_RUNNING};
 use crate::takeover::{self, INDICATOR, MUTE, ONE_AT_A_TIME, REMINDER, USER};
 use crate::ui::{BODY, FIGURE, State, TITLE, TITLE_NARROW, card, card_row, hex_buttons, scrolls};
-use crate::{call, choice, hud, intro};
+use crate::{ai, call, choice, hud, intro};
 
 /// Setting: `ASK` until the page was answered, afterwards nothing.
 const KEY: &str = "hex_setup";
@@ -383,8 +383,13 @@ impl State {
         tx.instant();
         setup.turned = if step > setup.step { 1.0 } else { -1.0 };
         setup.step = step;
+        let first = setup.first;
         tx.focus(page_key(step), false);
         if step == AI {
+            if first {
+                // Tests must not depend on the programs of whoever runs them.
+                self.suggest_ai(|which| cfg!(test) || ai::is_installed(which), tx);
+            }
             self.look_at_ai();
         }
         let Some(setup) = &self.setup else { return };

@@ -102,7 +102,7 @@ pub struct Settings {
     save_at: Option<f64>,
     /// The templates could not be read.
     error: Option<String>,
-    copied: bool,
+    pub copied: bool,
     /// What the user wrote about themselves, as saved and as being edited. `None`: not read yet.
     about: Option<(String, TextEdit)>,
     /// The words for the guests of a call, likewise.
@@ -450,12 +450,18 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     true
 }
 
-/// Registers this very program with Claude Code.
-fn mcp_command() -> String {
+/// The program that belongs to this AI, and the command that registers this very program with it.
+fn mcp_command(which: Which) -> Option<(&'static str, String)> {
+    let (program, add) = match which {
+        Which::Claude => ("Claude Code", "claude mcp add --scope user"),
+        Which::ChatGpt => ("Codex", "codex mcp add"),
+        Which::OpenCode => ("OpenCode", "opencode mcp add --global"),
+        Which::Endpoint => return None,
+    };
     let quoted = |s: String| format!("'{}'", s.replace('\'', r"'\''"));
     let exe = std::env::current_exe().map_or_else(|_| "meety".into(), |p| p.display().to_string());
     let dir = std::env::var("MEETY_DATA_DIR").map(|d| format!(" --env {}", quoted(format!("MEETY_DATA_DIR={d}"))));
-    format!("claude mcp add --scope user meety{} -- {} mcp", dir.unwrap_or_default(), quoted(exe))
+    Some((program, format!("{add} meety{} -- {} mcp", dir.unwrap_or_default(), quoted(exe))))
 }
 
 /// `sidebar`: it shows the areas already.
@@ -481,9 +487,7 @@ pub fn page(s: &State, settings: &Settings, sidebar: bool, k: &Rc<Kit>, layer: &
             row().w_full().px(14.0).py(10.0).gap(12.0).center_y().child(content.grow(1.0).min_w(0.0)).children(action),
         )
     };
-    let command = mcp_command();
-    let copy = {
-        let command = command.clone();
+    let copy = |command: String| {
         button(if settings.copied { "Copied" } else { "Copy" }, "copy-mcp").on_press(
             move |s: &mut State, tx: &mut Tx| {
                 tx.copy(command.clone());
@@ -596,11 +600,13 @@ pub fn page(s: &State, settings: &Settings, sidebar: bool, k: &Rc<Kit>, layer: &
         Area::Ai => {
             let about = "Writes the summaries and answers your questions. It gets the transcripts for that.";
             let page = [note(about).pt(12.0), choice::section(s, k, layer)].into_iter();
-            // Only for those who have it anyway.
-            let server = (s.ai.choice.which == Which::Claude).then(|| {
+            let server = mcp_command(s.ai.choice.which).map(|(program, command)| {
+                let copy = copy(command.clone());
                 [
-                    heading("Meetings in Claude Code"),
-                    note("Run this once in Terminal, and Claude Code can read your meetings but not change them."),
+                    heading(&format!("Meetings in {program}")),
+                    note(&format!(
+                        "Run this once in Terminal, and {program} can read your meetings but not change them."
+                    )),
                     line(
                         text(command)
                             .font(mono)
@@ -929,6 +935,15 @@ mod tests {
     use super::*;
     use crate::ui::tests::{wait, with_ai};
     use rune::{Mods, Runtime};
+
+    #[test]
+    fn every_program_has_its_own_command() {
+        let command = |which| mcp_command(which).map(|(_, command)| command).unwrap_or_default();
+        assert!(command(Which::Claude).starts_with("claude mcp add --scope user meety"));
+        assert!(command(Which::ChatGpt).starts_with("codex mcp add meety"));
+        assert!(command(Which::OpenCode).starts_with("opencode mcp add --global meety"));
+        assert!(command(Which::Endpoint).is_empty());
+    }
 
     #[test]
     fn templates_are_saved_reset_and_never_cut_off() {

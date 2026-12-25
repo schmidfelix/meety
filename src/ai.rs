@@ -25,8 +25,8 @@ pub const IDLE_TIMEOUT: Duration = Duration::from_secs(180);
 pub const CANCELLED: &str = "Cancelled.";
 pub const NO_NOTES: &str = "There is nothing in your notes to summarize.";
 
-/// Which AI does the work. Only the user changes it: it decides which company gets the transcripts, so Meety never falls
-/// back from one to another.
+/// Which AI does the work. The first start suggests one, then only the user changes it: it decides which company gets the
+/// transcripts, so Meety never falls back from one to another.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Which {

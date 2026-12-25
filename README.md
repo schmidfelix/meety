@@ -18,7 +18,7 @@ Meety is a Mac app that turns the meetings [Hex](https://anoma.ly/hex) records i
 - **Folders**, tags and series, with suggestions where a meeting belongs
 - **Recording overlay** with the time, a microphone switch and Stop above all windows
 - **Before a call**, a reminder that joins and records it with one click
-- **MCP server** so that Claude Code can read your meetings
+- **MCP server** so that Claude Code, Codex or OpenCode can read your meetings
 
 Transcripts are stored on your Mac, but an AI writes the summaries and answers, and it gets the transcripts for that. You choose which one: Claude, ChatGPT, a model through OpenCode, or a server of your own, which may run on this Mac. [Privacy](#privacy) lists what is sent, and when. All pictures show made-up meetings.
 
@@ -26,7 +26,7 @@ Transcripts are stored on your Mac, but an AI writes the summaries and answers, 
 
 - A Mac with Apple silicon and macOS 14 or later. Hex may need a newer one; its documentation currently says macOS 15.
 - [Hex](https://anoma.ly/hex), which records and transcribes. Meety has no recorder of its own.
-- One AI, chosen at the first start and in the settings under "AI":
+- One AI, chosen at the first start and in the settings under "AI". The first start suggests the first of these programs that is installed:
   - **Claude**: [Claude Code](https://claude.com/claude-code), signed in once with `claude auth login`. Meety uses its `claude` command and your account.
   - **ChatGPT**: [Codex](https://developers.openai.com/codex), signed in once with `codex login`. The sign-in has to be in its file, which is the default; Meety can't see one that Codex keeps in the keychain.
   - **OpenCode**: [OpenCode](https://opencode.ai) 2.6 or a later 2.x, with a provider and a model of your choice. Meety has a sign-in of its own there; it shows the command for it.
@@ -280,7 +280,7 @@ If a request was interrupted or its answer cannot be used, Meety may repeat it b
 - What you wrote under "About you" goes along with every request.
 - What you wrote about a folder goes along, with its name, for summaries of its meetings and for questions about the folder, one of its meetings or an event of a series in it; never for other meetings, questions about all meetings, briefings, suggested actions or folder suggestions.
 
-Claude Code sends whatever it reads to Anthropic through the [MCP server](#meetings-in-claude-code-mcp) as well, if you connect it. What was sent cannot be taken back by deleting it in Meety.
+If you connect the [MCP server](#meetings-in-claude-code-codex-and-opencode-mcp), that program sends whatever it reads to its AI as well: Claude Code to Anthropic, Codex to OpenAI, OpenCode to the provider of your model. What was sent cannot be taken back by deleting it in Meety.
 
 ### What Meety changes elsewhere
 
@@ -313,13 +313,20 @@ Before an update changes the database, Meety saves a copy in `~/Library/Applicat
 
 Homebrew never touches your meetings, not even with `--zap`. To delete all of them along with the backups, quit Meety and move `~/Library/Application Support/Meety` to the Trash yourself. With it goes the sign-in for OpenCode. The key of an endpoint is removed with "Remove" next to it in the settings.
 
-## Meetings in Claude Code (MCP)
+## Meetings in Claude Code, Codex and OpenCode (MCP)
 
-`meety mcp` is an MCP server over stdin and stdout. It only reads, opens no window and runs next to the app. The settings show the command that registers it, for the installed app:
+`meety mcp` is an MCP server over stdin and stdout. It only reads, opens no window and runs next to the app. The settings show the command that registers it with the program of the chosen AI, for the installed app:
 
 ```sh
-claude mcp remove --scope user meety                  # only if an older path is registered
 claude mcp add --scope user meety -- /Applications/Meety.app/Contents/MacOS/meety mcp
+codex mcp add meety -- /Applications/Meety.app/Contents/MacOS/meety mcp
+opencode mcp add --global meety -- /Applications/Meety.app/Contents/MacOS/meety mcp
+```
+
+If Claude Code has an older path registered, remove it first:
+
+```sh
+claude mcp remove --scope user meety
 ```
 
 `--folder <id>` limits it to one folder, which is how questions about a folder work, and `--meetings <id>...` to these meetings, for questions before an event.
@@ -331,7 +338,7 @@ claude mcp add --scope user meety -- /Applications/Meety.app/Contents/MacOS/meet
 | `get_transcript` | `id`, `start`, `end`; from about 40,000 characters in parts with `next_start` |
 | `get_summary` | `id` |
 
-This is for Claude Code itself and works whichever AI you chose for Meety; the settings show the command while that is Claude. Whatever Claude reads this way goes to Anthropic. After an app update that changes the database, an open Claude session needs a restart. `live_question` and `tool_times` in `src/mcp.rs` check answers of the real AI and response times, both only on request.
+This is for those programs themselves and works whichever AI you chose for Meety; with an endpoint, the settings show no command. Whatever they read this way goes to their AI. After an app update that changes the database, an open session needs a restart. `live_question` and `tool_times` in `src/mcp.rs` check answers of the real AI and response times, both only on request.
 
 ## Other services in the chat
 

@@ -5,8 +5,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use rune::tok::{Family, TextStyle};
-use rune::{ClipboardContent, El, TextEdit, Tx, col, el, row, text};
-use rune_kit::{Button, ButtonVariant, ControlSize, Kit, Select, SelectOption, SelectState, TextInput};
+use rune::{ClipboardContent, El, TextEdit, Tx, col, el, icon, row, text};
+use rune_kit::{Button, ButtonVariant, ControlSize, Kit, Select, SelectOption, SelectState, TextInput, glyphs};
 use rusqlite::Connection;
 
 use crate::ai::{self, Account, Choice, Which};
@@ -26,6 +26,8 @@ const COPY: &str = "ai-copy";
 #[derive(Default)]
 pub struct Ai {
     pub choice: Choice,
+    /// Nobody has chosen yet.
+    open: bool,
     /// Why the database did not say. Then nothing is sent anywhere.
     error: Option<String>,
     /// Address, model and key of the endpoint, as being typed.
@@ -52,7 +54,8 @@ impl Ai {
             Err(e) => (Choice::default(), Some(e.to_string())),
         };
         let edits = edits(&choice.endpoint);
-        Ai { choice, error, edits, ..Ai::default() }
+        let open = db::setting(conn, Choice::KEY).is_ok_and(|saved| saved.is_none());
+        Ai { choice, open, error, edits, ..Ai::default() }
     }
 
     /// Something in the fields does not count yet.
@@ -109,22 +112,38 @@ impl State {
         });
     }
 
+    /// At the first start, the first one that is on this Mac is chosen already. Without any, it stays Claude.
+    pub fn suggest_ai(&mut self, is_installed: impl Fn(Which) -> bool, tx: &mut Tx) {
+        let programs = [Which::Claude, Which::ChatGpt, Which::OpenCode];
+        if let Some(first) = programs.into_iter().find(|w| is_installed(*w))
+            && self.ai.open
+            && first != self.ai.choice.which
+        {
+            self.choose_ai(first, tx);
+            // Still no choice of the user.
+            self.ai.open = true;
+        }
+    }
+
     fn choose_ai(&mut self, which: Which, tx: &mut Tx) {
         tx.instant();
-        if self.ai.choice.which == which && self.ai.error.is_none() {
+        if self.ai.choice.which == which && self.ai.error.is_none() && !self.ai.open {
             return;
         }
         self.ai.stop();
         self.ai.models.clear();
         self.ai.edits = edits(&self.ai.choice.endpoint);
         self.ai.choice.which = which;
+        if let Some(settings) = &mut self.settings {
+            settings.copied = false;
+        }
         self.save_ai();
         self.look_at_ai();
         self.check_services();
     }
 
     fn save_ai(&mut self) {
-        self.ai.error = None;
+        (self.ai.error, self.ai.open) = (None, false);
         match serde_json::to_string(&self.ai.choice) {
             Ok(json) => self.keep(Place::Setting(Choice::KEY), Some(json)),
             Err(e) => return self.ai.error = Some(e.to_string()),
@@ -428,7 +447,7 @@ fn details(ai: &Ai, s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
     let typing = which == Which::Endpoint && ai.is_typing();
     let (words, color) = match &ai.report {
         _ if ai.running.is_some() => ("Trying it with a small made-up request…".into(), k.c.text_muted),
-        Some((words, works)) => (words.clone(), if *works { k.c.text_accent } else { k.c.danger.fg }),
+        Some((words, works)) => (words.clone(), if *works { k.c.text_base } else { k.c.danger.fg }),
         None if typing => {
             ("Not saved yet. Until then, the old address counts, if there was one.".into(), k.c.text_muted)
         }
@@ -448,7 +467,10 @@ fn details(ai: &Ai, s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
     };
     let words = text(words).font(BODY).color(color).wrap_anywhere().grow(1.0).min_w(0.0).selectable(true);
     let words = words.selection_color(k.selection()).key("ai-status");
-    rows.push(row().w_full().px(14.0).py(10.0).gap(12.0).center_y().child(words).child(go));
+    let works = ai.report.as_ref().is_some_and(|(_, works)| *works);
+    let sign = works.then(|| icon(&glyphs::CHECK, 16.0).color(k.c.icon_muted).a11y_hidden());
+    let said = row().grow(1.0).min_w(0.0).gap(8.0).center_y().children(sign).child(words);
+    rows.push(row().w_full().px(14.0).py(10.0).gap(12.0).center_y().child(said).child(go));
     let command = (which == Which::OpenCode && matches!(ai.account, Some(Account::SignedOut)))
         .then(opencode::login_command)
         .flatten();
@@ -534,6 +556,9 @@ mod tests {
         rt.update(|s, tx| s.open_settings_at(crate::settings::Area::Ai, tx));
         rt.frame(1.0 / 60.0);
         assert!(rt.find("copy-mcp").is_some() && rt.find("ai-address").is_none());
+        rt.update(|s, _| s.settings.as_mut().unwrap().copied = true);
+        tap(&mut rt, "ai-opencode");
+        assert!(rt.find("copy-mcp").is_some() && !rt.state.settings.as_ref().unwrap().copied, "another command");
         tap(&mut rt, "ai-endpoint");
         // At once, although it has no address yet: nothing more goes to the old one.
         assert_eq!(saved(&rt, &dir).which, Which::Endpoint);
@@ -586,6 +611,25 @@ mod tests {
         tap(&mut rt, "ai-claude");
         assert_eq!(saved(&rt, &dir), Choice::default());
         assert!(rt.find("ai-error").is_none());
+    }
+
+    #[test]
+    fn the_first_one_installed_is_suggested_until_the_user_chooses() {
+        let (mut rt, dir, _say) = with_ai("choice-first");
+        rt.state.ai = Ai::of(&db::open(&dir).unwrap());
+        let mut suggest = |there: &'static [Which]| {
+            rt.update(move |s, tx| s.suggest_ai(|w| there.contains(&w), tx));
+            saved(&rt, &dir).which
+        };
+        assert_eq!(suggest(&[]), Which::Claude);
+        assert_eq!(suggest(&[Which::OpenCode]), Which::OpenCode);
+        assert_eq!(suggest(&[Which::OpenCode, Which::ChatGpt]), Which::ChatGpt, "installed in the meantime");
+        assert_eq!(suggest(&Which::ALL), Which::Claude);
+        // A click on what is suggested is a choice as well.
+        rt.update(|s, tx| s.choose_ai(Which::Claude, tx));
+        rt.update(|s, tx| s.suggest_ai(|w| w == Which::ChatGpt, tx));
+        assert_eq!(saved(&rt, &dir).which, Which::Claude);
+        assert!(!Ai::of(&db::open(&dir).unwrap()).open);
     }
 
     #[test]
