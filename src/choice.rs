@@ -414,9 +414,10 @@ fn details(ai: &Ai, s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
                 (&ai.choice.opencode, Some(note(words).key("ai-model-note")))
             }
         };
-        let name = col().grow(1.0).min_w(0.0).child(text("Model").font(BODY).color(k.c.text_base)).children(words);
-        let line = row().w_full().px(14.0).py(10.0).gap(12.0).center_y();
-        rows.push(line.child(name).child(models(ai, model, k, layer)));
+        let name = text("Model").font(BODY).color(k.c.text_base).nowrap().grow(1.0);
+        let pick = models(ai, model, k, layer).min_w(0.0).shrink();
+        let line = row().w_full().gap(12.0).center_y().child(name).child(pick);
+        rows.push(col().w_full().px(14.0).py(10.0).gap(4.0).child(line).children(words));
     }
     let (words, again) = standing(ai);
     let typing = which == Which::Endpoint && ai.is_typing();
