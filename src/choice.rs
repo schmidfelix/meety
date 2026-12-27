@@ -359,7 +359,10 @@ pub fn section(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
         let (name, words) = about(one);
         let missing = !ai::is_installed(one);
         let missing = missing.then(|| text("Not installed").font(k.ty.ui).color(k.c.text_muted).nowrap().pt(2.0));
-        let names = col().grow(1.0).min_w(0.0).child(text(name).font(BODY).color(k.c.text_base));
+        // Not tried with a real account yet.
+        let beta = matches!(one, Which::ChatGpt | Which::OpenCode);
+        let name = if beta { format!("{name} (beta)") } else { name.to_owned() };
+        let names = col().grow(1.0).min_w(0.0).child(text(name.clone()).font(BODY).color(k.c.text_base));
         let line = row().w_full().px(14.0).py(9.0).gap(12.0).items_start().child(sign);
         let line = line.child(names.child(muted(words.into()))).children(missing);
         let line = card_row(line, i == 0, i + 1 == Which::ALL.len(), k).role("radio").checked(on);

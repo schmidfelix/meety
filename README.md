@@ -28,9 +28,11 @@ Transcripts are stored on your Mac, but an AI writes the summaries and answers, 
 - [Hex](https://anoma.ly/hex), which records and transcribes. Meety has no recorder of its own.
 - One AI, chosen at the first start and in the settings under "AI". The first start suggests the first of these programs that is installed:
   - **Claude**: [Claude Code](https://claude.com/claude-code), signed in once with `claude auth login`. Meety uses its `claude` command and your account.
-  - **ChatGPT**: [Codex](https://developers.openai.com/codex), signed in once with `codex login`. The sign-in has to be in its file, which is the default; Meety can't see one that Codex keeps in the keychain.
-  - **OpenCode**: [OpenCode](https://opencode.ai) 2.6 or a later 2.x, with a provider and a model of your choice. Meety has a sign-in of its own there; it shows the command for it.
+  - **ChatGPT** (beta): [Codex](https://developers.openai.com/codex), signed in once with `codex login`. The sign-in has to be in its file, which is the default; Meety can't see one that Codex keeps in the keychain.
+  - **OpenCode** (beta): [OpenCode](https://opencode.ai) 2.6 or a later 2.x, with a provider and a model of your choice. Meety has a sign-in of its own there; it shows the command for it.
   - **Your own endpoint**: any server with an API like that of OpenAI (`/chat/completions`), such as one of your company, Ollama or LM Studio on this Mac, or a provider with a key. You enter address, model and, if it needs one, the key.
+
+  Beta means: tested with stand-ins, but not yet with a real account. Please [report](https://github.com/schmidfelix/meety/issues) what doesn't work.
 - Optional: calendars in the Calendar app of macOS, for titles, guests, series and what is coming up. For Google Calendar, add the account in the Calendar app.
 
 ## Install
